@@ -165,8 +165,8 @@ static int
 mdoc_ptext(struct roff_man *mdoc, int line, char *buf, int offs)
 {
 	struct roff_node *n;
-	const char	 *cp, *sp;
-	char		 *c, *ws, *end;
+	const char	 *cp;
+	char		 *c, *ws, *end, *sp;
 
 	n = mdoc->last;
 

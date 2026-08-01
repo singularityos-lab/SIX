@@ -931,14 +931,15 @@ write_rpc_svc_fg(const char *infile, const char *sp)
 static void
 open_log_file(const char *infile, const char *sp)
 {
-	char *s;
+	const char *s;
 
 	s = strrchr(infile, '.');
 	if (s)
-		*s = '\0';
-	f_print(fout, "%sopenlog(\"%s\", LOG_PID, LOG_DAEMON);\n", sp, infile);
-	if (s)
-		*s = '.';
+		f_print(fout, "%sopenlog(\"%.*s\", LOG_PID, LOG_DAEMON);\n",
+		    sp, (int)(s - infile), infile);
+	else
+		f_print(fout, "%sopenlog(\"%s\", LOG_PID, LOG_DAEMON);\n",
+		    sp, infile);
 }
 
 

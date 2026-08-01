@@ -62,3 +62,12 @@ void explicit_bzero(void *buf, size_t len);
 __END_DECLS
 
 #include_next <string.h>
+
+/* Keep the C interfaces expected by FreeBSD bootstrap sources. */
+#ifndef __cplusplus
+#undef memchr
+#undef strchr
+#undef strrchr
+#undef strpbrk
+#undef strstr
+#endif

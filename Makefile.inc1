@@ -3068,7 +3068,8 @@ _clang_libs=	lib/clang
 _usb_tools=	stand/usb/tools
 .endif
 
-.if ${BUILD_WITH_STRICT_TMPPATH} != 0 || defined(BOOTSTRAP_ALL_TOOLS)
+.if (${BUILD_WITH_STRICT_TMPPATH} != 0 || defined(BOOTSTRAP_ALL_TOOLS)) && \
+	(${XAR:M/*} == "" || ${XRANLIB:M/*} == "")
 _ar=usr.bin/ar
 .endif
 

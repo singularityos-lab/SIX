@@ -30,16 +30,67 @@ esac
 
 obj_base=${SIX_OBJROOT:-$root/../six-obj}
 obj_dir=$obj_base/$machine/$run_id
-mkdir -p "$obj_dir"
+incremental=${SIX_INCREMENTAL:-0}
+case "$incremental" in
+	0|1)
+		;;
+	*)
+		echo "SIX_INCREMENTAL must be 0 or 1" >&2
+		exit 2
+		;;
+esac
 
-available_kb=$(df -Pk "$obj_dir" | awk 'NR == 2 { print $4 }')
-minimum_kb=$((20 * 1024 * 1024))
-if [ "$available_kb" -lt "$minimum_kb" ]; then
-	echo "less than 20 GiB is available for the SIX build" >&2
+mkdir -p "$obj_dir"
+if [ "$incremental" -eq 0 ] &&
+    find "$obj_dir" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+	echo "object directory is not empty: $obj_dir" >&2
+	echo "use a new run ID or set SIX_INCREMENTAL=1 to resume" >&2
 	exit 1
 fi
 
+minimum_kb=$((20 * 1024 * 1024))
+build_budget_gib=${SIX_BUILD_BUDGET_GIB:-8}
+case "$build_budget_gib" in
+	''|*[!0-9]*)
+		echo "invalid build budget: $build_budget_gib" >&2
+		exit 2
+		;;
+esac
+if [ "$build_budget_gib" -lt 8 ]; then
+	echo "the SIX build budget must be at least 8 GiB" >&2
+	exit 2
+fi
+build_budget_kb=$((build_budget_gib * 1024 * 1024))
+
+require_build_capacity()
+{
+	available_kb=$(df -Pk "$obj_dir" | awk 'NR == 2 { print $4 }')
+	used_kb=$(du -sk "$obj_dir" | awk '{ print $1 }')
+	if [ "$used_kb" -gt "$build_budget_kb" ]; then
+		echo "object directory exceeds the ${build_budget_gib} GiB build budget" >&2
+		exit 1
+	fi
+	required_kb=$((minimum_kb + build_budget_kb - used_kb))
+	if [ "$available_kb" -lt "$required_kb" ]; then
+		echo "insufficient space to preserve the 20 GiB SIX reserve" >&2
+		exit 1
+	fi
+}
+
+require_free_floor()
+{
+	available_kb=$(df -Pk "$obj_dir" | awk 'NR == 2 { print $4 }')
+	if [ "$available_kb" -lt "$minimum_kb" ]; then
+		echo "the SIX build crossed the 20 GiB free-space floor" >&2
+		exit 1
+	fi
+}
+
+require_build_capacity
+
 source_epoch=$(git -C "$root" show -s --format=%ct HEAD)
+USER=six
+HOSTNAME=six-builder
 jobs=${SIX_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf '4\n')}
 case "$jobs" in
 	''|*[!0-9]*|0)
@@ -48,13 +99,33 @@ case "$jobs" in
 		;;
 esac
 
+host_bindir=${SIX_HOST_BINDIR:-/usr/bin}
+CC=${SIX_HOST_CC:-$host_bindir/clang}
+CXX=${SIX_HOST_CXX:-$host_bindir/clang++}
+CPP=${SIX_HOST_CPP:-$host_bindir/clang-cpp}
+host_llvm_bindir=${SIX_HOST_LLVM_BINDIR:-$(dirname "$(readlink -f "$CC")")}
+XAR=${SIX_HOST_AR:-$host_llvm_bindir/llvm-ar}
+XRANLIB=${SIX_HOST_RANLIB:-$host_llvm_bindir/llvm-ranlib}
+for host_tool in "$CC" "$CXX" "$CPP" "$XAR" "$XRANLIB"; do
+	if [ ! -x "$host_tool" ]; then
+		echo "host build tool is not executable: $host_tool" >&2
+		exit 1
+	fi
+done
+
 export MAKEOBJDIRPREFIX="$obj_dir"
 export SOURCE_DATE_EPOCH="$source_epoch"
+export USER HOSTNAME CC CXX CPP XAR XRANLIB
 
 "$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
-	-j"$jobs" kernel-toolchain TARGET="$target" TARGET_ARCH="$target_arch" \
+	-j"$jobs" kernel-toolchain LIBELF_AR=yes \
+	TARGET="$target" TARGET_ARCH="$target_arch" \
 	-DWITH_REPRODUCIBLE_BUILD
 
-exec "$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
+require_build_capacity
+
+"$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
 	-j"$jobs" buildkernel TARGET="$target" TARGET_ARCH="$target_arch" \
 	KERNCONF=SIX -DWITH_REPRODUCIBLE_BUILD
+
+require_free_floor

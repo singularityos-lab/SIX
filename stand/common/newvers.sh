@@ -45,7 +45,14 @@ shift $((OPTIND - 1))
 LC_ALL=C; export LC_ALL
 u=${USER-root} h=${HOSTNAME-`hostname`}
 if [ -n "$SOURCE_DATE_EPOCH" ]; then
-	if ! t=$(date -ur $SOURCE_DATE_EPOCH 2>/dev/null); then
+	case "$SOURCE_DATE_EPOCH" in
+	*[!0-9]*)
+		echo "Invalid SOURCE_DATE_EPOCH" >&2
+		exit 1
+		;;
+	esac
+	if ! t=$(date -u -d "@$SOURCE_DATE_EPOCH" 2>/dev/null ||
+	    date -u -r "$SOURCE_DATE_EPOCH" 2>/dev/null); then
 		echo "Invalid SOURCE_DATE_EPOCH" >&2
 		exit 1
 	fi

@@ -23,11 +23,20 @@ CLEANFILES+= objcopy.1
 
 .endif
 
-SRCS=	archive.c ascii.c binary.c main.c pe.c sections.c segments.c symbols.c
+SRCS=	ascii.c binary.c main.c pe.c sections.c segments.c symbols.c
+
+.if !defined(LIBELF_AR)
+SRCS+=	archive.c
+.endif
 
 WARNS?=	5
 
+.if defined(LIBELF_AR)
+CFLAGS+=	-DLIBELF_AR
+LIBADD=	elftc elf pe
+.else
 LIBADD=	archive elftc elf pe
+.endif
 
 CFLAGS+=-I${ELFTCDIR}/libelftc -I${ELFTCDIR}/libpe -I${ELFTCDIR}/common
 CFLAGS+=-DWITH_PE=1

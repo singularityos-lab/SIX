@@ -1,0 +1,9 @@
+#cloud-config
+hostname: six-atom-image-builder
+preserve_hostname: false
+package_update: false
+package_upgrade: false
+runcmd:
+  - /bin/mkdir -p /mnt/six-media
+  - /sbin/mount -t cd9660 /dev/cd0 /mnt/six-media
+  - /bin/sh /mnt/six-media/provision-atom-image.sh

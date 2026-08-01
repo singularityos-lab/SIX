@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+
+. /etc/six/image-inputs
+
+ostype=$(/usr/bin/uname -s)
+release=$(/usr/bin/uname -r)
+ident=$(/sbin/sysctl -n kern.ident)
+bootfile=$(/sbin/sysctl -n kern.bootfile)
+kernel_hash=$(/sbin/sha256 -q /boot/SIX/kernel)
+atom_hash=$(/sbin/sha256 -q /sbin/sinit)
+manifest_hash=$(/sbin/sha256 -q /etc/six/world-build.manifest)
+metadata_hash=$(LC_ALL=C /usr/bin/sort /METALOG | /sbin/sha256 -q)
+kernel_stage_hash=$(/sbin/sha256 -q /etc/six/kernel-stage.sha256)
+kernel_links_hash=$(/sbin/sha256 -q /etc/six/kernel-stage.links)
+pid1=$(/bin/ps -p 1 -o comm= | /usr/bin/awk '{ print $1 }')
+
+test "$ostype" = SIX
+test "$release" = 0.1-DEVELOPMENT
+test "$ident" = SIX
+test "$bootfile" = /boot/SIX/kernel
+test "$kernel_hash" = "$kernel_sha256"
+test "$atom_hash" = "$atom_sha256"
+test "$manifest_hash" = "$world_manifest_sha256"
+test "$metadata_hash" = "$world_metadata_sha256"
+test "$kernel_stage_hash" = "$kernel_stage_manifest_sha256"
+test "$kernel_links_hash" = "$kernel_stage_links_sha256"
+test "$pid1" = sinit
+/usr/bin/grep -Fx "source_commit=$world_source_commit" \
+    /etc/six/world-build.manifest >/dev/null
+while read -r expected relative; do
+	test -f "/boot/SIX/$relative"
+	test "$(/sbin/sha256 -q "/boot/SIX/$relative")" = "$expected"
+done < /etc/six/kernel-stage.sha256
+tab=$(printf '\t')
+while IFS="$tab" read -r relative target; do
+	test -L "/boot/SIX/$relative"
+	test "$(/usr/bin/readlink "/boot/SIX/$relative")" = "$target"
+done < /etc/six/kernel-stage.links
+
+printf 'SIX_ATOM_BOOT_OK ostype=%s release=%s ident=%s bootfile=%s kernel=%s atom=%s pid1=%s world=%s\n' \
+    "$ostype" "$release" "$ident" "$bootfile" "$kernel_hash" \
+    "$atom_hash" "$pid1" "$world_source_commit" > /dev/console
+/usr/bin/touch /var/run/six-atom-boot-proof

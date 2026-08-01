@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+
+echo "ATOM_PID1_HELPER_OK pid=$$ ppid=$PPID" > /dev/console
+/bin/cat /run/atom/boot.log > /dev/console 2>&1
+test -e /var/run/six-atom-boot-proof
+echo SIX_ATOM_PROOF_FILE_OK > /dev/console
+test -S /run/atom/control.sock
+echo ATOM_CONTROL_SOCKET_OK > /dev/console
+/sbin/sinit ctl --socket /run/atom/control.sock list-units > /dev/console 2>&1
+echo ATOM_CTL_LIST_RC=0 > /dev/console
+(
+	/sbin/sinit ctl --socket /run/atom/control.sock poweroff > /dev/console 2>&1
+	rc=$?
+	echo "ATOM_CTL_POWEROFF_RC=$rc" > /dev/console
+	if [ "$rc" -ne 0 ]; then
+		/bin/kill -TERM 1
+	fi
+) &
+exit 0

@@ -1,0 +1,7 @@
+[Unit]
+Description=Verify SIX and Atom boot identity
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/six-atom-boot-proof
+RemainAfterExit=yes

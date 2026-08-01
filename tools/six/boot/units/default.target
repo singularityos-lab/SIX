@@ -1,0 +1,4 @@
+[Unit]
+Description=SIX Atom boot proof
+Wants=six-atom-boot-proof.service atom-poweroff.timer
+After=six-atom-boot-proof.service atom-poweroff.timer

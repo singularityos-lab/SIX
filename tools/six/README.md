@@ -35,6 +35,21 @@ SIX_STAGE=1 tools/six/build-world.sh amd64 run2
 tools/six/compare-world-builds.sh amd64 run1 run2
 ```
 
+Build a fresh amd64 GPT/UEFI disk from the reproducible staged world and
+kernel, install the static Atom artifact as PID 1, then boot it in QEMU:
+
+```sh
+tools/six/run-atom-boot-image.sh run1
+```
+
+The image harness uses a stock FreeBSD builder only to create a GPT disk with
+an EFI System Partition and a UFS root filesystem. The second QEMU invocation
+detaches the builder and boots the new disk by itself. The run binds the SIX
+kernel and Atom hashes plus the staged world manifest. Atom must remain PID 1
+and its control socket must respond. Shutdown must be controlled, and
+`qemu-img` must accept the final qcow2. Generated images and raw evidence stay
+under the sibling `six-obj/images` directory.
+
 Object files stay in the sibling `six-obj` directory. Set `SIX_OBJROOT` to use
 another location and `SIX_JOBS` to limit parallel jobs. `SIX_HOST_BINDIR`
 selects the host Clang directory and defaults to `/usr/bin`; individual host

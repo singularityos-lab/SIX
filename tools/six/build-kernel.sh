@@ -118,7 +118,7 @@ export SOURCE_DATE_EPOCH="$source_epoch"
 export USER HOSTNAME CC CXX CPP XAR XRANLIB
 
 "$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
-	-j"$jobs" kernel-toolchain LIBELF_AR=yes \
+	-j"$jobs" kernel-toolchain \
 	TARGET="$target" TARGET_ARCH="$target_arch" \
 	-DWITH_REPRODUCIBLE_BUILD
 

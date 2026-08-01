@@ -23,6 +23,11 @@ CLEANFILES+= objcopy.1
 
 .endif
 
+.if ${.MAKE.OS} != "FreeBSD" && defined(BOOTSTRAPPING)
+# Cross-host bootstrap does not consume archive inputs. Keep target support.
+LIBELF_AR= yes
+.endif
+
 SRCS=	ascii.c binary.c main.c pe.c sections.c segments.c symbols.c
 
 .if !defined(LIBELF_AR)

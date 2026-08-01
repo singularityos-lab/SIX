@@ -38,6 +38,10 @@ commit supplies the build timestamp. `compare-kernel-builds.sh` verifies the
 kernel, debug artifacts, generated identity, complete module inventory, and
 every stripped, full, and debug module artifact byte for byte.
 
+Recorded build evidence:
+
+- [arm64 kernel reproducibility](evidence/arm64-kernel-reproducibility.md)
+
 This is an M1 engineering spike. It cannot satisfy the replacement contract
 until M0 is frozen and signed.
 

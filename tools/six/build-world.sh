@@ -31,6 +31,8 @@ esac
 obj_base=${SIX_OBJROOT:-$root/../six-obj/world}
 obj_dir=${SIX_OBJDIR:-$obj_base/$machine/$run_id}
 incremental=${SIX_INCREMENTAL:-0}
+stage=${SIX_STAGE:-0}
+allow_dirty=${SIX_ALLOW_DIRTY:-0}
 case "$incremental" in
 	0|1)
 		;;
@@ -39,12 +41,38 @@ case "$incremental" in
 		exit 2
 		;;
 esac
+for setting in "$stage" "$allow_dirty"; do
+	case "$setting" in
+		0|1)
+			;;
+		*)
+			echo "SIX_STAGE and SIX_ALLOW_DIRTY must be 0 or 1" >&2
+			exit 2
+			;;
+	esac
+done
+
+source_dirty=0
+if [ -n "$(git -C "$root" status --porcelain --untracked-files=normal)" ]; then
+	source_dirty=1
+	if [ "$allow_dirty" -eq 0 ]; then
+		echo "the SIX source tree is not clean" >&2
+		echo "commit the source or set SIX_ALLOW_DIRTY=1 for a diagnostic run" >&2
+		exit 1
+	fi
+fi
 
 mkdir -p "$obj_dir"
 if [ "$incremental" -eq 0 ] &&
     find "$obj_dir" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
 	echo "object directory is not empty: $obj_dir" >&2
 	echo "use a new run ID or set SIX_INCREMENTAL=1 to resume" >&2
+	exit 1
+fi
+stage_dir=$obj_dir/stage
+if [ "$stage" -eq 1 ] && [ -d "$stage_dir" ] &&
+    find "$stage_dir" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
+	echo "stage directory is not empty: $stage_dir" >&2
 	exit 1
 fi
 
@@ -89,6 +117,8 @@ require_free_floor()
 require_build_capacity
 
 source_epoch=$(git -C "$root" show -s --format=%ct HEAD)
+source_commit=$(git -C "$root" rev-parse HEAD)
+source_tree=$(git -C "$root" rev-parse HEAD^{tree})
 USER=six
 HOSTNAME=six-builder
 jobs=${SIX_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf '4\n')}
@@ -127,6 +157,36 @@ if [ "$compiler_major" != "$linker_major" ]; then
 	exit 1
 fi
 
+manifest=$obj_dir/six-world-build.manifest
+{
+	printf 'source_commit=%s\n' "$source_commit"
+	printf 'source_tree=%s\n' "$source_tree"
+	printf 'source_epoch=%s\n' "$source_epoch"
+	printf 'source_dirty=%s\n' "$source_dirty"
+	printf 'machine=%s\n' "$machine"
+	printf 'target=%s\n' "$target"
+	printf 'target_arch=%s\n' "$target_arch"
+	printf 'jobs=%s\n' "$jobs"
+	printf 'stage=%s\n' "$stage"
+	printf 'incremental=%s\n' "$incremental"
+	printf 'build_budget_gib=%s\n' "$build_budget_gib"
+	printf 'cc=%s\n' "$(LC_ALL=C "$CC" --version | sed -n '1p')"
+	printf 'cc_sha256=%s\n' \
+		"$(sha256sum "$(readlink -f "$CC")" | awk '{ print $1 }')"
+	printf 'cxx_sha256=%s\n' \
+		"$(sha256sum "$(readlink -f "$CXX")" | awk '{ print $1 }')"
+	printf 'cpp_sha256=%s\n' \
+		"$(sha256sum "$(readlink -f "$CPP")" | awk '{ print $1 }')"
+	printf 'ld=%s\n' "$(LC_ALL=C "$XLD" --version | sed -n '1p')"
+	printf 'ld_sha256=%s\n' \
+		"$(sha256sum "$(readlink -f "$XLD")" | awk '{ print $1 }')"
+	printf 'ar=%s\n' "$(LC_ALL=C "$XAR" --version | sed -n '1p')"
+	printf 'ar_sha256=%s\n' \
+		"$(sha256sum "$(readlink -f "$XAR")" | awk '{ print $1 }')"
+	printf 'ranlib_sha256=%s\n' \
+		"$(sha256sum "$(readlink -f "$XRANLIB")" | awk '{ print $1 }')"
+} > "$manifest.tmp"
+
 export MAKEOBJDIRPREFIX="$obj_dir"
 export SOURCE_DATE_EPOCH="$source_epoch"
 export USER HOSTNAME CC CXX CPP XLD XAR XRANLIB
@@ -136,4 +196,30 @@ export USER HOSTNAME CC CXX CPP XLD XAR XRANLIB
 	-DWITH_REPRODUCIBLE_BUILD
 
 require_build_capacity
+
+if [ "$stage" -eq 1 ]; then
+	mkdir -p "$stage_dir"
+	"$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
+		-j"$jobs" installworld distribution TARGET="$target" \
+		TARGET_ARCH="$target_arch" DESTDIR="$stage_dir" -DNO_ROOT \
+		-DWITH_REPRODUCIBLE_BUILD
+	for artifact in METALOG bin/sh usr/bin/clang; do
+		if [ ! -f "$stage_dir/$artifact" ]; then
+			echo "missing staged world artifact: $stage_dir/$artifact" >&2
+			exit 1
+		fi
+	done
+	require_build_capacity
+fi
+
 require_free_floor
+final_commit=$(git -C "$root" rev-parse HEAD)
+final_tree=$(git -C "$root" rev-parse HEAD^{tree})
+final_status=$(git -C "$root" status --porcelain --untracked-files=normal)
+if [ "$final_commit" != "$source_commit" ] ||
+    [ "$final_tree" != "$source_tree" ] ||
+    { [ "$source_dirty" -eq 0 ] && [ -n "$final_status" ]; }; then
+	echo "the SIX source tree changed during the world build" >&2
+	exit 1
+fi
+mv "$manifest.tmp" "$manifest"

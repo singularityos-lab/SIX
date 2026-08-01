@@ -27,6 +27,14 @@ Build an amd64 world with matching host Clang and LLD tools:
 tools/six/build-world.sh amd64 run1
 ```
 
+Build and stage two clean worlds, then compare them:
+
+```sh
+SIX_STAGE=1 tools/six/build-world.sh amd64 run1
+SIX_STAGE=1 tools/six/build-world.sh amd64 run2
+tools/six/compare-world-builds.sh amd64 run1 run2
+```
+
 Object files stay in the sibling `six-obj` directory. Set `SIX_OBJROOT` to use
 another location and `SIX_JOBS` to limit parallel jobs. `SIX_HOST_BINDIR`
 selects the host Clang directory and defaults to `/usr/bin`; individual host
@@ -52,7 +60,12 @@ kernel, debug artifacts, generated identity, complete module inventory, and
 every stripped, full, and debug module artifact byte for byte.
 
 `build-world.sh` propagates the matching archive and linker tools into native
-and lib32 sub-builds. It builds the world but does not install or stage it.
+and lib32 sub-builds. `SIX_STAGE=1` installs the result into the run directory
+with an ownership `METALOG`, without root privileges. World builds reject a
+dirty source tree unless `SIX_ALLOW_DIRTY=1` marks a diagnostic run.
+`compare-world-builds.sh` checks the build manifest, complete regular-file
+contents, directory and link inventories, link targets, modes, hardlink
+groups, and normalized ownership metadata.
 
 Recorded build evidence:
 

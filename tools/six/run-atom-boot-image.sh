@@ -49,9 +49,9 @@ target_size_bytes=4294967296
 minimum_kb=$((20 * 1024 * 1024))
 image_budget_kb=$((14 * 1024 * 1024))
 
-for command_name in awk cmp cp df du find genisoimage git grep gzip qemu-img \
-    qemu-system-x86_64 realpath sed sha256sum sort tail tar tee timeout tr wc \
-    xargs; do
+for command_name in awk cloud-localds cmp cp df du find genisoimage git grep \
+    gzip qemu-img qemu-system-x86_64 realpath sed sha256sum sort tail tar tee \
+    timeout tr wc xargs; do
 	command -v "$command_name" >/dev/null 2>&1 || {
 		echo "missing command: $command_name" >&2
 		exit 1
@@ -316,10 +316,10 @@ grep -F "\"filename\": \"$builder_base\"" \
     "$run_dir/builder-chain.json" >/dev/null
 
 seed=$run_dir/seed.iso
-genisoimage -quiet -V cidata -R -J -uid 0 -gid 0 -graft-points \
-    -o "$seed" \
-    "user-data=$run_dir/user-data" \
-    "meta-data=$run_dir/meta-data" \
+cloud-localds "$seed" "$run_dir/user-data" "$run_dir/meta-data"
+payload=$run_dir/payload.iso
+genisoimage -quiet -R -J -uid 0 -gid 0 -graft-points \
+    -o "$payload" \
     "world.tgz=$world_archive" \
     "world-build.manifest=$run_dir/world-build.manifest" \
     "image-inputs=$inputs" \
@@ -352,7 +352,8 @@ provision_status_path=$run_dir/provision.status
 	    -drive "if=pflash,format=raw,unit=1,file=$vars" \
 	    -drive "if=virtio,format=qcow2,file=$builder" \
 	    -drive "if=virtio,format=qcow2,file=$target" \
-	    -drive "format=raw,media=cdrom,readonly=on,file=$seed" \
+	    -drive "if=virtio,format=raw,readonly=on,file=$seed" \
+	    -drive "format=raw,media=cdrom,readonly=on,file=$payload" \
 	    -netdev user,id=net0,restrict=on \
 	    -device virtio-net-pci,netdev=net0 \
 	    -display none -serial stdio -monitor none -no-reboot
@@ -485,7 +486,8 @@ manifest=$run_dir/evidence.manifest
 	    "$kernel_links" "$kernel_links_final" \
 	    "$kernel_evidence" "$atom_path" \
 	    "$prepared_base" "$builder_base" "$run_dir/builder-chain.json" \
-	    "$ovmf_code" "$vars" "$seed" "$target" "$run_dir/qemu.version" \
+	    "$ovmf_code" "$vars" "$seed" "$payload" "$target" \
+	    "$run_dir/qemu.version" \
 	    "$run_dir/qemu-img-check.log" "$provision_status_path" \
 	    "$boot_status_path" "$provision_log" \
 	    "$run_dir/provision.normalized.log" "$boot_log" "$normalized"

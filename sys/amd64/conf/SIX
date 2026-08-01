@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MPL-2.0
+#
+# SIX -- Sinty kernel configuration for amd64
+#
+
+include		GENERIC
+
+ident		SIX
+
+makeoptions	NEWVERS_ARGS+="TYPE=SIX REVISION=0.1 BRANCH=DEVELOPMENT"

@@ -175,6 +175,7 @@ test "$(manifest_value "$world_build" loader_efi_secureboot)" = 1
 test "$(manifest_value "$world_build" loader_veriexec_vectx)" = 1
 test "$(manifest_value "$world_build" loader_veriexec_pass_manifest)" = 1
 test "$(manifest_value "$world_build" loader_veriexec_self_tests)" = 1
+test "$(manifest_value "$world_build" loader_zfs)" = 0
 trust_anchor_sha256=$(sha256sum "$trust_anchor" | awk '{ print $1 }')
 test "$(manifest_value "$world_build" loader_trust_anchor_sha256)" = \
     "$trust_anchor_sha256"

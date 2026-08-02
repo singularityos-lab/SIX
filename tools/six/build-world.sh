@@ -220,6 +220,7 @@ manifest=$obj_dir/six-world-build.manifest
 		printf '%s\n' 'loader_veriexec_vectx=1'
 		printf '%s\n' 'loader_veriexec_pass_manifest=1'
 		printf '%s\n' 'loader_veriexec_self_tests=1'
+		printf '%s\n' 'loader_zfs=0'
 	fi
 	printf 'build_budget_gib=%s\n' "$build_budget_gib"
 	printf 'cc=%s\n' "$(LC_ALL=C "$CC" --version | sed -n '1p')"
@@ -253,6 +254,7 @@ run_world_make()
 		    -DWITH_LOADER_VERIEXEC_PASS_MANIFEST \
 		    -DWITH_LOADER_EFI_SECUREBOOT \
 		    -DWITH_LOADER_VERIEXEC_VECTX \
+		    -DWITHOUT_LOADER_ZFS \
 		    TRUST_ANCHORS="$staged_trust_anchor" \
 		    TA_PEM_LIST="$staged_trust_anchor" \
 		    VC_PEM_LIST="$staged_trust_anchor" VE_SELF_TESTS=yes

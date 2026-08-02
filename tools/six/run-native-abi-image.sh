@@ -449,7 +449,7 @@ normalized=$run_dir/boot.normalized.log
 prlimit --fsize="$log_limit_bytes" tr -d '\r' < "$boot_log" > \
     "$normalized"
 kernel_source_short=$(printf '%.12s' "$kernel_source_commit")
-test "$(grep -Ec "^SIX 0\\.1-DEVELOPMENT main-n[0-9]+-${kernel_source_short} SIX$" \
+test "$(grep -Ec "^SIX 0\\.1-DEVELOPMENT main-n[0-9]+-${kernel_source_short} SIX amd64$" \
     "$normalized")" = 1
 grep -Fx 'atom[1]: booting, target=default.target' "$normalized"
 grep -Fx "SIX_ATOM_BOOT_OK ostype=SIX release=0.1-DEVELOPMENT ident=SIX bootfile=/boot/SIX/kernel kernel=$expected_kernel atom=$atom_sha256 pid1=sinit world=$world_source_commit" \

@@ -219,6 +219,7 @@ manifest=$obj_dir/six-world-build.manifest
 		printf '%s\n' 'loader_efi_secureboot=1'
 		printf '%s\n' 'loader_veriexec_vectx=1'
 		printf '%s\n' 'loader_veriexec_pass_manifest=1'
+		printf '%s\n' 'loader_veriexec_self_tests=1'
 	fi
 	printf 'build_budget_gib=%s\n' "$build_budget_gib"
 	printf 'cc=%s\n' "$(LC_ALL=C "$CC" --version | sed -n '1p')"
@@ -252,7 +253,9 @@ run_world_make()
 		    -DWITH_LOADER_VERIEXEC_PASS_MANIFEST \
 		    -DWITH_LOADER_EFI_SECUREBOOT \
 		    -DWITH_LOADER_VERIEXEC_VECTX \
-		    TRUST_ANCHORS="$staged_trust_anchor" VE_SELF_TESTS=no
+		    TRUST_ANCHORS="$staged_trust_anchor" \
+		    TA_PEM_LIST="$staged_trust_anchor" \
+		    VC_PEM_LIST="$staged_trust_anchor" VE_SELF_TESTS=yes
 	else
 		"$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
 		    -j"$jobs" "$@" TARGET="$target" TARGET_ARCH="$target_arch" \
@@ -263,6 +266,31 @@ run_world_make()
 run_world_make buildworld
 
 require_build_capacity
+
+if [ "$veriexec" -eq 1 ]; then
+	source_path=${root#/}
+	world_obj=$obj_dir/$source_path/$target.$target_arch
+	file2c=$world_obj/tmp/legacy/bin/file2c
+	ta_header=$world_obj/lib/libsecureboot/ta.h
+	for artifact in "$file2c" "$ta_header"; do
+		if [ ! -f "$artifact" ]; then
+			echo "missing embedded trust-anchor artifact: $artifact" >&2
+			exit 1
+		fi
+	done
+	expected_ta=$obj_dir/expected-ta.h
+	actual_ta=$obj_dir/actual-ta.h
+	"$file2c" -sx 'static const char ta_PEM[] = {' '};' \
+	    < "$staged_trust_anchor" > "$expected_ta"
+	awk '/^static const char ta_PEM\[\] = \{$/ { copy = 1 } \
+	    copy { print } copy && /^};$/ { exit }' "$ta_header" > "$actual_ta"
+	if ! cmp -s "$expected_ta" "$actual_ta"; then
+		echo "the SIX loader trust anchor was not embedded exactly" >&2
+		exit 1
+	fi
+	printf 'loader_generated_trust_anchor_sha256=%s\n' \
+	    "$trust_anchor_sha256" >> "$manifest.tmp"
+fi
 
 if [ "$stage" -eq 1 ]; then
 	mkdir -p "$stage_dir"
@@ -276,6 +304,22 @@ if [ "$stage" -eq 1 ]; then
 	if [ ! -f "$stage_dir/boot/loader.efi" ]; then
 		echo "missing staged EFI loader: $stage_dir/boot/loader.efi" >&2
 		exit 1
+	fi
+	if [ "$veriexec" -eq 1 ]; then
+		trust_anchor_hex=$(od -An -tx1 -v "$staged_trust_anchor" | \
+		    tr -d ' \n')
+		loader_hex=$(od -An -tx1 -v "$stage_dir/boot/loader.efi" | \
+		    tr -d ' \n')
+		case "$loader_hex" in
+		*"$trust_anchor_hex"*)
+			;;
+		*)
+			echo "the staged EFI loader does not contain the trust anchor" >&2
+			exit 1
+			;;
+		esac
+		printf 'loader_embedded_trust_anchor_sha256=%s\n' \
+		    "$trust_anchor_sha256" >> "$manifest.tmp"
 	fi
 	printf 'stage_loader_sha256=%s\n' \
 	    "$(sha256sum "$stage_dir/boot/loader.efi" | awk '{ print $1 }')" \

@@ -163,17 +163,24 @@ test "$(manifest_value "$kernel_build" source_tree)" = "$source_tree"
 test "$(manifest_value "$kernel_build" source_dirty)" = 0
 test "$(manifest_value "$kernel_build" machine)" = amd64
 test "$(manifest_value "$kernel_build" stage)" = 1
+test "$(manifest_value "$kernel_build" incremental)" = 0
 test "$(manifest_value "$world_build" source_commit)" = "$source_commit"
 test "$(manifest_value "$world_build" source_tree)" = "$source_tree"
 test "$(manifest_value "$world_build" source_dirty)" = 0
 test "$(manifest_value "$world_build" machine)" = amd64
 test "$(manifest_value "$world_build" stage)" = 1
+test "$(manifest_value "$world_build" incremental)" = 0
 test "$(manifest_value "$world_build" loader_veriexec)" = 1
 test "$(manifest_value "$world_build" loader_efi_secureboot)" = 1
 test "$(manifest_value "$world_build" loader_veriexec_vectx)" = 1
 test "$(manifest_value "$world_build" loader_veriexec_pass_manifest)" = 1
+test "$(manifest_value "$world_build" loader_veriexec_self_tests)" = 1
 trust_anchor_sha256=$(sha256sum "$trust_anchor" | awk '{ print $1 }')
 test "$(manifest_value "$world_build" loader_trust_anchor_sha256)" = \
+    "$trust_anchor_sha256"
+test "$(manifest_value "$world_build" loader_generated_trust_anchor_sha256)" = \
+    "$trust_anchor_sha256"
+test "$(manifest_value "$world_build" loader_embedded_trust_anchor_sha256)" = \
     "$trust_anchor_sha256"
 grep -Fx "source_commit=$source_commit" \
     "$native_artifacts/build.manifest" >/dev/null

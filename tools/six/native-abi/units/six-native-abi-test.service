@@ -1,0 +1,9 @@
+[Unit]
+Description=Verify native SIX execution
+Requires=six-atom-boot-proof.service
+After=six-atom-boot-proof.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/six-native-abi-run
+RemainAfterExit=yes

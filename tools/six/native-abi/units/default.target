@@ -1,0 +1,4 @@
+[Unit]
+Description=SIX native ABI runtime proof
+Wants=six-atom-boot-proof.service six-native-abi-test.service atom-poweroff.timer
+After=six-atom-boot-proof.service six-native-abi-test.service atom-poweroff.timer

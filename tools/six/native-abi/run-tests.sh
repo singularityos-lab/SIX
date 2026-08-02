@@ -1,0 +1,48 @@
+#!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
+set -eu
+
+. /etc/six/image-inputs
+
+artifact_dir=/usr/local/libexec/six-native-abi
+checker=$artifact_dir/exec-check
+accepted='native-valid native-valid-osabi-six'
+rejected='native-bad-desc-size native-bad-epoch native-bad-struct-size
+native-duplicate-note native-malformed-note native-newer-kernel
+native-osabi-only native-oversized-note native-reserved-set
+native-truncated-note native-unaligned-note native-unsupported-feature
+native-with-interp'
+
+test "$(/sbin/sha256 -q /etc/six/native-abi-artifacts.sha256)" = \
+    "$native_artifacts_manifest_sha256"
+test "$(/sbin/sha256 -q /etc/six/native-abi-build.manifest)" = \
+    "$native_build_manifest_sha256"
+/usr/bin/grep -Fx "source_commit=$native_source_commit" \
+    /etc/six/native-abi-build.manifest >/dev/null
+/usr/bin/grep -Fx "source_tree=$native_source_tree" \
+    /etc/six/native-abi-build.manifest >/dev/null
+/usr/bin/grep -Fx 'machine=amd64' \
+    /etc/six/native-abi-build.manifest >/dev/null
+
+while read -r expected relative; do
+	test -f "$artifact_dir/$relative"
+	test "$(/sbin/sha256 -q "$artifact_dir/$relative")" = "$expected"
+done < /etc/six/native-abi-artifacts.sha256
+
+accepted_count=0
+for artifact in $accepted; do
+	"$checker" accept "$artifact_dir/$artifact" > /dev/console
+	accepted_count=$((accepted_count + 1))
+done
+
+rejected_count=0
+for artifact in $rejected; do
+	"$checker" reject "$artifact_dir/$artifact" > /dev/console
+	rejected_count=$((rejected_count + 1))
+done
+
+test "$accepted_count" = "$native_accepted_count"
+test "$rejected_count" = "$native_rejected_count"
+printf 'SIX_NATIVE_ABI_RUNTIME_OK accepted=%s rejected=%s\n' \
+    "$accepted_count" "$rejected_count" > /dev/console
+/usr/local/libexec/six-atom-poweroff

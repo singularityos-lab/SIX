@@ -5,7 +5,7 @@ set -eu
 media=/mnt/six-media
 root=/mnt/six-root
 efi=/mnt/six-efi
-target=vtbd2
+target=vtbd1
 expected_size=4294967296
 
 for artifact in world.tgz SIX/kernel kernel-stage.sha256 kernel-stage.links \
@@ -125,6 +125,9 @@ module_count=$(/usr/bin/find "$root/boot/SIX" -type f -name '*.ko' | \
     /usr/bin/wc -l | /usr/bin/tr -d ' ')
 test "$module_count" = "$kernel_module_count"
 /sbin/umount "$root"
+
+/usr/sbin/sysrc six_image_provision_enable=NO >/dev/null
+test "$(/usr/sbin/sysrc -n six_image_provision_enable)" = NO
 
 printf 'SIX_ATOM_IMAGE_PROVISIONED_OK world=%s kernel=%s atom=%s modules=%s\n' \
     "$world_digest" "$kernel_sha256" "$atom_sha256" "$module_count" \

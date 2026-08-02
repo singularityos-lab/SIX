@@ -77,6 +77,7 @@ for artifact in "$world_manifest" "$world_stage/METALOG" \
     "$prepared_base" "$builder_base" /usr/share/OVMF/OVMF_CODE_4M.fd \
     /usr/share/OVMF/OVMF_VARS_4M.fd "$boot_dir/atom-image-user-data" \
     "$boot_dir/atom-image-meta-data" "$boot_dir/provision-atom-image.sh" \
+    "$boot_dir/six-image-provision" \
     "$boot_dir/six-atom-boot-proof" "$boot_dir/six-atom-poweroff" \
     "$boot_dir/units/default.target" \
     "$boot_dir/units/six-atom-boot-proof.service" \
@@ -328,18 +329,47 @@ genisoimage -quiet -R -J -uid 0 -gid 0 -graft-points \
     "SIX=$kernel_stage" \
     "sinit=$atom_path" \
     "provision-atom-image.sh=$boot_dir/provision-atom-image.sh" \
+    "six-image-provision=$boot_dir/six-image-provision" \
     "six-atom-boot-proof=$boot_dir/six-atom-boot-proof" \
     "six-atom-poweroff=$boot_dir/six-atom-poweroff" \
     "units=$boot_dir/units"
 
-target=$run_dir/six-atom.qcow2
 builder=$run_dir/builder-overlay.qcow2
-qemu-img create -q -f qcow2 "$target" "$target_size"
 qemu-img create -q -f qcow2 -F qcow2 -b "$prepared_base" "$builder"
 require_free_floor
 
 ovmf_code=$run_dir/OVMF_CODE_4M.fd
 vars=$run_dir/OVMF_VARS_4M.fd
+setup_log=$run_dir/setup.log
+setup_status_path=$run_dir/setup.status
+(
+	set +e
+	# shellcheck disable=SC2086
+	timeout --signal=TERM --kill-after=10 180 qemu-system-x86_64 \
+	    $acceleration_args \
+	    -machine q35 -m 2048 -smp 2 \
+	    -drive "if=pflash,format=raw,unit=0,readonly=on,file=$ovmf_code" \
+	    -drive "if=pflash,format=raw,unit=1,file=$vars" \
+	    -drive "if=virtio,format=qcow2,file=$builder" \
+	    -drive "if=virtio,format=raw,readonly=on,file=$seed" \
+	    -drive "format=raw,media=cdrom,readonly=on,file=$payload" \
+	    -netdev user,id=net0,restrict=on \
+	    -device virtio-net-pci,netdev=net0 \
+	    -display none -serial stdio -monitor none -no-reboot
+	printf '%s\n' "$?" > "$setup_status_path"
+) 2>&1 | tee "$setup_log"
+
+setup_status=$(sed -n '1p' "$setup_status_path")
+test "$setup_status" = 0 || {
+	echo "builder setup exited with status $setup_status" >&2
+	exit 1
+}
+tr -d '\r' < "$setup_log" > "$run_dir/setup.normalized.log"
+grep -Fx 'SIX_ATOM_BUILDER_SETUP_OK' "$run_dir/setup.normalized.log"
+require_free_floor
+
+target=$run_dir/six-atom.qcow2
+qemu-img create -q -f qcow2 "$target" "$target_size"
 provision_log=$run_dir/provision.log
 provision_status_path=$run_dir/provision.status
 (
@@ -351,7 +381,6 @@ provision_status_path=$run_dir/provision.status
 	    -drive "if=pflash,format=raw,unit=0,readonly=on,file=$ovmf_code" \
 	    -drive "if=pflash,format=raw,unit=1,file=$vars" \
 	    -drive "if=virtio,format=qcow2,file=$builder" \
-	    -drive "if=virtio,format=raw,readonly=on,file=$seed" \
 	    -drive "if=virtio,format=qcow2,file=$target" \
 	    -drive "format=raw,media=cdrom,readonly=on,file=$payload" \
 	    -netdev user,id=net0,restrict=on \
@@ -409,6 +438,7 @@ if grep -Eiq 'panic:|Fatal trap|SIX_ATOM_BOOT_FAIL|read-only file system|require
 fi
 test "$(tail -n 1 "$normalized")" = 'acpi0: Powering system off'
 qemu-img check "$target" > "$run_dir/qemu-img-check.log"
+qemu-img check "$builder" > "$run_dir/builder-qemu-img-check.log"
 require_free_floor
 
 world_final_prefix=$run_dir/world.final
@@ -465,6 +495,7 @@ manifest=$run_dir/evidence.manifest
 	printf 'kernel_sha256=%s\n' "$kernel_sha256"
 	printf 'atom_sha256=%s\n' "$atom_sha256"
 	printf 'module_count=%s\n' "$module_count"
+	printf 'setup_status=%s\n' "$setup_status"
 	printf 'provision_status=%s\n' "$provision_status"
 	printf 'boot_status=%s\n' "$boot_status"
 	printf 'acceleration=%s\n' "$acceleration"
@@ -475,6 +506,7 @@ manifest=$run_dir/evidence.manifest
 	sha256sum "$root/tools/six/run-atom-boot-image.sh" \
 	    "$boot_dir/atom-image-user-data" "$boot_dir/atom-image-meta-data" \
 	    "$boot_dir/provision-atom-image.sh" \
+	    "$boot_dir/six-image-provision" \
 	    "$boot_dir/six-atom-boot-proof" "$boot_dir/six-atom-poweroff" \
 	    "$boot_dir/units/default.target" \
 	    "$boot_dir/units/six-atom-boot-proof.service" \
@@ -486,9 +518,11 @@ manifest=$run_dir/evidence.manifest
 	    "$kernel_links" "$kernel_links_final" \
 	    "$kernel_evidence" "$atom_path" \
 	    "$prepared_base" "$builder_base" "$run_dir/builder-chain.json" \
-	    "$ovmf_code" "$vars" "$seed" "$payload" "$target" \
+	    "$builder" "$ovmf_code" "$vars" "$seed" "$payload" "$target" \
 	    "$run_dir/qemu.version" \
-	    "$run_dir/qemu-img-check.log" "$provision_status_path" \
+	    "$run_dir/qemu-img-check.log" "$run_dir/builder-qemu-img-check.log" \
+	    "$setup_status_path" \
+	    "$setup_log" "$run_dir/setup.normalized.log" "$provision_status_path" \
 	    "$boot_status_path" "$provision_log" \
 	    "$run_dir/provision.normalized.log" "$boot_log" "$normalized"
 } > "$manifest"

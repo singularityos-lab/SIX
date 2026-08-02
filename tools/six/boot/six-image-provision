@@ -1,0 +1,21 @@
+#!/bin/sh
+
+# PROVIDE: six_image_provision
+# REQUIRE: LOGIN
+
+. /etc/rc.subr
+
+name=six_image_provision
+rcvar=six_image_provision_enable
+start_cmd=six_image_provision_start
+
+six_image_provision_start()
+{
+	/bin/mkdir -p /mnt/six-media
+	/sbin/mount -t cd9660 /dev/cd0 /mnt/six-media
+	/bin/sh /mnt/six-media/provision-atom-image.sh
+}
+
+load_rc_config "$name"
+: ${six_image_provision_enable:=NO}
+run_rc_command "$1"

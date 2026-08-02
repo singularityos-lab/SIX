@@ -42,11 +42,12 @@ kernel, install the static Atom artifact as PID 1, then boot it in QEMU:
 tools/six/run-atom-boot-image.sh run1
 ```
 
-The image harness uses a stock FreeBSD builder only to create a GPT disk with
-an EFI System Partition and a UFS root filesystem. The second QEMU invocation
-detaches the builder and boots the new disk by itself. The run binds the SIX
-kernel and Atom hashes plus the staged world manifest. Atom must remain PID 1
-and its control socket must respond. Shutdown must be controlled, and
+The image harness first configures a stock FreeBSD builder through its NoCloud
+seed. A second QEMU invocation attaches the blank target without the seed and
+creates its GPT disk, EFI System Partition, and UFS root filesystem. The third
+invocation detaches the builder and boots the new disk by itself. The run binds
+the SIX kernel and Atom hashes plus the staged world manifest. Atom must remain
+PID 1 and its control socket must respond. Shutdown must be controlled, and
 `qemu-img` must accept the final qcow2. Generated images and raw evidence stay
 under the sibling `six-obj/images` directory.
 

@@ -280,6 +280,7 @@ signed_efi=$run_dir/signed-efi
     "$world_stage/boot/loader.efi" "$efi_signing_key" \
     "$efi_signing_cert" "$signed_efi"
 cp -Rp "$world_stage/boot" "$inputs/boot"
+chmod -R u+w "$inputs/boot"
 if [ -e "$inputs/boot/SIX" ]; then
 	rm -r "$inputs/boot/SIX"
 fi
@@ -655,7 +656,8 @@ require_secure_chain()
 {
 	chain_log=$1
 	grep -F 'SecureBoot: 1, SetupMode: 0' "$chain_log" >/dev/null
-	grep -F 'Verified /boot/manifest signed by ' "$chain_log" >/dev/null
+	grep -E 'Verified /boot/(manifest|lua/\.\./manifest) signed by ' \
+	    "$chain_log" >/dev/null
 	grep -F 'Verified /boot/SIX/kernel' "$chain_log" >/dev/null
 	if grep -Eiq 'Unverified|cannot verify|can.t verify' "$chain_log"; then
 		echo "secure boot verification failed" >&2

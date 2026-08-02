@@ -34,10 +34,8 @@
 
 #include <machine/atomic.h>
 
-#ifdef MAC_VERIEXEC
 #include <security/mac_veriexec/mac_veriexec.h>
 #include <security/mac_veriexec/mac_veriexec_internal.h>
-#endif
 
 #include <six/six_handle.h>
 #include <six/six_sysproto.h>
@@ -885,7 +883,6 @@ six_handle_bootstrap_args(struct thread *td, struct image_args *args)
 static int
 six_kernel_launch_policy_check(struct image_params *imgp)
 {
-#ifdef MAC_VERIEXEC
 	const int required_state = VERIEXEC_STATE_ACTIVE |
 	    VERIEXEC_STATE_LOCKED | VERIEXEC_STATE_ENFORCE;
 	int error, flags;
@@ -901,9 +898,6 @@ six_kernel_launch_policy_check(struct image_params *imgp)
 	if ((flags & VERIEXEC_SIX_LAUNCH_ROOT) == 0)
 		return (EAUTH);
 	return (0);
-#else
-	return (EAUTH);
-#endif
 }
 
 static int

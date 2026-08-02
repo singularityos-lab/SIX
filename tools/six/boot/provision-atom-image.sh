@@ -5,7 +5,7 @@ set -eu
 media=/mnt/six-media
 root=/mnt/six-root
 efi=/mnt/six-efi
-target=vtbd1
+target=vtbd2
 expected_size=4294967296
 
 for artifact in world.tgz SIX/kernel kernel-stage.sha256 kernel-stage.links \

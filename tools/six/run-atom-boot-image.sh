@@ -351,8 +351,8 @@ provision_status_path=$run_dir/provision.status
 	    -drive "if=pflash,format=raw,unit=0,readonly=on,file=$ovmf_code" \
 	    -drive "if=pflash,format=raw,unit=1,file=$vars" \
 	    -drive "if=virtio,format=qcow2,file=$builder" \
-	    -drive "if=virtio,format=qcow2,file=$target" \
 	    -drive "if=virtio,format=raw,readonly=on,file=$seed" \
+	    -drive "if=virtio,format=qcow2,file=$target" \
 	    -drive "format=raw,media=cdrom,readonly=on,file=$payload" \
 	    -netdev user,id=net0,restrict=on \
 	    -device virtio-net-pci,netdev=net0 \

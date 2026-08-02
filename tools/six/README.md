@@ -21,6 +21,11 @@ tools/six/build-kernel.sh amd64 run2
 tools/six/compare-kernel-builds.sh amd64 run1 run2
 ```
 
+Add `SIX_STAGE=1` to install the kernel and modules under the run directory.
+The builder records source state, tool hashes, kernel hashes, module counts,
+and staged file and link inventories in the same run directory. Dirty source
+is rejected unless `SIX_ALLOW_DIRTY=1` marks a diagnostic run.
+
 Build an amd64 world with matching host Clang and LLD tools:
 
 ```sh
@@ -34,6 +39,19 @@ SIX_STAGE=1 tools/six/build-world.sh amd64 run1
 SIX_STAGE=1 tools/six/build-world.sh amd64 run2
 tools/six/compare-world-builds.sh amd64 run1 run2
 ```
+
+Build a loader with EFI Secure Boot support, streaming kernel verification,
+manifest passing, and one embedded RSA trust anchor:
+
+```sh
+SIX_STAGE=1 SIX_VERIEXEC=1 \
+SIX_LOADER_TRUST_ANCHOR=/secure/public/ta_sig.pem \
+tools/six/build-world.sh amd64 run1
+```
+
+The world manifest records both Secure Boot and streaming verification as
+enabled. The private signing key is never a world-build input and must stay
+outside the source tree and evidence directories.
 
 Build a fresh amd64 GPT/UEFI disk from the reproducible staged world and
 kernel, install the static Atom artifact as PID 1, then boot it in QEMU:
@@ -91,6 +109,45 @@ Recorded build evidence:
 
 This is an M1 engineering spike. It cannot satisfy the replacement contract
 until M0 is frozen and signed.
+
+## SIX Native Image
+
+The native application format is named SIX Native Image, abbreviated SXI.
+Raw native executables remain extensionless. The `.sxi` suffix identifies an
+application bundle that the shell presents as one opaque object. The bundle
+contract defines signed identity, placement installation, USH grants, MTS
+isolation, external state, and atomic update slots in
+[SXI.md](../../six/specs/SXI.md).
+
+The kernel never grants native status because a filename ends in `.sxi`. It
+selects the SIX syscall personality from the authenticated image format, ABI
+note, policy, and content identity. Renaming a BSD, Linux, or malformed ELF file
+cannot turn it into a native image. The M3 runtime uses a raw extensionless SXI;
+bundle loading remains a later application-model milestone.
+
+The M3 native launch-root gate authenticates each layer. Firmware Secure Boot
+checks the signed EFI loader. The loader checks a signed strict manifest for
+its configuration, kernel, and modules. The kernel then checks the signed
+Veriexec manifest and exact `six_launch_root` token before it creates native
+PID 1 authority.
+
+The gate boots a positive root plus signed negative images for a lookalike
+policy token, a BSD compatibility ELF, and POWER authority that was restricted,
+revoked, or closed before task replacement. A separate target uses the same
+disk with an unsigned EFI loader and must remain outside the loader boundary.
+The positive image must reach generation 2 and power off through `six_sysent`.
+The negative images must fail at their named boundary. The certified run
+requires KVM, Secure Boot OVMF state, and signing keys kept outside evidence:
+
+```sh
+SIX_LOADER_TRUST_ANCHOR=/secure/public/ta_sig.pem \
+SIX_SIGNING_KEY=/secure/private/signing-key.pem \
+SIX_EFI_SIGNING_KEY=/secure/private/efi-key.pem \
+SIX_EFI_SIGNING_CERT=/secure/public/efi-cert.pem \
+SIX_SECURE_OVMF_CODE=/secure/ovmf/OVMF_CODE_4M.secboot.fd \
+SIX_SECURE_OVMF_VARS=/secure/ovmf/OVMF_VARS_4M.enrolled.fd \
+tools/six/run-native-root-image.sh run1
+```
 
 ## Source fixes
 

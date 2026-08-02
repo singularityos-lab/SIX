@@ -35,6 +35,7 @@ expected_world_modes=2301a7b51a743872f546d0b99236970c01c98d052aa2d285429a4ae2aa5
 expected_world_special=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 expected_world_metadata=7710af67c95c049c2b71235e5fb005de07cee1759f4bce35b9f985a8a411d1f3
 expected_world_hardlinks=2c89accda757ab122b674d1fa1f9a5adb7bcd6b058bc52b27db518555d2b61f5
+expected_world_complete_mtree=02177cfc7bdcbcf85feabf9533ff539ffde88bbac3ce1a7d14ecc6c69436b505
 kernel_source_commit=c1fa0f011ebaca414bb7c72ed757eb73f9aab8d9
 expected_kernel_evidence=686146c3a1c344456a3d8ce0c7c8ba130d6b8e3de23f928aafd3b32817956910
 expected_kernel_stage=d5b81ced24734554b967066d6b0ed220c78f4ae073699d3a47ffb69b4c85687b
@@ -263,6 +264,21 @@ test "$(wc -l < "$kernel_links" | tr -d ' ')" = 2
 require_free_floor
 
 world_archive=$run_dir/world.tgz
+world_complete_mtree=$run_dir/world-complete.mtree
+{
+	printf '#mtree 2.0\n'
+	(
+		cd "$world_stage"
+		find . -xdev -type d -printf '%p\t%m\n' | LC_ALL=C sort
+	) | while IFS="$(printf '\t')" read -r path mode; do
+		printf '%s type=dir uname=root gname=wheel mode=0%s\n' \
+		    "$path" "$mode"
+	done
+	sed '1{/^#mtree 2.0$/d;}' "$world_stage/METALOG"
+} > "$world_complete_mtree"
+world_complete_mtree_sha256=$(sha256sum "$world_complete_mtree" | \
+    awk '{ print $1 }')
+test "$world_complete_mtree_sha256" = "$expected_world_complete_mtree"
 tar --format=pax --sort=name --mtime="@$world_source_epoch" \
     --clamp-mtime --one-file-system --numeric-owner --owner=0 --group=0 \
     --pax-option=delete=atime,delete=ctime --use-compress-program='gzip -n' \
@@ -292,6 +308,8 @@ inputs=$run_dir/image-inputs
 	printf 'world_source_epoch=%s\n' "$world_source_epoch"
 	printf 'world_digest=%s\n' "$world_digest"
 	printf 'world_metadata_sha256=%s\n' "$expected_world_metadata"
+	printf 'world_complete_mtree_sha256=%s\n' \
+	    "$world_complete_mtree_sha256"
 	printf 'world_manifest_sha256=%s\n' "$world_manifest_sha256"
 	printf 'world_archive_sha256=%s\n' "$world_archive_sha256"
 	printf 'loader_sha256=%s\n' "$loader_sha256"
@@ -323,6 +341,7 @@ genisoimage -quiet -R -J -uid 0 -gid 0 -graft-points \
     -o "$payload" \
     "world.tgz=$world_archive" \
     "world-build.manifest=$run_dir/world-build.manifest" \
+    "world-complete.mtree=$world_complete_mtree" \
     "image-inputs=$inputs" \
     "kernel-stage.sha256=$kernel_files" \
     "kernel-stage.links=$kernel_links" \
@@ -513,7 +532,8 @@ manifest=$run_dir/evidence.manifest
 	    "$boot_dir/units/atom-poweroff.service" \
 	    "$boot_dir/units/atom-poweroff.timer" "$world_manifest" \
 	    "$run_dir/user-data" "$run_dir/meta-data" "$inputs" \
-	    "$run_dir/world-build.manifest" "$world_archive" \
+	    "$run_dir/world-build.manifest" "$world_complete_mtree" \
+	    "$world_archive" \
 	    "$kernel_files" "$certified_kernel_files" "$kernel_files_final" \
 	    "$kernel_links" "$kernel_links_final" \
 	    "$kernel_evidence" "$atom_path" \

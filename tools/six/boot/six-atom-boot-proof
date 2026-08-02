@@ -10,6 +10,7 @@ bootfile=$(/sbin/sysctl -n kern.bootfile)
 kernel_hash=$(/sbin/sha256 -q /boot/SIX/kernel)
 atom_hash=$(/sbin/sha256 -q /sbin/sinit)
 manifest_hash=$(/sbin/sha256 -q /etc/six/world-build.manifest)
+complete_mtree_hash=$(/sbin/sha256 -q /etc/six/world-complete.mtree)
 metadata_hash=$(LC_ALL=C /usr/bin/sort /METALOG | /sbin/sha256 -q)
 kernel_stage_hash=$(/sbin/sha256 -q /etc/six/kernel-stage.sha256)
 kernel_links_hash=$(/sbin/sha256 -q /etc/six/kernel-stage.links)
@@ -22,6 +23,7 @@ test "$bootfile" = /boot/SIX/kernel
 test "$kernel_hash" = "$kernel_sha256"
 test "$atom_hash" = "$atom_sha256"
 test "$manifest_hash" = "$world_manifest_sha256"
+test "$complete_mtree_hash" = "$world_complete_mtree_sha256"
 test "$metadata_hash" = "$world_metadata_sha256"
 test "$kernel_stage_hash" = "$kernel_stage_manifest_sha256"
 test "$kernel_links_hash" = "$kernel_stage_links_sha256"

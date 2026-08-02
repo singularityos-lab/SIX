@@ -8,8 +8,9 @@ efi=/mnt/six-efi
 target=vtbd1
 expected_size=4294967296
 
-for artifact in world.tgz SIX/kernel kernel-stage.sha256 kernel-stage.links \
-    sinit image-inputs six-atom-boot-proof six-atom-poweroff units/default.target \
+for artifact in world.tgz world-complete.mtree SIX/kernel kernel-stage.sha256 \
+    kernel-stage.links sinit image-inputs six-atom-boot-proof \
+    six-atom-poweroff units/default.target \
     units/six-atom-boot-proof.service units/atom-poweroff.service \
     units/atom-poweroff.timer; do
 	test -e "$media/$artifact"
@@ -19,6 +20,8 @@ done
 
 verify_kernel_stage()
 {
+	local prefix expected relative
+
 	prefix=$1
 	while read -r expected relative; do
 		test -f "$prefix/$relative"
@@ -28,16 +31,20 @@ verify_kernel_stage()
 
 verify_kernel_links()
 {
+	local prefix tab relative link_target
+
 	prefix=$1
 	tab=$(printf '\t')
-	while IFS="$tab" read -r relative target; do
+	while IFS="$tab" read -r relative link_target; do
 		test -L "$prefix/$relative"
-		test "$(/usr/bin/readlink "$prefix/$relative")" = "$target"
+		test "$(/usr/bin/readlink "$prefix/$relative")" = "$link_target"
 	done < "$media/kernel-stage.links"
 }
 
 test "$target_size_bytes" = "$expected_size"
 test "$(/sbin/sha256 -q "$media/world.tgz")" = "$world_archive_sha256"
+test "$(/sbin/sha256 -q "$media/world-complete.mtree")" = \
+    "$world_complete_mtree_sha256"
 test "$(/sbin/sha256 -q "$media/SIX/kernel")" = "$kernel_sha256"
 test "$(/sbin/sha256 -q "$media/kernel-stage.sha256")" = \
     "$kernel_stage_manifest_sha256"
@@ -57,7 +64,7 @@ fi
 /sbin/gpart create -s gpt "$target"
 /sbin/gpart add -a 1m -s 260m -t efi -l six-efi "$target"
 /sbin/gpart add -a 1m -t freebsd-ufs -l six-root "$target"
-/sbin/newfs_msdos -F 32 -L SIXEFI /dev/gpt/six-efi
+/sbin/newfs_msdos -F 32 -c 1 -L SIXEFI /dev/gpt/six-efi
 /sbin/newfs -U -L SIXROOT /dev/gpt/six-root
 
 /bin/mkdir -p "$root" "$efi"
@@ -65,10 +72,13 @@ fi
 /usr/bin/tar -xpf "$media/world.tgz" -C "$root"
 test "$(LC_ALL=C /usr/bin/sort "$root/METALOG" | /sbin/sha256 -q)" = \
     "$world_metadata_sha256"
-/usr/sbin/mtree -U -e -N "$root/etc" -f "$root/METALOG" -p "$root"
-test "$(/usr/bin/stat -f '%Lp:%u:%g' "$root/tmp")" = 1777:0:0
-test "$(/usr/bin/stat -f '%Lp:%u:%g' "$root/var/tmp")" = 1777:0:0
-test "$(/usr/bin/stat -f '%Lp:%u:%g' "$root/root")" = 750:0:0
+/usr/sbin/mtree -U -i -e -N "$root/etc" -f "$media/world-complete.mtree" \
+    -p "$root"
+/usr/sbin/mtree -e -N "$root/etc" -f "$media/world-complete.mtree" \
+    -p "$root"
+test "$(/usr/bin/stat -f '%Mp%Lp:%u:%g' "$root/tmp")" = 1777:0:0
+test "$(/usr/bin/stat -f '%Mp%Lp:%u:%g' "$root/var/tmp")" = 1777:0:0
+test "$(/usr/bin/stat -f '%Mp%Lp:%u:%g' "$root/root")" = 0750:0:0
 
 test ! -e "$root/boot/SIX"
 /bin/cp -Rp "$media/SIX" "$root/boot/SIX"
@@ -87,6 +97,8 @@ test ! -e "$root/boot/SIX"
 /bin/cp -p "$media/image-inputs" "$root/etc/six/image-inputs"
 /bin/cp -p "$media/world-build.manifest" \
     "$root/etc/six/world-build.manifest"
+/bin/cp -p "$media/world-complete.mtree" \
+    "$root/etc/six/world-complete.mtree"
 /bin/cp -p "$media/kernel-stage.sha256" \
     "$root/etc/six/kernel-stage.sha256"
 /bin/cp -p "$media/kernel-stage.links" "$root/etc/six/kernel-stage.links"
@@ -119,6 +131,8 @@ test "$(/sbin/sha256 -q "$root/boot/SIX/kernel")" = "$kernel_sha256"
 test "$(/sbin/sha256 -q "$root/sbin/sinit")" = "$atom_sha256"
 test "$(/sbin/sha256 -q "$root/etc/six/world-build.manifest")" = \
     "$world_manifest_sha256"
+test "$(/sbin/sha256 -q "$root/etc/six/world-complete.mtree")" = \
+    "$world_complete_mtree_sha256"
 verify_kernel_stage "$root/boot/SIX"
 verify_kernel_links "$root/boot/SIX"
 module_count=$(/usr/bin/find "$root/boot/SIX" -type f -name '*.ko' | \

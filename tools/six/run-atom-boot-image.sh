@@ -77,7 +77,7 @@ for artifact in "$world_manifest" "$world_stage/METALOG" \
     "$prepared_base" "$builder_base" /usr/share/OVMF/OVMF_CODE_4M.fd \
     /usr/share/OVMF/OVMF_VARS_4M.fd "$boot_dir/atom-image-user-data" \
     "$boot_dir/atom-image-meta-data" "$boot_dir/provision-atom-image.sh" \
-    "$boot_dir/six-image-provision" \
+    "$boot_dir/six-image-provision.local" \
     "$boot_dir/six-atom-boot-proof" "$boot_dir/six-atom-poweroff" \
     "$boot_dir/units/default.target" \
     "$boot_dir/units/six-atom-boot-proof.service" \
@@ -329,7 +329,7 @@ genisoimage -quiet -R -J -uid 0 -gid 0 -graft-points \
     "SIX=$kernel_stage" \
     "sinit=$atom_path" \
     "provision-atom-image.sh=$boot_dir/provision-atom-image.sh" \
-    "six-image-provision=$boot_dir/six-image-provision" \
+    "six-image-provision.local=$boot_dir/six-image-provision.local" \
     "six-atom-boot-proof=$boot_dir/six-atom-boot-proof" \
     "six-atom-poweroff=$boot_dir/six-atom-poweroff" \
     "units=$boot_dir/units"
@@ -506,7 +506,7 @@ manifest=$run_dir/evidence.manifest
 	sha256sum "$root/tools/six/run-atom-boot-image.sh" \
 	    "$boot_dir/atom-image-user-data" "$boot_dir/atom-image-meta-data" \
 	    "$boot_dir/provision-atom-image.sh" \
-	    "$boot_dir/six-image-provision" \
+	    "$boot_dir/six-image-provision.local" \
 	    "$boot_dir/six-atom-boot-proof" "$boot_dir/six-atom-poweroff" \
 	    "$boot_dir/units/default.target" \
 	    "$boot_dir/units/six-atom-boot-proof.service" \

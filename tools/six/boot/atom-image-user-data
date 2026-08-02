@@ -5,12 +5,12 @@ package_update: false
 package_upgrade: false
 runcmd:
   - /bin/mkdir -p /mnt/six-media
-  - /bin/mkdir -p /usr/local/etc/rc.d
   - /sbin/mount -t cd9660 /dev/cd0 /mnt/six-media
-  - /bin/cp -p /mnt/six-media/six-image-provision /usr/local/etc/rc.d/six_image_provision
-  - /bin/chmod 0755 /usr/local/etc/rc.d/six_image_provision
+  - /bin/test ! -e /etc/rc.local
+  - /bin/cp -p /mnt/six-media/six-image-provision.local /etc/rc.local
+  - /bin/chmod 0755 /etc/rc.local
   - '/usr/sbin/sysrc firstboot_pkg_upgrade_enable=NO firstboot_pkgs_enable=NO nuageinit_enable=NO six_image_provision_enable=YES'
-  - /usr/sbin/service six_image_provision enabled
+  - 'test "$(/usr/sbin/sysrc -n six_image_provision_enable)" = YES'
   - /sbin/umount /mnt/six-media
   - 'echo SIX_ATOM_BUILDER_SETUP_OK | /usr/bin/tee /dev/ttyu0 >/dev/null'
   - /bin/sync

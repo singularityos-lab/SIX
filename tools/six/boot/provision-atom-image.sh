@@ -131,7 +131,7 @@ test "$(/usr/sbin/sysrc -n six_image_provision_enable)" = NO
 
 printf 'SIX_ATOM_IMAGE_PROVISIONED_OK world=%s kernel=%s atom=%s modules=%s\n' \
     "$world_digest" "$kernel_sha256" "$atom_sha256" "$module_count" \
-    > /dev/console
+    | /usr/bin/tee /dev/ttyu0 >/dev/null
 /bin/sync
 /bin/sleep 2
 /sbin/shutdown -p now

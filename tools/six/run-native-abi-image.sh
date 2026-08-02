@@ -14,7 +14,7 @@ esac
 
 lab_root=${SIX_LAB_ROOT:-$root/..}
 obj_root=$lab_root/six-obj
-kernel_stage=${SIX_KERNEL_STAGE:-$obj_root/stages/amd64/nativeabi2/boot/SIX}
+kernel_stage=${SIX_KERNEL_STAGE:-$obj_root/stages/amd64/nativeabi3/boot/SIX}
 native_artifacts=${SIX_NATIVE_ARTIFACTS:-$obj_root/native-abi/amd64}
 target_base=${SIX_TARGET_BASE:-$obj_root/images/amd64/run7/six-atom.qcow2}
 target_evidence=${SIX_TARGET_EVIDENCE:-$obj_root/images/amd64/run7/evidence.manifest}
@@ -32,13 +32,15 @@ expected_base_inputs=881037f6a985338835d7b7f6779c474bb2833450dae2073ec3bbf2a97a3
 expected_prepared_base=d0e91ba15882677fada342ecf91fe4cfca280c809e6ef3a8deede05670804265
 expected_builder_base=a5289152ea5b9145cc89e58ab83186173e43b5ba1ed4e9358b8f357241476229
 expected_base_kernel=c57831ce90e2419b1acde303564af28f4e65e5b068febd4823551b6ed664c8f3
-expected_kernel=0588ddd992d5881d49d2eda8f16fb426a3f11be03496114cf3c2b11c1c6e25b2
-expected_kernel_stage=4f0b5131b92812465526e6a73ff0f0b946de05710c87e3f9455695054c43a70e
+expected_kernel=58af22c49f8fa964a2f6e597590478d432c493103ae38a279f42f1b8534277de
+expected_kernel_stage=7619230dfab8375dca8aacabe4ff2585e6fcbeec96eb616220bc92afa11b2dc2
 expected_kernel_links=3b2a008e110bfc466c8ccb5a786c5dfc396aebf96539b66bf40c5f4e0dff4d3b
 expected_artifacts=90a2357358713f6ef646ead8c72f94a9a1012c8c2100c59cbb7e4fc16cee76a6
 expected_native_build=89e5e299f039807598a89ce47373f2c1b822c18d867a23740e8fd7431fdf2a7a
 expected_ovmf_code=a5708766c49ee39db0f4e7e53d73376e2dbc0d45bf12501c0977c48412bf8902
 expected_ovmf_vars=5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e
+kernel_source_commit=48d1636f0f22ae0e8c38cf27a0b70ee861ca2668
+kernel_source_tree=14db9dd9575a4c243c19cd2c7d7afcc0ee94ae0b
 native_source_commit=af65a9d077197904b22c5daef787b44175d29821
 native_source_tree=d8a6f2b493452aad095d9932bf1c635b9d53f754
 expected_modules=856
@@ -104,6 +106,10 @@ test "$source_commit" = "$origin_commit" || {
 	echo "local main does not match origin/main" >&2
 	exit 1
 }
+test "$(git -C "$root" rev-parse "${kernel_source_commit}^{tree}")" = \
+    "$kernel_source_tree"
+git -C "$root" merge-base --is-ancestor "$kernel_source_commit" \
+    "$source_commit"
 
 test "$(sha256sum "$base_inputs" | awk '{ print $1 }')" = \
     "$expected_base_inputs"
@@ -283,7 +289,8 @@ inputs=$run_dir/image-inputs
 	    "$world_complete_mtree_sha256"
 	printf 'world_manifest_sha256=%s\n' "$world_manifest_sha256"
 	printf 'loader_sha256=%s\n' "$loader_sha256"
-	printf 'kernel_source_commit=%s\n' "$native_source_commit"
+	printf 'kernel_source_commit=%s\n' "$kernel_source_commit"
+	printf 'kernel_source_tree=%s\n' "$kernel_source_tree"
 	printf 'kernel_stage_manifest_sha256=%s\n' "$expected_kernel_stage"
 	printf 'kernel_stage_links_sha256=%s\n' "$expected_kernel_links"
 	printf 'base_kernel_sha256=%s\n' "$base_kernel_sha256"
@@ -539,6 +546,8 @@ manifest=$run_dir/evidence.manifest
 	printf 'source_tree=%s\n' "$source_tree"
 	printf 'source_status=clean\n'
 	printf 'origin_main=%s\n' "$origin_commit"
+	printf 'kernel_source_commit=%s\n' "$kernel_source_commit"
+	printf 'kernel_source_tree=%s\n' "$kernel_source_tree"
 	printf 'native_source_commit=%s\n' "$native_source_commit"
 	printf 'native_source_tree=%s\n' "$native_source_tree"
 	printf 'world_source_commit=%s\n' "$world_source_commit"

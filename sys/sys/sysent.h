@@ -184,6 +184,7 @@ struct sysentvec {
 /* same as ELFOSABI_XXX, to prevent header pollution */
 #define	SV_ABI_LINUX	3
 #define	SV_ABI_FREEBSD 	9
+#define	SV_ABI_SIX	83
 #define	SV_ABI_UNDEF	255
 
 /* sv_coredump flags */
@@ -199,6 +200,8 @@ struct sysentvec {
 extern struct sysentvec aout_sysvec;
 extern struct sysent sysent[];
 extern const char *syscallnames[];
+extern struct sysent six_sysent[];
+extern const char *six_syscallnames[];
 extern struct sysent nosys_sysent;
 
 struct nosys_args {

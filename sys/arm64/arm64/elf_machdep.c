@@ -31,6 +31,8 @@
  * SUCH DAMAGE.
  */
 
+#include "opt_six.h"
+
 #include <sys/param.h>
 #include <sys/kernel.h>
 #include <sys/systm.h>
@@ -39,6 +41,8 @@
 #include <sys/linker.h>
 #include <sys/proc.h>
 #include <sys/reg.h>
+#include <sys/six_abi.h>
+#include <sys/six_syscall.h>
 #include <sys/sysent.h>
 #include <sys/imgact_elf.h>
 #include <sys/syscall.h>
@@ -121,6 +125,53 @@ static struct sysentvec elf64_freebsd_sysvec = {
 };
 INIT_SYSENTVEC(elf64_sysvec, &elf64_freebsd_sysvec);
 
+#ifdef SIX
+static struct sysentvec elf64_six_sysvec = {
+	.sv_size	= SIX_SYS_MAXSYSCALL,
+	.sv_table	= six_sysent,
+	.sv_fixup	= __elfN(freebsd_fixup),
+	.sv_sendsig	= sendsig,
+	.sv_sigcode	= sigcode,
+	.sv_szsigcode	= &szsigcode,
+	.sv_name	= "SIX ELF64",
+	.sv_coredump	= __elfN(coredump),
+	.sv_elf_core_osabi = ELFOSABI_SIX,
+	.sv_elf_core_abi_vendor = SIX_ABI_NOTE_VENDOR,
+	.sv_elf_core_prepare_notes = __elfN(prepare_notes),
+	.sv_minsigstksz	= MINSIGSTKSZ,
+	.sv_minuser	= VM_MIN_ADDRESS,
+	.sv_maxuser	= VM_MAXUSER_ADDRESS,
+	.sv_usrstack	= USRSTACK,
+	.sv_psstrings	= PS_STRINGS,
+	.sv_psstringssz	= sizeof(struct ps_strings),
+	.sv_stackprot	= VM_PROT_READ | VM_PROT_WRITE,
+	.sv_copyout_auxargs = __elfN(freebsd_copyout_auxargs),
+	.sv_copyout_strings = exec_copyout_strings,
+	.sv_setregs	= exec_setregs,
+	.sv_fixlimit	= NULL,
+	.sv_maxssiz	= NULL,
+	.sv_flags	= SV_SHP | SV_ABI_SIX | SV_LP64 | SV_ASLR,
+	.sv_set_syscall_retval = cpu_set_syscall_retval,
+	.sv_fetch_syscall_args = cpu_fetch_syscall_args,
+	.sv_syscallnames = six_syscallnames,
+	.sv_shared_page_base = SHAREDPAGE,
+	.sv_shared_page_len = PAGE_SIZE,
+	.sv_schedtail	= NULL,
+	.sv_thread_detach = NULL,
+	.sv_trap	= NULL,
+	.sv_hwcap	= &elf_hwcap,
+	.sv_hwcap2	= &elf_hwcap2,
+	.sv_hwcap3	= &elf_hwcap3,
+	.sv_hwcap4	= &elf_hwcap4,
+	.sv_onexec_old	= exec_onexec_old,
+	.sv_protect	= arm64_exec_protect,
+	.sv_onexit	= exit_onexit,
+	.sv_regset_begin = SET_BEGIN(__elfN(regset)),
+	.sv_regset_end	= SET_LIMIT(__elfN(regset)),
+};
+INIT_SYSENTVEC(six_elf64_sysvec, &elf64_six_sysvec);
+#endif
+
 static const Elf64_Brandinfo freebsd_brand_info = {
 	.brand		= ELFOSABI_FREEBSD,
 	.machine	= EM_AARCH64,
@@ -133,6 +184,21 @@ static const Elf64_Brandinfo freebsd_brand_info = {
 };
 C_SYSINIT(elf64, SI_SUB_EXEC, SI_ORDER_FIRST,
     (sysinit_cfunc_t)elf64_insert_brand_entry, &freebsd_brand_info);
+
+#ifdef SIX
+static const Elf64_Brandinfo six_brand_info = {
+	.brand		= ELFOSABI_SIX,
+	.machine	= EM_AARCH64,
+	.compat_3_brand	= NULL,
+	.interp_path	= NULL,
+	.sysvec		= &elf64_six_sysvec,
+	.interp_newpath	= NULL,
+	.brand_note	= &__elfN(six_brandnote),
+	.flags		= BI_BRAND_NOTE_MANDATORY,
+};
+C_SYSINIT(six_elf64, SI_SUB_EXEC, SI_ORDER_FIRST,
+    (sysinit_cfunc_t)elf64_insert_brand_entry, &six_brand_info);
+#endif
 
 static bool
 get_arm64_addr_mask(struct regset *rs, struct thread *td, void *buf,
@@ -385,7 +451,7 @@ arm64_exec_protect(struct image_params *imgp, int flags __unused)
 	for (i = 0; i < hdr->e_phnum; i++) {
 		if (phdr[i].p_type == PT_NOTE && __elfN(parse_notes)(imgp,
 		    &gnu_property_note, GNU_ABI_VENDOR, &phdr[i],
-		    gnu_property_cb, NULL)) {
+		    gnu_property_cb, NULL, NULL)) {
 			found = true;
 			break;
 		}

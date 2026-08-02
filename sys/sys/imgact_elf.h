@@ -75,6 +75,7 @@ typedef struct {
 	bool		(*trans_osrel)(const Elf_Note *, int32_t *);
 #define	BN_CAN_FETCH_OSREL	0x0001	/* Deprecated. */
 #define	BN_TRANSLATE_OSREL	0x0002	/* Use trans_osrel to fetch osrel */
+#define	BN_REJECT_INVALID	0x0004	/* Reject malformed matching notes */
 		/* after checking the image ABI specification, if needed. */
 } Elf_Brandnote;
 
@@ -99,7 +100,8 @@ typedef struct {
 __ElfType(Auxargs);
 __ElfType(Brandinfo);
 
-#define	MAX_BRANDS		8
+#define	MAX_BRANDS		12
+#define	ELF_NOTE_DESC_SIZE_ANY	UINT32_MAX
 #define	FREEBSD_ABI_VENDOR	"FreeBSD"
 #define	GNU_ABI_VENDOR		"GNU"
 
@@ -126,7 +128,7 @@ size_t	__elfN(register_note)(struct thread *, struct note_info_list *,
 	    int, outfunc_t, void *);
 bool	__elfN(parse_notes)(const struct image_params *, const Elf_Note *,
 	    const char *, const Elf_Phdr *,
-	    bool (*)(const Elf_Note *, void *, bool *), void *);
+	    bool (*)(const Elf_Note *, void *, bool *), void *, bool *);
 
 /* Machine specific function to dump per-thread information. */
 void	__elfN(dump_thread)(struct thread *, void *, size_t *);
@@ -134,6 +136,7 @@ void	__elfN(dump_thread)(struct thread *, void *, size_t *);
 extern int __elfN(fallback_brand);
 extern const Elf_Brandnote __elfN(freebsd_brandnote);
 extern const Elf_Brandnote __elfN(kfreebsd_brandnote);
+extern const Elf_Brandnote __elfN(six_brandnote);
 #endif /* _KERNEL */
 
 #endif /* !_SYS_IMGACT_ELF_H_ */

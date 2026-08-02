@@ -1099,7 +1099,8 @@ cpu_fetch_syscall_args_fallback(struct thread *td, struct syscall_args *sa)
 	reg = 0;
 	regcnt = NARGREGS;
 
-	if (sa->code == SYS_syscall || sa->code == SYS___syscall) {
+	if ((sa->code == SYS_syscall || sa->code == SYS___syscall) &&
+	    SV_PROC_ABI(p) == SV_ABI_FREEBSD) {
 		sa->code = frame->tf_rdi;
 		reg++;
 		regcnt--;
@@ -1143,8 +1144,9 @@ cpu_fetch_syscall_args(struct thread *td)
 	sa->code = frame->tf_rax;
 	sa->original_code = sa->code;
 
-	if (__predict_false(sa->code == SYS_syscall ||
-	    sa->code == SYS___syscall ||
+	if (__predict_false(((sa->code == SYS_syscall ||
+	    sa->code == SYS___syscall) &&
+	    SV_PROC_ABI(p) == SV_ABI_FREEBSD) ||
 	    sa->code >= p->p_sysent->sv_size))
 		return (cpu_fetch_syscall_args_fallback(td, sa));
 

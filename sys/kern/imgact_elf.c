@@ -93,7 +93,7 @@
 
 static int __elfN(check_header)(const Elf_Ehdr *hdr);
 static const Elf_Brandinfo *__elfN(get_brandinfo)(struct image_params *imgp,
-    const char *interp, int32_t *osrel, uint32_t *fctl0);
+    const char *interp, int32_t *osrel, uint32_t *fctl0, int *errorp);
 static int __elfN(load_file)(struct proc *p, const char *file, u_long *addr,
     u_long *entry);
 static int __elfN(load_section)(const struct image_params *imgp,
@@ -105,7 +105,7 @@ static bool __elfN(freebsd_trans_osrel)(const Elf_Note *note,
 static bool kfreebsd_trans_osrel(const Elf_Note *note, int32_t *osrel);
 static bool __elfN(check_note)(struct image_params *imgp,
     const Elf_Brandnote *checknote, int32_t *osrel, bool *has_fctl0,
-    uint32_t *fctl0);
+    uint32_t *fctl0, bool *invalid);
 static vm_prot_t __elfN(trans_prot)(Elf_Word);
 static Elf_Word __elfN(untrans_prot)(vm_prot_t);
 static size_t __elfN(prepare_register_notes)(struct thread *td,
@@ -340,13 +340,14 @@ __elfN(brand_inuse)(const Elf_Brandinfo *entry)
 
 static const Elf_Brandinfo *
 __elfN(get_brandinfo)(struct image_params *imgp, const char *interp,
-    int32_t *osrel, uint32_t *fctl0)
+    int32_t *osrel, uint32_t *fctl0, int *errorp)
 {
 	const Elf_Ehdr *hdr = (const Elf_Ehdr *)imgp->image_header;
 	const Elf_Brandinfo *bi, *bi_m;
-	bool ret, has_fctl0;
+	bool invalid, ret, has_fctl0;
 	int i, interp_name_len;
 
+	*errorp = 0;
 	interp_name_len = interp != NULL ? strlen(interp) + 1 : 0;
 
 	/*
@@ -356,11 +357,38 @@ __elfN(get_brandinfo)(struct image_params *imgp, const char *interp,
 	 * field, and (4) the ".note.ABI-tag" ELF section.
 	 */
 
+	/* Validate fail-closed notes before another brand can claim the image. */
+	for (i = 0; i < MAX_BRANDS; i++) {
+		bi = elf_brand_list[i];
+		if (bi == NULL || hdr->e_machine != bi->machine ||
+		    bi->brand_note == NULL ||
+		    (bi->brand_note->flags & BN_REJECT_INVALID) == 0)
+			continue;
+		has_fctl0 = false;
+		*fctl0 = 0;
+		*osrel = 0;
+		invalid = false;
+		ret = __elfN(check_note)(imgp, bi->brand_note, osrel,
+		    &has_fctl0, fctl0, &invalid);
+		if (invalid) {
+			*errorp = ENOEXEC;
+			return (NULL);
+		}
+		if (ret && bi->header_supported != NULL)
+			ret = bi->header_supported(imgp, osrel,
+			    has_fctl0 ? fctl0 : NULL);
+		if (ret)
+			return (bi);
+	}
+
 	/* Look for an ".note.ABI-tag" ELF section */
 	bi_m = NULL;
 	for (i = 0; i < MAX_BRANDS; i++) {
 		bi = elf_brand_list[i];
 		if (bi == NULL)
+			continue;
+		if (bi->brand_note != NULL &&
+		    (bi->brand_note->flags & BN_REJECT_INVALID) != 0)
 			continue;
 		if (interp != NULL && (bi->flags & BI_BRAND_ONLY_STATIC) != 0)
 			continue;
@@ -369,8 +397,13 @@ __elfN(get_brandinfo)(struct image_params *imgp, const char *interp,
 			has_fctl0 = false;
 			*fctl0 = 0;
 			*osrel = 0;
+			invalid = false;
 			ret = __elfN(check_note)(imgp, bi->brand_note, osrel,
-			    &has_fctl0, fctl0);
+			    &has_fctl0, fctl0, &invalid);
+			if (invalid) {
+				*errorp = ENOEXEC;
+				return (NULL);
+			}
 			/* Give brand a chance to veto check_note's guess */
 			if (ret && bi->header_supported) {
 				ret = bi->header_supported(imgp, osrel,
@@ -404,6 +437,15 @@ __elfN(get_brandinfo)(struct image_params *imgp, const char *interp,
 	/* If the executable has a brand, search for it in the brand list. */
 	for (i = 0; i < MAX_BRANDS; i++) {
 		bi = elf_brand_list[i];
+		if (bi != NULL &&
+		    (bi->flags & BI_BRAND_NOTE_MANDATORY) != 0 &&
+		    bi->brand_note != NULL &&
+		    (bi->brand_note->flags & BN_REJECT_INVALID) != 0 &&
+		    hdr->e_machine == bi->machine &&
+		    hdr->e_ident[EI_OSABI] == bi->brand) {
+			*errorp = ENOEXEC;
+			return (NULL);
+		}
 		if (bi == NULL || (bi->flags & BI_BRAND_NOTE_MANDATORY) != 0 ||
 		    (interp != NULL && (bi->flags & BI_BRAND_ONLY_STATIC) != 0))
 			continue;
@@ -1116,7 +1158,7 @@ __CONCAT(exec_, __elfN(imgact))(struct image_params *imgp)
 	uint32_t fctl0;
 	int32_t osrel;
 	bool free_interp;
-	int error, i, n;
+	int brand_error, error, i, n;
 
 	hdr = (const Elf_Ehdr *)imgp->image_header;
 
@@ -1234,11 +1276,12 @@ __CONCAT(exec_, __elfN(imgact))(struct image_params *imgp)
 		}
 	}
 
-	brand_info = __elfN(get_brandinfo)(imgp, interp, &osrel, &fctl0);
+	brand_info = __elfN(get_brandinfo)(imgp, interp, &osrel, &fctl0,
+	    &brand_error);
 	if (brand_info == NULL) {
 		uprintf("ELF binary type \"%u\" not known.\n",
 		    hdr->e_ident[EI_OSABI]);
-		error = ENOEXEC;
+		error = brand_error != 0 ? brand_error : ENOEXEC;
 		goto ret;
 	}
 
@@ -2804,17 +2847,23 @@ __elfN(note_procstat_kqueues)(void *arg, struct sbuf *sb, size_t *sizep)
 bool
 __elfN(parse_notes)(const struct image_params *imgp, const Elf_Note *checknote,
     const char *note_vendor, const Elf_Phdr *pnote,
-    bool (*cb)(const Elf_Note *, void *, bool *), void *cb_arg)
+    bool (*cb)(const Elf_Note *, void *, bool *), void *cb_arg,
+    bool *malformedp)
 {
-	const Elf_Note *note, *note0, *note_end;
+	const Elf_Note *note, *note_end;
 	const char *note_name;
 	char *buf;
+	size_t descsz, namesz, notesz, remain;
 	int i, error;
-	bool res;
+	bool header_match, res;
 
+	res = false;
 	/* We need some limit, might as well use PAGE_SIZE. */
-	if (pnote == NULL || pnote->p_filesz > PAGE_SIZE)
+	if (pnote == NULL || pnote->p_filesz > PAGE_SIZE) {
+		if (malformedp != NULL)
+			*malformedp = true;
 		return (false);
+	}
 	ASSERT_VOP_LOCKED(imgp->vp, "parse_notes");
 	if (pnote->p_offset > PAGE_SIZE ||
 	    pnote->p_filesz > PAGE_SIZE - pnote->p_offset) {
@@ -2828,48 +2877,77 @@ __elfN(parse_notes)(const struct image_params *imgp, const Elf_Note *checknote,
 		    pnote->p_offset, UIO_SYSSPACE, IO_NODELOCKED,
 		    curthread->td_ucred, NOCRED, NULL, curthread);
 		if (error != 0) {
+			if (malformedp != NULL)
+				*malformedp = true;
 			uprintf("i/o error PT_NOTE\n");
 			goto retf;
 		}
-		note = note0 = (const Elf_Note *)buf;
+		note = (const Elf_Note *)buf;
 		note_end = (const Elf_Note *)(buf + pnote->p_filesz);
 	} else {
-		note = note0 = (const Elf_Note *)(imgp->image_header +
+		note = (const Elf_Note *)(imgp->image_header +
 		    pnote->p_offset);
 		note_end = (const Elf_Note *)(imgp->image_header +
 		    pnote->p_offset + pnote->p_filesz);
 		buf = NULL;
 	}
-	for (i = 0; i < MAX_NOTES_LOOP && note >= note0 && note < note_end;
-	    i++) {
+	for (i = 0; i < MAX_NOTES_LOOP && note < note_end; i++) {
 		if (!aligned(note, Elf32_Addr)) {
+			if (malformedp != NULL)
+				*malformedp = true;
 			uprintf("Unaligned ELF note\n");
 			goto retf;
 		}
-		if ((const char *)note_end - (const char *)note <
-		    sizeof(Elf_Note)) {
+		remain = (const char *)note_end - (const char *)note;
+		if (remain < sizeof(Elf_Note)) {
+			if (malformedp != NULL)
+				*malformedp = true;
 			uprintf("ELF note too short\n");
 			goto retf;
 		}
-		if (note->n_namesz != checknote->n_namesz ||
-		    note->n_descsz != checknote->n_descsz ||
-		    note->n_type != checknote->n_type)
+		if (note->n_namesz > SIZE_MAX - (ELF_NOTE_ROUNDSIZE - 1) ||
+		    note->n_descsz > SIZE_MAX - (ELF_NOTE_ROUNDSIZE - 1)) {
+			if (malformedp != NULL)
+				*malformedp = true;
+			uprintf("ELF note size overflow\n");
+			goto retf;
+		}
+		namesz = roundup2((size_t)note->n_namesz, ELF_NOTE_ROUNDSIZE);
+		descsz = roundup2((size_t)note->n_descsz, ELF_NOTE_ROUNDSIZE);
+		if (namesz > SIZE_MAX - sizeof(Elf_Note) ||
+		    descsz > SIZE_MAX - sizeof(Elf_Note) - namesz) {
+			if (malformedp != NULL)
+				*malformedp = true;
+			uprintf("ELF note size overflow\n");
+			goto retf;
+		}
+		notesz = sizeof(Elf_Note) + namesz + descsz;
+		header_match = note->n_namesz == checknote->n_namesz &&
+		    (checknote->n_descsz == ELF_NOTE_DESC_SIZE_ANY ||
+		    note->n_descsz == checknote->n_descsz) &&
+		    note->n_type == checknote->n_type;
+		if (notesz > remain) {
+			if (malformedp != NULL)
+				*malformedp = true;
+			uprintf("ELF note exceeds segment\n");
+			goto retf;
+		}
+		if (!header_match)
 			goto nextnote;
 		note_name = (const char *)(note + 1);
-		if (note_name + roundup2(note->n_namesz, ELF_NOTE_ROUNDSIZE) +
-		    note->n_descsz > (const char *)note_end ||
-		    strncmp(note_vendor, note_name, checknote->n_namesz) != 0)
+		if (strncmp(note_vendor, note_name, checknote->n_namesz) != 0)
 			goto nextnote;
 
 		if (cb(note, cb_arg, &res))
 			goto ret;
 nextnote:
-		note = (const Elf_Note *)((const char *)(note + 1) +
-		    roundup2(note->n_namesz, ELF_NOTE_ROUNDSIZE) +
-		    roundup2(note->n_descsz, ELF_NOTE_ROUNDSIZE));
+		note = (const Elf_Note *)((const char *)note + notesz);
 	}
-	if (i >= MAX_NOTES_LOOP)
+	if (i >= MAX_NOTES_LOOP) {
+		if (malformedp != NULL)
+			*malformedp = true;
 		uprintf("ELF note parser reached %d notes\n", i);
+	}
 retf:
 	res = false;
 ret:
@@ -2880,6 +2958,13 @@ ret:
 struct brandnote_cb_arg {
 	const Elf_Brandnote *brandnote;
 	int32_t *osrel;
+};
+
+struct strict_brandnote_cb_arg {
+	const Elf_Brandnote *brandnote;
+	int32_t *osrel;
+	u_int matches;
+	bool valid;
 };
 
 static bool
@@ -2898,6 +2983,23 @@ brandnote_cb(const Elf_Note *note, void *arg0, bool *res)
 	    arg->brandnote->trans_osrel(note, arg->osrel) : true;
 
 	return (true);
+}
+
+static bool
+strict_brandnote_cb(const Elf_Note *note, void *arg0, bool *res)
+{
+	struct strict_brandnote_cb_arg *arg;
+	bool valid;
+
+	arg = arg0;
+	arg->matches++;
+	valid = (arg->brandnote->flags & BN_TRANSLATE_OSREL) != 0 &&
+	    arg->brandnote->trans_osrel != NULL ?
+	    arg->brandnote->trans_osrel(note, arg->osrel) : true;
+	if (!valid)
+		arg->valid = false;
+	*res = false;
+	return (false);
 }
 
 static const Elf_Note fctl_note = {
@@ -2936,12 +3038,14 @@ note_fctl_cb(const Elf_Note *note, void *arg0, bool *res)
  */
 static bool
 __elfN(check_note)(struct image_params *imgp, const Elf_Brandnote *brandnote,
-    int32_t *osrel, bool *has_fctl0, uint32_t *fctl0)
+    int32_t *osrel, bool *has_fctl0, uint32_t *fctl0, bool *invalid)
 {
 	const Elf_Phdr *phdr;
 	const Elf_Ehdr *hdr;
 	struct brandnote_cb_arg b_arg;
 	struct fctl_cb_arg f_arg;
+	struct strict_brandnote_cb_arg sb_arg;
+	bool has_interp, malformed;
 	int i, j;
 
 	hdr = (const Elf_Ehdr *)imgp->image_header;
@@ -2950,16 +3054,40 @@ __elfN(check_note)(struct image_params *imgp, const Elf_Brandnote *brandnote,
 	b_arg.osrel = osrel;
 	f_arg.has_fctl0 = has_fctl0;
 	f_arg.fctl0 = fctl0;
+	*invalid = false;
+
+	if ((brandnote->flags & BN_REJECT_INVALID) != 0) {
+		has_interp = false;
+		malformed = false;
+		sb_arg.brandnote = brandnote;
+		sb_arg.osrel = osrel;
+		sb_arg.matches = 0;
+		sb_arg.valid = true;
+		for (i = 0; i < hdr->e_phnum; i++) {
+			if (phdr[i].p_type == PT_INTERP)
+				has_interp = true;
+			else if (phdr[i].p_type == PT_NOTE)
+				(void)__elfN(parse_notes)(imgp, &brandnote->hdr,
+				    brandnote->vendor, &phdr[i],
+				    strict_brandnote_cb, &sb_arg, &malformed);
+		}
+		if (malformed || sb_arg.matches > 1 || !sb_arg.valid ||
+		    (sb_arg.matches != 0 && has_interp)) {
+			*invalid = true;
+			return (false);
+		}
+		return (sb_arg.matches == 1);
+	}
 
 	for (i = 0; i < hdr->e_phnum; i++) {
 		if (phdr[i].p_type == PT_NOTE && __elfN(parse_notes)(imgp,
 		    &brandnote->hdr, brandnote->vendor, &phdr[i], brandnote_cb,
-		    &b_arg)) {
+		    &b_arg, NULL)) {
 			for (j = 0; j < hdr->e_phnum; j++) {
 				if (phdr[j].p_type == PT_NOTE &&
 				    __elfN(parse_notes)(imgp, &fctl_note,
 				    FREEBSD_ABI_VENDOR, &phdr[j],
-				    note_fctl_cb, &f_arg))
+				    note_fctl_cb, &f_arg, NULL))
 					break;
 			}
 			return (true);

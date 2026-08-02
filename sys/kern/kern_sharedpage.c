@@ -313,7 +313,8 @@ exec_sysvec_init(void *param)
 	MPASS(sv->sv_shared_page_base != 0);
 
 	sv->sv_shared_page_obj = shared_page_obj;
-	if ((flags & SV_ABI_MASK) == SV_ABI_FREEBSD) {
+	if ((flags & SV_ABI_MASK) == SV_ABI_FREEBSD ||
+	    (flags & SV_ABI_MASK) == SV_ABI_SIX) {
 		if ((flags & SV_DSO_SIG) != 0) {
 			res = shared_page_fill((uintptr_t)sv->sv_szsigcode,
 			    16, sv->sv_sigcode);

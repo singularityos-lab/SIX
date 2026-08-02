@@ -7,4 +7,7 @@ include		GENERIC
 
 ident		SIX
 
+options		SIX
+options		SIX_DEVELOPMENT_NATIVE
+
 makeoptions	NEWVERS_ARGS+="TYPE=SIX REVISION=0.1 BRANCH=DEVELOPMENT"

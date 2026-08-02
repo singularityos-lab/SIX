@@ -254,6 +254,10 @@ P1003_1B_MQUEUE			opt_posix.h
 P1003_1B_SEMAPHORES		opt_posix.h
 _KPOSIX_PRIORITY_SCHEDULING	opt_posix.h
 
+# SIX native ABI
+SIX				opt_six.h
+SIX_DEVELOPMENT_NATIVE		opt_six.h
+
 # Do we want the config file compiled into the kernel?
 INCLUDE_CONFIG_FILE	opt_config.h
 

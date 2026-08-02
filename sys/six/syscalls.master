@@ -1,0 +1,20 @@
+; SPDX-License-Identifier: MPL-2.0
+; SIX native system call table.
+
+#include <sys/param.h>
+#include <sys/sysent.h>
+#include <six/six_sysproto.h>
+%%ABI_HEADERS%%
+
+0	AUE_NULL	UNIMPL	reserved
+1	AUE_NULL	STD|CAPENABLED {
+	int six_abi_query(
+	    _Out_ struct six_abi_info *info,
+	    uint32_t size
+	);
+}
+2	AUE_EXIT	STD|CAPENABLED|NORETURN {
+	void six_task_exit(
+	    int status
+	);
+}

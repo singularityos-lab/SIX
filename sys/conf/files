@@ -3891,6 +3891,10 @@ kern/kern_switch.c		standard
 kern/kern_sx.c			standard
 kern/kern_synch.c		standard
 kern/kern_syscalls.c		standard
+six/six_exec.c			optional six
+six/six_syscall.c		optional six
+six/six_syscalls.c		optional six
+six/six_sysent.c		optional six
 kern/kern_sysctl.c		standard
 kern/kern_tc.c			standard
 kern/kern_thr.c			standard

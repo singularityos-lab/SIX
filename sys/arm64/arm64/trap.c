@@ -147,7 +147,9 @@ cpu_fetch_syscall_args(struct thread *td)
 	sa->code = td->td_frame->tf_x[8];
 	sa->original_code = sa->code;
 
-	if (__predict_false(sa->code == SYS_syscall || sa->code == SYS___syscall)) {
+	if (__predict_false((sa->code == SYS_syscall ||
+	    sa->code == SYS___syscall) &&
+	    SV_PROC_ABI(p) == SV_ABI_FREEBSD)) {
 		sa->code = *ap++;
 	} else {
 		*dst_ap++ = *ap++;

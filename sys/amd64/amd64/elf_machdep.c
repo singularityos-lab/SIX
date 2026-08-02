@@ -25,6 +25,8 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "opt_six.h"
+
 #include <sys/param.h>
 #include <sys/kernel.h>
 #include <sys/systm.h>
@@ -33,6 +35,8 @@
 #include <sys/linker.h>
 #include <sys/proc.h>
 #include <sys/reg.h>
+#include <sys/six_abi.h>
+#include <sys/six_syscall.h>
 #include <sys/sysent.h>
 #include <sys/imgact_elf.h>
 #include <sys/syscall.h>
@@ -139,6 +143,50 @@ struct sysentvec elf64_freebsd_sysvec_la57 = {
 	.sv_regset_end  = SET_LIMIT(__elfN(regset)),
 };
 
+#ifdef SIX
+static struct sysentvec elf64_six_sysvec = {
+	.sv_size	= SIX_SYS_MAXSYSCALL,
+	.sv_table	= six_sysent,
+	.sv_fixup	= __elfN(freebsd_fixup),
+	.sv_sendsig	= sendsig,
+	.sv_sigcode	= _binary_elf_vdso_so_1_start,
+	.sv_szsigcode	= (int *)&_binary_elf_vdso_so_1_size,
+	.sv_sigcodeoff	= VDSO_SIGCODE_OFFSET,
+	.sv_name	= "SIX ELF64",
+	.sv_coredump	= __elfN(coredump),
+	.sv_elf_core_osabi = ELFOSABI_SIX,
+	.sv_elf_core_abi_vendor = SIX_ABI_NOTE_VENDOR,
+	.sv_elf_core_prepare_notes = __elfN(prepare_notes),
+	.sv_minsigstksz	= MINSIGSTKSZ,
+	.sv_minuser	= VM_MIN_ADDRESS,
+	.sv_maxuser	= VM_MAXUSER_ADDRESS_LA48,
+	.sv_usrstack	= USRSTACK_LA48,
+	.sv_psstrings	= PS_STRINGS_LA48,
+	.sv_psstringssz	= sizeof(struct ps_strings),
+	.sv_stackprot	= VM_PROT_ALL,
+	.sv_copyout_auxargs = __elfN(freebsd_copyout_auxargs),
+	.sv_copyout_strings = exec_copyout_strings,
+	.sv_setregs	= exec_setregs,
+	.sv_fixlimit	= NULL,
+	.sv_maxssiz	= NULL,
+	.sv_flags	= SV_ABI_SIX | SV_ASLR | SV_LP64 | SV_SHP |
+	    SV_DSO_SIG,
+	.sv_set_syscall_retval = cpu_set_syscall_retval,
+	.sv_fetch_syscall_args = cpu_fetch_syscall_args,
+	.sv_syscallnames = six_syscallnames,
+	.sv_shared_page_base = SHAREDPAGE_LA48,
+	.sv_shared_page_len = PAGE_SIZE,
+	.sv_schedtail	= NULL,
+	.sv_thread_detach = NULL,
+	.sv_trap	= NULL,
+	.sv_onexec_old	= exec_onexec_old,
+	.sv_onexit	= exit_onexit,
+	.sv_set_fork_retval = x86_set_fork_retval,
+	.sv_regset_begin = SET_BEGIN(__elfN(regset)),
+	.sv_regset_end  = SET_LIMIT(__elfN(regset)),
+};
+#endif
+
 static void
 amd64_init_sysvecs(void *arg)
 {
@@ -150,6 +198,10 @@ amd64_init_sysvecs(void *arg)
 	} else {
 		exec_sysvec_init(&elf64_freebsd_sysvec_la48);
 	}
+#ifdef SIX
+	amd64_lower_shared_page(&elf64_six_sysvec);
+	exec_sysvec_init(&elf64_six_sysvec);
+#endif
 }
 SYSINIT(elf64_sysvec, SI_SUB_EXEC, SI_ORDER_ANY, amd64_init_sysvecs, NULL);
 
@@ -202,6 +254,19 @@ static const Elf64_Brandinfo freebsd_brand_info_la57 = {
 	.header_supported = freebsd_brand_info_la57_img_compat,
 };
 
+#ifdef SIX
+static const Elf64_Brandinfo six_brand_info = {
+	.brand		= ELFOSABI_SIX,
+	.machine	= EM_X86_64,
+	.compat_3_brand	= NULL,
+	.interp_path	= NULL,
+	.sysvec		= &elf64_six_sysvec,
+	.interp_newpath	= NULL,
+	.brand_note	= &__elfN(six_brandnote),
+	.flags		= BI_BRAND_NOTE_MANDATORY,
+};
+#endif
+
 static void
 sysinit_register_elf64_brand_entries(void *arg __unused)
 {
@@ -211,6 +276,9 @@ sysinit_register_elf64_brand_entries(void *arg __unused)
 	 */
 	if (la57)
 		elf64_insert_brand_entry(&freebsd_brand_info_la57);
+#ifdef SIX
+	elf64_insert_brand_entry(&six_brand_info);
+#endif
 	elf64_insert_brand_entry(&freebsd_brand_info_la48);
 }
 SYSINIT(elf64, SI_SUB_EXEC, SI_ORDER_FIRST,

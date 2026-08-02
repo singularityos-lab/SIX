@@ -110,14 +110,33 @@ build_machine()
 	    -fno-stack-protector -Wall -Wextra -Werror "$authority_source"
 	build_native native-task-replace -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$task_source"
+	build_native native-root -DSIX_AUTHORITY_START \
+	    -DSIX_AUTHORITY_LIBRARY -DSIX_NATIVE_ROOT_TEST -ffreestanding \
+	    -fno-stack-protector -Wall -Wextra -Werror "$task_source" \
+	    "$authority_source"
+	build_native native-root-power-restricted -DSIX_AUTHORITY_START \
+	    -DSIX_AUTHORITY_LIBRARY -DSIX_NATIVE_ROOT_TEST \
+	    -DSIX_NATIVE_ROOT_POWER_RESTRICT -ffreestanding \
+	    -fno-stack-protector -Wall -Wextra -Werror "$task_source" \
+	    "$authority_source"
+	build_native native-root-power-revoked -DSIX_AUTHORITY_START \
+	    -DSIX_AUTHORITY_LIBRARY -DSIX_NATIVE_ROOT_TEST \
+	    -DSIX_NATIVE_ROOT_POWER_REVOKE -ffreestanding \
+	    -fno-stack-protector -Wall -Wextra -Werror "$task_source" \
+	    "$authority_source"
+	build_native native-root-power-closed -DSIX_AUTHORITY_START \
+	    -DSIX_AUTHORITY_LIBRARY -DSIX_NATIVE_ROOT_TEST \
+	    -DSIX_NATIVE_ROOT_POWER_CLOSE -ffreestanding \
+	    -fno-stack-protector -Wall -Wextra -Werror "$task_source" \
+	    "$authority_source"
 	build_native native-valid-osabi-six
 	printf '\123' | dd of="$out/native-valid-osabi-six" bs=1 seek=7 \
 	    conv=notrunc status=none
 	build_native native-bad-epoch -DSIX_NOTE_EPOCH=0
 	build_native native-bad-struct-size -DSIX_NOTE_STRUCT_SIZE=39
 	build_native native-bad-desc-size -DSIX_NOTE_HEADER_DESCSZ=32
-	build_native native-unsupported-feature -DSIX_NOTE_FEATURES=8
-	build_native native-newer-kernel -DSIX_NOTE_MIN_BUILD_ID=5
+	build_native native-unsupported-feature -DSIX_NOTE_FEATURES=16
+	build_native native-newer-kernel -DSIX_NOTE_MIN_BUILD_ID=6
 	build_native native-reserved-set -DSIX_NOTE_RESERVED0=1
 	build_native native-duplicate-note -DSIX_NOTE_DUPLICATE
 	build_native native-malformed-note -DSIX_NOTE_HEADER_DESCSZ=4294967295
@@ -154,6 +173,11 @@ build_machine()
 	chmod 0755 "$out"/native-*
 	[ ! -e "$out/exec-check" ] || chmod 0755 "$out/exec-check"
 	"$readelf" -l "$out/native-valid" | grep -q ' NOTE '
+	"$readelf" -l "$out/native-root" | grep -q ' NOTE '
+	if "$readelf" -l "$out/native-root" | grep -q ' INTERP '; then
+		echo "$arch native launch root contains an ELF interpreter" >&2
+		exit 1
+	fi
 	"$readelf" -l "$out/native-with-interp" | grep -q ' INTERP '
 	"$readelf" -h "$out/native-valid" | grep -q 'FreeBSD'
 	"$readelf" -h "$out/native-valid-osabi-six" | grep -q '<unknown: 53>'
@@ -165,6 +189,7 @@ build_machine()
 		sha256sum native-* > artifacts.sha256
 		[ ! -e exec-check ] || sha256sum exec-check >> artifacts.sha256
 	)
+	artifact_count=$(wc -l < "$out/artifacts.sha256" | tr -d ' ')
 	{
 		printf 'source_commit=%s\n' "$source_commit"
 		printf 'source_tree=%s\n' "$source_tree"
@@ -172,6 +197,19 @@ build_machine()
 		printf 'run_id=%s\n' "$run_id"
 		printf 'kernel_run=%s\n' "$kernel_run"
 		printf 'world_run=%s\n' "$world_run"
+		printf 'artifact_count=%s\n' "$artifact_count"
+		printf 'native_root_sha256=%s\n' \
+		    "$(sha256sum "$out/native-root" | awk '{ print $1 }')"
+		printf 'native_root_power_restricted_sha256=%s\n' \
+		    "$(sha256sum "$out/native-root-power-restricted" | awk '{ print $1 }')"
+		printf 'native_root_power_revoked_sha256=%s\n' \
+		    "$(sha256sum "$out/native-root-power-revoked" | awk '{ print $1 }')"
+		printf 'native_root_power_closed_sha256=%s\n' \
+		    "$(sha256sum "$out/native-root-power-closed" | awk '{ print $1 }')"
+		if [ "$arch" = amd64 ]; then
+			printf 'compat_root_sha256=%s\n' \
+			    "$(sha256sum "$out/exec-check" | awk '{ print $1 }')"
+		fi
 		printf 'compiler=%s\n' "$($cc --version | sed -n '1p')"
 		printf 'linker=%s\n' "$($toolbin/ld --version | sed -n '1p')"
 	} > "$out/build.manifest"

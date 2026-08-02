@@ -51,6 +51,9 @@ six_call4(uint64_t number, uint64_t arg0, uint64_t arg1, uint64_t arg2,
 #error unsupported SIX native test architecture
 #endif
 
+#ifdef SIX_AUTHORITY_LIBRARY
+#define	six_exit(status)	return (status)
+#else
 static __attribute__((noreturn)) void
 six_exit(uint32_t status)
 {
@@ -59,6 +62,7 @@ six_exit(uint32_t status)
 	for (;;)
 		__asm volatile("");
 }
+#endif
 
 static uint32_t
 six_event_create(uint64_t initial, uint64_t rights,
@@ -128,8 +132,13 @@ six_handle_close(const struct six_handle *handle)
 	    (uint64_t)(uintptr_t)handle, 0, 0, 0));
 }
 
+#ifdef SIX_AUTHORITY_LIBRARY
+uint32_t
+six_authority_run(void)
+#else
 __attribute__((noreturn)) void
 _start(void)
+#endif
 {
 	const uint64_t child_rights = SIX_RIGHT_QUERY | SIX_RIGHT_REVOKE |
 	    SIX_RIGHT_DERIVE | SIX_RIGHT_EVENT_SIGNAL;

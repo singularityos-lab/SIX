@@ -30,6 +30,7 @@
 #include "opt_hwpmc_hooks.h"
 #include "opt_hwt_hooks.h"
 #include "opt_ktrace.h"
+#include "opt_six.h"
 #include "opt_vm.h"
 
 #include <sys/param.h>
@@ -100,6 +101,10 @@
 
 #include <security/audit/audit.h>
 #include <security/mac/mac_framework.h>
+
+#ifdef SIX
+#include <six/six_handle.h>
+#endif
 
 #ifdef KDTRACE_HOOKS
 #include <sys/dtrace_bsd.h>
@@ -762,6 +767,12 @@ interpret:
 			error = ENOEXEC;
 		goto exec_fail_dealloc;
 	}
+
+#ifdef SIX
+	error = six_handle_exec_check(imgp);
+	if (error != 0)
+		goto exec_fail_dealloc;
+#endif
 
 	/*
 	 * Special interpreter operation, cleanup and loop up to try to

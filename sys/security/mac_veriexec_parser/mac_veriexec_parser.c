@@ -70,6 +70,7 @@ static const struct fp_flag flags_table[] = {
 	{"no_ptrace", VERIEXEC_NOTRACE},
 	{"trusted",   VERIEXEC_TRUSTED},
 	{"no_fips",   VERIEXEC_NOFIPS},
+	{"six_launch_root", VERIEXEC_SIX_LAUNCH_ROOT},
 	{NULL, 0}
 };
 
@@ -120,12 +121,29 @@ hexstring_to_bin(unsigned char *buf)
 static int
 get_flags(const char *entry)
 {
-	int	i;
-	int	result = 0;
+	const char *end;
+	size_t length;
+	int i, result;
 
-	for (i = 0; flags_table[i].flag_name != NULL; i++)
-		if (strstr(entry, flags_table[i].flag_name) != NULL)
-			result |= flags_table[i].flag;
+	result = 0;
+	while (*entry != '\0' && *entry != '\n') {
+		while (*entry == ' ')
+			entry++;
+		if (*entry == '\0' || *entry == '\n')
+			break;
+		end = entry;
+		while (*end != '\0' && *end != '\n' && *end != ' ')
+			end++;
+		length = end - entry;
+		for (i = 0; flags_table[i].flag_name != NULL; i++) {
+			if (strlen(flags_table[i].flag_name) == length &&
+			    strncmp(entry, flags_table[i].flag_name, length) == 0) {
+				result |= flags_table[i].flag;
+				break;
+			}
+		}
+		entry = end;
+	}
 
 	return (result);
 }

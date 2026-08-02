@@ -66,6 +66,7 @@
 #define VERIEXEC_TRUSTED	(1<<3)	/**< Safe to write /dev/mem */
 #define VERIEXEC_NOFIPS		(1<<4)	/**< Not allowed in FIPS mode */
 #define VERIEXEC_LABEL		(1<<5)	/**< We have a label */
+#define VERIEXEC_SIX_LAUNCH_ROOT (1<<6) /**< SIX native launch root */
 
 #define VERIEXEC_STATE_INACTIVE	0	/**< Ignore */
 #define VERIEXEC_STATE_LOADED	(1<<0)	/**< Sigs have been loaded */

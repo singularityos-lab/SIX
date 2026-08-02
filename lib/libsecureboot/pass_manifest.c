@@ -56,7 +56,7 @@ pass_manifest(const char *path, const char *prefix)
 	md = &br_sha256_vtable;
 
 	if (strnlen(path, MAXPATHLEN) == MAXPATHLEN ||
-	    strnlen(prefix, MAXPATHLEN) == MAXPATHLEN)
+	    (prefix != NULL && strnlen(prefix, MAXPATHLEN) == MAXPATHLEN))
 		return (EINVAL);
 
 	rc = stat(path, &st);
@@ -113,6 +113,7 @@ out:
 	return (rc);
 }
 
+
 /*
  * Set appropriate envs to inform kernel about manifest location and digest.
  * This should be called right before boot so that envs can't be replaced.
@@ -145,4 +146,3 @@ pass_manifest_export_envs()
 
 	return (rc);
 }
-

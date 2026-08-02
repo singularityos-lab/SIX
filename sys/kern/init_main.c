@@ -44,6 +44,7 @@
 #include "opt_ddb.h"
 #include "opt_kdb.h"
 #include "opt_init_path.h"
+#include "opt_six.h"
 #include "opt_verbose_sysinit.h"
 
 #include <sys/param.h>
@@ -97,6 +98,10 @@
 
 #include <ddb/ddb.h>
 #include <ddb/db_sym.h>
+
+#ifdef SIX
+#include <six/six_handle.h>
+#endif
 
 void mi_startup(void);				/* Should be elsewhere */
 
@@ -782,6 +787,12 @@ start_init(void *dummy)
 			error = exec_args_add_arg(&args, "-s", UIO_SYSSPACE);
 		if (error != 0)
 			panic("%s: Can't add argv[0] %d", __func__, error);
+#ifdef SIX
+		error = six_handle_bootstrap_args(td, &args);
+		if (error != 0)
+			panic("%s: Can't authorize init execution %d", __func__,
+			    error);
+#endif
 
 		/*
 		 * Now try to exec the program.  If can't for any reason

@@ -33,6 +33,7 @@ obj_dir=${SIX_OBJDIR:-$obj_base/$machine/$run_id}
 incremental=${SIX_INCREMENTAL:-0}
 stage=${SIX_STAGE:-0}
 allow_dirty=${SIX_ALLOW_DIRTY:-0}
+veriexec=${SIX_VERIEXEC:-0}
 case "$incremental" in
 	0|1)
 		;;
@@ -41,16 +42,40 @@ case "$incremental" in
 		exit 2
 		;;
 esac
-for setting in "$stage" "$allow_dirty"; do
+for setting in "$stage" "$allow_dirty" "$veriexec"; do
 	case "$setting" in
 		0|1)
 			;;
 		*)
-			echo "SIX_STAGE and SIX_ALLOW_DIRTY must be 0 or 1" >&2
+			echo "SIX_STAGE, SIX_ALLOW_DIRTY, and SIX_VERIEXEC must be 0 or 1" >&2
 			exit 2
 			;;
 	esac
 done
+
+trust_anchor=
+trust_anchor_sha256=
+if [ "$veriexec" -eq 1 ]; then
+	trust_anchor=${SIX_LOADER_TRUST_ANCHOR:-}
+	if [ -z "$trust_anchor" ] || [ ! -f "$trust_anchor" ]; then
+		echo "SIX_LOADER_TRUST_ANCHOR must name a PEM certificate" >&2
+		exit 1
+	fi
+	trust_anchor=$(realpath "$trust_anchor")
+	if [ "$(basename "$trust_anchor")" != ta_sig.pem ]; then
+		echo "the SIX loader trust anchor must be named ta_sig.pem" >&2
+		exit 1
+	fi
+	command -v openssl >/dev/null 2>&1 || {
+		echo "missing command: openssl" >&2
+		exit 1
+	}
+	openssl x509 -in "$trust_anchor" -noout >/dev/null 2>&1 || {
+		echo "the SIX loader trust anchor is not an X.509 certificate" >&2
+		exit 1
+	}
+	trust_anchor_sha256=$(sha256sum "$trust_anchor" | awk '{ print $1 }')
+fi
 
 source_dirty=0
 if [ -n "$(git -C "$root" status --porcelain --untracked-files=normal)" ]; then
@@ -74,6 +99,22 @@ if [ "$stage" -eq 1 ] && [ -d "$stage_dir" ] &&
     find "$stage_dir" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
 	echo "stage directory is not empty: $stage_dir" >&2
 	exit 1
+fi
+
+if [ "$veriexec" -eq 1 ]; then
+	input_dir=$obj_dir/inputs
+	staged_trust_anchor=$input_dir/ta_sig.pem
+	mkdir -p "$input_dir"
+	if [ -e "$staged_trust_anchor" ]; then
+		if [ "$(sha256sum "$staged_trust_anchor" | awk '{ print $1 }')" != \
+		    "$trust_anchor_sha256" ]; then
+			echo "the staged SIX loader trust anchor does not match" >&2
+			exit 1
+		fi
+	else
+		cp "$trust_anchor" "$staged_trust_anchor"
+		chmod 0444 "$staged_trust_anchor"
+	fi
 fi
 
 minimum_kb=$((20 * 1024 * 1024))
@@ -169,6 +210,16 @@ manifest=$obj_dir/six-world-build.manifest
 	printf 'jobs=%s\n' "$jobs"
 	printf 'stage=%s\n' "$stage"
 	printf 'incremental=%s\n' "$incremental"
+	printf 'loader_veriexec=%s\n' "$veriexec"
+	if [ "$veriexec" -eq 1 ]; then
+		printf 'loader_trust_anchor=%s\n' \
+		    "$(basename "$staged_trust_anchor")"
+		printf 'loader_trust_anchor_sha256=%s\n' \
+		    "$trust_anchor_sha256"
+		printf '%s\n' 'loader_efi_secureboot=1'
+		printf '%s\n' 'loader_veriexec_vectx=1'
+		printf '%s\n' 'loader_veriexec_pass_manifest=1'
+	fi
 	printf 'build_budget_gib=%s\n' "$build_budget_gib"
 	printf 'cc=%s\n' "$(LC_ALL=C "$CC" --version | sed -n '1p')"
 	printf 'cc_sha256=%s\n' \
@@ -191,24 +242,44 @@ export MAKEOBJDIRPREFIX="$obj_dir"
 export SOURCE_DATE_EPOCH="$source_epoch"
 export USER HOSTNAME CC CXX CPP XLD XAR XRANLIB
 
-"$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
-	-j"$jobs" buildworld TARGET="$target" TARGET_ARCH="$target_arch" \
-	-DWITH_REPRODUCIBLE_BUILD
+run_world_make()
+{
+	if [ "$veriexec" -eq 1 ]; then
+		"$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
+		    -j"$jobs" "$@" TARGET="$target" TARGET_ARCH="$target_arch" \
+		    -DWITH_REPRODUCIBLE_BUILD -DWITH_BEARSSL \
+		    -DWITH_LOADER_VERIEXEC \
+		    -DWITH_LOADER_VERIEXEC_PASS_MANIFEST \
+		    -DWITH_LOADER_EFI_SECUREBOOT \
+		    -DWITH_LOADER_VERIEXEC_VECTX \
+		    TRUST_ANCHORS="$staged_trust_anchor" VE_SELF_TESTS=no
+	else
+		"$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
+		    -j"$jobs" "$@" TARGET="$target" TARGET_ARCH="$target_arch" \
+		    -DWITH_REPRODUCIBLE_BUILD
+	fi
+}
+
+run_world_make buildworld
 
 require_build_capacity
 
 if [ "$stage" -eq 1 ]; then
 	mkdir -p "$stage_dir"
-	"$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
-		-j"$jobs" installworld distribution TARGET="$target" \
-		TARGET_ARCH="$target_arch" DESTDIR="$stage_dir" -DNO_ROOT \
-		-DWITH_REPRODUCIBLE_BUILD
+	run_world_make installworld distribution DESTDIR="$stage_dir" -DNO_ROOT
 	for artifact in METALOG bin/sh usr/bin/clang; do
 		if [ ! -f "$stage_dir/$artifact" ]; then
 			echo "missing staged world artifact: $stage_dir/$artifact" >&2
 			exit 1
 		fi
 	done
+	if [ ! -f "$stage_dir/boot/loader.efi" ]; then
+		echo "missing staged EFI loader: $stage_dir/boot/loader.efi" >&2
+		exit 1
+	fi
+	printf 'stage_loader_sha256=%s\n' \
+	    "$(sha256sum "$stage_dir/boot/loader.efi" | awk '{ print $1 }')" \
+	    >> "$manifest.tmp"
 	require_build_capacity
 fi
 

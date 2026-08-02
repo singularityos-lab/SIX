@@ -18,4 +18,5 @@ const char *six_syscallnames[] = {
 	"six_handle_close",			/* 10 = six_handle_close */
 	"six_task_query",			/* 11 = six_task_query */
 	"six_task_replace",			/* 12 = six_task_replace */
+	"six_system_poweroff",			/* 13 = six_system_poweroff */
 };

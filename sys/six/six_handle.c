@@ -19,6 +19,7 @@
 #include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/refcount.h>
+#include <sys/reboot.h>
 #include <sys/resourcevar.h>
 #include <sys/signalvar.h>
 #include <sys/six_abi.h>
@@ -32,6 +33,11 @@
 #include <sys/vnode.h>
 
 #include <machine/atomic.h>
+
+#ifdef MAC_VERIEXEC
+#include <security/mac_veriexec/mac_veriexec.h>
+#include <security/mac_veriexec/mac_veriexec_internal.h>
+#endif
 
 #include <six/six_handle.h>
 #include <six/six_sysproto.h>
@@ -87,10 +93,13 @@ struct six_handle_table {
 	struct six_handle sht_image;
 	struct six_handle sht_principal;
 	struct six_handle sht_domain;
+	struct six_handle sht_power;
 	struct six_object *sht_image_object;
 	struct six_object *sht_principal_object;
 	struct six_object *sht_domain_object;
+	struct six_object *sht_power_object;
 	uint64_t	sht_context[SIX_TASK_CONTEXT_WORDS];
+	bool		sht_kernel_launch_root;
 	struct six_handle_entry sht_entries[SIX_HANDLE_SLOT_COUNT];
 };
 
@@ -103,8 +112,11 @@ struct six_task_transition {
 	uint64_t	stt_context[SIX_TASK_CONTEXT_WORDS];
 	struct six_handle_table *stt_previous;
 	struct six_handle_table *stt_next;
+	struct six_grant *stt_power_grant;
+	uint64_t	stt_power_rights;
 	struct ucred	*stt_shadow_cred;
 	struct proc	*stt_marked_proc;
+	bool		stt_kernel_launch_root;
 };
 
 struct six_consumed_handle {
@@ -148,10 +160,7 @@ static struct mtx six_handle_test_registry_lock;
 MTX_SYSINIT(six_handle_test_registry, &six_handle_test_registry_lock,
     "six handle test registry", MTX_DEF);
 static volatile u_int six_authority_race_status;
-#ifdef SIX_DEVELOPMENT_NATIVE
-static bool six_development_compat_bootstrap;
 static bool six_development_fail_after_transition_mark;
-#endif
 
 static int
 six_authority_race_sysctl(SYSCTL_HANDLER_ARGS)
@@ -168,9 +177,6 @@ SYSCTL_PROC(_debug_six, OID_AUTO, authority_race_status,
     CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
     six_authority_race_sysctl, "I", "Native authority race test status");
 #ifdef SIX_DEVELOPMENT_NATIVE
-SYSCTL_BOOL(_debug_six, OID_AUTO, compat_bootstrap, CTLFLAG_RWTUN,
-    &six_development_compat_bootstrap, 0,
-    "Allow development compatibility launch into SIX");
 SYSCTL_BOOL(_debug_six, OID_AUTO, fail_after_transition_mark, CTLFLAG_RW,
     &six_development_fail_after_transition_mark, 0,
     "Fail development exec after installing the transition marker");
@@ -312,6 +318,9 @@ _Static_assert(offsetof(struct six_task_info, sti_principal) ==
 _Static_assert(offsetof(struct six_task_info, sti_domain) ==
 	SIX_TASK_INFO_DOMAIN_OFFSET,
 	"SIX task info domain offset changed");
+_Static_assert(offsetof(struct six_task_info, sti_power) ==
+	SIX_TASK_INFO_POWER_OFFSET,
+	"SIX task info power offset changed");
 _Static_assert(sizeof(struct six_task_replace_desc) ==
     SIX_TASK_REPLACE_DESC_SIZE, "SIX task replacement size changed");
 _Static_assert(offsetof(struct six_task_replace_desc, str_size) ==
@@ -397,6 +406,19 @@ six_identity_alloc(uint32_t type)
 	object->so_id = six_random_id();
 	object->so_type = type;
 	mtx_init(&object->so_lock, "six identity", NULL, MTX_DEF);
+	return (object);
+}
+
+static struct six_object *
+six_power_alloc(void)
+{
+	struct six_object *object;
+
+	object = malloc(sizeof(*object), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	refcount_init(&object->so_refs, 1);
+	object->so_id = six_random_id();
+	object->so_type = SIX_OBJECT_POWER;
+	mtx_init(&object->so_lock, "six power", NULL, MTX_DEF);
 	return (object);
 }
 
@@ -531,6 +553,8 @@ six_object_rights(const struct six_object *object)
 		return (SIX_RIGHTS_PRINCIPAL_SELF);
 	case SIX_OBJECT_DOMAIN:
 		return (SIX_RIGHTS_DOMAIN_SELF);
+	case SIX_OBJECT_POWER:
+		return (SIX_RIGHTS_POWER_ALL);
 	default:
 		return (0);
 	}
@@ -752,6 +776,8 @@ six_handle_table_drop(struct six_handle_table *table)
 		six_object_drop(table->sht_principal_object);
 	if (table->sht_domain_object != NULL)
 		six_object_drop(table->sht_domain_object);
+	if (table->sht_power_object != NULL)
+		six_object_drop(table->sht_power_object);
 	mtx_destroy(&table->sht_lock);
 	free(table, M_SIX_HANDLE);
 }
@@ -804,10 +830,127 @@ six_task_transition_free(void *data)
 		six_handle_table_drop(transition->stt_previous);
 	if (transition->stt_next != NULL)
 		six_handle_table_drop(transition->stt_next);
+	if (transition->stt_power_grant != NULL)
+		six_grant_drop(transition->stt_power_grant);
 	if (transition->stt_shadow_cred != NULL)
 		crfree(transition->stt_shadow_cred);
 	transition->stt_magic = 0;
 	free(transition, M_SIX_HANDLE);
+}
+
+int
+six_handle_exec_check(struct image_params *imgp)
+{
+	struct six_task_transition *transition;
+
+	if (imgp->args->exec_data_free != six_task_transition_free)
+		return (0);
+	transition = imgp->args->exec_data;
+	if (!six_task_transition_valid(transition) || imgp->interpreted ||
+	    imgp->sysent == NULL ||
+	    (imgp->sysent->sv_flags & SV_ABI_MASK) != SV_ABI_SIX)
+		return (EAUTH);
+	return (0);
+}
+
+int
+six_handle_bootstrap_args(struct thread *td, struct image_args *args)
+{
+	struct six_task_transition *transition;
+	struct proc *p;
+	bool authorized;
+
+	p = td->td_proc;
+	if (args->exec_data != NULL || args->exec_data_free != NULL ||
+	    args->exec_vp != NULL || args->exec_vp_authorized)
+		return (EINVAL);
+	PROC_LOCK(p);
+	authorized = p == initproc && p->p_pid == 1 &&
+	    td == FIRST_THREAD_IN_PROC(p) && (p->p_flag & P_SYSTEM) != 0 &&
+	    p->p_textvp == NULL && p->p_six_handles == NULL;
+	PROC_UNLOCK(p);
+	if (!authorized)
+		return (EPERM);
+	transition = malloc(sizeof(*transition), M_SIX_HANDLE,
+	    M_WAITOK | M_ZERO);
+	transition->stt_magic = SIX_TASK_TRANSITION_MAGIC;
+	transition->stt_kind = SIX_TASK_TRANSITION_BOOTSTRAP;
+	transition->stt_generation = 1;
+	transition->stt_kernel_launch_root = true;
+	args->exec_data = transition;
+	args->exec_data_free = six_task_transition_free;
+	return (0);
+}
+
+static int
+six_kernel_launch_policy_check(struct image_params *imgp)
+{
+#ifdef MAC_VERIEXEC
+	const int required_state = VERIEXEC_STATE_ACTIVE |
+	    VERIEXEC_STATE_LOCKED | VERIEXEC_STATE_ENFORCE;
+	int error, flags;
+
+	if ((mac_veriexec_in_state(required_state) & required_state) !=
+	    required_state ||
+	    mac_veriexec_get_fingerprint_status(imgp->vp) != FINGERPRINT_VALID)
+		return (EAUTH);
+	error = mac_veriexec_metadata_get_file_flags(imgp->attr->va_fsid,
+	    imgp->attr->va_fileid, imgp->attr->va_gen, &flags, 0);
+	if (error != 0)
+		return (error);
+	if ((flags & VERIEXEC_SIX_LAUNCH_ROOT) == 0)
+		return (EAUTH);
+	return (0);
+#else
+	return (EAUTH);
+#endif
+}
+
+static int
+six_handle_snapshot_power(struct six_handle_table *table,
+    struct six_grant **grantp, uint64_t *rightsp)
+{
+	struct six_handle_entry *entry;
+	struct six_grant *grant;
+	struct six_object *object;
+	int error;
+
+	*grantp = NULL;
+	*rightsp = 0;
+	mtx_lock(&table->sht_lock);
+	if (table->sht_power.sh_table == 0) {
+		error = 0;
+		goto out;
+	}
+	if (table->sht_power.sh_table != table->sht_id ||
+	    table->sht_power.sh_slot >= SIX_HANDLE_SLOT_COUNT) {
+		error = ESTALE;
+		goto out;
+	}
+	entry = &table->sht_entries[table->sht_power.sh_slot];
+	if (entry->she_grant == NULL) {
+		error = 0;
+		goto out;
+	}
+	if (entry->she_generation != table->sht_power.sh_generation) {
+		error = ESTALE;
+		goto out;
+	}
+	grant = entry->she_grant;
+	object = grant->sg_authority->sa_object;
+	if (object != table->sht_power_object ||
+	    object->so_type != SIX_OBJECT_POWER) {
+		error = EAUTH;
+		goto out;
+	}
+	six_grant_hold(grant);
+	*grantp = grant;
+	*rightsp = entry->she_rights & grant->sg_rights &
+	    six_object_rights(object);
+	error = 0;
+out:
+	mtx_unlock(&table->sht_lock);
+	return (error);
 }
 
 static int
@@ -856,28 +999,25 @@ six_handle_onexec_pre(struct proc *p, struct image_params *imgp)
 	int error;
 
 	transition = imgp->args->exec_data;
-	if (transition == NULL) {
-#ifdef SIX_DEVELOPMENT_NATIVE
-		if (!atomic_load_bool(&six_development_compat_bootstrap))
-			return (EACCES);
-#else
+	if (transition == NULL)
 		return (EACCES);
-#endif
-		if (imgp->args->exec_vp_authorized ||
-		    imgp->args->exec_data_free != NULL)
+	if (!six_task_transition_valid(transition) ||
+	    imgp->args->exec_data_free != six_task_transition_free)
+		return (EACCES);
+	if (transition->stt_kind == SIX_TASK_TRANSITION_BOOTSTRAP) {
+		if (!transition->stt_kernel_launch_root ||
+		    transition->stt_generation != 1 ||
+		    transition->stt_previous != NULL ||
+		    transition->stt_next != NULL ||
+		    transition->stt_shadow_cred != NULL ||
+		    imgp->args->exec_vp_authorized || imgp->interpreted ||
+		    p != initproc || p->p_pid != 1)
 			return (EACCES);
-		transition = malloc(sizeof(*transition), M_SIX_HANDLE,
-		    M_WAITOK | M_ZERO);
-		transition->stt_magic = SIX_TASK_TRANSITION_MAGIC;
-		transition->stt_kind = SIX_TASK_TRANSITION_BOOTSTRAP;
-		transition->stt_flags = SIX_TASK_FLAG_DEVELOPMENT_BOOTSTRAP;
-		transition->stt_generation = 1;
-		imgp->args->exec_data = transition;
-		imgp->args->exec_data_free = six_task_transition_free;
+		error = six_kernel_launch_policy_check(imgp);
+		if (error != 0)
+			return (error);
 	} else {
-		if (!six_task_transition_valid(transition) ||
-		    transition->stt_kind != SIX_TASK_TRANSITION_REPLACE ||
-		    imgp->args->exec_data_free != six_task_transition_free ||
+		if (transition->stt_kind != SIX_TASK_TRANSITION_REPLACE ||
 		    !imgp->args->exec_vp_authorized ||
 		    transition->stt_previous == NULL ||
 		    transition->stt_next != NULL ||
@@ -892,7 +1032,9 @@ six_handle_onexec_pre(struct proc *p, struct image_params *imgp)
 		    transition->stt_generation !=
 		    transition->stt_previous->sht_task_generation + 1 ||
 		    transition->stt_previous->sht_principal_object == NULL ||
-		    transition->stt_previous->sht_domain_object == NULL)
+		    transition->stt_previous->sht_domain_object == NULL ||
+		    transition->stt_kernel_launch_root !=
+		    transition->stt_previous->sht_kernel_launch_root)
 			return (ESTALE);
 	}
 
@@ -965,6 +1107,7 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 	table = six_handle_table_alloc();
 	table->sht_task_generation = transition->stt_generation;
 	table->sht_flags = transition->stt_flags;
+	table->sht_kernel_launch_root = transition->stt_kernel_launch_root;
 	memcpy(table->sht_context, transition->stt_context,
 	    sizeof(table->sht_context));
 	table->sht_image_object = six_image_alloc(imgp->vp);
@@ -972,6 +1115,7 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 		table->sht_principal_object =
 		    six_identity_alloc(SIX_OBJECT_PRINCIPAL);
 		table->sht_domain_object = six_identity_alloc(SIX_OBJECT_DOMAIN);
+		table->sht_power_object = six_power_alloc();
 		table->sht_authority_ceiling = SIX_RIGHT_TASK_REPLACE;
 	} else {
 		six_object_hold(
@@ -981,6 +1125,11 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 		six_object_hold(transition->stt_previous->sht_domain_object);
 		table->sht_domain_object =
 		    transition->stt_previous->sht_domain_object;
+		if (transition->stt_power_grant != NULL) {
+			table->sht_power_object = transition->stt_power_grant->
+			    sg_authority->sa_object;
+			six_object_hold(table->sht_power_object);
+		}
 		table->sht_authority_ceiling =
 		    transition->stt_previous->sht_authority_ceiling;
 	}
@@ -994,6 +1143,18 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 		error = six_handle_install_object(table,
 		    table->sht_domain_object, SIX_RIGHTS_DOMAIN_SELF,
 		    &table->sht_domain);
+	if (error == 0 && transition->stt_kind == SIX_TASK_TRANSITION_BOOTSTRAP)
+		error = six_handle_install_object(table, table->sht_power_object,
+		    SIX_RIGHTS_POWER_ALL, &table->sht_power);
+	if (error == 0 && transition->stt_power_grant != NULL) {
+		mtx_lock(&table->sht_lock);
+		error = six_handle_install_locked(table,
+		    transition->stt_power_grant, transition->stt_power_rights,
+		    &table->sht_power);
+		mtx_unlock(&table->sht_lock);
+		if (error == 0)
+			transition->stt_power_grant = NULL;
+	}
 	if (error != 0) {
 		six_handle_table_drop(table);
 		return (error);
@@ -1170,7 +1331,8 @@ six_handle_restrict_value(struct six_handle_table *table,
 	int error;
 
 	if (!six_rights_subset(requested,
-	    SIX_RIGHTS_EVENT_ALL | SIX_RIGHTS_IMAGE_ALL))
+	    SIX_RIGHTS_EVENT_ALL | SIX_RIGHTS_IMAGE_ALL |
+	    SIX_RIGHTS_POWER_ALL))
 		return (EINVAL);
 	error = six_handle_pin(table, handle, &grant);
 	if (error != 0)
@@ -1304,6 +1466,7 @@ six_task_query_value(struct six_handle_table *table,
 	    sizeof(info->sti_context));
 	info->sti_principal = table->sht_principal;
 	info->sti_domain = table->sht_domain;
+	info->sti_power = table->sht_power;
 	mtx_unlock(&table->sht_lock);
 }
 
@@ -1323,6 +1486,39 @@ sys_six_task_query(struct thread *td, struct six_task_query_args *uap)
 	error = copyout(&info, uap->info, sizeof(info));
 	six_handle_table_drop(table);
 	return (error);
+}
+
+int
+sys_six_system_poweroff(struct thread *td,
+    struct six_system_poweroff_args *uap)
+{
+	struct six_consumed_handle consumed;
+	struct six_handle_table *table;
+	struct six_handle power;
+	uint64_t generation;
+	int error;
+
+	error = six_handle_copyin(uap->power, &power);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_handle_consume(table, &power, SIX_RIGHT_POWER_OFF,
+	    SIX_OBJECT_POWER, &consumed);
+	if (error != 0) {
+		six_handle_table_drop(table);
+		return (error);
+	}
+	mtx_lock(&table->sht_lock);
+	generation = table->sht_task_generation;
+	mtx_unlock(&table->sht_lock);
+	six_handle_release(&consumed);
+	six_handle_table_drop(table);
+	printf("SIX_NATIVE_ROOT_OK generation=%ju authority=handles "
+	    "identity=preserved power=capability personality=six_sysent\n",
+	    (uintmax_t)generation);
+	kern_reboot(RB_POWEROFF);
 }
 
 int
@@ -1386,10 +1582,17 @@ sys_six_task_replace(struct thread *td, struct six_task_replace_args *uap)
 	    M_WAITOK | M_ZERO);
 	transition->stt_magic = SIX_TASK_TRANSITION_MAGIC;
 	transition->stt_kind = SIX_TASK_TRANSITION_REPLACE;
-	transition->stt_flags = table->sht_flags &
-	    SIX_TASK_FLAG_DEVELOPMENT_BOOTSTRAP;
+	transition->stt_kernel_launch_root =
+	    table->sht_kernel_launch_root;
 	transition->stt_generation = generation + 1;
 	transition->stt_previous = table;
+	error = six_handle_snapshot_power(table,
+	    &transition->stt_power_grant, &transition->stt_power_rights);
+	if (error != 0) {
+		vrele(vp);
+		six_task_transition_free(transition);
+		goto out_post;
+	}
 	memcpy(transition->stt_context, desc.str_context,
 	    sizeof(transition->stt_context));
 	memset(&args, 0, sizeof(args));
@@ -1498,7 +1701,8 @@ sys_six_handle_restrict(struct thread *td,
 	int error;
 
 	if (!six_rights_subset(uap->rights,
-	    SIX_RIGHTS_EVENT_ALL | SIX_RIGHTS_IMAGE_ALL))
+	    SIX_RIGHTS_EVENT_ALL | SIX_RIGHTS_IMAGE_ALL |
+	    SIX_RIGHTS_POWER_ALL))
 		return (EINVAL);
 	error = six_handle_copyin(uap->handle, &handle);
 	if (error != 0)

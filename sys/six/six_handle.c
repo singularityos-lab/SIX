@@ -6,7 +6,9 @@
 
 #include <sys/condvar.h>
 #include <sys/param.h>
+#include <sys/conf.h>
 #include <sys/errno.h>
+#include <sys/event.h>
 #include <sys/imgact.h>
 #include <sys/kernel.h>
 #include <sys/kthread.h>
@@ -14,14 +16,18 @@
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mutex.h>
+#include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/refcount.h>
+#include <sys/resourcevar.h>
+#include <sys/signalvar.h>
 #include <sys/six_abi.h>
 #include <sys/sx.h>
 #include <sys/sysent.h>
 #include <sys/sysctl.h>
 #include <sys/syscallsubr.h>
 #include <sys/systm.h>
+#include <sys/ucred.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 
@@ -32,6 +38,12 @@
 
 #define	SIX_HANDLE_SLOT_COUNT	256
 #define	SIX_GRANT_MAX_DEPTH	64
+#define	SIX_TASK_TRANSITION_MAGIC UINT32_C(0x53495854)
+
+enum six_task_transition_kind {
+	SIX_TASK_TRANSITION_BOOTSTRAP = 1,
+	SIX_TASK_TRANSITION_REPLACE,
+};
 
 struct six_object {
 	u_int		so_refs;
@@ -70,14 +82,29 @@ struct six_handle_table {
 	struct mtx	sht_lock;
 	uint64_t	sht_id;
 	uint64_t	sht_task_generation;
+	uint64_t	sht_authority_ceiling;
+	uint32_t	sht_flags;
 	struct six_handle sht_image;
+	struct six_handle sht_principal;
+	struct six_handle sht_domain;
+	struct six_object *sht_image_object;
+	struct six_object *sht_principal_object;
+	struct six_object *sht_domain_object;
 	uint64_t	sht_context[SIX_TASK_CONTEXT_WORDS];
 	struct six_handle_entry sht_entries[SIX_HANDLE_SLOT_COUNT];
 };
 
 struct six_task_transition {
+	uint32_t	stt_magic;
+	uint32_t	stt_kind;
+	uint32_t	stt_flags;
+	uint32_t	stt_reserved;
 	uint64_t	stt_generation;
 	uint64_t	stt_context[SIX_TASK_CONTEXT_WORDS];
+	struct six_handle_table *stt_previous;
+	struct six_handle_table *stt_next;
+	struct ucred	*stt_shadow_cred;
+	struct proc	*stt_marked_proc;
 };
 
 struct six_consumed_handle {
@@ -121,6 +148,10 @@ static struct mtx six_handle_test_registry_lock;
 MTX_SYSINIT(six_handle_test_registry, &six_handle_test_registry_lock,
     "six handle test registry", MTX_DEF);
 static volatile u_int six_authority_race_status;
+#ifdef SIX_DEVELOPMENT_NATIVE
+static bool six_development_compat_bootstrap;
+static bool six_development_fail_after_transition_mark;
+#endif
 
 static int
 six_authority_race_sysctl(SYSCTL_HANDLER_ARGS)
@@ -136,6 +167,14 @@ SYSCTL_NODE(_debug, OID_AUTO, six, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
 SYSCTL_PROC(_debug_six, OID_AUTO, authority_race_status,
     CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
     six_authority_race_sysctl, "I", "Native authority race test status");
+#ifdef SIX_DEVELOPMENT_NATIVE
+SYSCTL_BOOL(_debug_six, OID_AUTO, compat_bootstrap, CTLFLAG_RWTUN,
+    &six_development_compat_bootstrap, 0,
+    "Allow development compatibility launch into SIX");
+SYSCTL_BOOL(_debug_six, OID_AUTO, fail_after_transition_mark, CTLFLAG_RW,
+    &six_development_fail_after_transition_mark, 0,
+    "Fail development exec after installing the transition marker");
+#endif
 
 static struct six_handle_test_gate *
 six_handle_test_gate_enter(struct six_handle_table *table)
@@ -257,17 +296,22 @@ _Static_assert(sizeof(struct six_task_info) == SIX_TASK_INFO_SIZE,
     "SIX task info size changed");
 _Static_assert(offsetof(struct six_task_info, sti_size) ==
     SIX_TASK_INFO_SIZE_OFFSET, "SIX task info size offset changed");
-_Static_assert(offsetof(struct six_task_info, sti_reserved0) ==
-    SIX_TASK_INFO_RESERVED0_OFFSET,
-    "SIX task info reserved offset changed");
+_Static_assert(offsetof(struct six_task_info, sti_flags) ==
+	SIX_TASK_INFO_FLAGS_OFFSET, "SIX task info flags offset changed");
 _Static_assert(offsetof(struct six_task_info, sti_generation) ==
     SIX_TASK_INFO_GENERATION_OFFSET,
     "SIX task info generation offset changed");
 _Static_assert(offsetof(struct six_task_info, sti_image) ==
     SIX_TASK_INFO_IMAGE_OFFSET, "SIX task info image offset changed");
 _Static_assert(offsetof(struct six_task_info, sti_context) ==
-    SIX_TASK_INFO_CONTEXT_OFFSET,
-    "SIX task info context offset changed");
+	SIX_TASK_INFO_CONTEXT_OFFSET,
+	"SIX task info context offset changed");
+_Static_assert(offsetof(struct six_task_info, sti_principal) ==
+	SIX_TASK_INFO_PRINCIPAL_OFFSET,
+	"SIX task info principal offset changed");
+_Static_assert(offsetof(struct six_task_info, sti_domain) ==
+	SIX_TASK_INFO_DOMAIN_OFFSET,
+	"SIX task info domain offset changed");
 _Static_assert(sizeof(struct six_task_replace_desc) ==
     SIX_TASK_REPLACE_DESC_SIZE, "SIX task replacement size changed");
 _Static_assert(offsetof(struct six_task_replace_desc, str_size) ==
@@ -339,6 +383,28 @@ six_event_alloc(uint64_t initial)
 	object->so_event_value = initial;
 	mtx_init(&object->so_lock, "six event", NULL, MTX_DEF);
 	return (object);
+}
+
+static struct six_object *
+six_identity_alloc(uint32_t type)
+{
+	struct six_object *object;
+
+	KASSERT(type == SIX_OBJECT_PRINCIPAL || type == SIX_OBJECT_DOMAIN,
+	    ("invalid SIX identity object type %u", type));
+	object = malloc(sizeof(*object), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	refcount_init(&object->so_refs, 1);
+	object->so_id = six_random_id();
+	object->so_type = type;
+	mtx_init(&object->so_lock, "six identity", NULL, MTX_DEF);
+	return (object);
+}
+
+static void
+six_object_hold(struct six_object *object)
+{
+
+	refcount_acquire(&object->so_refs);
 }
 
 static void
@@ -461,6 +527,10 @@ six_object_rights(const struct six_object *object)
 		return (SIX_RIGHTS_EVENT_ALL);
 	case SIX_OBJECT_IMAGE:
 		return (SIX_RIGHTS_IMAGE_ALL);
+	case SIX_OBJECT_PRINCIPAL:
+		return (SIX_RIGHTS_PRINCIPAL_SELF);
+	case SIX_OBJECT_DOMAIN:
+		return (SIX_RIGHTS_DOMAIN_SELF);
 	default:
 		return (0);
 	}
@@ -482,8 +552,11 @@ six_handle_table_get(struct proc *p, struct six_handle_table **tablep)
 		return (EPROTONOSUPPORT);
 	PROC_LOCK(p);
 	table = p->p_six_handles;
-	if (table != NULL)
+	if (table != NULL) {
+		KASSERT((p->p_ucred->cr_flags & CRED_FLAG_SIX_SHADOW) != 0,
+		    ("SIX task without shadow credential"));
 		refcount_acquire(&table->sht_refs);
+	}
 	PROC_UNLOCK(p);
 	if (table == NULL)
 		return (ENXIO);
@@ -545,6 +618,23 @@ six_handle_install_locked(struct six_handle_table *table,
 	handle->sh_slot = slot;
 	handle->sh_generation = entry->she_generation;
 	return (0);
+}
+
+static int
+six_handle_install_object(struct six_handle_table *table,
+    struct six_object *object, uint64_t rights, struct six_handle *handle)
+{
+	struct six_grant *grant;
+	int error;
+
+	six_object_hold(object);
+	grant = six_grant_alloc_root(object, rights);
+	mtx_lock(&table->sht_lock);
+	error = six_handle_install_locked(table, grant, rights, handle);
+	mtx_unlock(&table->sht_lock);
+	if (error != 0)
+		six_grant_drop(grant);
+	return (error);
 }
 
 static int
@@ -656,6 +746,12 @@ six_handle_table_drop(struct six_handle_table *table)
 		if (grant != NULL)
 			six_grant_drop(grant);
 	}
+	if (table->sht_image_object != NULL)
+		six_object_drop(table->sht_image_object);
+	if (table->sht_principal_object != NULL)
+		six_object_drop(table->sht_principal_object);
+	if (table->sht_domain_object != NULL)
+		six_object_drop(table->sht_domain_object);
 	mtx_destroy(&table->sht_lock);
 	free(table, M_SIX_HANDLE);
 }
@@ -673,42 +769,273 @@ six_handle_table_destroy(struct proc *p)
 		six_handle_table_drop(table);
 }
 
+static bool
+six_task_transition_valid(const struct six_task_transition *transition)
+{
+
+	return (transition != NULL &&
+	    transition->stt_magic == SIX_TASK_TRANSITION_MAGIC &&
+	    transition->stt_reserved == 0 &&
+	    (transition->stt_kind == SIX_TASK_TRANSITION_BOOTSTRAP ||
+	    transition->stt_kind == SIX_TASK_TRANSITION_REPLACE));
+}
+
+static void
+six_task_transition_free(void *data)
+{
+	struct six_task_transition *transition;
+	struct proc *p;
+
+	transition = data;
+	if (transition == NULL)
+		return;
+	KASSERT(six_task_transition_valid(transition),
+	    ("invalid SIX task transition destructor"));
+	p = transition->stt_marked_proc;
+	if (p != NULL) {
+		PROC_LOCK(p);
+		KASSERT((p->p_flag & P_SIX_TRANSITION) != 0,
+		    ("missing SIX task transition marker"));
+		p->p_flag &= ~P_SIX_TRANSITION;
+		PROC_UNLOCK(p);
+		transition->stt_marked_proc = NULL;
+	}
+	if (transition->stt_previous != NULL)
+		six_handle_table_drop(transition->stt_previous);
+	if (transition->stt_next != NULL)
+		six_handle_table_drop(transition->stt_next);
+	if (transition->stt_shadow_cred != NULL)
+		crfree(transition->stt_shadow_cred);
+	transition->stt_magic = 0;
+	free(transition, M_SIX_HANDLE);
+}
+
+static int
+six_shadow_cred_alloc(struct proc *p, struct ucred **credp)
+{
+	struct uidinfo *nobody;
+	struct ucred *oldcred, *shadow;
+
+	PROC_LOCK(p);
+	oldcred = crhold(p->p_ucred);
+	PROC_UNLOCK(p);
+	shadow = crdup(oldcred);
+	crfree(oldcred);
+	shadow->cr_flags |= CRED_FLAG_SIX_SHADOW;
+	nobody = uifind(UID_NOBODY);
+	change_euid(shadow, nobody);
+	change_ruid(shadow, nobody);
+	change_svuid(shadow, UID_NOBODY);
+	uifree(nobody);
+	change_egid(shadow, GID_NOBODY);
+	change_rgid(shadow, GID_NOBODY);
+	change_svgid(shadow, GID_NOBODY);
+	crsetgroups(shadow, 0, NULL);
+	if (shadow->cr_uid != UID_NOBODY ||
+	    shadow->cr_ruid != UID_NOBODY ||
+	    shadow->cr_svuid != UID_NOBODY ||
+	    shadow->cr_gid != GID_NOBODY ||
+	    shadow->cr_rgid != GID_NOBODY ||
+	    shadow->cr_svgid != GID_NOBODY || shadow->cr_ngroups != 0 ||
+	    (shadow->cr_flags & CRED_FLAG_SIX_SHADOW) == 0 ||
+	    priv_check_cred(shadow, PRIV_KMEM_WRITE) == 0) {
+		crfree(shadow);
+		return (EPERM);
+	}
+	*credp = shadow;
+	return (0);
+}
+
+int
+six_handle_onexec_pre(struct proc *p, struct image_params *imgp)
+{
+	struct six_task_transition *transition;
+	struct six_handle_table *current;
+	struct pgrp *pgrp;
+	bool inherited_cpu_timer, inherited_group_sigio, inherited_procdesc;
+	int error;
+
+	transition = imgp->args->exec_data;
+	if (transition == NULL) {
+#ifdef SIX_DEVELOPMENT_NATIVE
+		if (!atomic_load_bool(&six_development_compat_bootstrap))
+			return (EACCES);
+#else
+		return (EACCES);
+#endif
+		if (imgp->args->exec_vp_authorized ||
+		    imgp->args->exec_data_free != NULL)
+			return (EACCES);
+		transition = malloc(sizeof(*transition), M_SIX_HANDLE,
+		    M_WAITOK | M_ZERO);
+		transition->stt_magic = SIX_TASK_TRANSITION_MAGIC;
+		transition->stt_kind = SIX_TASK_TRANSITION_BOOTSTRAP;
+		transition->stt_flags = SIX_TASK_FLAG_DEVELOPMENT_BOOTSTRAP;
+		transition->stt_generation = 1;
+		imgp->args->exec_data = transition;
+		imgp->args->exec_data_free = six_task_transition_free;
+	} else {
+		if (!six_task_transition_valid(transition) ||
+		    transition->stt_kind != SIX_TASK_TRANSITION_REPLACE ||
+		    imgp->args->exec_data_free != six_task_transition_free ||
+		    !imgp->args->exec_vp_authorized ||
+		    transition->stt_previous == NULL ||
+		    transition->stt_next != NULL ||
+		    transition->stt_shadow_cred != NULL)
+			return (EACCES);
+		PROC_LOCK(p);
+		current = p->p_six_handles;
+		PROC_UNLOCK(p);
+		if (current != transition->stt_previous ||
+		    transition->stt_generation == 0 ||
+		    transition->stt_previous->sht_task_generation == UINT64_MAX ||
+		    transition->stt_generation !=
+		    transition->stt_previous->sht_task_generation + 1 ||
+		    transition->stt_previous->sht_principal_object == NULL ||
+		    transition->stt_previous->sht_domain_object == NULL)
+			return (ESTALE);
+	}
+
+	PROC_ITIMLOCK(p);
+	inherited_cpu_timer =
+	    timevalisset(&p->p_stats->p_timer[ITIMER_VIRTUAL].it_value) ||
+	    timevalisset(&p->p_stats->p_timer[ITIMER_PROF].it_value);
+	PROC_ITIMUNLOCK(p);
+
+	sx_slock(&proctree_lock);
+	inherited_procdesc = p->p_procdesc != NULL;
+	pgrp = p->p_pgrp;
+	PGRP_LOCK(pgrp);
+	inherited_group_sigio = !SLIST_EMPTY(&pgrp->pg_sigiolst);
+	PGRP_UNLOCK(pgrp);
+
+	PROC_LOCK(p);
+	error = inherited_cpu_timer || inherited_procdesc ||
+	    inherited_group_sigio ||
+	    (p->p_flag & (P_TRACED | P_CONTROLT | P_HWPMC |
+	    P_SIX_TRANSITION)) != 0 ||
+	    (p->p_flag2 & P2_HWT) != 0 || p->p_pdeathsig != 0 ||
+	    timevalisset(&p->p_realtimer.it_value) || p->p_itimers != NULL ||
+	    p->p_aioinfo != NULL || p->p_ktrioparms != NULL ||
+	    p->p_filemon != NULL ||
+	    !SLIST_EMPTY(&p->p_sigiolst) || !KNLIST_EMPTY(p->p_klist) ||
+	    !SIGISEMPTY(p->p_siglist) ||
+	    !SIGISEMPTY(curthread->td_siglist) || p->p_pendingcnt != 0 ?
+	    EACCES : 0;
+	if (error == 0) {
+		p->p_flag |= P_SIX_TRANSITION;
+		transition->stt_marked_proc = p;
+	}
+	PROC_UNLOCK(p);
+	sx_sunlock(&proctree_lock);
+	if (error != 0)
+		return (error);
+	error = six_shadow_cred_alloc(p, &transition->stt_shadow_cred);
+	if (error == 0) {
+		transition->stt_flags |=
+		    SIX_TASK_FLAG_SHADOW_NO_LEGACY_PRIVILEGE;
+#ifdef SIX_DEVELOPMENT_NATIVE
+		if (atomic_load_bool(&six_development_fail_after_transition_mark))
+			return (EIO);
+#endif
+	} else {
+		PROC_LOCK(p);
+		KASSERT((p->p_flag & P_SIX_TRANSITION) != 0,
+		    ("missing failed SIX task transition marker"));
+		p->p_flag &= ~P_SIX_TRANSITION;
+		PROC_UNLOCK(p);
+		transition->stt_marked_proc = NULL;
+	}
+	return (error);
+}
+
 int
 six_handle_onexec(struct proc *p, struct image_params *imgp)
 {
-	const struct six_task_transition *transition;
+	struct six_task_transition *transition;
 	struct six_handle_table *table;
-	struct six_object *object;
-	struct six_grant *grant;
 	int error;
 
 	six_handle_table_destroy(p);
-	table = six_handle_table_alloc();
 	transition = imgp->args->exec_data;
-	if (transition == NULL)
-		table->sht_task_generation = 1;
-	else {
-		table->sht_task_generation = transition->stt_generation;
-		memcpy(table->sht_context, transition->stt_context,
-		    sizeof(table->sht_context));
+	if (!six_task_transition_valid(transition) ||
+	    transition->stt_shadow_cred == NULL ||
+	    transition->stt_next != NULL)
+		return (EACCES);
+	table = six_handle_table_alloc();
+	table->sht_task_generation = transition->stt_generation;
+	table->sht_flags = transition->stt_flags;
+	memcpy(table->sht_context, transition->stt_context,
+	    sizeof(table->sht_context));
+	table->sht_image_object = six_image_alloc(imgp->vp);
+	if (transition->stt_kind == SIX_TASK_TRANSITION_BOOTSTRAP) {
+		table->sht_principal_object =
+		    six_identity_alloc(SIX_OBJECT_PRINCIPAL);
+		table->sht_domain_object = six_identity_alloc(SIX_OBJECT_DOMAIN);
+		table->sht_authority_ceiling = SIX_RIGHT_TASK_REPLACE;
+	} else {
+		six_object_hold(
+		    transition->stt_previous->sht_principal_object);
+		table->sht_principal_object =
+		    transition->stt_previous->sht_principal_object;
+		six_object_hold(transition->stt_previous->sht_domain_object);
+		table->sht_domain_object =
+		    transition->stt_previous->sht_domain_object;
+		table->sht_authority_ceiling =
+		    transition->stt_previous->sht_authority_ceiling;
 	}
-	object = six_image_alloc(imgp->vp);
-	grant = six_grant_alloc_root(object, SIX_RIGHTS_IMAGE_ALL);
-	mtx_lock(&table->sht_lock);
-	error = six_handle_install_locked(table, grant, SIX_RIGHTS_IMAGE_ALL,
-	    &table->sht_image);
-	mtx_unlock(&table->sht_lock);
+	error = six_handle_install_object(table, table->sht_image_object,
+	    SIX_RIGHTS_IMAGE_ALL, &table->sht_image);
+	if (error == 0)
+		error = six_handle_install_object(table,
+		    table->sht_principal_object, SIX_RIGHTS_PRINCIPAL_SELF,
+		    &table->sht_principal);
+	if (error == 0)
+		error = six_handle_install_object(table,
+		    table->sht_domain_object, SIX_RIGHTS_DOMAIN_SELF,
+		    &table->sht_domain);
 	if (error != 0) {
-		six_grant_drop(grant);
 		six_handle_table_drop(table);
 		return (error);
 	}
-	PROC_LOCK(p);
-	KASSERT(p->p_six_handles == NULL,
-	    ("SIX handle table published twice during exec"));
-	p->p_six_handles = table;
-	PROC_UNLOCK(p);
+	transition->stt_next = table;
+	imgp->close_all_fds = true;
 	return (0);
+}
+
+void
+six_handle_onexec_cred(struct proc *p, struct image_params *imgp)
+{
+	struct six_task_transition *transition;
+
+	PROC_LOCK_ASSERT(p, MA_OWNED);
+	transition = imgp->args->exec_data;
+	KASSERT(six_task_transition_valid(transition) &&
+	    transition->stt_shadow_cred != NULL && imgp->newcred == NULL,
+	    ("invalid SIX shadow credential commit"));
+	imgp->newcred = transition->stt_shadow_cred;
+	imgp->credential_transition = true;
+	transition->stt_shadow_cred = NULL;
+}
+
+void
+six_handle_onexec_commit(struct proc *p, struct image_params *imgp)
+{
+	struct six_task_transition *transition;
+
+	PROC_LOCK_ASSERT(p, MA_OWNED);
+	transition = imgp->args->exec_data;
+	KASSERT(six_task_transition_valid(transition) &&
+	    transition->stt_next != NULL &&
+	    transition->stt_shadow_cred == NULL &&
+	    transition->stt_marked_proc == p &&
+	    (p->p_flag & P_SIX_TRANSITION) != 0 &&
+	    p->p_six_handles == NULL && p->p_ucred == imgp->newcred,
+	    ("invalid SIX task state commit"));
+	p->p_six_handles = transition->stt_next;
+	transition->stt_next = NULL;
+	p->p_flag &= ~P_SIX_TRANSITION;
+	transition->stt_marked_proc = NULL;
 }
 
 void
@@ -970,10 +1297,13 @@ six_task_query_value(struct six_handle_table *table,
 	memset(info, 0, sizeof(*info));
 	mtx_lock(&table->sht_lock);
 	info->sti_size = sizeof(*info);
+	info->sti_flags = table->sht_flags;
 	info->sti_generation = table->sht_task_generation;
 	info->sti_image = table->sht_image;
 	memcpy(info->sti_context, table->sht_context,
 	    sizeof(info->sti_context));
+	info->sti_principal = table->sht_principal;
+	info->sti_domain = table->sht_domain;
 	mtx_unlock(&table->sht_lock);
 }
 
@@ -1001,7 +1331,7 @@ sys_six_task_replace(struct thread *td, struct six_task_replace_args *uap)
 	struct six_consumed_handle consumed;
 	struct six_handle_table *table;
 	struct six_task_replace_desc desc;
-	struct six_task_transition transition;
+	struct six_task_transition *transition;
 	struct image_args args;
 	struct six_handle image;
 	struct vmspace *oldvmspace;
@@ -1039,6 +1369,11 @@ sys_six_task_replace(struct thread *td, struct six_task_replace_args *uap)
 		error = EOVERFLOW;
 		goto out_table;
 	}
+	if (!six_rights_subset(SIX_RIGHT_TASK_REPLACE,
+	    table->sht_authority_ceiling)) {
+		error = ENOTCAPABLE;
+		goto out_table;
+	}
 	error = six_handle_consume(table, &image, SIX_RIGHT_TASK_REPLACE,
 	    SIX_OBJECT_IMAGE, &consumed);
 	if (error != 0)
@@ -1046,15 +1381,22 @@ sys_six_task_replace(struct thread *td, struct six_task_replace_args *uap)
 	vp = consumed.sch_object->so_image_vp;
 	vrefact(vp);
 	six_handle_release(&consumed);
-	six_handle_table_drop(table);
 
-	memset(&transition, 0, sizeof(transition));
-	transition.stt_generation = generation + 1;
-	memcpy(transition.stt_context, desc.str_context,
-	    sizeof(transition.stt_context));
+	transition = malloc(sizeof(*transition), M_SIX_HANDLE,
+	    M_WAITOK | M_ZERO);
+	transition->stt_magic = SIX_TASK_TRANSITION_MAGIC;
+	transition->stt_kind = SIX_TASK_TRANSITION_REPLACE;
+	transition->stt_flags = table->sht_flags &
+	    SIX_TASK_FLAG_DEVELOPMENT_BOOTSTRAP;
+	transition->stt_generation = generation + 1;
+	transition->stt_previous = table;
+	memcpy(transition->stt_context, desc.str_context,
+	    sizeof(transition->stt_context));
 	memset(&args, 0, sizeof(args));
 	args.exec_vp = vp;
-	args.exec_data = &transition;
+	args.exec_vp_authorized = true;
+	args.exec_data = transition;
+	args.exec_data_free = six_task_transition_free;
 	error = exec_alloc_args(&args);
 	if (error == 0)
 		error = exec_args_add_fname(&args, NULL, UIO_SYSSPACE);

@@ -10,7 +10,10 @@ struct proc;
 struct thread;
 
 int	six_handle_onexec(struct proc *, struct image_params *);
+int	six_handle_onexec_pre(struct proc *, struct image_params *);
 void	six_handle_onexec_old(struct thread *);
+void	six_handle_onexec_cred(struct proc *, struct image_params *);
+void	six_handle_onexec_commit(struct proc *, struct image_params *);
 void	six_handle_onexit(struct proc *);
 int	six_setid_allowed(struct thread *, struct image_params *);
 void	six_set_syscall_retval(struct thread *, int);

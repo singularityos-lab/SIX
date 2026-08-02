@@ -459,6 +459,17 @@ test "$(grep -Ec '^SIX_NATIVE_EXEC_OK path=.*/native-(authority|valid(-osabi-six
     "$normalized")" = "$exec_accepted_count"
 grep -Fx 'SIX_NATIVE_TASK_REPLACE_OK generation=2 old_handles=closed negative=8' \
     "$normalized"
+grep -Fx 'SIX_NATIVE_IDENTITY_OK principal=preserved domain=preserved shadow=legacy-privilege-denied image_dac=capability' \
+    "$normalized"
+grep -Fx 'SIX_NATIVE_BOOTSTRAP_DENY_OK path=/usr/local/libexec/six-native-abi/native-valid errno=13' \
+    "$normalized"
+for mode in aio pdeath pending-signal posix-timer prof-timer real-timer \
+    virtual-timer; do
+	grep -Fx "SIX_NATIVE_BOUNDARY_DENY_OK mode=$mode path=/usr/local/libexec/six-native-abi/native-valid errno=13" \
+	    "$normalized"
+done
+grep -Fx 'SIX_NATIVE_TRANSITION_ABORT_OK path=/usr/local/libexec/six-native-abi/native-valid errno=5' \
+    "$normalized"
 test "$(grep -Ec '^SIX_NATIVE_REJECT_OK path=.*/native-[^ ]+ errno=8$' \
     "$normalized")" = "$rejected_count"
 grep -Fx "SIX_NATIVE_ABI_RUNTIME_OK accepted=$accepted_count rejected=$rejected_count" \

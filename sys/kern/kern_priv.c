@@ -100,6 +100,8 @@ priv_check_cred_pre(struct ucred *cred, int priv)
 {
 	int error;
 
+	if ((cred->cr_flags & CRED_FLAG_SIX_SHADOW) != 0)
+		return (EPERM);
 #ifdef MAC
 	error = mac_priv_check(cred, priv);
 #else

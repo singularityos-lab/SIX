@@ -123,10 +123,13 @@ static __attribute__((noreturn)) void
 six_replace_first_generation(void)
 {
 	struct six_handle image;
+	uint64_t domain_id, principal_id;
 	uint32_t status;
 
 	image = task_info.sti_image;
-	if (task_info.sti_reserved0 != 0 ||
+	if (task_info.sti_flags !=
+	    (SIX_TASK_FLAG_SHADOW_NO_LEGACY_PRIVILEGE |
+	    SIX_TASK_FLAG_DEVELOPMENT_BOOTSTRAP) ||
 	    task_info.sti_context[0] != 0 || task_info.sti_context[1] != 0 ||
 	    task_info.sti_context[2] != 0 || task_info.sti_context[3] != 0)
 		six_exit(61);
@@ -136,6 +139,21 @@ six_replace_first_generation(void)
 		six_exit(62);
 	if (six_event_create(&event_handle) != 0)
 		six_exit(63);
+	status = six_handle_query(&task_info.sti_principal);
+	if (status != 0 || handle_info.shi_type != SIX_OBJECT_PRINCIPAL ||
+	    handle_info.shi_rights != SIX_RIGHTS_PRINCIPAL_SELF ||
+	    handle_info.shi_object_id == 0)
+		six_exit(78);
+	principal_id = handle_info.shi_object_id;
+	status = six_handle_query(&task_info.sti_domain);
+	if (status != 0 || handle_info.shi_type != SIX_OBJECT_DOMAIN ||
+	    handle_info.shi_rights != SIX_RIGHTS_DOMAIN_SELF ||
+	    handle_info.shi_object_id == 0)
+		six_exit(79);
+	domain_id = handle_info.shi_object_id;
+	if (task_info.sti_principal.sh_table != image.sh_table ||
+	    task_info.sti_domain.sh_table != image.sh_table)
+		six_exit(80);
 
 	replace_desc.str_size = SIX_TASK_REPLACE_DESC_SIZE;
 	replace_desc.str_expected_generation = 1;
@@ -172,8 +190,8 @@ six_replace_first_generation(void)
 
 	replace_desc.str_context[0] = event_handle.sh_table;
 	replace_desc.str_context[1] = six_handle_word(&event_handle);
-	replace_desc.str_context[2] = image.sh_table;
-	replace_desc.str_context[3] = six_handle_word(&image);
+	replace_desc.str_context[2] = principal_id;
+	replace_desc.str_context[3] = domain_id;
 	status = six_task_replace(&image, &replace_desc,
 	    SIX_TASK_REPLACE_DESC_SIZE);
 	six_exit(status == 0 ? 71 : 72);
@@ -182,24 +200,38 @@ six_replace_first_generation(void)
 static __attribute__((noreturn)) void
 six_verify_second_generation(void)
 {
-	struct six_handle old_event, old_image;
+	struct six_handle old_event;
+	uint64_t old_table;
 
 	old_event = six_handle_from_words(task_info.sti_context[0],
 	    task_info.sti_context[1]);
-	old_image = six_handle_from_words(task_info.sti_context[2],
-	    task_info.sti_context[3]);
-	if (old_event.sh_table == 0 || old_event.sh_generation == 0 ||
-	    old_image.sh_table == 0 || old_image.sh_generation == 0)
+	old_table = old_event.sh_table;
+	if (old_table == 0 || old_event.sh_generation == 0)
 		six_exit(73);
-	if (six_handle_query(&old_event) != SIX_STATUS_BAD_HANDLE ||
-	    six_handle_query(&old_image) != SIX_STATUS_BAD_HANDLE)
+	if (six_handle_query(&old_event) != SIX_STATUS_BAD_HANDLE)
 		six_exit(74);
-	if (task_info.sti_image.sh_table == old_image.sh_table ||
+	if (task_info.sti_flags !=
+	    (SIX_TASK_FLAG_SHADOW_NO_LEGACY_PRIVILEGE |
+	    SIX_TASK_FLAG_DEVELOPMENT_BOOTSTRAP) ||
+	    task_info.sti_image.sh_table == old_table ||
 	    task_info.sti_image.sh_generation == 0 ||
 	    six_handle_query(&task_info.sti_image) != 0 ||
 	    handle_info.shi_type != SIX_OBJECT_IMAGE ||
 	    handle_info.shi_rights != SIX_RIGHTS_IMAGE_ALL)
 		six_exit(75);
+	if (six_handle_query(&task_info.sti_principal) != 0 ||
+	    handle_info.shi_type != SIX_OBJECT_PRINCIPAL ||
+	    handle_info.shi_rights != SIX_RIGHTS_PRINCIPAL_SELF ||
+	    handle_info.shi_object_id != task_info.sti_context[2])
+		six_exit(81);
+	if (six_handle_query(&task_info.sti_domain) != 0 ||
+	    handle_info.shi_type != SIX_OBJECT_DOMAIN ||
+	    handle_info.shi_rights != SIX_RIGHTS_DOMAIN_SELF ||
+	    handle_info.shi_object_id != task_info.sti_context[3])
+		six_exit(82);
+	if (task_info.sti_principal.sh_table != task_info.sti_image.sh_table ||
+	    task_info.sti_domain.sh_table != task_info.sti_image.sh_table)
+		six_exit(83);
 	six_exit(0);
 }
 

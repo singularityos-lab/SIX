@@ -69,6 +69,7 @@
 #include <sys/interrupt.h>
 #include <sys/limits.h>
 #include <sys/timetc.h>
+#include <sys/ucred.h>
 
 #ifdef HWPMC_HOOKS
 #include <sys/pmckern.h>
@@ -393,7 +394,9 @@ ast_alrm(struct thread *td, int tda __unused)
 
 	p = td->td_proc;
 	PROC_LOCK(p);
-	kern_psignal(p, SIGVTALRM);
+	if ((p->p_flag & P_SIX_TRANSITION) == 0 &&
+	    (p->p_ucred->cr_flags & CRED_FLAG_SIX_SHADOW) == 0)
+		kern_psignal(p, SIGVTALRM);
 	PROC_UNLOCK(p);
 }
 
@@ -404,7 +407,9 @@ ast_prof(struct thread *td, int tda __unused)
 
 	p = td->td_proc;
 	PROC_LOCK(p);
-	kern_psignal(p, SIGPROF);
+	if ((p->p_flag & P_SIX_TRANSITION) == 0 &&
+	    (p->p_ucred->cr_flags & CRED_FLAG_SIX_SHADOW) == 0)
+		kern_psignal(p, SIGPROF);
 	PROC_UNLOCK(p);
 }
 

@@ -96,6 +96,8 @@ test "$(/sbin/sha256 -q "$root/etc/six/world-build.manifest")" = \
     "$media/native-abi/exec-check" \
     "$root/usr/local/libexec/six-native-abi/"
 /bin/chmod 0555 "$root/usr/local/libexec/six-native-abi/"*
+/bin/chmod 0500 \
+    "$root/usr/local/libexec/six-native-abi/native-task-replace"
 /bin/cp -p "$media/image-inputs" "$root/etc/six/image-inputs"
 /bin/cp -p "$media/kernel-stage.sha256" \
     "$root/etc/six/kernel-stage.sha256"

@@ -2048,6 +2048,9 @@ p_cansee(struct thread *td, struct proc *p)
 
 	if (td->td_proc == p)
 		return (0);
+	if ((p->p_flag & P_SIX_TRANSITION) != 0 ||
+	    (p->p_ucred->cr_flags & CRED_FLAG_SIX_SHADOW) != 0)
+		return (ESRCH);
 	return (cr_cansee(td->td_ucred, p->p_ucred));
 }
 
@@ -2077,6 +2080,9 @@ cr_cansignal(struct ucred *cred, struct proc *proc, int signum)
 	int error;
 
 	PROC_LOCK_ASSERT(proc, MA_OWNED);
+	if ((proc->p_flag & P_SIX_TRANSITION) != 0 ||
+	    (proc->p_ucred->cr_flags & CRED_FLAG_SIX_SHADOW) != 0)
+		return (EPERM);
 	/*
 	 * Jail semantics limit the scope of signalling to proc in the
 	 * same jail as cred, if cred is in jail.
@@ -2168,6 +2174,9 @@ p_cansignal(struct thread *td, struct proc *p, int signum)
 	PROC_LOCK_ASSERT(p, MA_OWNED);
 	if (td->td_proc == p)
 		return (0);
+	if ((p->p_flag & P_SIX_TRANSITION) != 0 ||
+	    (p->p_ucred->cr_flags & CRED_FLAG_SIX_SHADOW) != 0)
+		return (EPERM);
 
 	/*
 	 * UNIX signalling semantics require that processes in the same
@@ -2210,6 +2219,9 @@ p_cansched(struct thread *td, struct proc *p)
 	PROC_LOCK_ASSERT(p, MA_OWNED);
 	if (td->td_proc == p)
 		return (0);
+	if ((p->p_flag & P_SIX_TRANSITION) != 0 ||
+	    (p->p_ucred->cr_flags & CRED_FLAG_SIX_SHADOW) != 0)
+		return (EPERM);
 	if ((error = prison_check(td->td_ucred, p->p_ucred)))
 		return (error);
 #ifdef MAC
@@ -2321,6 +2333,9 @@ p_candebug(struct thread *td, struct proc *p)
 	PROC_LOCK_ASSERT(p, MA_OWNED);
 	if (td->td_proc == p)
 		return (0);
+	if ((p->p_flag & P_SIX_TRANSITION) != 0 ||
+	    (p->p_ucred->cr_flags & CRED_FLAG_SIX_SHADOW) != 0)
+		return (EPERM);
 	if ((error = priv_check(td, PRIV_DEBUG_UNPRIV)))
 		return (error);
 	if ((error = prison_check(td->td_ucred, p->p_ucred)))

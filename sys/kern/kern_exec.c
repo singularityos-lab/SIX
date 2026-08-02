@@ -56,6 +56,8 @@
 #include <sys/proc.h>
 #include <sys/ptrace.h>
 #include <sys/reg.h>
+#include <sys/racct.h>
+#include <sys/rctl.h>
 #include <sys/resourcevar.h>
 #include <sys/rwlock.h>
 #include <sys/sched.h>
@@ -467,6 +469,9 @@ do_execve(struct thread *td, struct image_args *args, struct mac *mac_p,
 	struct proc *p = td->td_proc;
 	struct nameidata nd;
 	struct ucred *oldcred;
+#ifdef RCTL
+	struct ucred *rctl_cred = NULL;
+#endif
 	struct uidinfo *euip = NULL;
 	uintptr_t stack_base;
 	struct image_params image_params, *imgp;
@@ -852,7 +857,10 @@ interpret:
 	fdunshare(td);
 	pdunshare(td);
 	/* close files on exec */
-	fdcloseexec(td);
+	if (imgp->close_all_fds)
+		(void)kern_close_range(td, 0, 0, ~0U);
+	else
+		fdcloseexec(td);
 
 	/*
 	 * Malloc things before we need locks.
@@ -922,14 +930,16 @@ interpret:
 	    !(*imgp->sysent->sv_setid_allowed)(td, imgp)) ||
 	    (p->p_flag2 & P2_NO_NEW_PRIVS) != 0)
 		execve_nosetid(imgp);
+	if (imgp->sysent->sv_onexec_cred != NULL)
+		imgp->sysent->sv_onexec_cred(p, imgp);
+	if (imgp->credential_transition)
+		credential_changing = true;
 
-	/*
-	 * Implement image setuid/setgid installation.
-	 */
-	if (imgp->credential_setid) {
+	/* Apply set-id or ABI-requested credential isolation. */
+	if (imgp->credential_setid || imgp->credential_transition) {
 		/*
-		 * Turn off syscall tracing for set-id programs, except for
-		 * root.  Record any set-id flags first to make sure that
+		 * Turn off syscall tracing before changing credentials.  Record
+		 * the transition first to make sure that
 		 * we do not regain any tracing during a possible block.
 		 */
 		setsugid(p);
@@ -937,8 +947,7 @@ interpret:
 		kiop = ktrprocexec(p);
 #endif
 		/*
-		 * Close any file descriptors 0..2 that reference procfs,
-		 * then make sure file descriptors 0..2 are in use.
+		 * Make the descriptor table safe for the target credentials.
 		 *
 		 * Both fdsetugidsafety() and fdcheckstd() may call functions
 		 * taking sleepable locks, so temporarily drop our locks.
@@ -946,13 +955,13 @@ interpret:
 		PROC_UNLOCK(p);
 		VOP_UNLOCK(imgp->vp);
 		fdsetugidsafety(td);
-		error = fdcheckstd(td);
+		error = imgp->close_all_fds ? 0 : fdcheckstd(td);
 		vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
 		if (error != 0)
 			goto exec_fail_dealloc;
 		PROC_LOCK(p);
 #ifdef MAC
-		if (will_transition) {
+		if (imgp->credential_setid && will_transition) {
 			mac_vnode_execve_transition(oldcred, imgp->newcred,
 			    imgp->vp, interpvplabel, imgp);
 		}
@@ -966,10 +975,22 @@ interpret:
 	 * Set the new credentials.
 	 */
 	if (imgp->newcred != NULL) {
+#ifdef RACCT
+		if (oldcred->cr_ruidinfo != imgp->newcred->cr_ruidinfo ||
+		    oldcred->cr_loginclass != imgp->newcred->cr_loginclass ||
+		    oldcred->cr_prison != imgp->newcred->cr_prison) {
+			racct_proc_ucred_changed(p, oldcred, imgp->newcred);
+#ifdef RCTL
+			rctl_cred = crhold(imgp->newcred);
+#endif
+		}
+#endif
 		proc_set_cred(p, imgp->newcred);
 		crfree(oldcred);
 		oldcred = NULL;
 	}
+	if (imgp->sysent->sv_onexec_commit != NULL)
+		imgp->sysent->sv_onexec_commit(p, imgp);
 
 	/*
 	 * Store the vp for use in kern.proc.pathname.  This vnode was
@@ -1015,6 +1036,14 @@ interpret:
 	newargs = NULL;
 
 	PROC_UNLOCK(p);
+
+#ifdef RCTL
+	if (rctl_cred != NULL) {
+		rctl_proc_ucred_changed(p, rctl_cred);
+		crfree(rctl_cred);
+		rctl_cred = NULL;
+	}
+#endif
 
 #ifdef	HWPMC_HOOKS
 	/*
@@ -1647,6 +1676,11 @@ exec_free_args(struct image_args *args)
 		vrele(args->exec_vp);
 		args->exec_vp = NULL;
 	}
+	if (args->exec_data_free != NULL) {
+		args->exec_data_free(args->exec_data);
+		args->exec_data = NULL;
+		args->exec_data_free = NULL;
+	}
 }
 
 /*
@@ -1984,9 +2018,11 @@ exec_check_permissions(struct image_params *imgp)
 	/*
 	 *  Check for execute permission to file based on current credentials.
 	 */
-	error = VOP_ACCESS(vp, VEXEC, td->td_ucred, td);
-	if (error)
-		return (error);
+	if (!imgp->args->exec_vp_authorized) {
+		error = VOP_ACCESS(vp, VEXEC, td->td_ucred, td);
+		if (error)
+			return (error);
+	}
 
 	/*
 	 * Check number of open-for-writes on the file and deny execution

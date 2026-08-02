@@ -55,7 +55,9 @@ struct image_args {
 	int envc;		/* count of environment strings */
 	int fd;			/* file descriptor of the executable */
 	struct vnode *exec_vp;	/* owned executable vnode reference */
+	bool exec_vp_authorized;	/* vnode execution authorized by kernel */
 	void *exec_data;		/* ABI-private execution data */
+	void (*exec_data_free)(void *); /* ABI-private data destructor */
 };
 
 struct image_params {
@@ -90,6 +92,8 @@ struct image_params {
 #define IMGACT_BINMISC	0x2
 	unsigned char interpreted;	/* mask of interpreters that have run */
 	bool credential_setid;		/* true if becoming setid */
+	bool credential_transition;	/* apply credential-change hardening */
+	bool close_all_fds;		/* discard compatibility descriptors */
 	bool vmspace_destroyed;		/* we've blown away original vm space */
 	bool opened;			/* we have opened executable vnode */
 	bool textset;

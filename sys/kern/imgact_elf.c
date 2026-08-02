@@ -1284,6 +1284,7 @@ __CONCAT(exec_, __elfN(imgact))(struct image_params *imgp)
 		error = brand_error != 0 ? brand_error : ENOEXEC;
 		goto ret;
 	}
+	sv = brand_info->sysvec;
 
 	/*
 	 * Avoid a possible deadlock if the current address space is destroyed
@@ -1297,6 +1298,13 @@ __CONCAT(exec_, __elfN(imgact))(struct image_params *imgp)
 	 * the vnode is unlocked.
 	 */
 	VOP_UNLOCK(imgp->vp);
+	if (sv->sv_onexec_pre != NULL) {
+		error = sv->sv_onexec_pre(imgp->proc, imgp);
+		if (error != 0) {
+			vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
+			goto ret;
+		}
+	}
 
 	/*
 	 * Decide whether to enable randomization of user mappings.  First,
@@ -1311,7 +1319,6 @@ __CONCAT(exec_, __elfN(imgact))(struct image_params *imgp)
 		PROC_UNLOCK(imgp->proc);
 	}
 
-	sv = brand_info->sysvec;
 	if (hdr->e_type == ET_DYN) {
 		if ((brand_info->flags & BI_CAN_EXEC_DYN) == 0) {
 			uprintf("Cannot execute shared object\n");
@@ -1365,6 +1372,10 @@ __CONCAT(exec_, __elfN(imgact))(struct image_params *imgp)
 		imgp->map_flags |= MAP_WXORX;
 
 	error = exec_new_vmspace(imgp, sv);
+	if (error != 0 && !imgp->vmspace_destroyed) {
+		vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
+		goto ret;
+	}
 
 	imgp->proc->p_sysent = sv;
 	imgp->proc->p_elf_brandinfo = brand_info;

@@ -150,8 +150,11 @@ struct sysentvec {
 	u_long		*sv_hwcap4;	/* Value passed in AT_HWCAP4. */
 	const char	*(*sv_machine_arch)(struct proc *);
 	vm_offset_t	sv_fxrng_gen_offset;
+	int		(*sv_onexec_pre)(struct proc *, struct image_params *);
 	void		(*sv_onexec_old)(struct thread *td);
 	int		(*sv_onexec)(struct proc *, struct image_params *);
+	void		(*sv_onexec_cred)(struct proc *, struct image_params *);
+	void		(*sv_onexec_commit)(struct proc *, struct image_params *);
 	void		(*sv_protect)(struct image_params *, int);
 	void		(*sv_onexit)(struct proc *);
 	void		(*sv_ontdexit)(struct thread *td);

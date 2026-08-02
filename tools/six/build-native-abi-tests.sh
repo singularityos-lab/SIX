@@ -113,11 +113,11 @@ build_machine()
 	build_native native-valid-osabi-six
 	printf '\123' | dd of="$out/native-valid-osabi-six" bs=1 seek=7 \
 	    conv=notrunc status=none
-	build_native native-bad-epoch -DSIX_NOTE_EPOCH=1
+	build_native native-bad-epoch -DSIX_NOTE_EPOCH=0
 	build_native native-bad-struct-size -DSIX_NOTE_STRUCT_SIZE=39
 	build_native native-bad-desc-size -DSIX_NOTE_HEADER_DESCSZ=32
-	build_native native-unsupported-feature -DSIX_NOTE_FEATURES=4
-	build_native native-newer-kernel -DSIX_NOTE_MIN_BUILD_ID=4
+	build_native native-unsupported-feature -DSIX_NOTE_FEATURES=8
+	build_native native-newer-kernel -DSIX_NOTE_MIN_BUILD_ID=5
 	build_native native-reserved-set -DSIX_NOTE_RESERVED0=1
 	build_native native-duplicate-note -DSIX_NOTE_DUPLICATE
 	build_native native-malformed-note -DSIX_NOTE_HEADER_DESCSZ=4294967295
@@ -146,7 +146,8 @@ build_machine()
 			fi
 		done
 		"$cc" --target="$target" -B"$toolbin" --sysroot="$stage" \
-		    -static -O2 -pipe -Wl,--build-id=none "$checker_source" \
+		    -static -O2 -pipe -Wall -Wextra -Werror \
+		    -Wl,--build-id=none "$checker_source" -lrt \
 		    -o "$out/exec-check"
 	fi
 

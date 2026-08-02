@@ -3796,7 +3796,10 @@ pgsigio(struct sigio **sigiop, int sig, int checkctty)
 	}
 	if (sigio->sio_pgid > 0) {
 		PROC_LOCK(sigio->sio_proc);
-		if (CANSIGIO(sigio->sio_ucred, sigio->sio_proc->p_ucred))
+		if ((sigio->sio_proc->p_flag & P_SIX_TRANSITION) == 0 &&
+		    (sigio->sio_proc->p_ucred->cr_flags &
+		    CRED_FLAG_SIX_SHADOW) == 0 &&
+		    CANSIGIO(sigio->sio_ucred, sigio->sio_proc->p_ucred))
 			kern_psignal(sigio->sio_proc, sig);
 		PROC_UNLOCK(sigio->sio_proc);
 	} else if (sigio->sio_pgid < 0) {
@@ -3806,6 +3809,9 @@ pgsigio(struct sigio **sigiop, int sig, int checkctty)
 		LIST_FOREACH(p, &sigio->sio_pgrp->pg_members, p_pglist) {
 			PROC_LOCK(p);
 			if (p->p_state == PRS_NORMAL &&
+			    (p->p_flag & P_SIX_TRANSITION) == 0 &&
+			    (p->p_ucred->cr_flags &
+			    CRED_FLAG_SIX_SHADOW) == 0 &&
 			    CANSIGIO(sigio->sio_ucred, p->p_ucred) &&
 			    (checkctty == 0 || (p->p_flag & P_CONTROLT)))
 				kern_psignal(p, sig);

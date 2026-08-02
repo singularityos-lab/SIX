@@ -39,6 +39,18 @@ while read -r expected relative; do
 	test "$(/sbin/sha256 -q "$artifact_dir/$relative")" = "$expected"
 done < /etc/six/native-abi-artifacts.sha256
 
+"$checker" deny "$artifact_dir/native-valid" > /dev/console
+/sbin/sysctl debug.six.compat_bootstrap=1 >/dev/null
+test "$(/sbin/sysctl -n debug.six.compat_bootstrap)" = 1
+
+for mode in deny-aio deny-pdeath deny-pending deny-posix-timer \
+    deny-prof-timer deny-real-timer deny-virtual-timer; do
+	"$checker" "$mode" "$artifact_dir/native-valid" > /dev/console
+done
+/sbin/sysctl debug.six.fail_after_transition_mark=1 >/dev/null
+"$checker" abort "$artifact_dir/native-valid" > /dev/console
+/sbin/sysctl debug.six.fail_after_transition_mark=0 >/dev/null
+
 accepted_count=0
 for artifact in $accepted; do
 	"$checker" accept "$artifact_dir/$artifact" > /dev/console

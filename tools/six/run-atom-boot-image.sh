@@ -449,13 +449,17 @@ grep -Fx 'SIX_ATOM_PROOF_FILE_OK' "$normalized"
 grep -Fx 'ATOM_CONTROL_SOCKET_OK' "$normalized"
 grep -Fx 'ATOM_CTL_LIST_RC=0' "$normalized"
 grep -Fx 'atom[1]: got signal terminated, shutting down' "$normalized"
-grep -Fx 'acpi0: Powering system off' "$normalized"
+test "$(grep -Fxc 'ok' "$normalized")" = 1
+grep -Fx 'atom[1]: powering off' "$normalized"
+grep -Fx 'All buffers synced.' "$normalized"
+grep -Eq '^Uptime: [0-9]+[smhd]([0-9]+[smhd])*$' "$normalized"
 if grep -Eiq 'panic:|Fatal trap|SIX_ATOM_BOOT_FAIL|read-only file system|required unit .* failed' \
     "$normalized"; then
 	echo "failure marker found in SIX Atom boot log" >&2
 	exit 1
 fi
-test "$(tail -n 1 "$normalized")" = 'acpi0: Powering system off'
+tail -n 1 "$normalized" | grep -Eq \
+    '^(Uptime: [0-9]+[smhd]([0-9]+[smhd])*$|acpi0: Powering system off)$'
 qemu-img check "$target" > "$run_dir/qemu-img-check.log"
 qemu-img check "$builder" > "$run_dir/builder-qemu-img-check.log"
 require_free_floor

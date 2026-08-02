@@ -1,0 +1,11 @@
+#!/bin/sh
+
+if [ "$(/usr/sbin/sysrc -n six_native_root_provision_enable 2>/dev/null || \
+    /bin/echo NO)" = YES ]; then
+	(
+		set -eu
+		/bin/mkdir -p /mnt/six-media
+		/sbin/mount -t cd9660 /dev/cd0 /mnt/six-media
+		/bin/sh /mnt/six-media/provision-image.sh
+	)
+fi

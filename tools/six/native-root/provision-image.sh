@@ -1,0 +1,152 @@
+#!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
+set -eu
+
+media=/mnt/six-media
+root=/mnt/six-native-root
+efi=/mnt/six-native-efi
+target=vtbd1
+
+for artifact in boot/SIX/kernel boot/loader.efi boot/manifest \
+    boot/manifest.sig boot/manifest.certs boot-tree.sha256 \
+    boot-tree.links kernel-stage.sha256 kernel-stage.links \
+    root-image unsigned-loader.efi six.manifest six.manifest.sig \
+    six.manifest.certs six-launch-manifest.inputs image-inputs; do
+	test -f "$media/$artifact"
+done
+
+. "$media/image-inputs"
+
+verify_kernel_stage()
+{
+	local prefix expected relative
+
+	prefix=$1
+	while read -r expected relative; do
+		test -f "$prefix/$relative"
+		test "$(/sbin/sha256 -q "$prefix/$relative")" = "$expected"
+	done < "$media/kernel-stage.sha256"
+}
+
+verify_kernel_links()
+{
+	local prefix tab relative link_target
+
+	prefix=$1
+	tab=$(printf '\t')
+	while IFS="$tab" read -r relative link_target; do
+		test -L "$prefix/$relative"
+		test "$(/usr/bin/readlink "$prefix/$relative")" = "$link_target"
+	done < "$media/kernel-stage.links"
+}
+
+verify_boot_tree()
+{
+	local prefix expected relative
+
+	prefix=$1
+	while read -r expected relative; do
+		test -f "$prefix/$relative"
+		test "$(/sbin/sha256 -q "$prefix/$relative")" = "$expected"
+	done < "$media/boot-tree.sha256"
+}
+
+verify_boot_links()
+{
+	local prefix tab relative link_target
+
+	prefix=$1
+	tab=$(printf '\t')
+	while IFS="$tab" read -r relative link_target; do
+		test -L "$prefix/$relative"
+		test "$(/usr/bin/readlink "$prefix/$relative")" = "$link_target"
+	done < "$media/boot-tree.links"
+}
+
+test "$(/sbin/sha256 -q "$media/boot/SIX/kernel")" = "$kernel_sha256"
+test "$(/sbin/sha256 -q "$media/kernel-stage.sha256")" = \
+    "$kernel_stage_manifest_sha256"
+test "$(/sbin/sha256 -q "$media/kernel-stage.links")" = \
+    "$kernel_stage_links_sha256"
+test "$(/sbin/sha256 -q "$media/boot/loader.efi")" = \
+    "$signed_loader_sha256"
+test "$(/sbin/sha256 -q "$media/unsigned-loader.efi")" = \
+    "$unsigned_loader_sha256"
+test "$(/sbin/sha256 -q "$media/boot/manifest")" = \
+    "$boot_manifest_sha256"
+test "$(/sbin/sha256 -q "$media/root-image")" = "$root_image_sha256"
+test "$(/sbin/sha256 -q "$media/six.manifest")" = "$manifest_sha256"
+test "$(/sbin/sha256 -q "$media/six.manifest.sig")" = \
+    "$manifest_signature_sha256"
+test "$(/sbin/sha256 -q "$media/six.manifest.certs")" = \
+    "$manifest_certs_sha256"
+test "$(/sbin/sha256 -q "$media/six-launch-manifest.inputs")" = \
+    "$manifest_inputs_sha256"
+test "$(/sbin/sha256 -q "$media/boot-tree.sha256")" = \
+    "$boot_tree_manifest_sha256"
+test "$(/sbin/sha256 -q "$media/boot-tree.links")" = \
+    "$boot_tree_links_sha256"
+verify_kernel_stage "$media/boot/SIX"
+verify_kernel_links "$media/boot/SIX"
+verify_boot_tree "$media/boot"
+verify_boot_links "$media/boot"
+
+test "$(/usr/sbin/diskinfo "/dev/$target" | \
+    /usr/bin/awk '{ print $3 }')" = "$target_size_bytes"
+/sbin/fsck_ufs -p /dev/gpt/six-root
+/sbin/fsck_msdosfs -p /dev/gpt/six-efi
+/bin/mkdir -p "$root" "$efi"
+/sbin/mount -t ufs /dev/gpt/six-root "$root"
+/sbin/mount_msdosfs /dev/gpt/six-efi "$efi"
+
+/bin/rm -r "$root/boot"
+/bin/cp -Rp "$media/boot" "$root/boot"
+/bin/mkdir -p "$root/usr/local/libexec" "$efi/EFI/BOOT"
+/bin/cp -p "$media/root-image" \
+    "$root/usr/local/libexec/six-native-root"
+/bin/chmod 0555 "$root/usr/local/libexec/six-native-root"
+/bin/cp -p "$media/six.manifest" "$media/six.manifest.sig" \
+    "$media/six.manifest.certs" "$root/boot/"
+/bin/chmod 0444 "$root/boot/six.manifest" \
+    "$root/boot/six.manifest.sig" "$root/boot/six.manifest.certs"
+
+if [ "$efi_loader_sha256" = "$signed_loader_sha256" ]; then
+	/bin/cp -p "$root/boot/loader.efi" "$efi/EFI/BOOT/BOOTX64.EFI"
+else
+	test "$efi_loader_sha256" = "$unsigned_loader_sha256"
+	/bin/cp -p "$media/unsigned-loader.efi" \
+	    "$efi/EFI/BOOT/BOOTX64.EFI"
+fi
+
+verify_kernel_stage "$root/boot/SIX"
+verify_kernel_links "$root/boot/SIX"
+verify_boot_tree "$root/boot"
+verify_boot_links "$root/boot"
+test "$(/sbin/sha256 -q "$root/boot/SIX/kernel")" = "$kernel_sha256"
+test "$(/sbin/sha256 -q "$root/boot/loader.efi")" = \
+    "$signed_loader_sha256"
+test "$(/sbin/sha256 -q "$efi/EFI/BOOT/BOOTX64.EFI")" = \
+    "$efi_loader_sha256"
+test "$(/sbin/sha256 -q \
+    "$root/usr/local/libexec/six-native-root")" = "$root_image_sha256"
+test "$(/sbin/sha256 -q "$root/boot/six.manifest")" = \
+    "$manifest_sha256"
+module_count=$(/usr/bin/find "$root/boot/SIX" -type f -name '*.ko' | \
+    /usr/bin/wc -l | /usr/bin/tr -d ' ')
+test "$module_count" = "$kernel_module_count"
+
+/bin/sync
+/sbin/umount "$efi"
+/sbin/umount "$root"
+/sbin/fsck_ufs -fy /dev/gpt/six-root
+/sbin/fsck_msdosfs -p /dev/gpt/six-efi
+
+/usr/sbin/sysrc six_native_root_provision_enable=NO >/dev/null
+test "$(/usr/sbin/sysrc -n six_native_root_provision_enable)" = NO
+
+printf 'SIX_NATIVE_ROOT_PROVISIONED_OK mode=%s kernel=%s root=%s modules=%s\n' \
+    "$gate_mode" "$kernel_sha256" "$root_image_sha256" \
+    "$module_count" | /usr/bin/tee /dev/ttyu0 >/dev/null
+/bin/sync
+/bin/sleep 2
+/sbin/shutdown -p now

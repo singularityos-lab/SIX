@@ -13,6 +13,15 @@ native-osabi-only native-oversized-note native-reserved-set
 native-truncated-note native-unaligned-note native-unsupported-feature
 native-with-interp'
 
+race_attempt=0
+race_status=$(/sbin/sysctl -n debug.six.authority_race_status)
+while [ "$race_status" = 0 ] && [ "$race_attempt" -lt 30 ]; do
+	/bin/sleep 1
+	race_attempt=$((race_attempt + 1))
+	race_status=$(/sbin/sysctl -n debug.six.authority_race_status)
+done
+test "$race_status" = 1
+
 test "$(/sbin/sha256 -q /etc/six/native-abi-artifacts.sha256)" = \
     "$native_artifacts_manifest_sha256"
 test "$(/sbin/sha256 -q /etc/six/native-abi-build.manifest)" = \

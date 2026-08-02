@@ -457,6 +457,8 @@ test "$(grep -Ec '^SIX_NATIVE_REJECT_OK path=.*/native-[^ ]+ errno=8$' \
     "$normalized")" = "$rejected_count"
 grep -Fx "SIX_NATIVE_ABI_RUNTIME_OK accepted=$accepted_count rejected=$rejected_count" \
     "$normalized"
+grep -Fx 'SIX_AUTHORITY_RACE_OK close_reuse=1 revoke_drain=1 restrict_consume=1 derive_revoke=2' \
+    "$normalized"
 for artifact in native-bad-desc-size native-bad-epoch \
     native-bad-struct-size native-duplicate-note native-malformed-note \
     native-newer-kernel native-osabi-only native-oversized-note \
@@ -471,7 +473,7 @@ grep -Fx 'ATOM_CTL_LIST_RC=0' "$normalized"
 grep -Fx 'atom[1]: got signal terminated, shutting down' "$normalized"
 grep -Fx 'atom[1]: powering off' "$normalized"
 grep -Fx 'All buffers synced.' "$normalized"
-if grep -Eiq 'panic:|Fatal trap|SIX_ATOM_BOOT_FAIL|required unit .* failed|SIX_NATIVE_ABI_RUNTIME_FAIL' \
+if grep -Eiq 'panic:|Fatal trap|SIX_ATOM_BOOT_FAIL|required unit .* failed|SIX_NATIVE_ABI_RUNTIME_FAIL|SIX_AUTHORITY_RACE_FAIL' \
     "$normalized"; then
 	echo "failure marker found in native SIX ABI boot log" >&2
 	exit 1

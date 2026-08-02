@@ -4,9 +4,11 @@
 
 #include "opt_six.h"
 
+#include <sys/condvar.h>
 #include <sys/param.h>
 #include <sys/errno.h>
 #include <sys/kernel.h>
+#include <sys/kthread.h>
 #include <sys/libkern.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
@@ -16,7 +18,10 @@
 #include <sys/six_abi.h>
 #include <sys/sx.h>
 #include <sys/sysent.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
+
+#include <machine/atomic.h>
 
 #include <six/six_handle.h>
 #include <six/six_sysproto.h>
@@ -68,6 +73,141 @@ struct six_consumed_handle {
 	uint64_t	sch_rights;
 };
 
+#ifdef SIX_DEVELOPMENT_NATIVE
+enum six_handle_test_point {
+	SIX_HANDLE_TEST_CONSUME_PINNED = 1,
+	SIX_HANDLE_TEST_CONSUME_ACTIVE,
+	SIX_HANDLE_TEST_DERIVE_PINNED,
+	SIX_HANDLE_TEST_DERIVE_INSTALLED,
+	SIX_HANDLE_TEST_EVENT_EFFECT,
+	SIX_HANDLE_TEST_REVOKE_COMMIT,
+	SIX_HANDLE_TEST_RESTRICT_COMMIT,
+	SIX_HANDLE_TEST_DERIVE_COMMIT,
+	SIX_HANDLE_TEST_REVOKE_XLOCK,
+	SIX_HANDLE_TEST_RESTRICT_XLOCK,
+	SIX_HANDLE_TEST_POINT_COUNT,
+};
+
+struct six_handle_test_gate {
+	struct mtx	shtg_lock;
+	struct cv	shtg_cv;
+	struct cv	shtg_drain_cv;
+	struct six_handle_table *shtg_table;
+	enum six_handle_test_point shtg_target;
+	u_int		shtg_readers;
+	bool		shtg_reached;
+	bool		shtg_release;
+	bool		shtg_xlock_blocked[SIX_HANDLE_TEST_POINT_COUNT];
+	uint64_t	shtg_sequence;
+	uint64_t	shtg_order[SIX_HANDLE_TEST_POINT_COUNT];
+};
+
+static struct six_handle_test_gate *six_handle_test_gate;
+static struct mtx six_handle_test_registry_lock;
+MTX_SYSINIT(six_handle_test_registry, &six_handle_test_registry_lock,
+    "six handle test registry", MTX_DEF);
+static volatile u_int six_authority_race_status;
+
+static int
+six_authority_race_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	int status;
+
+	status = atomic_load_acq_int(&six_authority_race_status);
+	return (sysctl_handle_int(oidp, &status, 0, req));
+}
+
+SYSCTL_NODE(_debug, OID_AUTO, six, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+    "SIX development diagnostics");
+SYSCTL_PROC(_debug_six, OID_AUTO, authority_race_status,
+    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
+    six_authority_race_sysctl, "I", "Native authority race test status");
+
+static struct six_handle_test_gate *
+six_handle_test_gate_enter(struct six_handle_table *table)
+{
+	struct six_handle_test_gate *gate;
+
+	mtx_lock(&six_handle_test_registry_lock);
+	gate = six_handle_test_gate;
+	if (gate != NULL && gate->shtg_table == table)
+		gate->shtg_readers++;
+	else
+		gate = NULL;
+	mtx_unlock(&six_handle_test_registry_lock);
+	return (gate);
+}
+
+static void
+six_handle_test_gate_exit(struct six_handle_test_gate *gate)
+{
+
+	mtx_lock(&six_handle_test_registry_lock);
+	KASSERT(gate->shtg_readers != 0,
+	    ("SIX handle test gate reader underflow"));
+	gate->shtg_readers--;
+	if (gate->shtg_readers == 0)
+		cv_broadcast(&gate->shtg_drain_cv);
+	mtx_unlock(&six_handle_test_registry_lock);
+}
+
+static void
+six_handle_test_pause(struct six_handle_table *table,
+    enum six_handle_test_point point)
+{
+	struct six_handle_test_gate *gate;
+
+	gate = six_handle_test_gate_enter(table);
+	if (gate == NULL)
+		return;
+	mtx_lock(&gate->shtg_lock);
+	if (gate->shtg_order[point] == 0) {
+		gate->shtg_order[point] = ++gate->shtg_sequence;
+		cv_broadcast(&gate->shtg_cv);
+	}
+	if (gate->shtg_target == point) {
+		gate->shtg_reached = true;
+		cv_broadcast(&gate->shtg_cv);
+		while (!gate->shtg_release)
+			cv_wait(&gate->shtg_cv, &gate->shtg_lock);
+	}
+	mtx_unlock(&gate->shtg_lock);
+	six_handle_test_gate_exit(gate);
+}
+
+static void
+six_handle_test_xlock(struct six_handle_table *table, struct sx *lock,
+    enum six_handle_test_point point)
+{
+	struct six_handle_test_gate *gate;
+	bool blocked;
+
+	gate = six_handle_test_gate_enter(table);
+	if (gate == NULL) {
+		sx_xlock(lock);
+		return;
+	}
+	blocked = sx_try_xlock(lock) == 0;
+	if (!blocked)
+		sx_xunlock(lock);
+	mtx_lock(&gate->shtg_lock);
+	if (gate->shtg_order[point] == 0)
+		gate->shtg_order[point] = ++gate->shtg_sequence;
+	gate->shtg_xlock_blocked[point] = blocked;
+	cv_broadcast(&gate->shtg_cv);
+	mtx_unlock(&gate->shtg_lock);
+	six_handle_test_gate_exit(gate);
+	sx_xlock(lock);
+}
+#define	SIX_HANDLE_TEST_PAUSE(table, point) \
+	six_handle_test_pause((table), (point))
+#define	SIX_HANDLE_TEST_XLOCK(table, lock, point) \
+	six_handle_test_xlock((table), (lock), (point))
+#else
+#define	SIX_HANDLE_TEST_PAUSE(table, point)	do { } while (0)
+#define	SIX_HANDLE_TEST_XLOCK(table, lock, point)	sx_xlock(lock)
+#endif
+
 static MALLOC_DEFINE(M_SIX_HANDLE, "six_handle", "SIX native handles");
 
 _Static_assert(sizeof(struct six_handle) == SIX_HANDLE_SIZE,
@@ -109,6 +249,20 @@ six_random_id(void)
 		arc4random_buf(&id, sizeof(id));
 	} while (id == 0);
 	return (id);
+}
+
+static struct six_handle_table *
+six_handle_table_alloc(void)
+{
+	struct six_handle_table *table;
+	uint32_t slot;
+
+	table = malloc(sizeof(*table), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	mtx_init(&table->sht_lock, "six handles", NULL, MTX_DEF);
+	table->sht_id = six_random_id();
+	for (slot = 0; slot < SIX_HANDLE_SLOT_COUNT; slot++)
+		table->sht_entries[slot].she_generation = 1;
+	return (table);
 }
 
 static struct six_object *
@@ -322,16 +476,13 @@ six_handle_install_locked(struct six_handle_table *table,
 }
 
 static int
-six_handle_close_value(struct proc *p, const struct six_handle *handle)
+six_handle_close_value(struct six_handle_table *table,
+    const struct six_handle *handle)
 {
 	struct six_handle_entry *entry;
-	struct six_handle_table *table;
 	struct six_grant *grant;
 	int error;
 
-	error = six_handle_table_get(p, &table);
-	if (error != 0)
-		return (error);
 	mtx_lock(&table->sht_lock);
 	error = six_handle_validate_locked(table, handle, &entry);
 	if (error == 0) {
@@ -349,42 +500,38 @@ six_handle_close_value(struct proc *p, const struct six_handle *handle)
 }
 
 static int
-six_handle_pin(struct proc *p, const struct six_handle *handle,
-    struct six_handle_table **tablep, struct six_grant **grantp)
+six_handle_pin(struct six_handle_table *table,
+    const struct six_handle *handle, struct six_grant **grantp)
 {
 	struct six_handle_entry *entry;
-	struct six_handle_table *table;
 	int error;
 
-	error = six_handle_table_get(p, &table);
-	if (error != 0)
-		return (error);
 	mtx_lock(&table->sht_lock);
 	error = six_handle_validate_locked(table, handle, &entry);
 	if (error == 0) {
 		six_grant_hold(entry->she_grant);
 		*grantp = entry->she_grant;
-		*tablep = table;
 	}
 	mtx_unlock(&table->sht_lock);
 	return (error);
 }
 
 static int
-six_handle_consume(struct proc *p, const struct six_handle *handle,
+six_handle_consume(struct six_handle_table *table,
+    const struct six_handle *handle,
     uint64_t required, uint32_t type, struct six_consumed_handle *consumed)
 {
 	struct six_handle_entry *entry;
-	struct six_handle_table *table;
 	struct six_authority *authority;
 	struct six_grant *grant;
 	struct six_object *object;
 	uint64_t rights;
 	int error;
 
-	error = six_handle_pin(p, handle, &table, &grant);
+	error = six_handle_pin(table, handle, &grant);
 	if (error != 0)
 		return (error);
+	SIX_HANDLE_TEST_PAUSE(table, SIX_HANDLE_TEST_CONSUME_PINNED);
 	authority = grant->sg_authority;
 	sx_slock(&authority->sa_lock);
 	mtx_lock(&table->sht_lock);
@@ -408,6 +555,7 @@ six_handle_consume(struct proc *p, const struct six_handle *handle,
 		six_grant_drop(grant);
 		return (error);
 	}
+	SIX_HANDLE_TEST_PAUSE(table, SIX_HANDLE_TEST_CONSUME_ACTIVE);
 	consumed->sch_grant = grant;
 	consumed->sch_authority = authority;
 	consumed->sch_object = object;
@@ -424,16 +572,11 @@ six_handle_release(struct six_consumed_handle *consumed)
 }
 
 static void
-six_handle_table_destroy(struct proc *p)
+six_handle_table_drop(struct six_handle_table *table)
 {
-	struct six_handle_table *table;
 	struct six_grant *grant;
 	uint32_t slot;
 
-	table = p->p_six_handles;
-	if (table == NULL)
-		return;
-	p->p_six_handles = NULL;
 	for (slot = 0; slot < SIX_HANDLE_SLOT_COUNT; slot++) {
 		grant = table->sht_entries[slot].she_grant;
 		if (grant != NULL)
@@ -443,19 +586,23 @@ six_handle_table_destroy(struct proc *p)
 	free(table, M_SIX_HANDLE);
 }
 
+static void
+six_handle_table_destroy(struct proc *p)
+{
+	struct six_handle_table *table;
+
+	table = p->p_six_handles;
+	if (table == NULL)
+		return;
+	p->p_six_handles = NULL;
+	six_handle_table_drop(table);
+}
+
 int
 six_handle_onexec(struct proc *p, struct image_params *imgp __unused)
 {
-	struct six_handle_table *table;
-	uint32_t slot;
-
 	six_handle_table_destroy(p);
-	table = malloc(sizeof(*table), M_SIX_HANDLE, M_WAITOK | M_ZERO);
-	mtx_init(&table->sht_lock, "six handles", NULL, MTX_DEF);
-	table->sht_id = six_random_id();
-	for (slot = 0; slot < SIX_HANDLE_SLOT_COUNT; slot++)
-		table->sht_entries[slot].she_generation = 1;
-	p->p_six_handles = table;
+	p->p_six_handles = six_handle_table_alloc();
 	return (0);
 }
 
@@ -475,155 +622,137 @@ six_handle_onexit(struct proc *p)
 	exit_onexit(p);
 }
 
-int
-sys_six_event_create(struct thread *td, struct six_event_create_args *uap)
+static int
+six_event_create_value(struct six_handle_table *table, uint64_t initial,
+    uint64_t rights, struct six_handle *handle)
 {
-	struct six_handle_table *table;
 	struct six_object *object;
 	struct six_grant *grant;
-	struct six_handle handle;
 	int error;
 
-	if (uap->size != sizeof(handle) || uap->rights == 0 ||
-	    !six_rights_subset(uap->rights, SIX_RIGHTS_EVENT_ALL))
+	if (rights == 0 || !six_rights_subset(rights, SIX_RIGHTS_EVENT_ALL))
 		return (EINVAL);
-	error = six_handle_table_get(td->td_proc, &table);
-	if (error != 0)
-		return (error);
-	object = six_event_alloc(uap->initial);
-	grant = six_grant_alloc_root(object, uap->rights);
+	object = six_event_alloc(initial);
+	grant = six_grant_alloc_root(object, rights);
 	mtx_lock(&table->sht_lock);
-	error = six_handle_install_locked(table, grant, uap->rights, &handle);
+	error = six_handle_install_locked(table, grant, rights, handle);
 	mtx_unlock(&table->sht_lock);
-	if (error != 0) {
-		six_grant_drop(grant);
-		return (error);
-	}
-	error = copyout(&handle, uap->handle, sizeof(handle));
 	if (error != 0)
-		(void)six_handle_close_value(td->td_proc, &handle);
+		six_grant_drop(grant);
 	return (error);
 }
 
-int
-sys_six_handle_query(struct thread *td, struct six_handle_query_args *uap)
+static int
+six_handle_query_value(struct six_handle_table *table,
+    const struct six_handle *handle, struct six_handle_info *info)
 {
 	struct six_consumed_handle consumed;
-	struct six_handle_info info;
-	struct six_handle handle;
 	int error;
 
-	if (uap->size != sizeof(info))
-		return (EINVAL);
-	error = six_handle_copyin(uap->handle, &handle);
-	if (error != 0)
-		return (error);
-	error = six_handle_consume(td->td_proc, &handle, SIX_RIGHT_QUERY, 0,
+	error = six_handle_consume(table, handle, SIX_RIGHT_QUERY, 0,
 	    &consumed);
 	if (error != 0)
 		return (error);
-	memset(&info, 0, sizeof(info));
-	info.shi_size = sizeof(info);
-	info.shi_type = consumed.sch_object->so_type;
-	info.shi_object_id = consumed.sch_object->so_id;
-	info.shi_grant_id = consumed.sch_grant->sg_id;
-	info.shi_rights = consumed.sch_rights;
-	info.shi_grant_generation =
-	    consumed.sch_grant->sg_generation;
+	memset(info, 0, sizeof(*info));
+	info->shi_size = sizeof(*info);
+	info->shi_type = consumed.sch_object->so_type;
+	info->shi_object_id = consumed.sch_object->so_id;
+	info->shi_grant_id = consumed.sch_grant->sg_id;
+	info->shi_rights = consumed.sch_rights;
+	info->shi_grant_generation = consumed.sch_grant->sg_generation;
 	six_handle_release(&consumed);
-	return (copyout(&info, uap->info, sizeof(info)));
+	return (0);
 }
 
-int
-sys_six_handle_derive(struct thread *td, struct six_handle_derive_args *uap)
+static int
+six_handle_derive_value(struct six_handle_table *table,
+    const struct six_handle *handle, uint64_t requested,
+    struct six_handle *new_handle)
 {
 	struct six_handle_entry *entry;
-	struct six_handle_table *table;
 	struct six_authority *authority;
 	struct six_grant *child, *parent;
-	struct six_handle handle, new_handle;
 	uint64_t rights;
 	int error;
 
-	if (uap->size != sizeof(new_handle) || uap->rights == 0)
+	if (requested == 0)
 		return (EINVAL);
-	error = six_handle_copyin(uap->handle, &handle);
-	if (error != 0)
-		return (error);
-	error = six_handle_pin(td->td_proc, &handle, &table, &parent);
+	error = six_handle_pin(table, handle, &parent);
 	if (error != 0)
 		return (error);
 	if (parent->sg_depth >= SIX_GRANT_MAX_DEPTH) {
 		six_grant_drop(parent);
 		return (ELOOP);
 	}
-	child = six_grant_alloc_child(parent, uap->rights);
+	child = six_grant_alloc_child(parent, requested);
+	SIX_HANDLE_TEST_PAUSE(table, SIX_HANDLE_TEST_DERIVE_PINNED);
 	authority = parent->sg_authority;
 	sx_xlock(&authority->sa_lock);
 	mtx_lock(&table->sht_lock);
-	error = six_handle_validate_locked(table, &handle, &entry);
+	error = six_handle_validate_locked(table, handle, &entry);
 	if (error == 0 && entry->she_grant != parent)
 		error = ESTALE;
 	if (error == 0) {
 		rights = entry->she_rights & parent->sg_rights &
 		    six_object_rights(authority->sa_object);
 		if (!six_rights_subset(SIX_RIGHT_DERIVE, rights) ||
-		    !six_rights_subset(uap->rights, rights))
+		    !six_rights_subset(requested, rights))
 			error = ENOTCAPABLE;
 		else if (!six_grant_lineage_live(parent))
 			error = ECANCELED;
-		else
-			error = six_handle_install_locked(table, child,
-			    uap->rights, &new_handle);
+		else {
+			error = six_handle_install_locked(table, child, requested,
+			    new_handle);
+			if (error == 0)
+				SIX_HANDLE_TEST_PAUSE(table,
+				    SIX_HANDLE_TEST_DERIVE_COMMIT);
+		}
 	}
 	mtx_unlock(&table->sht_lock);
+	if (error == 0)
+		SIX_HANDLE_TEST_PAUSE(table,
+		    SIX_HANDLE_TEST_DERIVE_INSTALLED);
 	sx_xunlock(&authority->sa_lock);
 	six_grant_drop(parent);
-	if (error != 0) {
-		six_grant_drop(child);
-		return (error);
-	}
-	error = copyout(&new_handle, uap->derived, sizeof(new_handle));
 	if (error != 0)
-		(void)six_handle_close_value(td->td_proc, &new_handle);
+		six_grant_drop(child);
 	return (error);
 }
 
-int
-sys_six_handle_restrict(struct thread *td,
-    struct six_handle_restrict_args *uap)
+static int
+six_handle_restrict_value(struct six_handle_table *table,
+    const struct six_handle *handle, uint64_t requested)
 {
 	struct six_handle_entry *entry;
-	struct six_handle_table *table;
 	struct six_authority *authority;
 	struct six_grant *grant;
-	struct six_handle handle;
 	uint64_t rights;
 	int error;
 
-	if (!six_rights_subset(uap->rights, SIX_RIGHTS_EVENT_ALL))
+	if (!six_rights_subset(requested, SIX_RIGHTS_EVENT_ALL))
 		return (EINVAL);
-	error = six_handle_copyin(uap->handle, &handle);
-	if (error != 0)
-		return (error);
-	error = six_handle_pin(td->td_proc, &handle, &table, &grant);
+	error = six_handle_pin(table, handle, &grant);
 	if (error != 0)
 		return (error);
 	authority = grant->sg_authority;
-	sx_xlock(&authority->sa_lock);
+	SIX_HANDLE_TEST_XLOCK(table, &authority->sa_lock,
+	    SIX_HANDLE_TEST_RESTRICT_XLOCK);
 	mtx_lock(&table->sht_lock);
-	error = six_handle_validate_locked(table, &handle, &entry);
+	error = six_handle_validate_locked(table, handle, &entry);
 	if (error == 0 && entry->she_grant != grant)
 		error = ESTALE;
 	if (error == 0) {
 		rights = entry->she_rights & grant->sg_rights &
 		    six_object_rights(authority->sa_object);
-		if (!six_rights_subset(uap->rights, rights))
+		if (!six_rights_subset(requested, rights))
 			error = ENOTCAPABLE;
 		else if (!six_grant_lineage_live(grant))
 			error = ECANCELED;
-		else
-			entry->she_rights = uap->rights;
+		else {
+			entry->she_rights = requested;
+			SIX_HANDLE_TEST_PAUSE(table,
+			    SIX_HANDLE_TEST_RESTRICT_COMMIT);
+		}
 	}
 	mtx_unlock(&table->sht_lock);
 	sx_xunlock(&authority->sa_lock);
@@ -631,28 +760,24 @@ sys_six_handle_restrict(struct thread *td,
 	return (error);
 }
 
-int
-sys_six_handle_revoke(struct thread *td,
-    struct six_handle_revoke_args *uap)
+static int
+six_handle_revoke_value(struct six_handle_table *table,
+    const struct six_handle *handle)
 {
 	struct six_handle_entry *entry;
-	struct six_handle_table *table;
 	struct six_authority *authority;
 	struct six_grant *grant;
-	struct six_handle handle;
 	uint64_t rights;
 	int error;
 
-	error = six_handle_copyin(uap->handle, &handle);
-	if (error != 0)
-		return (error);
-	error = six_handle_pin(td->td_proc, &handle, &table, &grant);
+	error = six_handle_pin(table, handle, &grant);
 	if (error != 0)
 		return (error);
 	authority = grant->sg_authority;
-	sx_xlock(&authority->sa_lock);
+	SIX_HANDLE_TEST_XLOCK(table, &authority->sa_lock,
+	    SIX_HANDLE_TEST_REVOKE_XLOCK);
 	mtx_lock(&table->sht_lock);
-	error = six_handle_validate_locked(table, &handle, &entry);
+	error = six_handle_validate_locked(table, handle, &entry);
 	if (error == 0 && entry->she_grant != grant)
 		error = ESTALE;
 	if (error == 0) {
@@ -665,6 +790,8 @@ sys_six_handle_revoke(struct thread *td,
 		else {
 			grant->sg_revoked = true;
 			grant->sg_generation++;
+			SIX_HANDLE_TEST_PAUSE(table,
+			    SIX_HANDLE_TEST_REVOKE_COMMIT);
 		}
 	}
 	mtx_unlock(&table->sht_lock);
@@ -673,10 +800,164 @@ sys_six_handle_revoke(struct thread *td,
 	return (error);
 }
 
+static int
+six_event_signal_value(struct six_handle_table *table,
+    const struct six_handle *handle, uint64_t value)
+{
+	struct six_consumed_handle consumed;
+	int error;
+
+	if (value == 0)
+		return (EINVAL);
+	error = six_handle_consume(table, handle, SIX_RIGHT_EVENT_SIGNAL,
+	    SIX_OBJECT_EVENT, &consumed);
+	if (error != 0)
+		return (error);
+	mtx_lock(&consumed.sch_object->so_lock);
+	if (UINT64_MAX - consumed.sch_object->so_event_value < value)
+		error = EOVERFLOW;
+	else {
+		consumed.sch_object->so_event_value += value;
+		SIX_HANDLE_TEST_PAUSE(table, SIX_HANDLE_TEST_EVENT_EFFECT);
+	}
+	mtx_unlock(&consumed.sch_object->so_lock);
+	six_handle_release(&consumed);
+	return (error);
+}
+
+static int
+six_event_take_value(struct six_handle_table *table,
+    const struct six_handle *handle, uint64_t value)
+{
+	struct six_consumed_handle consumed;
+	int error;
+
+	if (value == 0)
+		return (EINVAL);
+	error = six_handle_consume(table, handle, SIX_RIGHT_EVENT_WAIT,
+	    SIX_OBJECT_EVENT, &consumed);
+	if (error != 0)
+		return (error);
+	mtx_lock(&consumed.sch_object->so_lock);
+	if (consumed.sch_object->so_event_value < value)
+		error = EAGAIN;
+	else
+		consumed.sch_object->so_event_value -= value;
+	mtx_unlock(&consumed.sch_object->so_lock);
+	six_handle_release(&consumed);
+	return (error);
+}
+
+int
+sys_six_event_create(struct thread *td, struct six_event_create_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_handle handle;
+	int error;
+
+	if (uap->size != sizeof(handle) || uap->rights == 0 ||
+	    !six_rights_subset(uap->rights, SIX_RIGHTS_EVENT_ALL))
+		return (EINVAL);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_event_create_value(table, uap->initial, uap->rights,
+	    &handle);
+	if (error != 0)
+		return (error);
+	error = copyout(&handle, uap->handle, sizeof(handle));
+	if (error != 0)
+		(void)six_handle_close_value(table, &handle);
+	return (error);
+}
+
+int
+sys_six_handle_query(struct thread *td, struct six_handle_query_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_handle_info info;
+	struct six_handle handle;
+	int error;
+
+	if (uap->size != sizeof(info))
+		return (EINVAL);
+	error = six_handle_copyin(uap->handle, &handle);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_handle_query_value(table, &handle, &info);
+	if (error != 0)
+		return (error);
+	return (copyout(&info, uap->info, sizeof(info)));
+}
+
+int
+sys_six_handle_derive(struct thread *td, struct six_handle_derive_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_handle handle, new_handle;
+	int error;
+
+	if (uap->size != sizeof(new_handle) || uap->rights == 0)
+		return (EINVAL);
+	error = six_handle_copyin(uap->handle, &handle);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_handle_derive_value(table, &handle, uap->rights,
+	    &new_handle);
+	if (error != 0)
+		return (error);
+	error = copyout(&new_handle, uap->derived, sizeof(new_handle));
+	if (error != 0)
+		(void)six_handle_close_value(table, &new_handle);
+	return (error);
+}
+
+int
+sys_six_handle_restrict(struct thread *td,
+    struct six_handle_restrict_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_handle handle;
+	int error;
+
+	if (!six_rights_subset(uap->rights, SIX_RIGHTS_EVENT_ALL))
+		return (EINVAL);
+	error = six_handle_copyin(uap->handle, &handle);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	return (six_handle_restrict_value(table, &handle, uap->rights));
+}
+
+int
+sys_six_handle_revoke(struct thread *td,
+    struct six_handle_revoke_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_handle handle;
+	int error;
+
+	error = six_handle_copyin(uap->handle, &handle);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	return (six_handle_revoke_value(table, &handle));
+}
+
 int
 sys_six_event_signal(struct thread *td, struct six_event_signal_args *uap)
 {
-	struct six_consumed_handle consumed;
+	struct six_handle_table *table;
 	struct six_handle handle;
 	int error;
 
@@ -685,24 +966,16 @@ sys_six_event_signal(struct thread *td, struct six_event_signal_args *uap)
 	error = six_handle_copyin(uap->handle, &handle);
 	if (error != 0)
 		return (error);
-	error = six_handle_consume(td->td_proc, &handle,
-	    SIX_RIGHT_EVENT_SIGNAL, SIX_OBJECT_EVENT, &consumed);
+	error = six_handle_table_get(td->td_proc, &table);
 	if (error != 0)
 		return (error);
-	mtx_lock(&consumed.sch_object->so_lock);
-	if (UINT64_MAX - consumed.sch_object->so_event_value < uap->value)
-		error = EOVERFLOW;
-	else
-		consumed.sch_object->so_event_value += uap->value;
-	mtx_unlock(&consumed.sch_object->so_lock);
-	six_handle_release(&consumed);
-	return (error);
+	return (six_event_signal_value(table, &handle, uap->value));
 }
 
 int
 sys_six_event_take(struct thread *td, struct six_event_take_args *uap)
 {
-	struct six_consumed_handle consumed;
+	struct six_handle_table *table;
 	struct six_handle handle;
 	int error;
 
@@ -711,28 +984,501 @@ sys_six_event_take(struct thread *td, struct six_event_take_args *uap)
 	error = six_handle_copyin(uap->handle, &handle);
 	if (error != 0)
 		return (error);
-	error = six_handle_consume(td->td_proc, &handle,
-	    SIX_RIGHT_EVENT_WAIT, SIX_OBJECT_EVENT, &consumed);
+	error = six_handle_table_get(td->td_proc, &table);
 	if (error != 0)
 		return (error);
-	mtx_lock(&consumed.sch_object->so_lock);
-	if (consumed.sch_object->so_event_value < uap->value)
-		error = EAGAIN;
-	else
-		consumed.sch_object->so_event_value -= uap->value;
-	mtx_unlock(&consumed.sch_object->so_lock);
-	six_handle_release(&consumed);
-	return (error);
+	return (six_event_take_value(table, &handle, uap->value));
 }
 
 int
 sys_six_handle_close(struct thread *td, struct six_handle_close_args *uap)
 {
+	struct six_handle_table *table;
 	struct six_handle handle;
 	int error;
 
 	error = six_handle_copyin(uap->handle, &handle);
 	if (error != 0)
 		return (error);
-	return (six_handle_close_value(td->td_proc, &handle));
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	return (six_handle_close_value(table, &handle));
 }
+
+#ifdef SIX_DEVELOPMENT_NATIVE
+enum six_handle_test_operation {
+	SIX_HANDLE_TEST_SIGNAL = 1,
+	SIX_HANDLE_TEST_REVOKE,
+	SIX_HANDLE_TEST_RESTRICT,
+	SIX_HANDLE_TEST_DERIVE,
+};
+
+struct six_handle_test_work {
+	struct six_handle_test_gate *shtw_gate;
+	struct six_handle_table *shtw_table;
+	struct six_handle shtw_handle;
+	struct six_handle shtw_derived;
+	enum six_handle_test_operation shtw_operation;
+	uint64_t	shtw_value;
+	uint64_t	shtw_rights;
+	int		shtw_error;
+	bool		shtw_created;
+	bool		shtw_done;
+};
+
+static void
+six_handle_test_gate_init(struct six_handle_test_gate *gate,
+    struct six_handle_table *table, enum six_handle_test_point target)
+{
+
+	memset(gate, 0, sizeof(*gate));
+	mtx_init(&gate->shtg_lock, "six handle test", NULL, MTX_DEF);
+	cv_init(&gate->shtg_cv, "six handle test");
+	cv_init(&gate->shtg_drain_cv, "six handle test drain");
+	gate->shtg_table = table;
+	gate->shtg_target = target;
+	mtx_lock(&six_handle_test_registry_lock);
+	KASSERT(six_handle_test_gate == NULL,
+	    ("SIX handle test gate already active"));
+	six_handle_test_gate = gate;
+	mtx_unlock(&six_handle_test_registry_lock);
+}
+
+static int
+six_handle_test_wait(struct six_handle_test_gate *gate, bool *condition)
+{
+	int error;
+
+	error = 0;
+	mtx_lock(&gate->shtg_lock);
+	while (!*condition) {
+		error = cv_timedwait(&gate->shtg_cv, &gate->shtg_lock,
+		    5 * hz);
+		if (error != 0)
+			break;
+	}
+	mtx_unlock(&gate->shtg_lock);
+	return (error == EWOULDBLOCK ? ETIMEDOUT : error);
+}
+
+static int
+six_handle_test_wait_xlock(struct six_handle_test_gate *gate,
+    enum six_handle_test_point point)
+{
+	int error;
+
+	error = 0;
+	mtx_lock(&gate->shtg_lock);
+	while (gate->shtg_order[point] == 0) {
+		error = cv_timedwait(&gate->shtg_cv, &gate->shtg_lock,
+		    5 * hz);
+		if (error != 0)
+			break;
+	}
+	if (error == 0 && !gate->shtg_xlock_blocked[point])
+		error = EIO;
+	mtx_unlock(&gate->shtg_lock);
+	return (error == EWOULDBLOCK ? ETIMEDOUT : error);
+}
+
+static bool
+six_handle_test_done(struct six_handle_test_work *work)
+{
+	bool done;
+
+	mtx_lock(&work->shtw_gate->shtg_lock);
+	done = work->shtw_done;
+	mtx_unlock(&work->shtw_gate->shtg_lock);
+	return (done);
+}
+
+static void
+six_handle_test_release(struct six_handle_test_gate *gate)
+{
+
+	mtx_lock(&gate->shtg_lock);
+	gate->shtg_release = true;
+	cv_broadcast(&gate->shtg_cv);
+	mtx_unlock(&gate->shtg_lock);
+}
+
+static int
+six_handle_test_gate_stop(struct six_handle_test_gate *gate,
+    struct six_handle_test_work *first,
+    struct six_handle_test_work *second)
+{
+	int error;
+
+	six_handle_test_release(gate);
+	error = 0;
+	if (first != NULL && first->shtw_created)
+		error = six_handle_test_wait(gate, &first->shtw_done);
+	if (error == 0 && second != NULL && second->shtw_created)
+		error = six_handle_test_wait(gate, &second->shtw_done);
+	if (error != 0)
+		panic("SIX authority race worker timeout");
+	mtx_lock(&six_handle_test_registry_lock);
+	KASSERT(six_handle_test_gate == gate,
+	    ("SIX handle test gate changed during test"));
+	six_handle_test_gate = NULL;
+	while (gate->shtg_readers != 0)
+		cv_wait(&gate->shtg_drain_cv, &six_handle_test_registry_lock);
+	mtx_unlock(&six_handle_test_registry_lock);
+	cv_destroy(&gate->shtg_drain_cv);
+	cv_destroy(&gate->shtg_cv);
+	mtx_destroy(&gate->shtg_lock);
+	return (0);
+}
+
+static void
+six_handle_test_worker(void *arg)
+{
+	struct six_handle_test_work *work;
+	int error;
+
+	work = arg;
+	switch (work->shtw_operation) {
+	case SIX_HANDLE_TEST_SIGNAL:
+		error = six_event_signal_value(work->shtw_table,
+		    &work->shtw_handle, work->shtw_value);
+		break;
+	case SIX_HANDLE_TEST_REVOKE:
+		error = six_handle_revoke_value(work->shtw_table,
+		    &work->shtw_handle);
+		break;
+	case SIX_HANDLE_TEST_RESTRICT:
+		error = six_handle_restrict_value(work->shtw_table,
+		    &work->shtw_handle, work->shtw_rights);
+		break;
+	case SIX_HANDLE_TEST_DERIVE:
+		error = six_handle_derive_value(work->shtw_table,
+		    &work->shtw_handle, work->shtw_rights,
+		    &work->shtw_derived);
+		break;
+	default:
+		error = EINVAL;
+		break;
+	}
+
+	mtx_lock(&work->shtw_gate->shtg_lock);
+	work->shtw_error = error;
+	work->shtw_done = true;
+	cv_broadcast(&work->shtw_gate->shtg_cv);
+	mtx_unlock(&work->shtw_gate->shtg_lock);
+	kthread_exit();
+}
+
+static int
+six_handle_test_work_start(struct six_handle_test_work *work,
+    struct six_handle_test_gate *gate, struct six_handle_table *table,
+    enum six_handle_test_operation operation,
+    const struct six_handle *handle, uint64_t value, uint64_t rights)
+{
+	int error;
+
+	memset(work, 0, sizeof(*work));
+	work->shtw_gate = gate;
+	work->shtw_table = table;
+	work->shtw_operation = operation;
+	work->shtw_handle = *handle;
+	work->shtw_value = value;
+	work->shtw_rights = rights;
+	error = kthread_add(six_handle_test_worker, work, curproc, NULL, 0, 0,
+	    "six authority race");
+	if (error == 0)
+		work->shtw_created = true;
+	return (error);
+}
+
+static int
+six_handle_test_exclusive_blocked(struct six_handle_table *table,
+    const struct six_handle *handle)
+{
+	struct six_handle_entry *entry;
+	struct six_authority *authority;
+	int error;
+
+	mtx_lock(&table->sht_lock);
+	error = six_handle_validate_locked(table, handle, &entry);
+	if (error == 0) {
+		authority = entry->she_grant->sg_authority;
+		six_authority_hold(authority);
+	} else {
+		authority = NULL;
+	}
+	mtx_unlock(&table->sht_lock);
+	if (error != 0)
+		return (error);
+	if (sx_try_xlock(&authority->sa_lock) != 0) {
+		sx_xunlock(&authority->sa_lock);
+		error = EBUSY;
+	}
+	six_authority_drop(authority);
+	return (error);
+}
+
+static int
+six_handle_test_close_reuse(void)
+{
+	struct six_handle_test_gate gate;
+	struct six_handle_test_work signal;
+	struct six_handle_table *table;
+	struct six_handle replacement, root;
+	int error, stop_error;
+
+	table = six_handle_table_alloc();
+	error = six_event_create_value(table, 0, SIX_RIGHTS_EVENT_ALL, &root);
+	if (error != 0)
+		goto out;
+	six_handle_test_gate_init(&gate, table,
+	    SIX_HANDLE_TEST_CONSUME_PINNED);
+	error = six_handle_test_work_start(&signal, &gate, table,
+	    SIX_HANDLE_TEST_SIGNAL, &root, 1, 0);
+	if (error == 0)
+		error = six_handle_test_wait(&gate, &gate.shtg_reached);
+	if (error == 0)
+		error = six_handle_close_value(table, &root);
+	if (error == 0)
+		error = six_event_create_value(table, 0, SIX_RIGHT_EVENT_WAIT,
+		    &replacement);
+	stop_error = six_handle_test_gate_stop(&gate, &signal, NULL);
+	if (stop_error != 0)
+		return (stop_error);
+	if (error == 0 && (signal.shtw_error != ESTALE ||
+	    replacement.sh_slot != root.sh_slot ||
+	    replacement.sh_generation == root.sh_generation ||
+	    six_event_take_value(table, &replacement, 1) != EAGAIN))
+		error = EIO;
+out:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+static int
+six_handle_test_revoke_drain(void)
+{
+	const uint64_t child_rights = SIX_RIGHT_QUERY | SIX_RIGHT_REVOKE |
+	    SIX_RIGHT_EVENT_SIGNAL;
+	struct six_handle_test_gate gate;
+	struct six_handle_test_work revoke, signal;
+	struct six_handle_table *table;
+	struct six_handle child, root;
+	int error, stop_error;
+
+	table = six_handle_table_alloc();
+	memset(&revoke, 0, sizeof(revoke));
+	error = six_event_create_value(table, 0, SIX_RIGHTS_EVENT_ALL, &root);
+	if (error != 0)
+		goto out;
+	error = six_handle_derive_value(table, &root, child_rights, &child);
+	if (error != 0)
+		goto out;
+	six_handle_test_gate_init(&gate, table,
+	    SIX_HANDLE_TEST_CONSUME_ACTIVE);
+	error = six_handle_test_work_start(&signal, &gate, table,
+	    SIX_HANDLE_TEST_SIGNAL, &child, 1, 0);
+	if (error == 0)
+		error = six_handle_test_wait(&gate, &gate.shtg_reached);
+	if (error == 0)
+		error = six_handle_test_exclusive_blocked(table, &child);
+	if (error == 0)
+		error = six_handle_test_work_start(&revoke, &gate, table,
+		    SIX_HANDLE_TEST_REVOKE, &child, 0, 0);
+	if (error == 0)
+		error = six_handle_test_wait_xlock(&gate,
+		    SIX_HANDLE_TEST_REVOKE_XLOCK);
+	if (error == 0 && six_handle_test_done(&revoke))
+		error = EIO;
+	stop_error = six_handle_test_gate_stop(&gate, &signal, &revoke);
+	if (stop_error != 0)
+		return (stop_error);
+	if (error == 0 && (signal.shtw_error != 0 ||
+	    revoke.shtw_error != 0 ||
+	    gate.shtg_order[SIX_HANDLE_TEST_REVOKE_XLOCK] == 0 ||
+	    gate.shtg_order[SIX_HANDLE_TEST_EVENT_EFFECT] == 0 ||
+	    gate.shtg_order[SIX_HANDLE_TEST_REVOKE_COMMIT] == 0 ||
+	    gate.shtg_order[SIX_HANDLE_TEST_REVOKE_XLOCK] >=
+	    gate.shtg_order[SIX_HANDLE_TEST_EVENT_EFFECT] ||
+	    gate.shtg_order[SIX_HANDLE_TEST_EVENT_EFFECT] >=
+	    gate.shtg_order[SIX_HANDLE_TEST_REVOKE_COMMIT] ||
+	    six_event_signal_value(table, &child, 1) != ECANCELED ||
+	    six_event_take_value(table, &root, 1) != 0))
+		error = EIO;
+out:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+static int
+six_handle_test_restrict_drain(void)
+{
+	struct six_handle_test_gate gate;
+	struct six_handle_test_work restrict_work, signal;
+	struct six_handle_table *table;
+	struct six_handle observer, root;
+	int error, stop_error;
+
+	table = six_handle_table_alloc();
+	memset(&restrict_work, 0, sizeof(restrict_work));
+	error = six_event_create_value(table, 0, SIX_RIGHTS_EVENT_ALL, &root);
+	if (error != 0)
+		goto out;
+	error = six_handle_derive_value(table, &root, SIX_RIGHT_EVENT_WAIT,
+	    &observer);
+	if (error != 0)
+		goto out;
+	six_handle_test_gate_init(&gate, table,
+	    SIX_HANDLE_TEST_CONSUME_ACTIVE);
+	error = six_handle_test_work_start(&signal, &gate, table,
+	    SIX_HANDLE_TEST_SIGNAL, &root, 1, 0);
+	if (error == 0)
+		error = six_handle_test_wait(&gate, &gate.shtg_reached);
+	if (error == 0)
+		error = six_handle_test_exclusive_blocked(table, &root);
+	if (error == 0) {
+		error = six_handle_test_work_start(&restrict_work, &gate, table,
+		    SIX_HANDLE_TEST_RESTRICT, &root, 0, SIX_RIGHT_QUERY);
+	}
+	if (error == 0)
+		error = six_handle_test_wait_xlock(&gate,
+		    SIX_HANDLE_TEST_RESTRICT_XLOCK);
+	if (error == 0 && six_handle_test_done(&restrict_work))
+		error = EIO;
+	stop_error = six_handle_test_gate_stop(&gate, &signal, &restrict_work);
+	if (stop_error != 0)
+		return (stop_error);
+	if (error == 0 && (signal.shtw_error != 0 ||
+	    restrict_work.shtw_error != 0 ||
+	    gate.shtg_order[SIX_HANDLE_TEST_RESTRICT_XLOCK] == 0 ||
+	    gate.shtg_order[SIX_HANDLE_TEST_EVENT_EFFECT] == 0 ||
+	    gate.shtg_order[SIX_HANDLE_TEST_RESTRICT_COMMIT] == 0 ||
+	    gate.shtg_order[SIX_HANDLE_TEST_RESTRICT_XLOCK] >=
+	    gate.shtg_order[SIX_HANDLE_TEST_EVENT_EFFECT] ||
+	    gate.shtg_order[SIX_HANDLE_TEST_EVENT_EFFECT] >=
+	    gate.shtg_order[SIX_HANDLE_TEST_RESTRICT_COMMIT] ||
+	    six_event_signal_value(table, &root, 1) != ENOTCAPABLE ||
+	    six_event_take_value(table, &observer, 1) != 0))
+		error = EIO;
+out:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+static int
+six_handle_test_derive_revoke(void)
+{
+	const uint64_t derived_rights = SIX_RIGHT_QUERY |
+	    SIX_RIGHT_EVENT_SIGNAL;
+	struct six_handle_test_gate gate;
+	struct six_handle_test_work derive, revoke;
+	struct six_handle_table *table;
+	struct six_handle_info info;
+	struct six_handle root;
+	int error, stop_error;
+
+	table = six_handle_table_alloc();
+	error = six_event_create_value(table, 0, SIX_RIGHTS_EVENT_ALL, &root);
+	if (error != 0)
+		goto first_out;
+	six_handle_test_gate_init(&gate, table,
+	    SIX_HANDLE_TEST_DERIVE_PINNED);
+	error = six_handle_test_work_start(&derive, &gate, table,
+	    SIX_HANDLE_TEST_DERIVE, &root, 0, derived_rights);
+	if (error == 0)
+		error = six_handle_test_wait(&gate, &gate.shtg_reached);
+	if (error == 0)
+		error = six_handle_revoke_value(table, &root);
+	stop_error = six_handle_test_gate_stop(&gate, &derive, NULL);
+	if (stop_error != 0)
+		return (stop_error);
+	if (error == 0 && (derive.shtw_error != ECANCELED ||
+	    derive.shtw_derived.sh_table != 0 ||
+	    gate.shtg_order[SIX_HANDLE_TEST_DERIVE_COMMIT] != 0 ||
+	    gate.shtg_order[SIX_HANDLE_TEST_REVOKE_COMMIT] == 0))
+		error = EIO;
+first_out:
+	six_handle_table_drop(table);
+	if (error != 0)
+		return (error);
+
+	table = six_handle_table_alloc();
+	memset(&revoke, 0, sizeof(revoke));
+	error = six_event_create_value(table, 0, SIX_RIGHTS_EVENT_ALL, &root);
+	if (error != 0)
+		goto second_out;
+	six_handle_test_gate_init(&gate, table,
+	    SIX_HANDLE_TEST_DERIVE_INSTALLED);
+	error = six_handle_test_work_start(&derive, &gate, table,
+	    SIX_HANDLE_TEST_DERIVE, &root, 0, derived_rights);
+	if (error == 0)
+		error = six_handle_test_wait(&gate, &gate.shtg_reached);
+	if (error == 0)
+		error = six_handle_test_exclusive_blocked(table, &root);
+	if (error == 0)
+		error = six_handle_test_work_start(&revoke, &gate, table,
+		    SIX_HANDLE_TEST_REVOKE, &root, 0, 0);
+	if (error == 0)
+		error = six_handle_test_wait_xlock(&gate,
+		    SIX_HANDLE_TEST_REVOKE_XLOCK);
+	if (error == 0 && six_handle_test_done(&revoke))
+		error = EIO;
+	stop_error = six_handle_test_gate_stop(&gate, &derive, &revoke);
+	if (stop_error != 0)
+		return (stop_error);
+	if (error == 0 && (derive.shtw_error != 0 ||
+	    revoke.shtw_error != 0 ||
+	    gate.shtg_order[SIX_HANDLE_TEST_DERIVE_COMMIT] == 0 ||
+	    gate.shtg_order[SIX_HANDLE_TEST_REVOKE_XLOCK] == 0 ||
+	    gate.shtg_order[SIX_HANDLE_TEST_REVOKE_COMMIT] == 0 ||
+	    gate.shtg_order[SIX_HANDLE_TEST_DERIVE_COMMIT] >=
+	    gate.shtg_order[SIX_HANDLE_TEST_REVOKE_XLOCK] ||
+	    gate.shtg_order[SIX_HANDLE_TEST_REVOKE_XLOCK] >=
+	    gate.shtg_order[SIX_HANDLE_TEST_REVOKE_COMMIT] ||
+	    six_handle_query_value(table, &derive.shtw_derived, &info) !=
+	    ECANCELED))
+		error = EIO;
+second_out:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+static int
+six_handle_authority_race_tests(void)
+{
+	int error;
+
+	error = six_handle_test_close_reuse();
+	if (error == 0)
+		error = six_handle_test_revoke_drain();
+	if (error == 0)
+		error = six_handle_test_restrict_drain();
+	if (error == 0)
+		error = six_handle_test_derive_revoke();
+	return (error);
+}
+
+static void
+six_handle_authority_race_main(void)
+{
+	int error;
+
+	error = six_handle_authority_race_tests();
+	if (error == 0) {
+		printf("SIX_AUTHORITY_RACE_OK close_reuse=1 revoke_drain=1 "
+		    "restrict_consume=1 derive_revoke=2\n");
+		atomic_store_rel_int(&six_authority_race_status, 1);
+	} else {
+		printf("SIX_AUTHORITY_RACE_FAIL error=%d\n", error);
+		atomic_store_rel_int(&six_authority_race_status, 2);
+	}
+	kproc_exit(0);
+}
+
+static struct kproc_desc six_handle_authority_race_kp = {
+	.arg0 = "six_authority_race",
+	.func = six_handle_authority_race_main,
+};
+SYSINIT(six_handle_authority_race, SI_SUB_KTHREAD_INIT, SI_ORDER_ANY,
+    kproc_start, &six_handle_authority_race_kp);
+#endif

@@ -51,6 +51,8 @@
 #include <machine/fpu.h>
 #include <machine/md_var.h>
 
+#include <six/six_handle.h>
+
 #include "vdso_offsets.h"
 
 extern const char _binary_elf_vdso_so_1_start[];
@@ -171,7 +173,7 @@ static struct sysentvec elf64_six_sysvec = {
 	.sv_maxssiz	= NULL,
 	.sv_flags	= SV_ABI_SIX | SV_ASLR | SV_LP64 | SV_SHP |
 	    SV_DSO_SIG,
-	.sv_set_syscall_retval = cpu_set_syscall_retval,
+	.sv_set_syscall_retval = six_set_syscall_retval,
 	.sv_fetch_syscall_args = cpu_fetch_syscall_args,
 	.sv_syscallnames = six_syscallnames,
 	.sv_shared_page_base = SHAREDPAGE_LA48,
@@ -179,8 +181,9 @@ static struct sysentvec elf64_six_sysvec = {
 	.sv_schedtail	= NULL,
 	.sv_thread_detach = NULL,
 	.sv_trap	= NULL,
-	.sv_onexec_old	= exec_onexec_old,
-	.sv_onexit	= exit_onexit,
+	.sv_onexec_old	= six_handle_onexec_old,
+	.sv_onexec	= six_handle_onexec,
+	.sv_onexit	= six_handle_onexit,
 	.sv_set_fork_retval = x86_set_fork_retval,
 	.sv_regset_begin = SET_BEGIN(__elfN(regset)),
 	.sv_regset_end  = SET_LIMIT(__elfN(regset)),

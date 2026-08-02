@@ -18,3 +18,54 @@
 	    int status
 	);
 }
+3	AUE_NULL	STD|CAPENABLED {
+	int six_event_create(
+	    uint64_t initial,
+	    uint64_t rights,
+	    _Out_ struct six_handle *handle,
+	    uint32_t size
+	);
+}
+4	AUE_NULL	STD|CAPENABLED {
+	int six_handle_query(
+	    _In_ const struct six_handle *handle,
+	    _Out_ struct six_handle_info *info,
+	    uint32_t size
+	);
+}
+5	AUE_NULL	STD|CAPENABLED {
+	int six_handle_derive(
+	    _In_ const struct six_handle *handle,
+	    uint64_t rights,
+	    _Out_ struct six_handle *derived,
+	    uint32_t size
+	);
+}
+6	AUE_NULL	STD|CAPENABLED {
+	int six_handle_restrict(
+	    _In_ const struct six_handle *handle,
+	    uint64_t rights
+	);
+}
+7	AUE_NULL	STD|CAPENABLED {
+	int six_handle_revoke(
+	    _In_ const struct six_handle *handle
+	);
+}
+8	AUE_NULL	STD|CAPENABLED {
+	int six_event_signal(
+	    _In_ const struct six_handle *handle,
+	    uint64_t value
+	);
+}
+9	AUE_NULL	STD|CAPENABLED {
+	int six_event_take(
+	    _In_ const struct six_handle *handle,
+	    uint64_t value
+	);
+}
+10	AUE_NULL	STD|CAPENABLED {
+	int six_handle_close(
+	    _In_ const struct six_handle *handle
+	);
+}

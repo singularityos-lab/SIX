@@ -8,4 +8,12 @@ const char *six_syscallnames[] = {
 	"#0",			/* 0 = reserved */
 	"six_abi_query",			/* 1 = six_abi_query */
 	"six_task_exit",			/* 2 = six_task_exit */
+	"six_event_create",			/* 3 = six_event_create */
+	"six_handle_query",			/* 4 = six_handle_query */
+	"six_handle_derive",			/* 5 = six_handle_derive */
+	"six_handle_restrict",			/* 6 = six_handle_restrict */
+	"six_handle_revoke",			/* 7 = six_handle_revoke */
+	"six_event_signal",			/* 8 = six_event_signal */
+	"six_event_take",			/* 9 = six_event_take */
+	"six_handle_close",			/* 10 = six_handle_close */
 };

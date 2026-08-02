@@ -1,0 +1,17 @@
+/*-
+ * SPDX-License-Identifier: MPL-2.0
+ */
+
+#ifndef _SIX_SIX_HANDLE_H_
+#define	_SIX_SIX_HANDLE_H_
+
+struct image_params;
+struct proc;
+struct thread;
+
+int	six_handle_onexec(struct proc *, struct image_params *);
+void	six_handle_onexec_old(struct thread *);
+void	six_handle_onexit(struct proc *);
+void	six_set_syscall_retval(struct thread *, int);
+
+#endif /* !_SIX_SIX_HANDLE_H_ */

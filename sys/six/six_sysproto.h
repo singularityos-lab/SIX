@@ -40,10 +40,61 @@ struct six_abi_query_args {
 struct six_task_exit_args {
 	char status_l_[PADL_(int)]; int status; char status_r_[PADR_(int)];
 };
+struct six_event_create_args {
+	char initial_l_[PADL_(uint64_t)]; uint64_t initial; char initial_r_[PADR_(uint64_t)];
+	char rights_l_[PADL_(uint64_t)]; uint64_t rights; char rights_r_[PADR_(uint64_t)];
+	char handle_l_[PADL_(struct six_handle *)]; struct six_handle * handle; char handle_r_[PADR_(struct six_handle *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_handle_query_args {
+	char handle_l_[PADL_(const struct six_handle *)]; const struct six_handle * handle; char handle_r_[PADR_(const struct six_handle *)];
+	char info_l_[PADL_(struct six_handle_info *)]; struct six_handle_info * info; char info_r_[PADR_(struct six_handle_info *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_handle_derive_args {
+	char handle_l_[PADL_(const struct six_handle *)]; const struct six_handle * handle; char handle_r_[PADR_(const struct six_handle *)];
+	char rights_l_[PADL_(uint64_t)]; uint64_t rights; char rights_r_[PADR_(uint64_t)];
+	char derived_l_[PADL_(struct six_handle *)]; struct six_handle * derived; char derived_r_[PADR_(struct six_handle *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_handle_restrict_args {
+	char handle_l_[PADL_(const struct six_handle *)]; const struct six_handle * handle; char handle_r_[PADR_(const struct six_handle *)];
+	char rights_l_[PADL_(uint64_t)]; uint64_t rights; char rights_r_[PADR_(uint64_t)];
+};
+struct six_handle_revoke_args {
+	char handle_l_[PADL_(const struct six_handle *)]; const struct six_handle * handle; char handle_r_[PADR_(const struct six_handle *)];
+};
+struct six_event_signal_args {
+	char handle_l_[PADL_(const struct six_handle *)]; const struct six_handle * handle; char handle_r_[PADR_(const struct six_handle *)];
+	char value_l_[PADL_(uint64_t)]; uint64_t value; char value_r_[PADR_(uint64_t)];
+};
+struct six_event_take_args {
+	char handle_l_[PADL_(const struct six_handle *)]; const struct six_handle * handle; char handle_r_[PADR_(const struct six_handle *)];
+	char value_l_[PADL_(uint64_t)]; uint64_t value; char value_r_[PADR_(uint64_t)];
+};
+struct six_handle_close_args {
+	char handle_l_[PADL_(const struct six_handle *)]; const struct six_handle * handle; char handle_r_[PADR_(const struct six_handle *)];
+};
 int	sys_six_abi_query(struct thread *, struct six_abi_query_args *);
 int	sys_six_task_exit(struct thread *, struct six_task_exit_args *);
+int	sys_six_event_create(struct thread *, struct six_event_create_args *);
+int	sys_six_handle_query(struct thread *, struct six_handle_query_args *);
+int	sys_six_handle_derive(struct thread *, struct six_handle_derive_args *);
+int	sys_six_handle_restrict(struct thread *, struct six_handle_restrict_args *);
+int	sys_six_handle_revoke(struct thread *, struct six_handle_revoke_args *);
+int	sys_six_event_signal(struct thread *, struct six_event_signal_args *);
+int	sys_six_event_take(struct thread *, struct six_event_take_args *);
+int	sys_six_handle_close(struct thread *, struct six_handle_close_args *);
 #define	SIX_SYS_AUE_six_abi_query	AUE_NULL
 #define	SIX_SYS_AUE_six_task_exit	AUE_EXIT
+#define	SIX_SYS_AUE_six_event_create	AUE_NULL
+#define	SIX_SYS_AUE_six_handle_query	AUE_NULL
+#define	SIX_SYS_AUE_six_handle_derive	AUE_NULL
+#define	SIX_SYS_AUE_six_handle_restrict	AUE_NULL
+#define	SIX_SYS_AUE_six_handle_revoke	AUE_NULL
+#define	SIX_SYS_AUE_six_event_signal	AUE_NULL
+#define	SIX_SYS_AUE_six_event_take	AUE_NULL
+#define	SIX_SYS_AUE_six_handle_close	AUE_NULL
 
 #undef PAD_
 #undef PADL_

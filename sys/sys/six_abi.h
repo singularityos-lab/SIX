@@ -11,8 +11,9 @@
 #define	NT_SIX_ABI			1
 
 #define	SIX_ABI_EPOCH			0
-#define	SIX_ABI_KERNEL_BUILD_ID		1
-#define	SIX_ABI_SUPPORTED_FEATURES	0
+#define	SIX_ABI_KERNEL_BUILD_ID		2
+#define	SIX_ABI_FEATURE_AUTHORITY	0x0000000000000001
+#define	SIX_ABI_SUPPORTED_FEATURES	SIX_ABI_FEATURE_AUTHORITY
 
 #define	SIX_ABI_NOTE_SIZE		40
 #define	SIX_ABI_INFO_SIZE		48
@@ -25,6 +26,45 @@
 #define	SIX_ABI_INFO_RESERVED_OFFSET	32
 
 #define	SIX_PERSONALITY_NATIVE		1
+
+#define	SIX_STATUS_INVALID_ARGUMENT	0x5301
+#define	SIX_STATUS_BAD_ADDRESS		0x5302
+#define	SIX_STATUS_NOT_SUPPORTED	0x5303
+#define	SIX_STATUS_RESOURCE_EXHAUSTED	0x5304
+#define	SIX_STATUS_BAD_HANDLE		0x5305
+#define	SIX_STATUS_STALE_HANDLE		0x5306
+#define	SIX_STATUS_RIGHTS_DENIED	0x5307
+#define	SIX_STATUS_REVOKED		0x5308
+#define	SIX_STATUS_WRONG_OBJECT		0x5309
+#define	SIX_STATUS_WOULD_BLOCK		0x530a
+#define	SIX_STATUS_OVERFLOW		0x530b
+#define	SIX_STATUS_INTERRUPTED		0x530c
+#define	SIX_STATUS_WRONG_PERSONALITY	0x530d
+#define	SIX_STATUS_LIMIT		0x530e
+#define	SIX_STATUS_INTERNAL		0x53ff
+
+#define	SIX_HANDLE_SIZE			16
+#define	SIX_HANDLE_TABLE_OFFSET		0
+#define	SIX_HANDLE_SLOT_OFFSET		8
+#define	SIX_HANDLE_GENERATION_OFFSET	12
+
+#define	SIX_HANDLE_INFO_SIZE		48
+#define	SIX_HANDLE_INFO_SIZE_OFFSET	0
+#define	SIX_HANDLE_INFO_TYPE_OFFSET	4
+#define	SIX_HANDLE_INFO_OBJECT_ID_OFFSET	8
+#define	SIX_HANDLE_INFO_GRANT_ID_OFFSET	16
+#define	SIX_HANDLE_INFO_RIGHTS_OFFSET	24
+#define	SIX_HANDLE_INFO_GRANT_GEN_OFFSET	32
+#define	SIX_HANDLE_INFO_RESERVED_OFFSET	40
+
+#define	SIX_OBJECT_EVENT		1
+
+#define	SIX_RIGHT_QUERY			0x0000000000000001
+#define	SIX_RIGHT_DERIVE		0x0000000000000002
+#define	SIX_RIGHT_REVOKE		0x0000000000000004
+#define	SIX_RIGHT_EVENT_SIGNAL		0x0000000000000100
+#define	SIX_RIGHT_EVENT_WAIT		0x0000000000000200
+#define	SIX_RIGHTS_EVENT_ALL		0x0000000000000307
 
 #ifndef __ASSEMBLER__
 #include <sys/types.h>
@@ -45,6 +85,22 @@ struct six_abi_info {
 	uint32_t	sai_personality;
 	uint32_t	sai_reserved0;
 	uint64_t	sai_reserved[2];
+};
+
+struct six_handle {
+	uint64_t	sh_table;
+	uint32_t	sh_slot;
+	uint32_t	sh_generation;
+};
+
+struct six_handle_info {
+	uint32_t	shi_size;
+	uint32_t	shi_type;
+	uint64_t	shi_object_id;
+	uint64_t	shi_grant_id;
+	uint64_t	shi_rights;
+	uint64_t	shi_grant_generation;
+	uint64_t	shi_reserved;
 };
 #endif
 

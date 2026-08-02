@@ -16,4 +16,12 @@ struct sysent six_sysent[] = {
 	{ .sy_narg = 0, .sy_call = (sy_call_t *)nosys, .sy_auevent = AUE_NULL, .sy_flags = 0, .sy_thrcnt = SY_THR_ABSENT },	/* 0 = reserved */
 	{ .sy_narg = AS(six_abi_query_args), .sy_call = (sy_call_t *)sys_six_abi_query, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 1 = six_abi_query */
 	{ .sy_narg = AS(six_task_exit_args), .sy_call = (sy_call_t *)sys_six_task_exit, .sy_auevent = AUE_EXIT, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 2 = six_task_exit */
+	{ .sy_narg = AS(six_event_create_args), .sy_call = (sy_call_t *)sys_six_event_create, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 3 = six_event_create */
+	{ .sy_narg = AS(six_handle_query_args), .sy_call = (sy_call_t *)sys_six_handle_query, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 4 = six_handle_query */
+	{ .sy_narg = AS(six_handle_derive_args), .sy_call = (sy_call_t *)sys_six_handle_derive, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 5 = six_handle_derive */
+	{ .sy_narg = AS(six_handle_restrict_args), .sy_call = (sy_call_t *)sys_six_handle_restrict, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 6 = six_handle_restrict */
+	{ .sy_narg = AS(six_handle_revoke_args), .sy_call = (sy_call_t *)sys_six_handle_revoke, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 7 = six_handle_revoke */
+	{ .sy_narg = AS(six_event_signal_args), .sy_call = (sy_call_t *)sys_six_event_signal, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 8 = six_event_signal */
+	{ .sy_narg = AS(six_event_take_args), .sy_call = (sy_call_t *)sys_six_event_take, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 9 = six_event_take */
+	{ .sy_narg = AS(six_handle_close_args), .sy_call = (sy_call_t *)sys_six_handle_close, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 10 = six_handle_close */
 };

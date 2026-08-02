@@ -24,8 +24,6 @@
 #define	SIX_NOTE_RESERVED0	0
 #endif
 
-#define	SIX_ENOSYS	78
-
 	.macro	six_emit_note
 	.long	SIX_ABI_NOTE_NAMESZ
 	.long	SIX_NOTE_HEADER_DESCSZ
@@ -49,6 +47,7 @@
 #endif
 #endif
 
+#ifndef SIX_AUTHORITY_START
 	.text
 	.globl	_start
 	.type	_start,@function
@@ -81,14 +80,14 @@ _start:
 	movl	$SIX_SYS_MAXSYSCALL, %eax
 	syscall
 	jnc	.Lunknown_accepted
-	cmpl	$SIX_ENOSYS, %eax
+	cmpl	$SIX_STATUS_NOT_SUPPORTED, %eax
 	jne	.Lunknown_errno
 
 	movl	$SIX_SYS_six_task_exit, %edi
 	xorl	%eax, %eax
 	syscall
 	jnc	.Lreserved_accepted
-	cmpl	$SIX_ENOSYS, %eax
+	cmpl	$SIX_STATUS_NOT_SUPPORTED, %eax
 	jne	.Lreserved_errno
 
 	xorl	%edi, %edi
@@ -136,5 +135,6 @@ _start:
 	.balign	8
 six_info:
 	.zero	SIX_ABI_INFO_SIZE
+#endif
 
 	.section .note.GNU-stack,"",@progbits

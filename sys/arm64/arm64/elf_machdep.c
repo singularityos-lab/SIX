@@ -57,6 +57,8 @@
 #include <machine/elf.h>
 #include <machine/md_var.h>
 
+#include <six/six_handle.h>
+
 #include "linker_if.h"
 
 u_long __read_frequently elf_hwcap;
@@ -151,7 +153,7 @@ static struct sysentvec elf64_six_sysvec = {
 	.sv_fixlimit	= NULL,
 	.sv_maxssiz	= NULL,
 	.sv_flags	= SV_SHP | SV_ABI_SIX | SV_LP64 | SV_ASLR,
-	.sv_set_syscall_retval = cpu_set_syscall_retval,
+	.sv_set_syscall_retval = six_set_syscall_retval,
 	.sv_fetch_syscall_args = cpu_fetch_syscall_args,
 	.sv_syscallnames = six_syscallnames,
 	.sv_shared_page_base = SHAREDPAGE,
@@ -163,9 +165,10 @@ static struct sysentvec elf64_six_sysvec = {
 	.sv_hwcap2	= &elf_hwcap2,
 	.sv_hwcap3	= &elf_hwcap3,
 	.sv_hwcap4	= &elf_hwcap4,
-	.sv_onexec_old	= exec_onexec_old,
+	.sv_onexec_old	= six_handle_onexec_old,
+	.sv_onexec	= six_handle_onexec,
 	.sv_protect	= arm64_exec_protect,
-	.sv_onexit	= exit_onexit,
+	.sv_onexit	= six_handle_onexit,
 	.sv_regset_begin = SET_BEGIN(__elfN(regset)),
 	.sv_regset_end	= SET_LIMIT(__elfN(regset)),
 };

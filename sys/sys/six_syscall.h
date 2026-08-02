@@ -6,4 +6,12 @@
 
 #define	SIX_SYS_six_abi_query	1
 #define	SIX_SYS_six_task_exit	2
-#define	SIX_SYS_MAXSYSCALL	3
+#define	SIX_SYS_six_event_create	3
+#define	SIX_SYS_six_handle_query	4
+#define	SIX_SYS_six_handle_derive	5
+#define	SIX_SYS_six_handle_restrict	6
+#define	SIX_SYS_six_handle_revoke	7
+#define	SIX_SYS_six_event_signal	8
+#define	SIX_SYS_six_event_take	9
+#define	SIX_SYS_six_handle_close	10
+#define	SIX_SYS_MAXSYSCALL	11

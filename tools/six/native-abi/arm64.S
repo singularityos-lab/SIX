@@ -24,8 +24,6 @@
 #define	SIX_NOTE_RESERVED0	0
 #endif
 
-#define	SIX_ENOSYS	78
-
 	.macro	six_emit_note
 	.long	SIX_ABI_NOTE_NAMESZ
 	.long	SIX_NOTE_HEADER_DESCSZ
@@ -49,6 +47,7 @@
 #endif
 #endif
 
+#ifndef SIX_AUTHORITY_START
 	.text
 	.globl	_start
 	.type	_start,%function
@@ -69,7 +68,8 @@ _start:
 	cmp	w2, #SIX_ABI_EPOCH
 	b.ne	.Lbad_epoch
 	ldr	x2, [x9, #SIX_ABI_INFO_FEATURES_OFFSET]
-	cbnz	x2, .Lbad_features
+	cmp	x2, #SIX_ABI_SUPPORTED_FEATURES
+	b.ne	.Lbad_features
 	ldr	x2, [x9, #SIX_ABI_INFO_BUILD_ID_OFFSET]
 	cmp	x2, #SIX_ABI_KERNEL_BUILD_ID
 	b.ne	.Lbad_build_id
@@ -86,14 +86,16 @@ _start:
 	mov	x8, #SIX_SYS_MAXSYSCALL
 	svc	#0
 	b.cc	.Lunknown_accepted
-	cmp	x0, #SIX_ENOSYS
+	mov	x3, #SIX_STATUS_NOT_SUPPORTED
+	cmp	x0, x3
 	b.ne	.Lunknown_errno
 
 	mov	x0, #SIX_SYS_six_task_exit
 	mov	x8, #0
 	svc	#0
 	b.cc	.Lreserved_accepted
-	cmp	x0, #SIX_ENOSYS
+	mov	x3, #SIX_STATUS_NOT_SUPPORTED
+	cmp	x0, x3
 	b.ne	.Lreserved_errno
 
 	mov	w0, #0
@@ -141,5 +143,6 @@ _start:
 	.balign	8
 six_info:
 	.zero	SIX_ABI_INFO_SIZE
+#endif
 
 	.section .note.GNU-stack,"",%progbits

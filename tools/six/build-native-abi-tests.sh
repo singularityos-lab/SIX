@@ -5,6 +5,7 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 obj_root=${SIX_OBJROOT:-$root/../six-obj}
 machine=${1:-all}
+run_id=${2:-}
 world_run=${SIX_WORLD_RUN:-repro1}
 cc=${SIX_HOST_CC:-/usr/bin/clang}
 readelf=${SIX_READELF:-/usr/bin/readelf}
@@ -16,8 +17,16 @@ case "$machine" in
 	all|amd64|arm64)
 		;;
 	*)
-		echo "usage: $0 [all|amd64|arm64]" >&2
+		echo "usage: $0 [all|amd64|arm64] [run-id]" >&2
 		exit 2
+		;;
+esac
+case "$run_id" in
+	''|*[!A-Za-z0-9._-]*)
+		if [ -n "$run_id" ]; then
+			echo "invalid run ID: $run_id" >&2
+			exit 2
+		fi
 		;;
 esac
 
@@ -64,9 +73,15 @@ build_machine()
 			;;
 	esac
 	out=$obj_root/native-abi/$arch
+	if [ -n "$run_id" ]; then
+		out=$out/$run_id
+	fi
 	toolbin=$obj_root/$arch/$kernel_run$root/$arch.$target_arch/tmp/usr/bin
+	toolsysroot=${toolbin%/usr/bin}
+	kernel_obj=$obj_root/$arch/$kernel_run$root/$arch.$target_arch/sys/SIX
+	authority_source=$root/tools/six/native-abi/authority.c
 
-	for artifact in "$source" "$toolbin/ld"; do
+	for artifact in "$source" "$authority_source" "$toolbin/ld"; do
 		if [ ! -e "$artifact" ]; then
 			echo "missing $arch native ABI input: $artifact" >&2
 			exit 1
@@ -82,20 +97,23 @@ build_machine()
 	{
 		name=$1
 		shift
-		"$cc" --target="$target" -B"$toolbin" -I"$root/sys" \
+		"$cc" --target="$target" --sysroot="$toolsysroot" \
+		    -B"$toolbin" -I"$root/sys" -I"$kernel_obj" \
 		    -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
 		    "$@" "$source" -o "$out/$name"
 	}
 
 	build_native native-valid
+	build_native native-authority -DSIX_AUTHORITY_START -ffreestanding \
+	    -fno-stack-protector -Wall -Wextra -Werror "$authority_source"
 	build_native native-valid-osabi-six
 	printf '\123' | dd of="$out/native-valid-osabi-six" bs=1 seek=7 \
 	    conv=notrunc status=none
 	build_native native-bad-epoch -DSIX_NOTE_EPOCH=1
 	build_native native-bad-struct-size -DSIX_NOTE_STRUCT_SIZE=39
 	build_native native-bad-desc-size -DSIX_NOTE_HEADER_DESCSZ=32
-	build_native native-unsupported-feature -DSIX_NOTE_FEATURES=1
-	build_native native-newer-kernel -DSIX_NOTE_MIN_BUILD_ID=2
+	build_native native-unsupported-feature -DSIX_NOTE_FEATURES=2
+	build_native native-newer-kernel -DSIX_NOTE_MIN_BUILD_ID=3
 	build_native native-reserved-set -DSIX_NOTE_RESERVED0=1
 	build_native native-duplicate-note -DSIX_NOTE_DUPLICATE
 	build_native native-malformed-note -DSIX_NOTE_HEADER_DESCSZ=4294967295
@@ -146,6 +164,7 @@ build_machine()
 		printf 'source_commit=%s\n' "$source_commit"
 		printf 'source_tree=%s\n' "$source_tree"
 		printf 'machine=%s\n' "$arch"
+		printf 'run_id=%s\n' "$run_id"
 		printf 'kernel_run=%s\n' "$kernel_run"
 		printf 'world_run=%s\n' "$world_run"
 		printf 'compiler=%s\n' "$($cc --version | sed -n '1p')"

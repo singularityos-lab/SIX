@@ -6,7 +6,7 @@ set -eu
 
 artifact_dir=/usr/local/libexec/six-native-abi
 checker=$artifact_dir/exec-check
-accepted='native-valid native-valid-osabi-six'
+accepted='native-authority native-valid native-valid-osabi-six'
 rejected='native-bad-desc-size native-bad-epoch native-bad-struct-size
 native-duplicate-note native-malformed-note native-newer-kernel
 native-osabi-only native-oversized-note native-reserved-set

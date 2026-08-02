@@ -189,6 +189,7 @@ struct procdesc;
 struct racct;
 struct sbuf;
 struct sleepqueue;
+struct six_handle_table;
 struct socket;
 struct td_sched;
 struct thread;
@@ -778,6 +779,7 @@ struct proc {
 	TAILQ_HEAD(, kq_timer_cb_data)	p_kqtim_stop;	/* (c) */
 	LIST_ENTRY(proc) p_jaillist;	/* (d) Jail process linkage. */
 	u_int		p_execblock;	/* (c) Blockers for execve. */
+	struct six_handle_table *p_six_handles; /* (x) SIX handles. */
 };
 
 #define	p_session	p_pgrp->pg_session

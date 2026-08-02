@@ -339,6 +339,8 @@ int shared_page_fill(int size, int align, const void *data);
 void shared_page_write(int base, int size, const void *data);
 void exec_sysvec_init(void *param);
 void exec_sysvec_init_secondary(struct sysentvec *sv, struct sysentvec *sv2);
+void exec_sysvec_init_secondary_abi(struct sysentvec *sv,
+    struct sysentvec *sv2);
 void exec_inittk(void);
 
 void exit_onexit(struct proc *p);

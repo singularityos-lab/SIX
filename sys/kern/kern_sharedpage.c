@@ -313,8 +313,7 @@ exec_sysvec_init(void *param)
 	MPASS(sv->sv_shared_page_base != 0);
 
 	sv->sv_shared_page_obj = shared_page_obj;
-	if ((flags & SV_ABI_MASK) == SV_ABI_FREEBSD ||
-	    (flags & SV_ABI_MASK) == SV_ABI_SIX) {
+	if ((flags & SV_ABI_MASK) == SV_ABI_FREEBSD) {
 		if ((flags & SV_DSO_SIG) != 0) {
 			res = shared_page_fill((uintptr_t)sv->sv_szsigcode,
 			    16, sv->sv_sigcode);
@@ -389,4 +388,24 @@ exec_sysvec_init_secondary(struct sysentvec *sv, struct sysentvec *sv2)
 		return;
 	sv2->sv_timekeep_offset = sv->sv_timekeep_offset;
 	sv2->sv_fxrng_gen_offset = sv->sv_fxrng_gen_offset;
+}
+
+void
+exec_sysvec_init_secondary_abi(struct sysentvec *sv, struct sysentvec *sv2)
+{
+	MPASS(sv->sv_shared_page_obj != NULL);
+	MPASS(sv2->sv_shared_page_obj == NULL);
+	MPASS((sv->sv_flags & SV_ABI_MASK) == SV_ABI_FREEBSD);
+	MPASS((sv2->sv_flags & SV_ABI_MASK) == SV_ABI_SIX);
+	MPASS((sv2->sv_flags & (SV_SHP | SV_TIMEKEEP | SV_RNG_SEED_VER)) ==
+	    SV_SHP);
+	MPASS((sv2->sv_flags & SV_DSO_SIG) == (sv->sv_flags & SV_DSO_SIG));
+	MPASS(sv2->sv_shared_page_len == sv->sv_shared_page_len);
+	MPASS(sv2->sv_sigcode == sv->sv_sigcode);
+	MPASS(sv2->sv_szsigcode == sv->sv_szsigcode);
+	MPASS(sv2->sv_sigcodeoff == sv->sv_sigcodeoff);
+
+	sv2->sv_shared_page_obj = sv->sv_shared_page_obj;
+	sv2->sv_sigcode_offset = sv->sv_sigcode_offset;
+	sv2->sv_vdso_offset = sv->sv_vdso_offset;
 }

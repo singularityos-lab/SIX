@@ -169,7 +169,15 @@ static struct sysentvec elf64_six_sysvec = {
 	.sv_regset_begin = SET_BEGIN(__elfN(regset)),
 	.sv_regset_end	= SET_LIMIT(__elfN(regset)),
 };
-INIT_SYSENTVEC(six_elf64_sysvec, &elf64_six_sysvec);
+
+static void
+arm64_init_six_sysvec(void *arg __unused)
+{
+	exec_sysvec_init_secondary_abi(&elf64_freebsd_sysvec,
+	    &elf64_six_sysvec);
+}
+SYSINIT(six_elf64_sysvec, SI_SUB_EXEC + 1, SI_ORDER_ANY,
+    arm64_init_six_sysvec, NULL);
 #endif
 
 static const Elf64_Brandinfo freebsd_brand_info = {

@@ -2018,7 +2018,7 @@ exec_check_permissions(struct image_params *imgp)
 	/*
 	 *  Check for execute permission to file based on current credentials.
 	 */
-	if (!imgp->args->exec_vp_authorized) {
+	if (imgp->args == NULL || !imgp->args->exec_vp_authorized) {
 		error = VOP_ACCESS(vp, VEXEC, td->td_ucred, td);
 		if (error)
 			return (error);

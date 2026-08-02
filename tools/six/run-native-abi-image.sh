@@ -32,17 +32,17 @@ expected_base_inputs=881037f6a985338835d7b7f6779c474bb2833450dae2073ec3bbf2a97a3
 expected_prepared_base=d0e91ba15882677fada342ecf91fe4cfca280c809e6ef3a8deede05670804265
 expected_builder_base=a5289152ea5b9145cc89e58ab83186173e43b5ba1ed4e9358b8f357241476229
 expected_base_kernel=c57831ce90e2419b1acde303564af28f4e65e5b068febd4823551b6ed664c8f3
-expected_kernel=3733288a55174bfc484c52b0dcc92ffee669a5e7ee99b5a4839df647920428dc
-expected_kernel_stage=04668047d96c94c3b6fe877941015a8d0f81deaad9e94855238b9c62e18a3152
+expected_kernel=8b0d438ad1ebefca5dd103b541de210c67f647a55221fc9ad4ee9b0cbc87e79f
+expected_kernel_stage=046c9945480f1361539b9f303b796584c1fdba7382fcaf0306bd9bcc5ca05334
 expected_kernel_links=3b2a008e110bfc466c8ccb5a786c5dfc396aebf96539b66bf40c5f4e0dff4d3b
 expected_artifacts=0b19b14b498116fccf463a2a93bd42bda610093633f5a7240b14ad66fc22f479
-expected_native_build=7a244ac674423002b5c7b63b126cfbe1bcd83220744961fa0bf9e198c2088fd6
+expected_native_build=76107049d681e161047fde730f944990248f2a323f4bae0891bb3501e49231c4
 expected_ovmf_code=a5708766c49ee39db0f4e7e53d73376e2dbc0d45bf12501c0977c48412bf8902
 expected_ovmf_vars=5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e
-kernel_source_commit=a13f56cc2d7ce1f6ef67e47f03c7ec768d70902b
-kernel_source_tree=b526dcab3252545a7c0e0cc4f44861610f586563
-native_source_commit=a13f56cc2d7ce1f6ef67e47f03c7ec768d70902b
-native_source_tree=b526dcab3252545a7c0e0cc4f44861610f586563
+kernel_source_commit=496b7ed81fafc22361f689a602a6026581a69e69
+kernel_source_tree=0ee65a7f61f868f3e26446387bb1f8eb0a4d91c6
+native_source_commit=496b7ed81fafc22361f689a602a6026581a69e69
+native_source_tree=0ee65a7f61f868f3e26446387bb1f8eb0a4d91c6
 expected_modules=856
 expected_kernel_files=858
 expected_kernel_link_count=2
@@ -448,6 +448,9 @@ test "$boot_status" = 0 || {
 normalized=$run_dir/boot.normalized.log
 prlimit --fsize="$log_limit_bytes" tr -d '\r' < "$boot_log" > \
     "$normalized"
+kernel_source_short=$(printf '%.12s' "$kernel_source_commit")
+test "$(grep -Ec "^SIX 0\\.1-DEVELOPMENT main-n[0-9]+-${kernel_source_short} SIX$" \
+    "$normalized")" = 1
 grep -Fx 'atom[1]: booting, target=default.target' "$normalized"
 grep -Fx "SIX_ATOM_BOOT_OK ostype=SIX release=0.1-DEVELOPMENT ident=SIX bootfile=/boot/SIX/kernel kernel=$expected_kernel atom=$atom_sha256 pid1=sinit world=$world_source_commit" \
     "$normalized"
@@ -473,7 +476,7 @@ grep -Fx 'ATOM_CTL_LIST_RC=0' "$normalized"
 grep -Fx 'atom[1]: got signal terminated, shutting down' "$normalized"
 grep -Fx 'atom[1]: powering off' "$normalized"
 grep -Fx 'All buffers synced.' "$normalized"
-if grep -Eiq 'panic:|Fatal trap|SIX_ATOM_BOOT_FAIL|required unit .* failed|SIX_NATIVE_ABI_RUNTIME_FAIL|SIX_AUTHORITY_RACE_FAIL' \
+if grep -Eiq 'panic:|Fatal trap|SIX_ATOM_BOOT_FAIL|required unit .* failed|SIX_NATIVE_ABI_RUNTIME_FAIL|SIX_AUTHORITY_RACE_FAIL|^SIX .*dirty' \
     "$normalized"; then
 	echo "failure marker found in native SIX ABI boot log" >&2
 	exit 1

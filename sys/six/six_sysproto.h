@@ -75,6 +75,15 @@ struct six_event_take_args {
 struct six_handle_close_args {
 	char handle_l_[PADL_(const struct six_handle *)]; const struct six_handle * handle; char handle_r_[PADR_(const struct six_handle *)];
 };
+struct six_task_query_args {
+	char info_l_[PADL_(struct six_task_info *)]; struct six_task_info * info; char info_r_[PADR_(struct six_task_info *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_task_replace_args {
+	char image_l_[PADL_(const struct six_handle *)]; const struct six_handle * image; char image_r_[PADR_(const struct six_handle *)];
+	char desc_l_[PADL_(const struct six_task_replace_desc *)]; const struct six_task_replace_desc * desc; char desc_r_[PADR_(const struct six_task_replace_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
 int	sys_six_abi_query(struct thread *, struct six_abi_query_args *);
 int	sys_six_task_exit(struct thread *, struct six_task_exit_args *);
 int	sys_six_event_create(struct thread *, struct six_event_create_args *);
@@ -85,6 +94,8 @@ int	sys_six_handle_revoke(struct thread *, struct six_handle_revoke_args *);
 int	sys_six_event_signal(struct thread *, struct six_event_signal_args *);
 int	sys_six_event_take(struct thread *, struct six_event_take_args *);
 int	sys_six_handle_close(struct thread *, struct six_handle_close_args *);
+int	sys_six_task_query(struct thread *, struct six_task_query_args *);
+int	sys_six_task_replace(struct thread *, struct six_task_replace_args *);
 #define	SIX_SYS_AUE_six_abi_query	AUE_NULL
 #define	SIX_SYS_AUE_six_task_exit	AUE_EXIT
 #define	SIX_SYS_AUE_six_event_create	AUE_NULL
@@ -95,6 +106,8 @@ int	sys_six_handle_close(struct thread *, struct six_handle_close_args *);
 #define	SIX_SYS_AUE_six_event_signal	AUE_NULL
 #define	SIX_SYS_AUE_six_event_take	AUE_NULL
 #define	SIX_SYS_AUE_six_handle_close	AUE_NULL
+#define	SIX_SYS_AUE_six_task_query	AUE_NULL
+#define	SIX_SYS_AUE_six_task_replace	AUE_NULL
 
 #undef PAD_
 #undef PADL_

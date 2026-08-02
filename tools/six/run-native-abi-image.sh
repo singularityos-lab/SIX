@@ -46,8 +46,9 @@ native_source_tree=0ee65a7f61f868f3e26446387bb1f8eb0a4d91c6
 expected_modules=856
 expected_kernel_files=858
 expected_kernel_link_count=2
-expected_native_files=17
-accepted_count=3
+expected_native_files=18
+exec_accepted_count=3
+accepted_count=4
 rejected_count=13
 minimum_kb=$((20 * 1024 * 1024))
 run_budget_kb=$((6 * 1024 * 1024))
@@ -455,7 +456,9 @@ grep -Fx 'atom[1]: booting, target=default.target' "$normalized"
 grep -Fx "SIX_ATOM_BOOT_OK ostype=SIX release=0.1-DEVELOPMENT ident=SIX bootfile=/boot/SIX/kernel kernel=$expected_kernel atom=$atom_sha256 pid1=sinit world=$world_source_commit" \
     "$normalized"
 test "$(grep -Ec '^SIX_NATIVE_EXEC_OK path=.*/native-(authority|valid(-osabi-six)?)$' \
-    "$normalized")" = "$accepted_count"
+    "$normalized")" = "$exec_accepted_count"
+grep -Fx 'SIX_NATIVE_TASK_REPLACE_OK generation=2 old_handles=closed negative=8' \
+    "$normalized"
 test "$(grep -Ec '^SIX_NATIVE_REJECT_OK path=.*/native-[^ ]+ errno=8$' \
     "$normalized")" = "$rejected_count"
 grep -Fx "SIX_NATIVE_ABI_RUNTIME_OK accepted=$accepted_count rejected=$rejected_count" \

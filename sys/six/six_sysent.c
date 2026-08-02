@@ -24,4 +24,6 @@ struct sysent six_sysent[] = {
 	{ .sy_narg = AS(six_event_signal_args), .sy_call = (sy_call_t *)sys_six_event_signal, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 8 = six_event_signal */
 	{ .sy_narg = AS(six_event_take_args), .sy_call = (sy_call_t *)sys_six_event_take, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 9 = six_event_take */
 	{ .sy_narg = AS(six_handle_close_args), .sy_call = (sy_call_t *)sys_six_handle_close, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 10 = six_handle_close */
+	{ .sy_narg = AS(six_task_query_args), .sy_call = (sy_call_t *)sys_six_task_query, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 11 = six_task_query */
+	{ .sy_narg = AS(six_task_replace_args), .sy_call = (sy_call_t *)sys_six_task_replace, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 12 = six_task_replace */
 };

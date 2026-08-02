@@ -16,4 +16,6 @@ const char *six_syscallnames[] = {
 	"six_event_signal",			/* 8 = six_event_signal */
 	"six_event_take",			/* 9 = six_event_take */
 	"six_handle_close",			/* 10 = six_handle_close */
+	"six_task_query",			/* 11 = six_task_query */
+	"six_task_replace",			/* 12 = six_task_replace */
 };

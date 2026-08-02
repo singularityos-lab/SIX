@@ -12,6 +12,7 @@ struct thread;
 int	six_handle_onexec(struct proc *, struct image_params *);
 void	six_handle_onexec_old(struct thread *);
 void	six_handle_onexit(struct proc *);
+int	six_setid_allowed(struct thread *, struct image_params *);
 void	six_set_syscall_retval(struct thread *, int);
 
 #endif /* !_SIX_SIX_HANDLE_H_ */

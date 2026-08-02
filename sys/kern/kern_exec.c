@@ -480,6 +480,7 @@ do_execve(struct thread *td, struct image_args *args, struct mac *mac_p,
 	struct vnode *oldtextdvp, *newtextdvp;
 	char *oldbinname, *newbinname;
 	bool credential_changing;
+	bool direct_vnode;
 #ifdef MAC
 	struct label *interpvplabel = NULL;
 	bool will_transition;
@@ -497,6 +498,7 @@ do_execve(struct thread *td, struct image_args *args, struct mac *mac_p,
 	oldtextvp = oldtextdvp = NULL;
 	newtextvp = newtextdvp = NULL;
 	newbinname = oldbinname = NULL;
+	direct_vnode = args->exec_vp != NULL;
 #ifdef KTRACE
 	kiop = NULL;
 #endif
@@ -597,6 +599,17 @@ interpret:
 		    &imgp->freepath) != 0)
 			imgp->execpath = args->fname;
 		vn_lock(newtextvp, LK_SHARED | LK_RETRY);
+		AUDIT_ARG_VNODE1(newtextvp);
+		imgp->vp = newtextvp;
+	} else if (args->exec_vp != NULL) {
+		newtextvp = args->exec_vp;
+		args->exec_vp = NULL;
+		error = vn_lock(newtextvp, LK_SHARED | LK_RETRY);
+		if (error != 0) {
+			vrele(newtextvp);
+			newtextvp = NULL;
+			goto exec_fail;
+		}
 		AUDIT_ARG_VNODE1(newtextvp);
 		imgp->vp = newtextvp;
 	} else {
@@ -750,6 +763,10 @@ interpret:
 	 * activate the interpreter.
 	 */
 	if (imgp->interpreted) {
+		if (direct_vnode) {
+			error = ENOEXEC;
+			goto exec_fail_dealloc;
+		}
 		exec_unmap_first_page(imgp);
 		/*
 		 * The text reference needs to be removed for scripts.
@@ -1625,6 +1642,10 @@ exec_free_args(struct image_args *args)
 	if (args->fname_buf != NULL) {
 		free(args->fname_buf, M_TEMP);
 		args->fname_buf = NULL;
+	}
+	if (args->exec_vp != NULL) {
+		vrele(args->exec_vp);
+		args->exec_vp = NULL;
 	}
 }
 

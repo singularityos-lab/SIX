@@ -7,9 +7,10 @@ root=/mnt/six-native-root
 target=vtbd1
 
 for artifact in SIX/kernel kernel-stage.sha256 kernel-stage.links \
-    image-inputs native-abi/artifacts.sha256 native-abi/build.manifest \
-    native-abi/exec-check native-abi/native-valid \
-    native-abi/native-valid-osabi-six run-tests.sh \
+	image-inputs native-abi/artifacts.sha256 native-abi/build.manifest \
+	native-abi/exec-check native-abi/native-valid \
+	native-abi/native-valid-osabi-six native-abi/native-task-replace \
+	run-tests.sh \
     six-atom-boot-proof six-atom-poweroff units/default.target \
     units/six-atom-boot-proof.service units/six-native-abi-test.service \
     units/atom-poweroff.service units/atom-poweroff.timer; do

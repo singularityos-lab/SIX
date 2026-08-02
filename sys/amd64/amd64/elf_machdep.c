@@ -173,6 +173,7 @@ static struct sysentvec elf64_six_sysvec = {
 	.sv_maxssiz	= NULL,
 	.sv_flags	= SV_ABI_SIX | SV_ASLR | SV_LP64 | SV_SHP |
 	    SV_DSO_SIG,
+	.sv_setid_allowed = six_setid_allowed,
 	.sv_set_syscall_retval = six_set_syscall_retval,
 	.sv_fetch_syscall_args = cpu_fetch_syscall_args,
 	.sv_syscallnames = six_syscallnames,

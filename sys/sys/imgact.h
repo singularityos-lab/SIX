@@ -39,6 +39,7 @@
 #define MAXSHELLCMDLEN	PAGE_SIZE
 
 struct ucred;
+struct vnode;
 
 struct image_args {
 	char *buf;		/* pointer to string buffer */
@@ -53,6 +54,8 @@ struct image_args {
 	int argc;		/* count of argument strings */
 	int envc;		/* count of environment strings */
 	int fd;			/* file descriptor of the executable */
+	struct vnode *exec_vp;	/* owned executable vnode reference */
+	void *exec_data;		/* ABI-private execution data */
 };
 
 struct image_params {

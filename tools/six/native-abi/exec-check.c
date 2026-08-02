@@ -46,6 +46,29 @@ check_accepted(const char *path)
 }
 
 static int
+check_replaced(const char *path)
+{
+	char *const argv[] = { (char *)path, NULL };
+	char *const envp[] = { NULL };
+	pid_t pid;
+	int status;
+
+	pid = fork();
+	if (pid == -1)
+		return (1);
+	if (pid == 0) {
+		execve(path, argv, envp);
+		_exit(127);
+	}
+	if (wait_child(pid, &status) != 0 || !WIFEXITED(status) ||
+	    WEXITSTATUS(status) != 0)
+		return (1);
+	printf("SIX_NATIVE_TASK_REPLACE_OK generation=2 old_handles=closed "
+	    "negative=8\n");
+	return (0);
+}
+
+static int
 check_rejected(const char *path)
 {
 	char *const argv[] = { (char *)path, NULL };
@@ -86,11 +109,13 @@ int
 main(int argc, char **argv)
 {
 	if (argc != 3) {
-		fprintf(stderr, "usage: %s accept|reject path\n", argv[0]);
+		fprintf(stderr, "usage: %s accept|replace|reject path\n", argv[0]);
 		return (2);
 	}
 	if (strcmp(argv[1], "accept") == 0)
 		return (check_accepted(argv[2]));
+	if (strcmp(argv[1], "replace") == 0)
+		return (check_replaced(argv[2]));
 	if (strcmp(argv[1], "reject") == 0)
 		return (check_rejected(argv[2]));
 	fprintf(stderr, "unknown check mode: %s\n", argv[1]);

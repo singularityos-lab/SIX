@@ -69,3 +69,16 @@
 	    _In_ const struct six_handle *handle
 	);
 }
+11	AUE_NULL	STD|CAPENABLED {
+	int six_task_query(
+	    _Out_ struct six_task_info *info,
+	    uint32_t size
+	);
+}
+12	AUE_NULL	STD|CAPENABLED {
+	int six_task_replace(
+	    _In_ const struct six_handle *image,
+	    _In_ const struct six_task_replace_desc *desc,
+	    uint32_t size
+	);
+}

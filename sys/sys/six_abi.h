@@ -11,9 +11,11 @@
 #define	NT_SIX_ABI			1
 
 #define	SIX_ABI_EPOCH			0
-#define	SIX_ABI_KERNEL_BUILD_ID		2
+#define	SIX_ABI_KERNEL_BUILD_ID		3
 #define	SIX_ABI_FEATURE_AUTHORITY	0x0000000000000001
-#define	SIX_ABI_SUPPORTED_FEATURES	SIX_ABI_FEATURE_AUTHORITY
+#define	SIX_ABI_FEATURE_TASK_REPLACE	0x0000000000000002
+#define	SIX_ABI_SUPPORTED_FEATURES	(SIX_ABI_FEATURE_AUTHORITY | \
+					 SIX_ABI_FEATURE_TASK_REPLACE)
 
 #define	SIX_ABI_NOTE_SIZE		40
 #define	SIX_ABI_INFO_SIZE		48
@@ -57,14 +59,32 @@
 #define	SIX_HANDLE_INFO_GRANT_GEN_OFFSET	32
 #define	SIX_HANDLE_INFO_RESERVED_OFFSET	40
 
+#define	SIX_TASK_CONTEXT_WORDS		4
+#define	SIX_TASK_INFO_SIZE		64
+#define	SIX_TASK_INFO_SIZE_OFFSET	0
+#define	SIX_TASK_INFO_RESERVED0_OFFSET	4
+#define	SIX_TASK_INFO_GENERATION_OFFSET	8
+#define	SIX_TASK_INFO_IMAGE_OFFSET	16
+#define	SIX_TASK_INFO_CONTEXT_OFFSET	32
+
+#define	SIX_TASK_REPLACE_DESC_SIZE	64
+#define	SIX_TASK_REPLACE_SIZE_OFFSET	0
+#define	SIX_TASK_REPLACE_FLAGS_OFFSET	4
+#define	SIX_TASK_REPLACE_GENERATION_OFFSET 8
+#define	SIX_TASK_REPLACE_CONTEXT_OFFSET	16
+#define	SIX_TASK_REPLACE_RESERVED_OFFSET	48
+
 #define	SIX_OBJECT_EVENT		1
+#define	SIX_OBJECT_IMAGE		2
 
 #define	SIX_RIGHT_QUERY			0x0000000000000001
 #define	SIX_RIGHT_DERIVE		0x0000000000000002
 #define	SIX_RIGHT_REVOKE		0x0000000000000004
 #define	SIX_RIGHT_EVENT_SIGNAL		0x0000000000000100
 #define	SIX_RIGHT_EVENT_WAIT		0x0000000000000200
+#define	SIX_RIGHT_TASK_REPLACE		0x0000000000001000
 #define	SIX_RIGHTS_EVENT_ALL		0x0000000000000307
+#define	SIX_RIGHTS_IMAGE_ALL		0x0000000000001007
 
 #ifndef __ASSEMBLER__
 #include <sys/types.h>
@@ -101,6 +121,22 @@ struct six_handle_info {
 	uint64_t	shi_rights;
 	uint64_t	shi_grant_generation;
 	uint64_t	shi_reserved;
+};
+
+struct six_task_info {
+	uint32_t	sti_size;
+	uint32_t	sti_reserved0;
+	uint64_t	sti_generation;
+	struct six_handle sti_image;
+	uint64_t	sti_context[SIX_TASK_CONTEXT_WORDS];
+};
+
+struct six_task_replace_desc {
+	uint32_t	str_size;
+	uint32_t	str_flags;
+	uint64_t	str_expected_generation;
+	uint64_t	str_context[SIX_TASK_CONTEXT_WORDS];
+	uint64_t	str_reserved[2];
 };
 #endif
 

@@ -7,6 +7,7 @@ set -eu
 artifact_dir=/usr/local/libexec/six-native-abi
 checker=$artifact_dir/exec-check
 accepted='native-authority native-valid native-valid-osabi-six'
+task_replace=native-task-replace
 rejected='native-bad-desc-size native-bad-epoch native-bad-struct-size
 native-duplicate-note native-malformed-note native-newer-kernel
 native-osabi-only native-oversized-note native-reserved-set
@@ -43,6 +44,8 @@ for artifact in $accepted; do
 	"$checker" accept "$artifact_dir/$artifact" > /dev/console
 	accepted_count=$((accepted_count + 1))
 done
+"$checker" replace "$artifact_dir/$task_replace" > /dev/console
+accepted_count=$((accepted_count + 1))
 
 rejected_count=0
 for artifact in $rejected; do

@@ -7,6 +7,7 @@
 #include <sys/condvar.h>
 #include <sys/param.h>
 #include <sys/errno.h>
+#include <sys/imgact.h>
 #include <sys/kernel.h>
 #include <sys/kthread.h>
 #include <sys/libkern.h>
@@ -19,7 +20,10 @@
 #include <sys/sx.h>
 #include <sys/sysent.h>
 #include <sys/sysctl.h>
+#include <sys/syscallsubr.h>
 #include <sys/systm.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
 
 #include <machine/atomic.h>
 
@@ -35,6 +39,7 @@ struct six_object {
 	uint32_t	so_type;
 	struct mtx	so_lock;
 	uint64_t	so_event_value;
+	struct vnode	*so_image_vp;
 };
 
 struct six_authority {
@@ -61,9 +66,18 @@ struct six_handle_entry {
 };
 
 struct six_handle_table {
+	u_int		sht_refs;
 	struct mtx	sht_lock;
 	uint64_t	sht_id;
+	uint64_t	sht_task_generation;
+	struct six_handle sht_image;
+	uint64_t	sht_context[SIX_TASK_CONTEXT_WORDS];
 	struct six_handle_entry sht_entries[SIX_HANDLE_SLOT_COUNT];
+};
+
+struct six_task_transition {
+	uint64_t	stt_generation;
+	uint64_t	stt_context[SIX_TASK_CONTEXT_WORDS];
 };
 
 struct six_consumed_handle {
@@ -239,6 +253,38 @@ _Static_assert(offsetof(struct six_handle_info, shi_grant_generation) ==
 _Static_assert(offsetof(struct six_handle_info, shi_reserved) ==
     SIX_HANDLE_INFO_RESERVED_OFFSET,
     "SIX handle info reserved offset changed");
+_Static_assert(sizeof(struct six_task_info) == SIX_TASK_INFO_SIZE,
+    "SIX task info size changed");
+_Static_assert(offsetof(struct six_task_info, sti_size) ==
+    SIX_TASK_INFO_SIZE_OFFSET, "SIX task info size offset changed");
+_Static_assert(offsetof(struct six_task_info, sti_reserved0) ==
+    SIX_TASK_INFO_RESERVED0_OFFSET,
+    "SIX task info reserved offset changed");
+_Static_assert(offsetof(struct six_task_info, sti_generation) ==
+    SIX_TASK_INFO_GENERATION_OFFSET,
+    "SIX task info generation offset changed");
+_Static_assert(offsetof(struct six_task_info, sti_image) ==
+    SIX_TASK_INFO_IMAGE_OFFSET, "SIX task info image offset changed");
+_Static_assert(offsetof(struct six_task_info, sti_context) ==
+    SIX_TASK_INFO_CONTEXT_OFFSET,
+    "SIX task info context offset changed");
+_Static_assert(sizeof(struct six_task_replace_desc) ==
+    SIX_TASK_REPLACE_DESC_SIZE, "SIX task replacement size changed");
+_Static_assert(offsetof(struct six_task_replace_desc, str_size) ==
+    SIX_TASK_REPLACE_SIZE_OFFSET,
+    "SIX task replacement size offset changed");
+_Static_assert(offsetof(struct six_task_replace_desc, str_flags) ==
+    SIX_TASK_REPLACE_FLAGS_OFFSET,
+    "SIX task replacement flags offset changed");
+_Static_assert(offsetof(struct six_task_replace_desc,
+    str_expected_generation) == SIX_TASK_REPLACE_GENERATION_OFFSET,
+    "SIX task replacement generation offset changed");
+_Static_assert(offsetof(struct six_task_replace_desc, str_context) ==
+    SIX_TASK_REPLACE_CONTEXT_OFFSET,
+    "SIX task replacement context offset changed");
+_Static_assert(offsetof(struct six_task_replace_desc, str_reserved) ==
+    SIX_TASK_REPLACE_RESERVED_OFFSET,
+    "SIX task replacement reserved offset changed");
 
 static uint64_t
 six_random_id(void)
@@ -258,11 +304,27 @@ six_handle_table_alloc(void)
 	uint32_t slot;
 
 	table = malloc(sizeof(*table), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	refcount_init(&table->sht_refs, 1);
 	mtx_init(&table->sht_lock, "six handles", NULL, MTX_DEF);
 	table->sht_id = six_random_id();
 	for (slot = 0; slot < SIX_HANDLE_SLOT_COUNT; slot++)
 		table->sht_entries[slot].she_generation = 1;
 	return (table);
+}
+
+static struct six_object *
+six_image_alloc(struct vnode *vp)
+{
+	struct six_object *object;
+
+	object = malloc(sizeof(*object), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	refcount_init(&object->so_refs, 1);
+	object->so_id = six_random_id();
+	object->so_type = SIX_OBJECT_IMAGE;
+	object->so_image_vp = vp;
+	vrefact(vp);
+	mtx_init(&object->so_lock, "six image", NULL, MTX_DEF);
+	return (object);
 }
 
 static struct six_object *
@@ -285,6 +347,8 @@ six_object_drop(struct six_object *object)
 
 	if (!refcount_release(&object->so_refs))
 		return;
+	if (object->so_type == SIX_OBJECT_IMAGE)
+		vrele(object->so_image_vp);
 	mtx_destroy(&object->so_lock);
 	free(object, M_SIX_HANDLE);
 }
@@ -395,6 +459,8 @@ six_object_rights(const struct six_object *object)
 	switch (object->so_type) {
 	case SIX_OBJECT_EVENT:
 		return (SIX_RIGHTS_EVENT_ALL);
+	case SIX_OBJECT_IMAGE:
+		return (SIX_RIGHTS_IMAGE_ALL);
 	default:
 		return (0);
 	}
@@ -410,12 +476,18 @@ six_rights_subset(uint64_t requested, uint64_t current)
 static int
 six_handle_table_get(struct proc *p, struct six_handle_table **tablep)
 {
+	struct six_handle_table *table;
 
 	if (SV_PROC_ABI(p) != SV_ABI_SIX)
 		return (EPROTONOSUPPORT);
-	if (p->p_six_handles == NULL)
+	PROC_LOCK(p);
+	table = p->p_six_handles;
+	if (table != NULL)
+		refcount_acquire(&table->sht_refs);
+	PROC_UNLOCK(p);
+	if (table == NULL)
 		return (ENXIO);
-	*tablep = p->p_six_handles;
+	*tablep = table;
 	return (0);
 }
 
@@ -542,10 +614,10 @@ six_handle_consume(struct six_handle_table *table,
 	if (error == 0) {
 		rights = entry->she_rights & grant->sg_rights &
 		    six_object_rights(object);
-		if (!six_rights_subset(required, rights))
-			error = ENOTCAPABLE;
-		else if (type != 0 && object->so_type != type)
+		if (type != 0 && object->so_type != type)
 			error = ENOTTY;
+		else if (!six_rights_subset(required, rights))
+			error = ENOTCAPABLE;
 		else if (!six_grant_lineage_live(grant))
 			error = ECANCELED;
 	}
@@ -577,6 +649,8 @@ six_handle_table_drop(struct six_handle_table *table)
 	struct six_grant *grant;
 	uint32_t slot;
 
+	if (!refcount_release(&table->sht_refs))
+		return;
 	for (slot = 0; slot < SIX_HANDLE_SLOT_COUNT; slot++) {
 		grant = table->sht_entries[slot].she_grant;
 		if (grant != NULL)
@@ -591,18 +665,49 @@ six_handle_table_destroy(struct proc *p)
 {
 	struct six_handle_table *table;
 
+	PROC_LOCK(p);
 	table = p->p_six_handles;
-	if (table == NULL)
-		return;
 	p->p_six_handles = NULL;
-	six_handle_table_drop(table);
+	PROC_UNLOCK(p);
+	if (table != NULL)
+		six_handle_table_drop(table);
 }
 
 int
-six_handle_onexec(struct proc *p, struct image_params *imgp __unused)
+six_handle_onexec(struct proc *p, struct image_params *imgp)
 {
+	const struct six_task_transition *transition;
+	struct six_handle_table *table;
+	struct six_object *object;
+	struct six_grant *grant;
+	int error;
+
 	six_handle_table_destroy(p);
-	p->p_six_handles = six_handle_table_alloc();
+	table = six_handle_table_alloc();
+	transition = imgp->args->exec_data;
+	if (transition == NULL)
+		table->sht_task_generation = 1;
+	else {
+		table->sht_task_generation = transition->stt_generation;
+		memcpy(table->sht_context, transition->stt_context,
+		    sizeof(table->sht_context));
+	}
+	object = six_image_alloc(imgp->vp);
+	grant = six_grant_alloc_root(object, SIX_RIGHTS_IMAGE_ALL);
+	mtx_lock(&table->sht_lock);
+	error = six_handle_install_locked(table, grant, SIX_RIGHTS_IMAGE_ALL,
+	    &table->sht_image);
+	mtx_unlock(&table->sht_lock);
+	if (error != 0) {
+		six_grant_drop(grant);
+		six_handle_table_drop(table);
+		return (error);
+	}
+	PROC_LOCK(p);
+	KASSERT(p->p_six_handles == NULL,
+	    ("SIX handle table published twice during exec"));
+	p->p_six_handles = table;
+	PROC_UNLOCK(p);
 	return (0);
 }
 
@@ -620,6 +725,14 @@ six_handle_onexit(struct proc *p)
 
 	six_handle_table_destroy(p);
 	exit_onexit(p);
+}
+
+int
+six_setid_allowed(struct thread *td __unused,
+    struct image_params *imgp __unused)
+{
+
+	return (0);
 }
 
 static int
@@ -729,7 +842,8 @@ six_handle_restrict_value(struct six_handle_table *table,
 	uint64_t rights;
 	int error;
 
-	if (!six_rights_subset(requested, SIX_RIGHTS_EVENT_ALL))
+	if (!six_rights_subset(requested,
+	    SIX_RIGHTS_EVENT_ALL | SIX_RIGHTS_IMAGE_ALL))
 		return (EINVAL);
 	error = six_handle_pin(table, handle, &grant);
 	if (error != 0)
@@ -848,6 +962,118 @@ six_event_take_value(struct six_handle_table *table,
 	return (error);
 }
 
+static void
+six_task_query_value(struct six_handle_table *table,
+    struct six_task_info *info)
+{
+
+	memset(info, 0, sizeof(*info));
+	mtx_lock(&table->sht_lock);
+	info->sti_size = sizeof(*info);
+	info->sti_generation = table->sht_task_generation;
+	info->sti_image = table->sht_image;
+	memcpy(info->sti_context, table->sht_context,
+	    sizeof(info->sti_context));
+	mtx_unlock(&table->sht_lock);
+}
+
+int
+sys_six_task_query(struct thread *td, struct six_task_query_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_task_info info;
+	int error;
+
+	if (uap->size != sizeof(info))
+		return (EINVAL);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	six_task_query_value(table, &info);
+	error = copyout(&info, uap->info, sizeof(info));
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_task_replace(struct thread *td, struct six_task_replace_args *uap)
+{
+	struct six_consumed_handle consumed;
+	struct six_handle_table *table;
+	struct six_task_replace_desc desc;
+	struct six_task_transition transition;
+	struct image_args args;
+	struct six_handle image;
+	struct vmspace *oldvmspace;
+	struct vnode *vp;
+	uint64_t generation;
+	int error;
+
+	if (uap->size != sizeof(desc))
+		return (EINVAL);
+	error = copyin(uap->desc, &desc, sizeof(desc));
+	if (error != 0)
+		return (error);
+	if (desc.str_size != sizeof(desc) || desc.str_flags != 0 ||
+	    desc.str_expected_generation == 0 || desc.str_reserved[0] != 0 ||
+	    desc.str_reserved[1] != 0)
+		return (EINVAL);
+	error = six_handle_copyin(uap->image, &image);
+	if (error != 0)
+		return (error);
+
+	error = pre_execve(td, &oldvmspace);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		goto out_post;
+	mtx_lock(&table->sht_lock);
+	generation = table->sht_task_generation;
+	mtx_unlock(&table->sht_lock);
+	if (desc.str_expected_generation != generation) {
+		error = ESTALE;
+		goto out_table;
+	}
+	if (generation == UINT64_MAX) {
+		error = EOVERFLOW;
+		goto out_table;
+	}
+	error = six_handle_consume(table, &image, SIX_RIGHT_TASK_REPLACE,
+	    SIX_OBJECT_IMAGE, &consumed);
+	if (error != 0)
+		goto out_table;
+	vp = consumed.sch_object->so_image_vp;
+	vrefact(vp);
+	six_handle_release(&consumed);
+	six_handle_table_drop(table);
+
+	memset(&transition, 0, sizeof(transition));
+	transition.stt_generation = generation + 1;
+	memcpy(transition.stt_context, desc.str_context,
+	    sizeof(transition.stt_context));
+	memset(&args, 0, sizeof(args));
+	args.exec_vp = vp;
+	args.exec_data = &transition;
+	error = exec_alloc_args(&args);
+	if (error == 0)
+		error = exec_args_add_fname(&args, NULL, UIO_SYSSPACE);
+	if (error == 0)
+		error = exec_args_add_arg(&args, "six-task", UIO_SYSSPACE);
+	if (error == 0)
+		error = kern_execve(td, &args, NULL, oldvmspace);
+	else
+		exec_free_args(&args);
+	post_execve(td, error, oldvmspace);
+	return (error);
+
+out_table:
+	six_handle_table_drop(table);
+out_post:
+	post_execve(td, error, oldvmspace);
+	return (error);
+}
+
 int
 sys_six_event_create(struct thread *td, struct six_event_create_args *uap)
 {
@@ -863,11 +1089,12 @@ sys_six_event_create(struct thread *td, struct six_event_create_args *uap)
 		return (error);
 	error = six_event_create_value(table, uap->initial, uap->rights,
 	    &handle);
-	if (error != 0)
-		return (error);
-	error = copyout(&handle, uap->handle, sizeof(handle));
-	if (error != 0)
-		(void)six_handle_close_value(table, &handle);
+	if (error == 0) {
+		error = copyout(&handle, uap->handle, sizeof(handle));
+		if (error != 0)
+			(void)six_handle_close_value(table, &handle);
+	}
+	six_handle_table_drop(table);
 	return (error);
 }
 
@@ -888,9 +1115,10 @@ sys_six_handle_query(struct thread *td, struct six_handle_query_args *uap)
 	if (error != 0)
 		return (error);
 	error = six_handle_query_value(table, &handle, &info);
-	if (error != 0)
-		return (error);
-	return (copyout(&info, uap->info, sizeof(info)));
+	if (error == 0)
+		error = copyout(&info, uap->info, sizeof(info));
+	six_handle_table_drop(table);
+	return (error);
 }
 
 int
@@ -910,11 +1138,12 @@ sys_six_handle_derive(struct thread *td, struct six_handle_derive_args *uap)
 		return (error);
 	error = six_handle_derive_value(table, &handle, uap->rights,
 	    &new_handle);
-	if (error != 0)
-		return (error);
-	error = copyout(&new_handle, uap->derived, sizeof(new_handle));
-	if (error != 0)
-		(void)six_handle_close_value(table, &new_handle);
+	if (error == 0) {
+		error = copyout(&new_handle, uap->derived, sizeof(new_handle));
+		if (error != 0)
+			(void)six_handle_close_value(table, &new_handle);
+	}
+	six_handle_table_drop(table);
 	return (error);
 }
 
@@ -926,7 +1155,8 @@ sys_six_handle_restrict(struct thread *td,
 	struct six_handle handle;
 	int error;
 
-	if (!six_rights_subset(uap->rights, SIX_RIGHTS_EVENT_ALL))
+	if (!six_rights_subset(uap->rights,
+	    SIX_RIGHTS_EVENT_ALL | SIX_RIGHTS_IMAGE_ALL))
 		return (EINVAL);
 	error = six_handle_copyin(uap->handle, &handle);
 	if (error != 0)
@@ -934,7 +1164,9 @@ sys_six_handle_restrict(struct thread *td,
 	error = six_handle_table_get(td->td_proc, &table);
 	if (error != 0)
 		return (error);
-	return (six_handle_restrict_value(table, &handle, uap->rights));
+	error = six_handle_restrict_value(table, &handle, uap->rights);
+	six_handle_table_drop(table);
+	return (error);
 }
 
 int
@@ -951,7 +1183,9 @@ sys_six_handle_revoke(struct thread *td,
 	error = six_handle_table_get(td->td_proc, &table);
 	if (error != 0)
 		return (error);
-	return (six_handle_revoke_value(table, &handle));
+	error = six_handle_revoke_value(table, &handle);
+	six_handle_table_drop(table);
+	return (error);
 }
 
 int
@@ -969,7 +1203,9 @@ sys_six_event_signal(struct thread *td, struct six_event_signal_args *uap)
 	error = six_handle_table_get(td->td_proc, &table);
 	if (error != 0)
 		return (error);
-	return (six_event_signal_value(table, &handle, uap->value));
+	error = six_event_signal_value(table, &handle, uap->value);
+	six_handle_table_drop(table);
+	return (error);
 }
 
 int
@@ -987,7 +1223,9 @@ sys_six_event_take(struct thread *td, struct six_event_take_args *uap)
 	error = six_handle_table_get(td->td_proc, &table);
 	if (error != 0)
 		return (error);
-	return (six_event_take_value(table, &handle, uap->value));
+	error = six_event_take_value(table, &handle, uap->value);
+	six_handle_table_drop(table);
+	return (error);
 }
 
 int
@@ -1003,7 +1241,9 @@ sys_six_handle_close(struct thread *td, struct six_handle_close_args *uap)
 	error = six_handle_table_get(td->td_proc, &table);
 	if (error != 0)
 		return (error);
-	return (six_handle_close_value(table, &handle));
+	error = six_handle_close_value(table, &handle);
+	six_handle_table_drop(table);
+	return (error);
 }
 
 #ifdef SIX_DEVELOPMENT_NATIVE

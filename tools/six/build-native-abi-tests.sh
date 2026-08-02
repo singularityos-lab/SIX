@@ -80,8 +80,10 @@ build_machine()
 	toolsysroot=${toolbin%/usr/bin}
 	kernel_obj=$obj_root/$arch/$kernel_run$root/$arch.$target_arch/sys/SIX
 	authority_source=$root/tools/six/native-abi/authority.c
+	task_source=$root/tools/six/native-abi/task-replace.c
 
-	for artifact in "$source" "$authority_source" "$toolbin/ld"; do
+	for artifact in "$source" "$authority_source" "$task_source" \
+	    "$toolbin/ld"; do
 		if [ ! -e "$artifact" ]; then
 			echo "missing $arch native ABI input: $artifact" >&2
 			exit 1
@@ -106,14 +108,16 @@ build_machine()
 	build_native native-valid
 	build_native native-authority -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$authority_source"
+	build_native native-task-replace -DSIX_AUTHORITY_START -ffreestanding \
+	    -fno-stack-protector -Wall -Wextra -Werror "$task_source"
 	build_native native-valid-osabi-six
 	printf '\123' | dd of="$out/native-valid-osabi-six" bs=1 seek=7 \
 	    conv=notrunc status=none
 	build_native native-bad-epoch -DSIX_NOTE_EPOCH=1
 	build_native native-bad-struct-size -DSIX_NOTE_STRUCT_SIZE=39
 	build_native native-bad-desc-size -DSIX_NOTE_HEADER_DESCSZ=32
-	build_native native-unsupported-feature -DSIX_NOTE_FEATURES=2
-	build_native native-newer-kernel -DSIX_NOTE_MIN_BUILD_ID=3
+	build_native native-unsupported-feature -DSIX_NOTE_FEATURES=4
+	build_native native-newer-kernel -DSIX_NOTE_MIN_BUILD_ID=4
 	build_native native-reserved-set -DSIX_NOTE_RESERVED0=1
 	build_native native-duplicate-note -DSIX_NOTE_DUPLICATE
 	build_native native-malformed-note -DSIX_NOTE_HEADER_DESCSZ=4294967295

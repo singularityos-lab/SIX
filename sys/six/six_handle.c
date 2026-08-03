@@ -6,9 +6,12 @@
 
 #include <sys/condvar.h>
 #include <sys/param.h>
+#include <sys/caprights.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
 #include <sys/event.h>
+#include <sys/file.h>
+#include <sys/filedesc.h>
 #include <sys/imgact.h>
 #include <sys/kernel.h>
 #include <sys/kthread.h>
@@ -21,6 +24,7 @@
 #include <sys/refcount.h>
 #include <sys/reboot.h>
 #include <sys/resourcevar.h>
+#include <sys/sched.h>
 #include <sys/signalvar.h>
 #include <sys/six_abi.h>
 #include <sys/sx.h>
@@ -30,7 +34,9 @@
 #include <sys/systm.h>
 #include <sys/ucred.h>
 #include <sys/uio.h>
+#include <sys/unistd.h>
 #include <sys/vnode.h>
+#include <sys/wait.h>
 
 #include <machine/atomic.h>
 
@@ -56,6 +62,9 @@ struct six_object {
 	struct mtx	so_lock;
 	uint64_t	so_event_value;
 	struct vnode	*so_image_vp;
+	struct file	*so_task_file;
+	bool		so_task_reaped;
+	bool		so_task_waiting;
 };
 
 struct six_authority {
@@ -87,6 +96,9 @@ struct six_handle_table {
 	uint64_t	sht_id;
 	uint64_t	sht_task_generation;
 	uint64_t	sht_authority_ceiling;
+	uint64_t	sht_task_clones;
+	uint64_t	sht_task_waits;
+	uint64_t	sht_task_failures;
 	uint32_t	sht_flags;
 	struct six_handle sht_image;
 	struct six_handle sht_principal;
@@ -336,6 +348,30 @@ _Static_assert(offsetof(struct six_task_replace_desc, str_context) ==
 _Static_assert(offsetof(struct six_task_replace_desc, str_reserved) ==
     SIX_TASK_REPLACE_RESERVED_OFFSET,
     "SIX task replacement reserved offset changed");
+_Static_assert(sizeof(struct six_task_clone_desc) ==
+    SIX_TASK_CLONE_DESC_SIZE, "SIX task clone size changed");
+_Static_assert(offsetof(struct six_task_clone_desc, stc_size) ==
+    SIX_TASK_CLONE_SIZE_OFFSET, "SIX task clone size offset changed");
+_Static_assert(offsetof(struct six_task_clone_desc, stc_flags) ==
+    SIX_TASK_CLONE_FLAGS_OFFSET, "SIX task clone flags offset changed");
+_Static_assert(offsetof(struct six_task_clone_desc, stc_context) ==
+    SIX_TASK_CLONE_CONTEXT_OFFSET, "SIX task clone context offset changed");
+_Static_assert(offsetof(struct six_task_clone_desc, stc_reserved) ==
+    SIX_TASK_CLONE_RESERVED_OFFSET,
+    "SIX task clone reserved offset changed");
+_Static_assert(sizeof(struct six_task_wait_info) ==
+    SIX_TASK_WAIT_INFO_SIZE, "SIX task wait size changed");
+_Static_assert(offsetof(struct six_task_wait_info, swi_size) ==
+    SIX_TASK_WAIT_SIZE_OFFSET, "SIX task wait size offset changed");
+_Static_assert(offsetof(struct six_task_wait_info, swi_flags) ==
+    SIX_TASK_WAIT_FLAGS_OFFSET, "SIX task wait flags offset changed");
+_Static_assert(offsetof(struct six_task_wait_info, swi_status) ==
+    SIX_TASK_WAIT_STATUS_OFFSET, "SIX task wait status offset changed");
+_Static_assert(offsetof(struct six_task_wait_info, swi_reason) ==
+    SIX_TASK_WAIT_REASON_OFFSET, "SIX task wait reason offset changed");
+_Static_assert(offsetof(struct six_task_wait_info, swi_reserved) ==
+    SIX_TASK_WAIT_RESERVED_OFFSET,
+    "SIX task wait reserved offset changed");
 
 static uint64_t
 six_random_id(void)
@@ -420,6 +456,19 @@ six_power_alloc(void)
 	return (object);
 }
 
+static struct six_object *
+six_task_alloc(void)
+{
+	struct six_object *object;
+
+	object = malloc(sizeof(*object), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	refcount_init(&object->so_refs, 1);
+	object->so_id = six_random_id();
+	object->so_type = SIX_OBJECT_TASK;
+	mtx_init(&object->so_lock, "six task", NULL, MTX_DEF);
+	return (object);
+}
+
 static void
 six_object_hold(struct six_object *object)
 {
@@ -430,11 +479,16 @@ six_object_hold(struct six_object *object)
 static void
 six_object_drop(struct six_object *object)
 {
+	struct file *task_file;
 
 	if (!refcount_release(&object->so_refs))
 		return;
 	if (object->so_type == SIX_OBJECT_IMAGE)
 		vrele(object->so_image_vp);
+	task_file = object->so_task_file;
+	object->so_task_file = NULL;
+	if (task_file != NULL)
+		fdrop(task_file, curthread);
 	mtx_destroy(&object->so_lock);
 	free(object, M_SIX_HANDLE);
 }
@@ -553,6 +607,8 @@ six_object_rights(const struct six_object *object)
 		return (SIX_RIGHTS_DOMAIN_SELF);
 	case SIX_OBJECT_POWER:
 		return (SIX_RIGHTS_POWER_ALL);
+	case SIX_OBJECT_TASK:
+		return (SIX_RIGHTS_TASK_ALL);
 	default:
 		return (0);
 	}
@@ -748,10 +804,21 @@ six_handle_consume(struct six_handle_table *table,
 }
 
 static void
+six_handle_unlock(struct six_consumed_handle *consumed)
+{
+
+	KASSERT(consumed->sch_authority != NULL,
+	    ("SIX consumed handle is not locked"));
+	sx_sunlock(&consumed->sch_authority->sa_lock);
+	consumed->sch_authority = NULL;
+}
+
+static void
 six_handle_release(struct six_consumed_handle *consumed)
 {
 
-	sx_sunlock(&consumed->sch_authority->sa_lock);
+	if (consumed->sch_authority != NULL)
+		sx_sunlock(&consumed->sch_authority->sa_lock);
 	six_grant_drop(consumed->sch_grant);
 }
 
@@ -1109,8 +1176,17 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 		    six_identity_alloc(SIX_OBJECT_PRINCIPAL);
 		table->sht_domain_object = six_identity_alloc(SIX_OBJECT_DOMAIN);
 		table->sht_power_object = six_power_alloc();
-		table->sht_authority_ceiling = SIX_RIGHT_TASK_REPLACE;
+		table->sht_authority_ceiling = SIX_RIGHT_TASK_REPLACE |
+		    SIX_RIGHT_TASK_CLONE;
 	} else {
+		mtx_lock(&transition->stt_previous->sht_lock);
+		table->sht_task_clones =
+		    transition->stt_previous->sht_task_clones;
+		table->sht_task_waits =
+		    transition->stt_previous->sht_task_waits;
+		table->sht_task_failures =
+		    transition->stt_previous->sht_task_failures;
+		mtx_unlock(&transition->stt_previous->sht_lock);
 		six_object_hold(
 		    transition->stt_previous->sht_principal_object);
 		table->sht_principal_object =
@@ -1314,6 +1390,105 @@ six_handle_derive_value(struct six_handle_table *table,
 }
 
 static int
+six_handle_clone_to_table(struct six_handle_table *parent,
+    const struct six_handle *handle, uint64_t requested,
+    struct six_handle_table *child, struct six_handle *child_handle)
+{
+	struct six_handle_entry *entry;
+	struct six_authority *authority;
+	struct six_grant *child_grant, *parent_grant;
+	uint64_t rights;
+	int error;
+
+	error = six_handle_pin(parent, handle, &parent_grant);
+	if (error != 0)
+		return (error);
+	child_grant = six_grant_alloc_child(parent_grant, requested);
+	authority = parent_grant->sg_authority;
+	sx_xlock(&authority->sa_lock);
+	mtx_lock(&parent->sht_lock);
+	error = six_handle_validate_locked(parent, handle, &entry);
+	if (error == 0 && entry->she_grant != parent_grant)
+		error = ESTALE;
+	if (error == 0) {
+		rights = entry->she_rights & parent_grant->sg_rights &
+		    six_object_rights(authority->sa_object);
+		if (!six_rights_subset(requested, rights))
+			error = ENOTCAPABLE;
+		else if (!six_grant_lineage_live(parent_grant))
+			error = ECANCELED;
+	}
+	if (error == 0) {
+		mtx_lock(&child->sht_lock);
+		error = six_handle_install_locked(child, child_grant, requested,
+		    child_handle);
+		mtx_unlock(&child->sht_lock);
+	}
+	mtx_unlock(&parent->sht_lock);
+	sx_xunlock(&authority->sa_lock);
+	six_grant_drop(parent_grant);
+	if (error != 0)
+		six_grant_drop(child_grant);
+	return (error);
+}
+
+static int
+six_handle_table_clone(struct six_handle_table *parent,
+    const struct six_task_clone_desc *desc,
+    struct six_handle_table **childp)
+{
+	struct six_handle_table *child;
+	struct six_handle domain, image, principal;
+	int error;
+
+	child = six_handle_table_alloc();
+	child->sht_task_generation = 1;
+	child->sht_authority_ceiling = SIX_RIGHT_TASK_REPLACE;
+	memcpy(child->sht_context, desc->stc_context,
+	    sizeof(child->sht_context));
+
+	mtx_lock(&parent->sht_lock);
+	child->sht_flags = parent->sht_flags;
+	child->sht_image_object = parent->sht_image_object;
+	child->sht_principal_object = parent->sht_principal_object;
+	child->sht_domain_object = parent->sht_domain_object;
+	image = parent->sht_image;
+	principal = parent->sht_principal;
+	domain = parent->sht_domain;
+	if (child->sht_image_object != NULL)
+		six_object_hold(child->sht_image_object);
+	if (child->sht_principal_object != NULL)
+		six_object_hold(child->sht_principal_object);
+	if (child->sht_domain_object != NULL)
+		six_object_hold(child->sht_domain_object);
+	mtx_unlock(&parent->sht_lock);
+	if (child->sht_image_object == NULL ||
+	    child->sht_principal_object == NULL ||
+	    child->sht_domain_object == NULL) {
+		error = ESTALE;
+		goto fail;
+	}
+
+	error = six_handle_clone_to_table(parent, &image,
+	    SIX_RIGHTS_IMAGE_ALL, child, &child->sht_image);
+	if (error == 0)
+		error = six_handle_clone_to_table(parent,
+		    &principal, SIX_RIGHTS_PRINCIPAL_SELF, child,
+		    &child->sht_principal);
+	if (error == 0)
+		error = six_handle_clone_to_table(parent, &domain,
+		    SIX_RIGHTS_DOMAIN_SELF, child, &child->sht_domain);
+	if (error != 0)
+		goto fail;
+	*childp = child;
+	return (0);
+
+fail:
+	six_handle_table_drop(child);
+	return (error);
+}
+
+static int
 six_handle_restrict_value(struct six_handle_table *table,
     const struct six_handle *handle, uint64_t requested)
 {
@@ -1325,7 +1500,7 @@ six_handle_restrict_value(struct six_handle_table *table,
 
 	if (!six_rights_subset(requested,
 	    SIX_RIGHTS_EVENT_ALL | SIX_RIGHTS_IMAGE_ALL |
-	    SIX_RIGHTS_POWER_ALL))
+	    SIX_RIGHTS_TASK_ALL | SIX_RIGHTS_POWER_ALL))
 		return (EINVAL);
 	error = six_handle_pin(table, handle, &grant);
 	if (error != 0)
@@ -1481,6 +1656,207 @@ sys_six_task_query(struct thread *td, struct six_task_query_args *uap)
 	return (error);
 }
 
+static void
+six_task_schedule(struct proc *child)
+{
+	struct thread *child_td;
+
+	child_td = FIRST_THREAD_IN_PROC(child);
+	thread_lock(child_td);
+	TD_SET_CAN_RUN(child_td);
+	sched_add(child_td, SRQ_BORING);
+}
+
+int
+sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
+{
+	struct six_handle_table *child_table, *parent_table;
+	struct six_task_clone_desc desc;
+	struct six_handle task_handle;
+	struct six_object *task_object;
+	struct six_grant *task_grant;
+	struct fork_req fr;
+	struct proc *child;
+	struct file *task_file;
+	int error, pd_fd;
+
+	if (uap->size != sizeof(desc))
+		return (EINVAL);
+	error = copyin(uap->desc, &desc, sizeof(desc));
+	if (error != 0)
+		return (error);
+	if (desc.stc_size != sizeof(desc) || desc.stc_flags != 0 ||
+	    desc.stc_reserved[0] != 0 || desc.stc_reserved[1] != 0)
+		return (EINVAL);
+	error = six_handle_table_get(td->td_proc, &parent_table);
+	if (error != 0)
+		return (error);
+	mtx_lock(&parent_table->sht_lock);
+	if (!six_rights_subset(SIX_RIGHT_TASK_CLONE,
+	    parent_table->sht_authority_ceiling))
+		error = ENOTCAPABLE;
+	else if (parent_table->sht_task_clones == UINT64_MAX)
+		error = EOVERFLOW;
+	else
+		error = 0;
+	mtx_unlock(&parent_table->sht_lock);
+	if (error != 0)
+		goto out_parent;
+	error = six_handle_table_clone(parent_table, &desc, &child_table);
+	if (error != 0)
+		goto out_parent;
+
+	task_object = six_task_alloc();
+	six_object_hold(task_object);
+	task_grant = six_grant_alloc_root(task_object, SIX_RIGHTS_TASK_ALL);
+	mtx_lock(&parent_table->sht_lock);
+	error = six_handle_install_locked(parent_table, task_grant,
+	    SIX_RIGHTS_TASK_ALL, &task_handle);
+	mtx_unlock(&parent_table->sht_lock);
+	if (error != 0) {
+		six_grant_drop(task_grant);
+		goto out_object;
+	}
+	memset(&fr, 0, sizeof(fr));
+	pd_fd = -1;
+	fr.fr_flags = RFCFDG | RFPROC | RFSTOPPED | RFPROCDESC;
+	fr.fr_procp = &child;
+	fr.fr_pd_fd = &pd_fd;
+	error = fork1(td, &fr);
+	if (error != 0)
+		goto out_handle;
+
+	PROC_LOCK(child);
+	KASSERT(child->p_six_handles == NULL,
+	    ("forked SIX task already has handles"));
+	child->p_six_handles = child_table;
+	PROC_UNLOCK(child);
+	child_table = NULL;
+
+	error = fget(td, pd_fd, &cap_no_rights, &task_file);
+	if (error != 0) {
+		(void)kern_close(td, pd_fd);
+		goto out_child;
+	}
+	fdclose(td, task_file, pd_fd);
+	mtx_lock(&task_object->so_lock);
+	task_object->so_task_file = task_file;
+	mtx_unlock(&task_object->so_lock);
+
+	error = copyout(&task_handle, uap->task, sizeof(task_handle));
+	if (error != 0)
+		goto out_child;
+	mtx_lock(&parent_table->sht_lock);
+	if (parent_table->sht_task_clones != UINT64_MAX)
+		parent_table->sht_task_clones++;
+	mtx_unlock(&parent_table->sht_lock);
+	six_task_schedule(child);
+	td->td_retval[0] = SIX_TASK_CLONE_PARENT;
+	six_object_drop(task_object);
+	six_handle_table_drop(parent_table);
+	return (0);
+
+out_child:
+	(void)six_handle_close_value(parent_table, &task_handle);
+	six_object_drop(task_object);
+	six_task_schedule(child);
+	six_handle_table_drop(parent_table);
+	return (error);
+out_handle:
+	(void)six_handle_close_value(parent_table, &task_handle);
+out_object:
+	six_object_drop(task_object);
+	six_handle_table_drop(child_table);
+out_parent:
+	six_handle_table_drop(parent_table);
+	return (error);
+}
+
+int
+sys_six_task_wait(struct thread *td, struct six_task_wait_args *uap)
+{
+	struct six_consumed_handle consumed;
+	struct six_handle_table *table;
+	struct six_task_wait_info info;
+	struct six_handle task;
+	struct file *task_file;
+	bool failed;
+	int error, status;
+
+	if (uap->size != sizeof(info))
+		return (EINVAL);
+	error = six_handle_copyin(uap->task, &task);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_handle_consume(table, &task, SIX_RIGHT_TASK_WAIT,
+	    SIX_OBJECT_TASK, &consumed);
+	if (error != 0)
+		goto out_table;
+	mtx_lock(&consumed.sch_object->so_lock);
+	if (consumed.sch_object->so_task_reaped ||
+	    consumed.sch_object->so_task_file == NULL)
+		error = ESTALE;
+	else if (consumed.sch_object->so_task_waiting)
+		error = EAGAIN;
+	else {
+		consumed.sch_object->so_task_waiting = true;
+		task_file = consumed.sch_object->so_task_file;
+		error = 0;
+	}
+	mtx_unlock(&consumed.sch_object->so_lock);
+	if (error != 0)
+		goto out_consumed;
+
+	/* Authorization linearizes before blocking; revocation affects new uses. */
+	six_handle_unlock(&consumed);
+	status = 0;
+	error = kern_pdwait_file(td, task_file, &status, WEXITED, NULL, NULL);
+	mtx_lock(&consumed.sch_object->so_lock);
+	consumed.sch_object->so_task_waiting = false;
+	if (error == 0) {
+		KASSERT(consumed.sch_object->so_task_file == task_file,
+		    ("SIX task process descriptor changed during wait"));
+		consumed.sch_object->so_task_file = NULL;
+		consumed.sch_object->so_task_reaped = true;
+	}
+	mtx_unlock(&consumed.sch_object->so_lock);
+	if (error != 0)
+		goto out_consumed;
+	fdrop(task_file, td);
+
+	failed = !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+	mtx_lock(&table->sht_lock);
+	if (table->sht_task_waits != UINT64_MAX)
+		table->sht_task_waits++;
+	if (failed && table->sht_task_failures != UINT64_MAX)
+		table->sht_task_failures++;
+	mtx_unlock(&table->sht_lock);
+
+	memset(&info, 0, sizeof(info));
+	info.swi_size = sizeof(info);
+	if (WIFEXITED(status)) {
+		info.swi_reason = SIX_TASK_WAIT_EXITED;
+		info.swi_status = WEXITSTATUS(status);
+	} else if (WIFSIGNALED(status)) {
+		info.swi_reason = SIX_TASK_WAIT_SIGNALED;
+		info.swi_status = WTERMSIG(status);
+	} else
+		error = EINVAL;
+	if (error == 0)
+		error = copyout(&info, uap->info, sizeof(info));
+
+out_consumed:
+	six_handle_release(&consumed);
+out_table:
+	six_handle_table_drop(table);
+	if (error == 0)
+		td->td_retval[0] = 0;
+	return (error);
+}
+
 int
 sys_six_system_poweroff(struct thread *td,
     struct six_system_poweroff_args *uap)
@@ -1488,7 +1864,8 @@ sys_six_system_poweroff(struct thread *td,
 	struct six_consumed_handle consumed;
 	struct six_handle_table *table;
 	struct six_handle power;
-	uint64_t generation;
+	uint64_t clones, context, failures, generation, waits;
+	bool atom;
 	int error;
 
 	error = six_handle_copyin(uap->power, &power);
@@ -1505,12 +1882,28 @@ sys_six_system_poweroff(struct thread *td,
 	}
 	mtx_lock(&table->sht_lock);
 	generation = table->sht_task_generation;
+	context = table->sht_context[0];
+	clones = table->sht_task_clones;
+	waits = table->sht_task_waits;
+	failures = table->sht_task_failures;
 	mtx_unlock(&table->sht_lock);
+	atom = context == SIX_TASK_CONTEXT_ATOM_MAGIC;
+	if (atom && (clones != 2 || waits != 2 || failures != 1)) {
+		six_handle_release(&consumed);
+		six_handle_table_drop(table);
+		return (EACCES);
+	}
 	six_handle_release(&consumed);
 	six_handle_table_drop(table);
-	printf("SIX_NATIVE_ROOT_OK generation=%ju authority=handles "
-	    "identity=preserved power=capability personality=six_sysent\n",
-	    (uintmax_t)generation);
+	if (atom)
+		printf("SIX_NATIVE_ATOM_OK generation=%ju clones=%ju waits=%ju "
+		    "failures=%ju power=capability personality=six_sysent\n",
+		    (uintmax_t)generation, (uintmax_t)clones,
+		    (uintmax_t)waits, (uintmax_t)failures);
+	else
+		printf("SIX_NATIVE_ROOT_OK generation=%ju authority=handles "
+		    "identity=preserved power=capability "
+		    "personality=six_sysent\n", (uintmax_t)generation);
 	kern_reboot(RB_POWEROFF);
 }
 
@@ -1695,7 +2088,7 @@ sys_six_handle_restrict(struct thread *td,
 
 	if (!six_rights_subset(uap->rights,
 	    SIX_RIGHTS_EVENT_ALL | SIX_RIGHTS_IMAGE_ALL |
-	    SIX_RIGHTS_POWER_ALL))
+	    SIX_RIGHTS_TASK_ALL | SIX_RIGHTS_POWER_ALL))
 		return (EINVAL);
 	error = six_handle_copyin(uap->handle, &handle);
 	if (error != 0)

@@ -81,8 +81,10 @@ build_machine()
 	kernel_obj=$obj_root/$arch/$kernel_run$root/$arch.$target_arch/sys/SIX
 	authority_source=$root/tools/six/native-abi/authority.c
 	task_source=$root/tools/six/native-abi/task-replace.c
+	atom_source=$root/tools/six/native-abi/native-atom.c
 
 	for artifact in "$source" "$authority_source" "$task_source" \
+	    "$atom_source" \
 	    "$toolbin/ld"; do
 		if [ ! -e "$artifact" ]; then
 			echo "missing $arch native ABI input: $artifact" >&2
@@ -110,6 +112,8 @@ build_machine()
 	    -fno-stack-protector -Wall -Wextra -Werror "$authority_source"
 	build_native native-task-replace -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$task_source"
+	build_native native-atom -DSIX_AUTHORITY_START -ffreestanding \
+	    -fno-stack-protector -Wall -Wextra -Werror "$atom_source"
 	build_native native-root -DSIX_AUTHORITY_START \
 	    -DSIX_AUTHORITY_LIBRARY -DSIX_NATIVE_ROOT_TEST -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$task_source" \
@@ -135,8 +139,8 @@ build_machine()
 	build_native native-bad-epoch -DSIX_NOTE_EPOCH=0
 	build_native native-bad-struct-size -DSIX_NOTE_STRUCT_SIZE=39
 	build_native native-bad-desc-size -DSIX_NOTE_HEADER_DESCSZ=32
-	build_native native-unsupported-feature -DSIX_NOTE_FEATURES=16
-	build_native native-newer-kernel -DSIX_NOTE_MIN_BUILD_ID=6
+	build_native native-unsupported-feature -DSIX_NOTE_FEATURES=32
+	build_native native-newer-kernel -DSIX_NOTE_MIN_BUILD_ID=7
 	build_native native-reserved-set -DSIX_NOTE_RESERVED0=1
 	build_native native-duplicate-note -DSIX_NOTE_DUPLICATE
 	build_native native-malformed-note -DSIX_NOTE_HEADER_DESCSZ=4294967295
@@ -174,8 +178,13 @@ build_machine()
 	[ ! -e "$out/exec-check" ] || chmod 0755 "$out/exec-check"
 	"$readelf" -l "$out/native-valid" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-root" | grep -q ' NOTE '
+	"$readelf" -l "$out/native-atom" | grep -q ' NOTE '
 	if "$readelf" -l "$out/native-root" | grep -q ' INTERP '; then
 		echo "$arch native launch root contains an ELF interpreter" >&2
+		exit 1
+	fi
+	if "$readelf" -l "$out/native-atom" | grep -q ' INTERP '; then
+		echo "$arch native Atom contains an ELF interpreter" >&2
 		exit 1
 	fi
 	"$readelf" -l "$out/native-with-interp" | grep -q ' INTERP '
@@ -200,6 +209,8 @@ build_machine()
 		printf 'artifact_count=%s\n' "$artifact_count"
 		printf 'native_root_sha256=%s\n' \
 		    "$(sha256sum "$out/native-root" | awk '{ print $1 }')"
+		printf 'native_atom_sha256=%s\n' \
+		    "$(sha256sum "$out/native-atom" | awk '{ print $1 }')"
 		printf 'native_root_power_restricted_sha256=%s\n' \
 		    "$(sha256sum "$out/native-root-power-restricted" | awk '{ print $1 }')"
 		printf 'native_root_power_revoked_sha256=%s\n' \

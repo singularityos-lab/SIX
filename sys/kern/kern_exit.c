@@ -1508,9 +1508,7 @@ int
 kern_pdwait(struct thread *td, int fd, int *status,
     int options, struct __wrusage *wrusage, siginfo_t *siginfo)
 {
-	struct proc *p;
 	struct file *fp;
-	struct procdesc *pd;
 	int error;
 
 	AUDIT_ARG_FD(fd);
@@ -1519,13 +1517,27 @@ kern_pdwait(struct thread *td, int fd, int *status,
 	error = wait6_checkopt(options);
 	if (error != 0)
 		return (error);
-
 	error = fget(td, fd, &cap_pdwait_rights, &fp);
 	if (error != 0)
 		return (error);
+	error = kern_pdwait_file(td, fp, status, options, wrusage, siginfo);
+	fdrop(fp, td);
+	return (error);
+}
+
+int
+kern_pdwait_file(struct thread *td, struct file *fp, int *status,
+    int options, struct __wrusage *wrusage, siginfo_t *siginfo)
+{
+	struct proc *p;
+	struct procdesc *pd;
+	int error;
+
+	error = wait6_checkopt(options);
+	if (error != 0)
+		return (error);
 	if (fp->f_type != DTYPE_PROCDESC) {
-		error = EINVAL;
-		goto exit_unlocked;
+		return (EINVAL);
 	}
 	pd = fp->f_data;
 
@@ -1539,7 +1551,7 @@ kern_pdwait(struct thread *td, int fd, int *status,
 		p = pd->pd_proc;
 		if (p == NULL) {
 			error = ESRCH;
-			goto exit_tree_locked;
+			goto out_tree_locked;
 		}
 		PROC_LOCK(p);
 
@@ -1556,11 +1568,11 @@ kern_pdwait(struct thread *td, int fd, int *status,
 
 		if (p->p_state == PRS_ZOMBIE) {
 			proc_reap(td, p, status, options);
-			goto exit_unlocked;
+			return (0);
 		}
 
 		if (wait6_check_alive(td, options, p, status, siginfo))
-			goto exit_unlocked;
+			return (0);
 
 		if ((options & WNOHANG) != 0) {
 			error = EWOULDBLOCK;
@@ -1571,14 +1583,12 @@ kern_pdwait(struct thread *td, int fd, int *status,
 		error = sx_sleep(&p->p_procdesc, &proctree_lock,
 		    PWAIT | PCATCH | PDROP, "pdwait", 0);
 		if (error != 0)
-			goto exit_unlocked;
+			return (error);
 	}
 
 	PROC_UNLOCK(p);
-exit_tree_locked:
+out_tree_locked:
 	sx_xunlock(&proctree_lock);
-exit_unlocked:
-	fdrop(fp, td);
 	return (error);
 }
 

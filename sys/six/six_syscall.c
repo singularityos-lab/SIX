@@ -39,6 +39,8 @@ six_set_syscall_retval(struct thread *td, int error)
 		error = SIX_STATUS_BAD_HANDLE;
 		break;
 	case ESTALE:
+	case ECHILD:
+	case ESRCH:
 		error = SIX_STATUS_STALE_HANDLE;
 		break;
 	case EACCES:

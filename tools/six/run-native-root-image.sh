@@ -110,6 +110,7 @@ esac
 for artifact in "$kernel_stage/kernel" "$kernel_build" \
 	"$world_stage/boot/loader.efi" "$world_build" \
 	"$native_artifacts/native-root" \
+	"$native_artifacts/native-atom" \
 	"$native_artifacts/native-root-power-restricted" \
 	"$native_artifacts/native-root-power-revoked" \
 	"$native_artifacts/native-root-power-closed" \
@@ -196,6 +197,11 @@ if readelf -l "$native_artifacts/native-root" | grep -q ' INTERP '; then
 	exit 1
 fi
 readelf -n "$native_artifacts/native-root" | grep -q 'SIX'
+if readelf -l "$native_artifacts/native-atom" | grep -q ' INTERP '; then
+	echo "native Atom contains an ELF interpreter" >&2
+	exit 1
+fi
+readelf -n "$native_artifacts/native-atom" | grep -q 'SIX'
 
 require_initial_capacity()
 {
@@ -259,6 +265,7 @@ mkdir "$inputs"
 cp "$kernel_build" "$inputs/six-kernel-build.manifest"
 cp "$world_build" "$inputs/six-world-build.manifest"
 cp "$native_artifacts/native-root" "$inputs/native-root"
+cp "$native_artifacts/native-atom" "$inputs/native-atom"
 cp "$native_artifacts/native-root-power-restricted" \
     "$inputs/native-root-power-restricted"
 cp "$native_artifacts/native-root-power-revoked" \
@@ -334,6 +341,7 @@ unsigned_loader_sha256=$(sha256sum "$world_stage/boot/loader.efi" | \
 signed_loader_sha256=$(sha256sum "$inputs/boot/loader.efi" | \
     awk '{ print $1 }')
 native_root_sha256=$(sha256sum "$inputs/native-root" | awk '{ print $1 }')
+native_atom_sha256=$(sha256sum "$inputs/native-atom" | awk '{ print $1 }')
 restricted_root_sha256=$(sha256sum \
     "$inputs/native-root-power-restricted" | awk '{ print $1 }')
 revoked_root_sha256=$(sha256sum "$inputs/native-root-power-revoked" | \
@@ -367,6 +375,8 @@ test "$(manifest_value "$world_build" stage_loader_sha256)" = \
 test "$(manifest_value "$native_artifacts/build.manifest" \
     native_root_sha256)" = "$native_root_sha256"
 test "$(manifest_value "$native_artifacts/build.manifest" \
+    native_atom_sha256)" = "$native_atom_sha256"
+test "$(manifest_value "$native_artifacts/build.manifest" \
     native_root_power_restricted_sha256)" = "$restricted_root_sha256"
 test "$(manifest_value "$native_artifacts/build.manifest" \
     native_root_power_revoked_sha256)" = "$revoked_root_sha256"
@@ -379,6 +389,7 @@ test "$(manifest_value "$native_artifacts/build.manifest" \
     "$(wc -l < "$native_artifacts/artifacts.sha256" | tr -d ' ')"
 
 readelf -h -l -n "$inputs/native-root" > "$run_dir/native-root.readelf"
+readelf -h -l -n "$inputs/native-atom" > "$run_dir/native-atom.readelf"
 readelf -h -l "$inputs/compat-root" > "$run_dir/compat-root.readelf"
 qemu-img info --backing-chain --output=json "$target_base" > \
     "$run_dir/target-base-chain.json"
@@ -395,6 +406,7 @@ grep -F "\"filename\": \"$builder_base\"" \
 qemu-img check "$prepared_base" > "$run_dir/prepared-base-check.log"
 
 positive_signed=$run_dir/signed-launch-root
+atom_signed=$run_dir/signed-atom
 lookalike_signed=$run_dir/signed-lookalike
 compat_signed=$run_dir/signed-compatibility
 restricted_signed=$run_dir/signed-power-restricted
@@ -403,6 +415,9 @@ closed_signed=$run_dir/signed-power-closed
 "$root/tools/six/sign-launch-manifest.sh" "$inputs/native-root" \
     /usr/local/libexec/six-native-root "$signing_key" \
     "$inputs/signer.certs" "$positive_signed" launch-root
+"$root/tools/six/sign-launch-manifest.sh" "$inputs/native-atom" \
+    /usr/local/libexec/six-native-root "$signing_key" \
+    "$inputs/signer.certs" "$atom_signed" launch-root
 "$root/tools/six/sign-launch-manifest.sh" "$inputs/native-root" \
     /usr/local/libexec/six-native-root "$signing_key" \
     "$inputs/signer.certs" "$lookalike_signed" lookalike
@@ -423,6 +438,8 @@ closed_signed=$run_dir/signed-power-closed
     "$inputs/signer.certs" "$closed_signed" launch-root
 grep -Fx "/usr/local/libexec/six-native-root sha256=$native_root_sha256 six_launch_root" \
     "$positive_signed/six.manifest" >/dev/null
+grep -Fx "/usr/local/libexec/six-native-root sha256=$native_atom_sha256 six_launch_root" \
+    "$atom_signed/six.manifest" >/dev/null
 grep -Fx "/usr/local/libexec/six-native-root sha256=$native_root_sha256 six_launch_root_suffix" \
     "$lookalike_signed/six.manifest" >/dev/null
 grep -Fx "/usr/local/libexec/six-native-root sha256=$compat_root_sha256 six_launch_root" \
@@ -531,6 +548,7 @@ build_payload()
 }
 
 build_payload launch-root "$positive_signed" "$inputs/native-root"
+build_payload atom "$atom_signed" "$inputs/native-atom"
 build_payload lookalike "$lookalike_signed" "$inputs/native-root"
 build_payload compatibility "$compat_signed" "$inputs/compat-root"
 build_payload power-restricted "$restricted_signed" \
@@ -637,6 +655,7 @@ run_mode()
 }
 
 run_mode launch-root
+run_mode atom
 run_mode lookalike
 run_mode compatibility
 run_mode power-restricted
@@ -645,6 +664,7 @@ run_mode power-closed
 run_mode firmware-reject
 
 positive_log=$run_dir/launch-root/boot.normalized.log
+atom_log=$run_dir/atom/boot.normalized.log
 lookalike_log=$run_dir/lookalike/boot.normalized.log
 compat_log=$run_dir/compatibility/boot.normalized.log
 restricted_log=$run_dir/power-restricted/boot.normalized.log
@@ -665,7 +685,7 @@ require_secure_chain()
 	fi
 }
 
-for chain_log in "$positive_log" "$lookalike_log" "$compat_log" \
+for chain_log in "$positive_log" "$atom_log" "$lookalike_log" "$compat_log" \
     "$restricted_log" "$revoked_log" "$closed_log"; do
 	require_secure_chain "$chain_log"
 done
@@ -678,6 +698,16 @@ if grep -Eiq 'panic:|Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
 	exit 1
 fi
 grep -F 'Verified /boot/six.manifest signed by ' "$positive_log" >/dev/null
+
+test "$(grep -Fc 'SIX_NATIVE_ATOM_OK generation=2 clones=2 waits=2 failures=1 power=capability personality=six_sysent' \
+    "$atom_log")" = 1
+test "$(grep -Fc 'All buffers synced.' "$atom_log")" = 1
+if grep -Eiq 'panic:|Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
+    "$atom_log"; then
+	echo "unexpected compatibility or failure marker in native Atom boot" >&2
+	exit 1
+fi
+grep -F 'Verified /boot/six.manifest signed by ' "$atom_log" >/dev/null
 
 grep -F 'Verified /boot/six.manifest signed by ' "$lookalike_log" >/dev/null
 grep -Fx 'exec /usr/local/libexec/six-native-root: error 80' \
@@ -766,6 +796,7 @@ evidence=$run_dir/evidence.manifest
 	printf 'boot_tree_manifest_sha256=%s\n' \
 	    "$(sha256sum "$boot_files" | awk '{ print $1 }')"
 	printf 'native_root_sha256=%s\n' "$native_root_sha256"
+	printf 'native_atom_sha256=%s\n' "$native_atom_sha256"
 	printf 'restricted_root_sha256=%s\n' "$restricted_root_sha256"
 	printf 'revoked_root_sha256=%s\n' "$revoked_root_sha256"
 	printf 'closed_root_sha256=%s\n' "$closed_root_sha256"
@@ -791,6 +822,10 @@ evidence=$run_dir/evidence.manifest
 	printf '%s\n' 'power_closed_after_replace=absent'
 	printf '%s\n' 'positive_generation=2'
 	printf '%s\n' 'positive_personality=six_sysent'
+	printf '%s\n' 'native_atom_generation=2'
+	printf '%s\n' 'native_atom_clones=2'
+	printf '%s\n' 'native_atom_waits=2'
+	printf '%s\n' 'native_atom_failures=1'
 	printf '%s\n' 'compatibility_processes_before_poweroff=0'
 	printf 'gate_script_sha256=%s\n' \
 	    "$(sha256sum "$root/tools/six/run-native-root-image.sh" | awk '{ print $1 }')"

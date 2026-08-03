@@ -19,4 +19,6 @@ const char *six_syscallnames[] = {
 	"six_task_query",			/* 11 = six_task_query */
 	"six_task_replace",			/* 12 = six_task_replace */
 	"six_system_poweroff",			/* 13 = six_system_poweroff */
+	"six_task_clone",			/* 14 = six_task_clone */
+	"six_task_wait",			/* 15 = six_task_wait */
 };

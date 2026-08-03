@@ -87,6 +87,16 @@ struct six_task_replace_args {
 struct six_system_poweroff_args {
 	char power_l_[PADL_(const struct six_handle *)]; const struct six_handle * power; char power_r_[PADR_(const struct six_handle *)];
 };
+struct six_task_clone_args {
+	char desc_l_[PADL_(const struct six_task_clone_desc *)]; const struct six_task_clone_desc * desc; char desc_r_[PADR_(const struct six_task_clone_desc *)];
+	char task_l_[PADL_(struct six_handle *)]; struct six_handle * task; char task_r_[PADR_(struct six_handle *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_task_wait_args {
+	char task_l_[PADL_(const struct six_handle *)]; const struct six_handle * task; char task_r_[PADR_(const struct six_handle *)];
+	char info_l_[PADL_(struct six_task_wait_info *)]; struct six_task_wait_info * info; char info_r_[PADR_(struct six_task_wait_info *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
 int	sys_six_abi_query(struct thread *, struct six_abi_query_args *);
 int	sys_six_task_exit(struct thread *, struct six_task_exit_args *);
 int	sys_six_event_create(struct thread *, struct six_event_create_args *);
@@ -100,6 +110,8 @@ int	sys_six_handle_close(struct thread *, struct six_handle_close_args *);
 int	sys_six_task_query(struct thread *, struct six_task_query_args *);
 int	sys_six_task_replace(struct thread *, struct six_task_replace_args *);
 int	sys_six_system_poweroff(struct thread *, struct six_system_poweroff_args *);
+int	sys_six_task_clone(struct thread *, struct six_task_clone_args *);
+int	sys_six_task_wait(struct thread *, struct six_task_wait_args *);
 #define	SIX_SYS_AUE_six_abi_query	AUE_NULL
 #define	SIX_SYS_AUE_six_task_exit	AUE_EXIT
 #define	SIX_SYS_AUE_six_event_create	AUE_NULL
@@ -113,6 +125,8 @@ int	sys_six_system_poweroff(struct thread *, struct six_system_poweroff_args *);
 #define	SIX_SYS_AUE_six_task_query	AUE_NULL
 #define	SIX_SYS_AUE_six_task_replace	AUE_NULL
 #define	SIX_SYS_AUE_six_system_poweroff	AUE_NULL
+#define	SIX_SYS_AUE_six_task_clone	AUE_NULL
+#define	SIX_SYS_AUE_six_task_wait	AUE_NULL
 
 #undef PAD_
 #undef PADL_

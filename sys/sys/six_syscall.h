@@ -17,4 +17,6 @@
 #define	SIX_SYS_six_task_query	11
 #define	SIX_SYS_six_task_replace	12
 #define	SIX_SYS_six_system_poweroff	13
-#define	SIX_SYS_MAXSYSCALL	14
+#define	SIX_SYS_six_task_clone	14
+#define	SIX_SYS_six_task_wait	15
+#define	SIX_SYS_MAXSYSCALL	16

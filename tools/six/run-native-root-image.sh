@@ -826,7 +826,6 @@ evidence=$run_dir/evidence.manifest
 	printf '%s\n' 'native_atom_clones=2'
 	printf '%s\n' 'native_atom_waits=2'
 	printf '%s\n' 'native_atom_failures=1'
-	printf '%s\n' 'compatibility_processes_before_poweroff=0'
 	printf 'gate_script_sha256=%s\n' \
 	    "$(sha256sum "$root/tools/six/run-native-root-image.sh" | awk '{ print $1 }')"
 	printf 'sign_script_sha256=%s\n' \

@@ -46,7 +46,7 @@ native_source_tree=62e4dcd5a0b6d30dfe51abeaf9fc7a5cc53902f7
 expected_modules=856
 expected_kernel_files=858
 expected_kernel_link_count=2
-expected_native_files=18
+expected_native_files=19
 exec_accepted_count=3
 accepted_count=4
 rejected_count=13
@@ -476,6 +476,26 @@ grep -Fx "SIX_NATIVE_ABI_RUNTIME_OK accepted=$accepted_count rejected=$rejected_
     "$normalized"
 grep -Fx 'SIX_AUTHORITY_RACE_OK close_reuse=1 revoke_drain=1 restrict_consume=1 derive_revoke=2' \
     "$normalized"
+effect_marker='SIX_EFFECT_GUARD_OK domain_revoke=1 active_drain=1 '
+effect_marker="${effect_marker}new_ops=denied post_return=denied"
+grep -Fx "$effect_marker" "$normalized"
+grep -Fx 'SIX_MAC_CONTEXT_OK immutable=1 credentials=locked subject=kernel' \
+    "$normalized"
+mac_marker='SIX_MAC_NEGATIVE_OK missing=1 zero=4 relabel=2 '
+mac_marker="${mac_marker}credentials=11 privilege=1 corrupt=6 "
+mac_marker="${mac_marker}lifetime=1 mismatch=2 stale=2"
+grep -Fx "$mac_marker" "$normalized"
+grep -Fx 'SIX_S0_BOOTSTRAP_CONTEXT_OK identity=allocated bind=after-identity' \
+    "$normalized"
+grep -Fx 'SIX_S0_REPLACE_GUARD_OK authority=held domain=held context=matched' \
+    "$normalized"
+test "$(grep -Fc 'SIX_S0_FORK_CONTEXT_OK inherited=exact lifetime=held' \
+    "$normalized")" = 2
+test "$(grep -Fc 'SIX_S0_WAIT_GUARD_OK observation=nonreaping reap=guarded' \
+    "$normalized")" = 2
+grep -Fx 'SIX_S0_POWEROFF_GUARD_OK authority=held domain=held' \
+    "$normalized"
+grep -Fx 'SIX_S0_NEGATIVE_GATE_OK mac=1 transition=1' "$normalized"
 for artifact in native-bad-desc-size native-bad-epoch \
     native-bad-struct-size native-duplicate-note native-malformed-note \
     native-newer-kernel native-osabi-only native-oversized-note \
@@ -490,7 +510,12 @@ grep -Fx 'ATOM_CTL_LIST_RC=0' "$normalized"
 grep -Fx 'atom[1]: got signal terminated, shutting down' "$normalized"
 grep -Fx 'atom[1]: powering off' "$normalized"
 grep -Fx 'All buffers synced.' "$normalized"
-if grep -Eiq 'panic:|Fatal trap|SIX_ATOM_BOOT_FAIL|required unit .* failed|SIX_NATIVE_ABI_RUNTIME_FAIL|SIX_AUTHORITY_RACE_FAIL|^SIX .*dirty' \
+failure_pattern='panic:|Fatal trap|SIX_ATOM_BOOT_FAIL|required unit .* failed'
+failure_pattern="${failure_pattern}|SIX_NATIVE_ABI_RUNTIME_FAIL"
+failure_pattern="${failure_pattern}|SIX_AUTHORITY_RACE_FAIL"
+failure_pattern="${failure_pattern}|SIX_MAC_CONTEXT_FAIL"
+failure_pattern="${failure_pattern}|SIX_S0_[A-Z_]*FAIL|^SIX .*dirty"
+if grep -Eiq "$failure_pattern" \
     "$normalized"; then
 	echo "failure marker found in native SIX ABI boot log" >&2
 	exit 1

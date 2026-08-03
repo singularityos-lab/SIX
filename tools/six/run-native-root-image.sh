@@ -111,6 +111,7 @@ for artifact in "$kernel_stage/kernel" "$kernel_build" \
 	"$world_stage/boot/loader.efi" "$world_build" \
 	"$native_artifacts/native-root" \
 	"$native_artifacts/native-atom" \
+	"$native_artifacts/native-context-fault" \
 	"$native_artifacts/native-root-power-restricted" \
 	"$native_artifacts/native-root-power-revoked" \
 	"$native_artifacts/native-root-power-closed" \
@@ -202,6 +203,12 @@ if readelf -l "$native_artifacts/native-atom" | grep -q ' INTERP '; then
 	exit 1
 fi
 readelf -n "$native_artifacts/native-atom" | grep -q 'SIX'
+if readelf -l "$native_artifacts/native-context-fault" | \
+    grep -q ' INTERP '; then
+	echo "the context-fault launch root contains an ELF interpreter" >&2
+	exit 1
+fi
+readelf -n "$native_artifacts/native-context-fault" | grep -q 'SIX'
 
 require_initial_capacity()
 {
@@ -266,6 +273,7 @@ cp "$kernel_build" "$inputs/six-kernel-build.manifest"
 cp "$world_build" "$inputs/six-world-build.manifest"
 cp "$native_artifacts/native-root" "$inputs/native-root"
 cp "$native_artifacts/native-atom" "$inputs/native-atom"
+cp "$native_artifacts/native-context-fault" "$inputs/native-context-fault"
 cp "$native_artifacts/native-root-power-restricted" \
     "$inputs/native-root-power-restricted"
 cp "$native_artifacts/native-root-power-revoked" \
@@ -342,6 +350,8 @@ signed_loader_sha256=$(sha256sum "$inputs/boot/loader.efi" | \
     awk '{ print $1 }')
 native_root_sha256=$(sha256sum "$inputs/native-root" | awk '{ print $1 }')
 native_atom_sha256=$(sha256sum "$inputs/native-atom" | awk '{ print $1 }')
+native_context_fault_sha256=$(sha256sum "$inputs/native-context-fault" | \
+    awk '{ print $1 }')
 restricted_root_sha256=$(sha256sum \
     "$inputs/native-root-power-restricted" | awk '{ print $1 }')
 revoked_root_sha256=$(sha256sum "$inputs/native-root-power-revoked" | \
@@ -377,6 +387,8 @@ test "$(manifest_value "$native_artifacts/build.manifest" \
 test "$(manifest_value "$native_artifacts/build.manifest" \
     native_atom_sha256)" = "$native_atom_sha256"
 test "$(manifest_value "$native_artifacts/build.manifest" \
+    native_context_fault_sha256)" = "$native_context_fault_sha256"
+test "$(manifest_value "$native_artifacts/build.manifest" \
     native_root_power_restricted_sha256)" = "$restricted_root_sha256"
 test "$(manifest_value "$native_artifacts/build.manifest" \
     native_root_power_revoked_sha256)" = "$revoked_root_sha256"
@@ -390,6 +402,8 @@ test "$(manifest_value "$native_artifacts/build.manifest" \
 
 readelf -h -l -n "$inputs/native-root" > "$run_dir/native-root.readelf"
 readelf -h -l -n "$inputs/native-atom" > "$run_dir/native-atom.readelf"
+readelf -h -l -n "$inputs/native-context-fault" > \
+    "$run_dir/native-context-fault.readelf"
 readelf -h -l "$inputs/compat-root" > "$run_dir/compat-root.readelf"
 qemu-img info --backing-chain --output=json "$target_base" > \
     "$run_dir/target-base-chain.json"
@@ -407,6 +421,7 @@ qemu-img check "$prepared_base" > "$run_dir/prepared-base-check.log"
 
 positive_signed=$run_dir/signed-launch-root
 atom_signed=$run_dir/signed-atom
+context_fault_signed=$run_dir/signed-context-fault
 lookalike_signed=$run_dir/signed-lookalike
 compat_signed=$run_dir/signed-compatibility
 restricted_signed=$run_dir/signed-power-restricted
@@ -418,6 +433,9 @@ closed_signed=$run_dir/signed-power-closed
 "$root/tools/six/sign-launch-manifest.sh" "$inputs/native-atom" \
     /usr/local/libexec/six-native-root "$signing_key" \
     "$inputs/signer.certs" "$atom_signed" launch-root
+"$root/tools/six/sign-launch-manifest.sh" "$inputs/native-context-fault" \
+    /usr/local/libexec/six-native-root "$signing_key" \
+    "$inputs/signer.certs" "$context_fault_signed" launch-root
 "$root/tools/six/sign-launch-manifest.sh" "$inputs/native-root" \
     /usr/local/libexec/six-native-root "$signing_key" \
     "$inputs/signer.certs" "$lookalike_signed" lookalike
@@ -440,6 +458,8 @@ grep -Fx "/usr/local/libexec/six-native-root sha256=$native_root_sha256 six_laun
     "$positive_signed/six.manifest" >/dev/null
 grep -Fx "/usr/local/libexec/six-native-root sha256=$native_atom_sha256 six_launch_root" \
     "$atom_signed/six.manifest" >/dev/null
+grep -Fx "/usr/local/libexec/six-native-root sha256=$native_context_fault_sha256 six_launch_root" \
+    "$context_fault_signed/six.manifest" >/dev/null
 grep -Fx "/usr/local/libexec/six-native-root sha256=$native_root_sha256 six_launch_root_suffix" \
     "$lookalike_signed/six.manifest" >/dev/null
 grep -Fx "/usr/local/libexec/six-native-root sha256=$compat_root_sha256 six_launch_root" \
@@ -549,6 +569,8 @@ build_payload()
 
 build_payload launch-root "$positive_signed" "$inputs/native-root"
 build_payload atom "$atom_signed" "$inputs/native-atom"
+build_payload context-fault "$context_fault_signed" \
+    "$inputs/native-context-fault"
 build_payload lookalike "$lookalike_signed" "$inputs/native-root"
 build_payload compatibility "$compat_signed" "$inputs/compat-root"
 build_payload power-restricted "$restricted_signed" \
@@ -656,6 +678,7 @@ run_mode()
 
 run_mode launch-root
 run_mode atom
+run_mode context-fault
 run_mode lookalike
 run_mode compatibility
 run_mode power-restricted
@@ -665,6 +688,7 @@ run_mode firmware-reject
 
 positive_log=$run_dir/launch-root/boot.normalized.log
 atom_log=$run_dir/atom/boot.normalized.log
+context_fault_log=$run_dir/context-fault/boot.normalized.log
 lookalike_log=$run_dir/lookalike/boot.normalized.log
 compat_log=$run_dir/compatibility/boot.normalized.log
 restricted_log=$run_dir/power-restricted/boot.normalized.log
@@ -685,8 +709,9 @@ require_secure_chain()
 	fi
 }
 
-for chain_log in "$positive_log" "$atom_log" "$lookalike_log" "$compat_log" \
-    "$restricted_log" "$revoked_log" "$closed_log"; do
+for chain_log in "$positive_log" "$atom_log" "$context_fault_log" \
+    "$lookalike_log" "$compat_log" "$restricted_log" "$revoked_log" \
+    "$closed_log"; do
 	require_secure_chain "$chain_log"
 done
 test "$(grep -Fc 'SIX_NATIVE_ROOT_OK generation=2 authority=handles identity=preserved power=capability personality=six_sysent' \
@@ -708,6 +733,41 @@ if grep -Eiq 'panic:|Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
 	exit 1
 fi
 grep -F 'Verified /boot/six.manifest signed by ' "$atom_log" >/dev/null
+
+for fault_case in 'missing-context:80' 'identity-mismatch:80' \
+    'post-bind-rollback:5'; do
+	fault_mode=${fault_case%:*}
+	fault_errno=${fault_case#*:}
+	test "$(grep -Fc "SIX_S0_EXEC_NEGATIVE_OK mode=$fault_mode errno=$fault_errno" \
+	    "$context_fault_log")" = 1
+done
+context_isolation='SIX_S0_CONTEXT_FAULT_ISOLATION_OK replacement=1 '
+context_isolation="${context_isolation}previous_identity=unchanged "
+context_isolation="${context_isolation}domain_generation=unchanged"
+test "$(grep -Fc "$context_isolation" "$context_fault_log")" = 1
+context_gate='SIX_S0_CONTEXT_FAULT_GATE_OK waits=3 signals=3 '
+context_gate="${context_gate}parent=unchanged shared_identity=unchanged "
+context_gate="${context_gate}domain_generation=1 policy_epoch=1"
+test "$(grep -Fc "$context_gate" "$context_fault_log")" = 1
+context_root='SIX_NATIVE_CONTEXT_FAULT_OK generation=2 clones=3 waits=3 '
+context_root="${context_root}failures=3 power=capability personality=six_sysent"
+test "$(grep -Fc "$context_root" "$context_fault_log")" = 1
+test "$(grep -Fc 'SIX_S0_FORK_CONTEXT_OK inherited=exact lifetime=held' \
+    "$context_fault_log")" = 3
+test "$(grep -Fc 'SIX_S0_WAIT_GUARD_OK observation=nonreaping reap=guarded' \
+    "$context_fault_log")" = 3
+test "$(grep -Fc 'SIX_S0_REPLACE_GUARD_OK authority=held domain=held context=matched' \
+    "$context_fault_log")" = 1
+test "$(grep -Fc 'SIX_S0_POWEROFF_GUARD_OK authority=held domain=held' \
+    "$context_fault_log")" = 1
+test "$(grep -Fc 'All buffers synced.' "$context_fault_log")" = 1
+if grep -Eiq 'panic:|Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh|SIX_S0_[A-Z_]*FAIL|SIX_MAC_CONTEXT_FAIL' \
+    "$context_fault_log"; then
+	echo "unexpected compatibility or failure marker in context-fault boot" >&2
+	exit 1
+fi
+grep -F 'Verified /boot/six.manifest signed by ' \
+    "$context_fault_log" >/dev/null
 
 grep -F 'Verified /boot/six.manifest signed by ' "$lookalike_log" >/dev/null
 grep -Fx 'exec /usr/local/libexec/six-native-root: error 80' \
@@ -797,6 +857,8 @@ evidence=$run_dir/evidence.manifest
 	    "$(sha256sum "$boot_files" | awk '{ print $1 }')"
 	printf 'native_root_sha256=%s\n' "$native_root_sha256"
 	printf 'native_atom_sha256=%s\n' "$native_atom_sha256"
+	printf 'native_context_fault_sha256=%s\n' \
+	    "$native_context_fault_sha256"
 	printf 'restricted_root_sha256=%s\n' "$restricted_root_sha256"
 	printf 'revoked_root_sha256=%s\n' "$revoked_root_sha256"
 	printf 'closed_root_sha256=%s\n' "$closed_root_sha256"
@@ -826,6 +888,14 @@ evidence=$run_dir/evidence.manifest
 	printf '%s\n' 'native_atom_clones=2'
 	printf '%s\n' 'native_atom_waits=2'
 	printf '%s\n' 'native_atom_failures=1'
+	printf '%s\n' 'context_fault_generation=2'
+	printf '%s\n' 'context_fault_clones=3'
+	printf '%s\n' 'context_fault_waits=3'
+	printf '%s\n' 'context_fault_signals=3'
+	printf '%s\n' 'context_fault_parent_identity=unchanged'
+	printf '%s\n' 'context_fault_shared_identity=unchanged'
+	printf '%s\n' 'context_fault_domain_generation=1'
+	printf '%s\n' 'context_fault_policy_epoch=1'
 	printf 'gate_script_sha256=%s\n' \
 	    "$(sha256sum "$root/tools/six/run-native-root-image.sh" | awk '{ print $1 }')"
 	printf 'sign_script_sha256=%s\n' \

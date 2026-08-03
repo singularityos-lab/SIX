@@ -42,6 +42,7 @@
 
 #include <security/mac_veriexec/mac_veriexec.h>
 #include <security/mac_veriexec/mac_veriexec_internal.h>
+#include <security/mac_six/mac_six.h>
 
 #include <six/six_handle.h>
 #include <six/six_sysproto.h>
@@ -49,6 +50,10 @@
 #define	SIX_HANDLE_SLOT_COUNT	256
 #define	SIX_GRANT_MAX_DEPTH	64
 #define	SIX_TASK_TRANSITION_MAGIC UINT32_C(0x53495854)
+#define	SIX_CONTEXT_FAULT_MISSING	1
+#define	SIX_CONTEXT_FAULT_MISMATCH	2
+#define	SIX_CONTEXT_FAULT_ROLLBACK	3
+#define	SIX_CONTEXT_FAULT_REQUEST_MAGIC	UINT64_C(0x5349585330464c54)
 
 enum six_task_transition_kind {
 	SIX_TASK_TRANSITION_BOOTSTRAP = 1,
@@ -58,6 +63,7 @@ enum six_task_transition_kind {
 struct six_object {
 	u_int		so_refs;
 	uint64_t	so_id;
+	uint64_t	so_generation;
 	uint32_t	so_type;
 	struct mtx	so_lock;
 	uint64_t	so_event_value;
@@ -99,7 +105,10 @@ struct six_handle_table {
 	uint64_t	sht_task_clones;
 	uint64_t	sht_task_waits;
 	uint64_t	sht_task_failures;
+	uint64_t	sht_domain_generation;
+	uint64_t	sht_policy_epoch;
 	uint32_t	sht_flags;
+	uint32_t	sht_confinement_flags;
 	struct six_handle sht_image;
 	struct six_handle sht_principal;
 	struct six_handle sht_domain;
@@ -108,6 +117,7 @@ struct six_handle_table {
 	struct six_object *sht_principal_object;
 	struct six_object *sht_domain_object;
 	struct six_object *sht_power_object;
+	struct six_grant_set *sht_grant_set;
 	uint64_t	sht_context[SIX_TASK_CONTEXT_WORDS];
 	bool		sht_kernel_launch_root;
 	struct six_handle_entry sht_entries[SIX_HANDLE_SLOT_COUNT];
@@ -126,6 +136,9 @@ struct six_task_transition {
 	uint64_t	stt_power_rights;
 	struct ucred	*stt_shadow_cred;
 	struct proc	*stt_marked_proc;
+	struct six_grant *stt_effect_grant;
+	struct six_authority *stt_effect_authority;
+	struct mac_six_effect_guard stt_effect_guard;
 	bool		stt_kernel_launch_root;
 };
 
@@ -133,6 +146,7 @@ struct six_consumed_handle {
 	struct six_grant *sch_grant;
 	struct six_authority *sch_authority;
 	struct six_object *sch_object;
+	struct mac_six_effect_guard sch_effect_guard;
 	uint64_t	sch_rights;
 };
 
@@ -190,6 +204,34 @@ SYSCTL_PROC(_debug_six, OID_AUTO, authority_race_status,
 SYSCTL_BOOL(_debug_six, OID_AUTO, fail_after_transition_mark, CTLFLAG_RW,
     &six_development_fail_after_transition_mark, 0,
     "Fail development exec after installing the transition marker");
+#endif
+
+#ifdef SIX_DEVELOPMENT_NATIVE
+static u_int
+six_context_fault_request(const struct six_task_transition *transition)
+{
+	const struct six_handle_table *previous;
+	uint64_t mode;
+
+	if (transition->stt_kind != SIX_TASK_TRANSITION_REPLACE ||
+	    transition->stt_previous == NULL)
+		return (0);
+	previous = transition->stt_previous;
+	if (previous->sht_principal_object == NULL ||
+	    previous->sht_domain_object == NULL)
+		return (0);
+	mode = transition->stt_context[1];
+	if ((previous->sht_confinement_flags &
+	    MAC_SIX_CONTEXT_LAUNCH_ROOT) == 0 ||
+	    transition->stt_context[0] != SIX_CONTEXT_FAULT_REQUEST_MAGIC ||
+	    transition->stt_context[2] !=
+	    previous->sht_principal_object->so_id ||
+	    transition->stt_context[3] != previous->sht_domain_object->so_id ||
+	    transition->stt_context[4] != previous->sht_domain_generation ||
+	    mode > SIX_CONTEXT_FAULT_ROLLBACK)
+		return (0);
+	return ((u_int)mode);
+}
 #endif
 
 static struct six_handle_test_gate *
@@ -278,6 +320,8 @@ six_handle_test_xlock(struct six_handle_table *table, struct sx *lock,
 #endif
 
 static MALLOC_DEFINE(M_SIX_HANDLE, "six_handle", "SIX native handles");
+
+static void	six_handle_table_drop(struct six_handle_table *);
 
 _Static_assert(sizeof(struct six_handle) == SIX_HANDLE_SIZE,
     "SIX handle size changed");
@@ -394,6 +438,11 @@ six_handle_table_alloc(void)
 	refcount_init(&table->sht_refs, 1);
 	mtx_init(&table->sht_lock, "six handles", NULL, MTX_DEF);
 	table->sht_id = six_random_id();
+	table->sht_grant_set = mac_six_grant_set_alloc(1, 1);
+	KASSERT(table->sht_grant_set != NULL,
+	    ("failed to allocate SIX grant set"));
+	table->sht_domain_generation = 1;
+	table->sht_policy_epoch = 1;
 	for (slot = 0; slot < SIX_HANDLE_SLOT_COUNT; slot++)
 		table->sht_entries[slot].she_generation = 1;
 	return (table);
@@ -429,15 +478,17 @@ six_event_alloc(uint64_t initial)
 }
 
 static struct six_object *
-six_identity_alloc(uint32_t type)
+six_identity_alloc(uint32_t type, uint64_t generation)
 {
 	struct six_object *object;
 
 	KASSERT(type == SIX_OBJECT_PRINCIPAL || type == SIX_OBJECT_DOMAIN,
 	    ("invalid SIX identity object type %u", type));
+	KASSERT(generation != 0, ("invalid SIX identity generation"));
 	object = malloc(sizeof(*object), M_SIX_HANDLE, M_WAITOK | M_ZERO);
 	refcount_init(&object->so_refs, 1);
 	object->so_id = six_random_id();
+	object->so_generation = generation;
 	object->so_type = type;
 	mtx_init(&object->so_lock, "six identity", NULL, MTX_DEF);
 	return (object);
@@ -622,22 +673,70 @@ six_rights_subset(uint64_t requested, uint64_t current)
 }
 
 static int
+six_handle_context_match(struct six_handle_table *table,
+    const struct ucred *cred)
+{
+
+	if (table->sht_principal_object == NULL ||
+	    table->sht_domain_object == NULL ||
+	    table->sht_grant_set == NULL ||
+	    cred == NULL || (cred->cr_flags & CRED_FLAG_SIX_SHADOW) == 0 ||
+	    table->sht_domain_generation == 0 || table->sht_policy_epoch == 0 ||
+	    table->sht_domain_object->so_generation !=
+	    table->sht_domain_generation)
+		return (EAUTH);
+	return (mac_six_cred_match(cred, table->sht_grant_set,
+	    table->sht_principal_object->so_id,
+	    table->sht_domain_object->so_id,
+	    table->sht_domain_generation,
+	    table->sht_policy_epoch, SIX_PERSONALITY_NATIVE,
+	    table->sht_confinement_flags));
+}
+
+static int
+six_handle_context_verify(struct six_handle_table *table,
+    const struct ucred *cred)
+{
+	int error;
+
+	error = six_handle_context_match(table, cred);
+	if (error != 0)
+		return (error);
+	return (mac_six_cred_verify(cred, table->sht_grant_set,
+	    table->sht_principal_object->so_id,
+	    table->sht_domain_object->so_id,
+	    table->sht_domain_generation,
+	    table->sht_policy_epoch, SIX_PERSONALITY_NATIVE,
+	    table->sht_confinement_flags));
+}
+
+static int
 six_handle_table_get(struct proc *p, struct six_handle_table **tablep)
 {
 	struct six_handle_table *table;
+	struct ucred *cred;
+	int error;
 
 	if (SV_PROC_ABI(p) != SV_ABI_SIX)
 		return (EPROTONOSUPPORT);
 	PROC_LOCK(p);
 	table = p->p_six_handles;
 	if (table != NULL) {
-		KASSERT((p->p_ucred->cr_flags & CRED_FLAG_SIX_SHADOW) != 0,
-		    ("SIX task without shadow credential"));
 		refcount_acquire(&table->sht_refs);
+		cred = crhold(p->p_ucred);
+	} else {
+		cred = NULL;
 	}
 	PROC_UNLOCK(p);
 	if (table == NULL)
 		return (ENXIO);
+	error = (cred->cr_flags & CRED_FLAG_SIX_SHADOW) == 0 ? EAUTH :
+	    six_handle_context_verify(table, cred);
+	crfree(cred);
+	if (error != 0) {
+		six_handle_table_drop(table);
+		return (error);
+	}
 	*tablep = table;
 	return (0);
 }
@@ -768,9 +867,17 @@ six_handle_consume(struct six_handle_table *table,
 	uint64_t rights;
 	int error;
 
+	memset(consumed, 0, sizeof(*consumed));
 	error = six_handle_pin(table, handle, &grant);
 	if (error != 0)
 		return (error);
+	error = mac_six_effect_guard_enter(table->sht_grant_set,
+	    table->sht_domain_generation, table->sht_policy_epoch,
+	    &consumed->sch_effect_guard);
+	if (error != 0) {
+		six_grant_drop(grant);
+		return (error);
+	}
 	SIX_HANDLE_TEST_PAUSE(table, SIX_HANDLE_TEST_CONSUME_PINNED);
 	authority = grant->sg_authority;
 	sx_slock(&authority->sa_lock);
@@ -793,6 +900,7 @@ six_handle_consume(struct six_handle_table *table,
 	if (error != 0) {
 		sx_sunlock(&authority->sa_lock);
 		six_grant_drop(grant);
+		mac_six_effect_guard_exit(&consumed->sch_effect_guard);
 		return (error);
 	}
 	SIX_HANDLE_TEST_PAUSE(table, SIX_HANDLE_TEST_CONSUME_ACTIVE);
@@ -811,6 +919,7 @@ six_handle_unlock(struct six_consumed_handle *consumed)
 	    ("SIX consumed handle is not locked"));
 	sx_sunlock(&consumed->sch_authority->sa_lock);
 	consumed->sch_authority = NULL;
+	mac_six_effect_guard_exit(&consumed->sch_effect_guard);
 }
 
 static void
@@ -819,6 +928,7 @@ six_handle_release(struct six_consumed_handle *consumed)
 
 	if (consumed->sch_authority != NULL)
 		sx_sunlock(&consumed->sch_authority->sa_lock);
+	mac_six_effect_guard_exit(&consumed->sch_effect_guard);
 	six_grant_drop(consumed->sch_grant);
 }
 
@@ -843,6 +953,7 @@ six_handle_table_drop(struct six_handle_table *table)
 		six_object_drop(table->sht_domain_object);
 	if (table->sht_power_object != NULL)
 		six_object_drop(table->sht_power_object);
+	mac_six_grant_set_drop(table->sht_grant_set);
 	mtx_destroy(&table->sht_lock);
 	free(table, M_SIX_HANDLE);
 }
@@ -890,6 +1001,15 @@ six_task_transition_free(void *data)
 		p->p_flag &= ~P_SIX_TRANSITION;
 		PROC_UNLOCK(p);
 		transition->stt_marked_proc = NULL;
+	}
+	if (transition->stt_effect_authority != NULL) {
+		sx_sunlock(&transition->stt_effect_authority->sa_lock);
+		transition->stt_effect_authority = NULL;
+	}
+	mac_six_effect_guard_exit(&transition->stt_effect_guard);
+	if (transition->stt_effect_grant != NULL) {
+		six_grant_drop(transition->stt_effect_grant);
+		transition->stt_effect_grant = NULL;
 	}
 	if (transition->stt_previous != NULL)
 		six_handle_table_drop(transition->stt_previous);
@@ -1156,6 +1276,12 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 {
 	struct six_task_transition *transition;
 	struct six_handle_table *table;
+	uint64_t bind_principal_id, domain_generation, principal_id;
+	bool bind_context;
+#ifdef SIX_DEVELOPMENT_NATIVE
+	uint64_t domain_id;
+	u_int context_fault;
+#endif
 	int error;
 
 	six_handle_table_destroy(p);
@@ -1165,20 +1291,48 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 	    transition->stt_next != NULL)
 		return (EACCES);
 	table = six_handle_table_alloc();
+	bind_context = true;
+#ifdef SIX_DEVELOPMENT_NATIVE
+	context_fault = six_context_fault_request(transition);
+	if (context_fault == SIX_CONTEXT_FAULT_MISSING) {
+		error = mac_six_cred_clear_private(transition->stt_shadow_cred);
+		if (error != 0) {
+			six_handle_table_drop(table);
+			return (error);
+		}
+		bind_context = false;
+	}
+#endif
 	table->sht_task_generation = transition->stt_generation;
 	table->sht_flags = transition->stt_flags;
 	table->sht_kernel_launch_root = transition->stt_kernel_launch_root;
+	table->sht_confinement_flags = MAC_SIX_CONTEXT_MANAGED |
+	    MAC_SIX_CONTEXT_NATIVE;
+	if (transition->stt_kernel_launch_root)
+		table->sht_confinement_flags |= MAC_SIX_CONTEXT_LAUNCH_ROOT;
 	memcpy(table->sht_context, transition->stt_context,
 	    sizeof(table->sht_context));
 	table->sht_image_object = six_image_alloc(imgp->vp);
 	if (transition->stt_kind == SIX_TASK_TRANSITION_BOOTSTRAP) {
+		domain_generation = table->sht_domain_generation;
 		table->sht_principal_object =
-		    six_identity_alloc(SIX_OBJECT_PRINCIPAL);
-		table->sht_domain_object = six_identity_alloc(SIX_OBJECT_DOMAIN);
+		    six_identity_alloc(SIX_OBJECT_PRINCIPAL, 1);
+		table->sht_domain_object = six_identity_alloc(SIX_OBJECT_DOMAIN,
+		    domain_generation);
 		table->sht_power_object = six_power_alloc();
 		table->sht_authority_ceiling = SIX_RIGHT_TASK_REPLACE |
 		    SIX_RIGHT_TASK_CLONE;
 	} else {
+		mac_six_grant_set_drop(table->sht_grant_set);
+		table->sht_grant_set =
+		    transition->stt_previous->sht_grant_set;
+		mac_six_grant_set_hold(table->sht_grant_set);
+		table->sht_policy_epoch =
+		    transition->stt_previous->sht_policy_epoch;
+		table->sht_domain_generation =
+		    transition->stt_previous->sht_domain_generation;
+		table->sht_confinement_flags =
+		    transition->stt_previous->sht_confinement_flags;
 		mtx_lock(&transition->stt_previous->sht_lock);
 		table->sht_task_clones =
 		    transition->stt_previous->sht_task_clones;
@@ -1224,10 +1378,83 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 		if (error == 0)
 			transition->stt_power_grant = NULL;
 	}
+	principal_id = table->sht_principal_object->so_id;
+#ifdef SIX_DEVELOPMENT_NATIVE
+	domain_id = table->sht_domain_object->so_id;
+	domain_generation = table->sht_domain_generation;
+#endif
+	bind_principal_id = principal_id;
+#ifdef SIX_DEVELOPMENT_NATIVE
+	if (context_fault == SIX_CONTEXT_FAULT_MISMATCH) {
+		do {
+			bind_principal_id = six_random_id();
+		} while (bind_principal_id == principal_id);
+	}
+#endif
+	if (error == 0 && bind_context &&
+	    transition->stt_effect_guard.meg_active)
+		error = mac_six_cred_bind_guarded(transition->stt_shadow_cred,
+		    table->sht_grant_set, bind_principal_id,
+		    table->sht_domain_object->so_id,
+		    table->sht_domain_generation,
+		    table->sht_policy_epoch, SIX_PERSONALITY_NATIVE,
+		    table->sht_confinement_flags,
+		    &transition->stt_effect_guard);
+	else if (error == 0 && bind_context)
+		error = mac_six_cred_bind(transition->stt_shadow_cred,
+		    table->sht_grant_set, bind_principal_id,
+		    table->sht_domain_object->so_id,
+		    table->sht_domain_generation,
+		    table->sht_policy_epoch, SIX_PERSONALITY_NATIVE,
+		    table->sht_confinement_flags);
+	if (error == 0)
+		error = six_handle_context_match(table,
+		    transition->stt_shadow_cred);
+#ifdef SIX_DEVELOPMENT_NATIVE
+	if (context_fault == SIX_CONTEXT_FAULT_MISMATCH &&
+	    (transition->stt_kind != SIX_TASK_TRANSITION_REPLACE ||
+	    table->sht_principal_object->so_id != principal_id ||
+	    (transition->stt_previous->sht_principal_object !=
+	    table->sht_principal_object ||
+	    transition->stt_previous->sht_principal_object->so_id !=
+	    principal_id ||
+	    transition->stt_previous->sht_domain_object !=
+	    table->sht_domain_object ||
+	    table->sht_domain_object->so_id != domain_id ||
+	    transition->stt_previous->sht_domain_object->so_id != domain_id ||
+	    table->sht_domain_generation != domain_generation ||
+	    transition->stt_previous->sht_domain_generation !=
+	    domain_generation))) {
+		printf("SIX_S0_EXEC_NEGATIVE_FAIL mode=identity-mismatch "
+		    "shared-identity=changed\n");
+		error = EIO;
+	}
+	if (context_fault == SIX_CONTEXT_FAULT_MISSING && error == EAUTH)
+		printf("SIX_S0_EXEC_NEGATIVE_OK mode=missing-context "
+		    "errno=%d\n", error);
+	else if (context_fault == SIX_CONTEXT_FAULT_MISMATCH &&
+	    transition->stt_kind == SIX_TASK_TRANSITION_REPLACE &&
+	    error == EAUTH) {
+		printf("SIX_S0_EXEC_NEGATIVE_OK mode=identity-mismatch "
+		    "errno=%d\n", error);
+		printf("SIX_S0_CONTEXT_FAULT_ISOLATION_OK replacement=1 "
+		    "previous_identity=unchanged domain_generation=unchanged\n");
+	} else if (error == 0 &&
+	    context_fault == SIX_CONTEXT_FAULT_ROLLBACK) {
+		error = EIO;
+		printf("SIX_S0_EXEC_NEGATIVE_OK mode=post-bind-rollback "
+		    "errno=%d\n", error);
+	}
+#endif
 	if (error != 0) {
 		six_handle_table_drop(table);
 		return (error);
 	}
+#ifdef SIX_DEVELOPMENT_NATIVE
+	if (transition->stt_kind == SIX_TASK_TRANSITION_BOOTSTRAP)
+		printf("SIX_S0_BOOTSTRAP_CONTEXT_OK identity=allocated "
+		    "bind=after-identity\n");
+#endif
 	transition->stt_next = table;
 	imgp->close_all_fds = true;
 	return (0);
@@ -1252,6 +1479,7 @@ void
 six_handle_onexec_commit(struct proc *p, struct image_params *imgp)
 {
 	struct six_task_transition *transition;
+	int error;
 
 	PROC_LOCK_ASSERT(p, MA_OWNED);
 	transition = imgp->args->exec_data;
@@ -1262,6 +1490,20 @@ six_handle_onexec_commit(struct proc *p, struct image_params *imgp)
 	    (p->p_flag & P_SIX_TRANSITION) != 0 &&
 	    p->p_six_handles == NULL && p->p_ucred == imgp->newcred,
 	    ("invalid SIX task state commit"));
+	error = six_handle_context_match(transition->stt_next, p->p_ucred);
+	if (error != 0)
+		panic("invalid SIX security context at exec commit: %d", error);
+	if (transition->stt_kind == SIX_TASK_TRANSITION_REPLACE) {
+		KASSERT(transition->stt_effect_authority != NULL &&
+		    transition->stt_effect_guard.meg_active,
+		    ("SIX replacement lost its effect guard"));
+		sx_assert(&transition->stt_effect_authority->sa_lock,
+		    SA_SLOCKED);
+#ifdef SIX_DEVELOPMENT_NATIVE
+		printf("SIX_S0_REPLACE_GUARD_OK authority=held domain=held "
+		    "context=matched\n");
+#endif
+	}
 	p->p_six_handles = transition->stt_next;
 	transition->stt_next = NULL;
 	p->p_flag &= ~P_SIX_TRANSITION;
@@ -1296,12 +1538,18 @@ static int
 six_event_create_value(struct six_handle_table *table, uint64_t initial,
     uint64_t rights, struct six_handle *handle)
 {
+	struct mac_six_effect_guard effect_guard;
 	struct six_object *object;
 	struct six_grant *grant;
 	int error;
 
 	if (rights == 0 || !six_rights_subset(rights, SIX_RIGHTS_EVENT_ALL))
 		return (EINVAL);
+	error = mac_six_effect_guard_enter(table->sht_grant_set,
+	    table->sht_domain_generation, table->sht_policy_epoch,
+	    &effect_guard);
+	if (error != 0)
+		return (error);
 	object = six_event_alloc(initial);
 	grant = six_grant_alloc_root(object, rights);
 	mtx_lock(&table->sht_lock);
@@ -1309,6 +1557,7 @@ six_event_create_value(struct six_handle_table *table, uint64_t initial,
 	mtx_unlock(&table->sht_lock);
 	if (error != 0)
 		six_grant_drop(grant);
+	mac_six_effect_guard_exit(&effect_guard);
 	return (error);
 }
 
@@ -1339,6 +1588,7 @@ six_handle_derive_value(struct six_handle_table *table,
     const struct six_handle *handle, uint64_t requested,
     struct six_handle *new_handle)
 {
+	struct mac_six_effect_guard effect_guard;
 	struct six_handle_entry *entry;
 	struct six_authority *authority;
 	struct six_grant *child, *parent;
@@ -1347,11 +1597,19 @@ six_handle_derive_value(struct six_handle_table *table,
 
 	if (requested == 0)
 		return (EINVAL);
-	error = six_handle_pin(table, handle, &parent);
+	error = mac_six_effect_guard_enter(table->sht_grant_set,
+	    table->sht_domain_generation, table->sht_policy_epoch,
+	    &effect_guard);
 	if (error != 0)
 		return (error);
+	error = six_handle_pin(table, handle, &parent);
+	if (error != 0) {
+		mac_six_effect_guard_exit(&effect_guard);
+		return (error);
+	}
 	if (parent->sg_depth >= SIX_GRANT_MAX_DEPTH) {
 		six_grant_drop(parent);
+		mac_six_effect_guard_exit(&effect_guard);
 		return (ELOOP);
 	}
 	child = six_grant_alloc_child(parent, requested);
@@ -1386,6 +1644,7 @@ six_handle_derive_value(struct six_handle_table *table,
 	six_grant_drop(parent);
 	if (error != 0)
 		six_grant_drop(child);
+	mac_six_effect_guard_exit(&effect_guard);
 	return (error);
 }
 
@@ -1442,6 +1701,9 @@ six_handle_table_clone(struct six_handle_table *parent,
 	int error;
 
 	child = six_handle_table_alloc();
+	mac_six_grant_set_drop(child->sht_grant_set);
+	child->sht_grant_set = parent->sht_grant_set;
+	mac_six_grant_set_hold(child->sht_grant_set);
 	child->sht_task_generation = 1;
 	child->sht_authority_ceiling = SIX_RIGHT_TASK_REPLACE;
 	memcpy(child->sht_context, desc->stc_context,
@@ -1449,6 +1711,9 @@ six_handle_table_clone(struct six_handle_table *parent,
 
 	mtx_lock(&parent->sht_lock);
 	child->sht_flags = parent->sht_flags;
+	child->sht_domain_generation = parent->sht_domain_generation;
+	child->sht_policy_epoch = parent->sht_policy_epoch;
+	child->sht_confinement_flags = parent->sht_confinement_flags;
 	child->sht_image_object = parent->sht_image_object;
 	child->sht_principal_object = parent->sht_principal_object;
 	child->sht_domain_object = parent->sht_domain_object;
@@ -1492,6 +1757,7 @@ static int
 six_handle_restrict_value(struct six_handle_table *table,
     const struct six_handle *handle, uint64_t requested)
 {
+	struct mac_six_effect_guard effect_guard;
 	struct six_handle_entry *entry;
 	struct six_authority *authority;
 	struct six_grant *grant;
@@ -1502,9 +1768,16 @@ six_handle_restrict_value(struct six_handle_table *table,
 	    SIX_RIGHTS_EVENT_ALL | SIX_RIGHTS_IMAGE_ALL |
 	    SIX_RIGHTS_TASK_ALL | SIX_RIGHTS_POWER_ALL))
 		return (EINVAL);
-	error = six_handle_pin(table, handle, &grant);
+	error = mac_six_effect_guard_enter(table->sht_grant_set,
+	    table->sht_domain_generation, table->sht_policy_epoch,
+	    &effect_guard);
 	if (error != 0)
 		return (error);
+	error = six_handle_pin(table, handle, &grant);
+	if (error != 0) {
+		mac_six_effect_guard_exit(&effect_guard);
+		return (error);
+	}
 	authority = grant->sg_authority;
 	SIX_HANDLE_TEST_XLOCK(table, &authority->sa_lock,
 	    SIX_HANDLE_TEST_RESTRICT_XLOCK);
@@ -1528,6 +1801,7 @@ six_handle_restrict_value(struct six_handle_table *table,
 	mtx_unlock(&table->sht_lock);
 	sx_xunlock(&authority->sa_lock);
 	six_grant_drop(grant);
+	mac_six_effect_guard_exit(&effect_guard);
 	return (error);
 }
 
@@ -1535,15 +1809,23 @@ static int
 six_handle_revoke_value(struct six_handle_table *table,
     const struct six_handle *handle)
 {
+	struct mac_six_effect_guard effect_guard;
 	struct six_handle_entry *entry;
 	struct six_authority *authority;
 	struct six_grant *grant;
 	uint64_t rights;
 	int error;
 
-	error = six_handle_pin(table, handle, &grant);
+	error = mac_six_effect_guard_enter(table->sht_grant_set,
+	    table->sht_domain_generation, table->sht_policy_epoch,
+	    &effect_guard);
 	if (error != 0)
 		return (error);
+	error = six_handle_pin(table, handle, &grant);
+	if (error != 0) {
+		mac_six_effect_guard_exit(&effect_guard);
+		return (error);
+	}
 	authority = grant->sg_authority;
 	SIX_HANDLE_TEST_XLOCK(table, &authority->sa_lock,
 	    SIX_HANDLE_TEST_REVOKE_XLOCK);
@@ -1568,6 +1850,7 @@ six_handle_revoke_value(struct six_handle_table *table,
 	mtx_unlock(&table->sht_lock);
 	sx_xunlock(&authority->sa_lock);
 	six_grant_drop(grant);
+	mac_six_effect_guard_exit(&effect_guard);
 	return (error);
 }
 
@@ -1667,9 +1950,20 @@ six_task_schedule(struct proc *child)
 	sched_add(child_td, SRQ_BORING);
 }
 
+static void
+six_task_abort(struct proc *child)
+{
+
+	PROC_LOCK(child);
+	killproc(child, "SIX task clone rollback");
+	PROC_UNLOCK(child);
+	six_task_schedule(child);
+}
+
 int
 sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
 {
+	struct mac_six_effect_guard effect_guard;
 	struct six_handle_table *child_table, *parent_table;
 	struct six_task_clone_desc desc;
 	struct six_handle task_handle;
@@ -1691,6 +1985,12 @@ sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
 	error = six_handle_table_get(td->td_proc, &parent_table);
 	if (error != 0)
 		return (error);
+	memset(&effect_guard, 0, sizeof(effect_guard));
+	error = mac_six_effect_guard_enter(parent_table->sht_grant_set,
+	    parent_table->sht_domain_generation,
+	    parent_table->sht_policy_epoch, &effect_guard);
+	if (error != 0)
+		goto out_parent;
 	mtx_lock(&parent_table->sht_lock);
 	if (!six_rights_subset(SIX_RIGHT_TASK_CLONE,
 	    parent_table->sht_authority_ceiling))
@@ -1729,16 +2029,30 @@ sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
 	PROC_LOCK(child);
 	KASSERT(child->p_six_handles == NULL,
 	    ("forked SIX task already has handles"));
-	child->p_six_handles = child_table;
+	error = six_handle_context_match(child_table, child->p_ucred);
+	if (error == 0) {
+		child->p_six_handles = child_table;
+#ifdef SIX_DEVELOPMENT_NATIVE
+		printf("SIX_S0_FORK_CONTEXT_OK inherited=exact "
+		    "lifetime=held\n");
+#endif
+	}
 	PROC_UNLOCK(child);
+	if (error != 0) {
+		(void)kern_close(td, pd_fd);
+		pd_fd = -1;
+		goto out_child;
+	}
 	child_table = NULL;
 
 	error = fget(td, pd_fd, &cap_no_rights, &task_file);
 	if (error != 0) {
 		(void)kern_close(td, pd_fd);
+		pd_fd = -1;
 		goto out_child;
 	}
 	fdclose(td, task_file, pd_fd);
+	pd_fd = -1;
 	mtx_lock(&task_object->so_lock);
 	task_object->so_task_file = task_file;
 	mtx_unlock(&task_object->so_lock);
@@ -1753,21 +2067,26 @@ sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
 	six_task_schedule(child);
 	td->td_retval[0] = SIX_TASK_CLONE_PARENT;
 	six_object_drop(task_object);
+	mac_six_effect_guard_exit(&effect_guard);
 	six_handle_table_drop(parent_table);
 	return (0);
 
 out_child:
+	if (pd_fd >= 0)
+		(void)kern_close(td, pd_fd);
+	six_task_abort(child);
 	(void)six_handle_close_value(parent_table, &task_handle);
 	six_object_drop(task_object);
-	six_task_schedule(child);
-	six_handle_table_drop(parent_table);
-	return (error);
+	if (child_table != NULL)
+		six_handle_table_drop(child_table);
+	goto out_parent;
 out_handle:
 	(void)six_handle_close_value(parent_table, &task_handle);
 out_object:
 	six_object_drop(task_object);
 	six_handle_table_drop(child_table);
 out_parent:
+	mac_six_effect_guard_exit(&effect_guard);
 	six_handle_table_drop(parent_table);
 	return (error);
 }
@@ -1775,12 +2094,12 @@ out_parent:
 int
 sys_six_task_wait(struct thread *td, struct six_task_wait_args *uap)
 {
-	struct six_consumed_handle consumed;
+	struct six_consumed_handle consumed, wakeup;
 	struct six_handle_table *table;
 	struct six_task_wait_info info;
 	struct six_handle task;
 	struct file *task_file;
-	bool failed;
+	bool failed, wakeup_active;
 	int error, status;
 
 	if (uap->size != sizeof(info))
@@ -1810,10 +2129,28 @@ sys_six_task_wait(struct thread *td, struct six_task_wait_args *uap)
 	if (error != 0)
 		goto out_consumed;
 
-	/* Authorization linearizes before blocking; revocation affects new uses. */
+	/* Recheck authority before consuming the wakeup result. */
 	six_handle_unlock(&consumed);
+	wakeup_active = false;
 	status = 0;
-	error = kern_pdwait_file(td, task_file, &status, WEXITED, NULL, NULL);
+	error = kern_pdwait_file(td, task_file, &status, WEXITED | WNOWAIT,
+	    NULL, NULL);
+	if (error == 0) {
+		error = six_handle_consume(table, &task, SIX_RIGHT_TASK_WAIT,
+		    SIX_OBJECT_TASK, &wakeup);
+		if (error == 0) {
+			wakeup_active = true;
+			if (wakeup.sch_object != consumed.sch_object)
+				error = ESTALE;
+		}
+	}
+	if (error == 0) {
+		KASSERT(wakeup_active && wakeup.sch_effect_guard.meg_active,
+		    ("SIX task reap lost its effect guard"));
+		sx_assert(&wakeup.sch_authority->sa_lock, SA_SLOCKED);
+		error = kern_pdwait_file(td, task_file, &status, WEXITED, NULL,
+		    NULL);
+	}
 	mtx_lock(&consumed.sch_object->so_lock);
 	consumed.sch_object->so_task_waiting = false;
 	if (error == 0) {
@@ -1821,8 +2158,14 @@ sys_six_task_wait(struct thread *td, struct six_task_wait_args *uap)
 		    ("SIX task process descriptor changed during wait"));
 		consumed.sch_object->so_task_file = NULL;
 		consumed.sch_object->so_task_reaped = true;
+#ifdef SIX_DEVELOPMENT_NATIVE
+		printf("SIX_S0_WAIT_GUARD_OK observation=nonreaping "
+		    "reap=guarded\n");
+#endif
 	}
 	mtx_unlock(&consumed.sch_object->so_lock);
+	if (wakeup_active)
+		six_handle_release(&wakeup);
 	if (error != 0)
 		goto out_consumed;
 	fdrop(task_file, td);
@@ -1865,7 +2208,14 @@ sys_six_system_poweroff(struct thread *td,
 	struct six_handle_table *table;
 	struct six_handle power;
 	uint64_t clones, context, failures, generation, waits;
+#ifdef SIX_DEVELOPMENT_NATIVE
+	uint64_t context_domain, context_domain_generation, context_mode;
+	uint64_t context_principal, policy_epoch;
+#endif
 	bool atom;
+#ifdef SIX_DEVELOPMENT_NATIVE
+	bool fault_gate;
+#endif
 	int error;
 
 	error = six_handle_copyin(uap->power, &power);
@@ -1883,18 +2233,60 @@ sys_six_system_poweroff(struct thread *td,
 	mtx_lock(&table->sht_lock);
 	generation = table->sht_task_generation;
 	context = table->sht_context[0];
+#ifdef SIX_DEVELOPMENT_NATIVE
+	context_mode = table->sht_context[1];
+	context_principal = table->sht_context[2];
+	context_domain = table->sht_context[3];
+	context_domain_generation = table->sht_context[4];
+	policy_epoch = table->sht_policy_epoch;
+#endif
 	clones = table->sht_task_clones;
 	waits = table->sht_task_waits;
 	failures = table->sht_task_failures;
 	mtx_unlock(&table->sht_lock);
 	atom = context == SIX_TASK_CONTEXT_ATOM_MAGIC;
+#ifdef SIX_DEVELOPMENT_NATIVE
+	fault_gate = context == SIX_CONTEXT_FAULT_REQUEST_MAGIC &&
+	    context_mode == 0;
+#endif
 	if (atom && (clones != 2 || waits != 2 || failures != 1)) {
 		six_handle_release(&consumed);
 		six_handle_table_drop(table);
 		return (EACCES);
 	}
-	six_handle_release(&consumed);
+#ifdef SIX_DEVELOPMENT_NATIVE
+	if (fault_gate && (generation != 2 || clones != 3 || waits != 3 ||
+	    failures != 3 ||
+	    (table->sht_confinement_flags &
+	    MAC_SIX_CONTEXT_LAUNCH_ROOT) == 0 ||
+	    context_principal != table->sht_principal_object->so_id ||
+	    context_domain != table->sht_domain_object->so_id ||
+	    context_domain_generation != table->sht_domain_generation ||
+	    policy_epoch == 0)) {
+		six_handle_release(&consumed);
+		six_handle_table_drop(table);
+		return (EAUTH);
+	}
+#endif
 	six_handle_table_drop(table);
+	KASSERT(consumed.sch_effect_guard.meg_active,
+	    ("SIX poweroff lost its effect guard"));
+	sx_assert(&consumed.sch_authority->sa_lock, SA_SLOCKED);
+#ifdef SIX_DEVELOPMENT_NATIVE
+	printf("SIX_S0_POWEROFF_GUARD_OK authority=held domain=held\n");
+	if (fault_gate)
+		printf("SIX_S0_CONTEXT_FAULT_GATE_OK waits=3 signals=3 "
+		    "parent=unchanged shared_identity=unchanged "
+		    "domain_generation=%ju policy_epoch=%ju\n",
+		    (uintmax_t)context_domain_generation,
+		    (uintmax_t)policy_epoch);
+	if (fault_gate)
+		printf("SIX_NATIVE_CONTEXT_FAULT_OK generation=%ju clones=%ju "
+		    "waits=%ju failures=%ju power=capability "
+		    "personality=six_sysent\n", (uintmax_t)generation,
+		    (uintmax_t)clones, (uintmax_t)waits, (uintmax_t)failures);
+	else
+#endif
 	if (atom)
 		printf("SIX_NATIVE_ATOM_OK generation=%ju clones=%ju waits=%ju "
 		    "failures=%ju power=capability personality=six_sysent\n",
@@ -1962,7 +2354,6 @@ sys_six_task_replace(struct thread *td, struct six_task_replace_args *uap)
 		goto out_table;
 	vp = consumed.sch_object->so_image_vp;
 	vrefact(vp);
-	six_handle_release(&consumed);
 
 	transition = malloc(sizeof(*transition), M_SIX_HANDLE,
 	    M_WAITOK | M_ZERO);
@@ -1972,6 +2363,10 @@ sys_six_task_replace(struct thread *td, struct six_task_replace_args *uap)
 	    table->sht_kernel_launch_root;
 	transition->stt_generation = generation + 1;
 	transition->stt_previous = table;
+	transition->stt_effect_grant = consumed.sch_grant;
+	transition->stt_effect_authority = consumed.sch_authority;
+	transition->stt_effect_guard = consumed.sch_effect_guard;
+	memset(&consumed, 0, sizeof(consumed));
 	error = six_handle_snapshot_power(table,
 	    &transition->stt_power_grant, &transition->stt_power_rights);
 	if (error != 0) {
@@ -2184,6 +2579,7 @@ enum six_handle_test_operation {
 	SIX_HANDLE_TEST_REVOKE,
 	SIX_HANDLE_TEST_RESTRICT,
 	SIX_HANDLE_TEST_DERIVE,
+	SIX_HANDLE_TEST_DOMAIN_REVOKE,
 };
 
 struct six_handle_test_work {
@@ -2328,6 +2724,10 @@ six_handle_test_worker(void *arg)
 		    &work->shtw_handle, work->shtw_rights,
 		    &work->shtw_derived);
 		break;
+	case SIX_HANDLE_TEST_DOMAIN_REVOKE:
+		error = mac_six_grant_set_revoke(
+		    work->shtw_table->sht_grant_set);
+		break;
 	default:
 		error = EINVAL;
 		break;
@@ -2400,6 +2800,7 @@ six_handle_test_close_reuse(void)
 	int error, stop_error;
 
 	table = six_handle_table_alloc();
+	memset(&signal, 0, sizeof(signal));
 	error = six_event_create_value(table, 0, SIX_RIGHTS_EVENT_ALL, &root);
 	if (error != 0)
 		goto out;
@@ -2616,6 +3017,84 @@ second_out:
 }
 
 static int
+six_handle_test_effect_guard_revoke(void)
+{
+	struct mac_six_effect_guard rejected;
+	struct six_handle_test_gate gate;
+	struct six_handle_test_work revoke, signal;
+	struct six_handle_table *table;
+	struct six_handle created, derived, root;
+	enum mac_six_grant_set_state state;
+	u_int active_effects;
+	int admit_error, error, i, stop_error;
+
+	table = six_handle_table_alloc();
+	memset(&signal, 0, sizeof(signal));
+	memset(&revoke, 0, sizeof(revoke));
+	error = six_event_create_value(table, 0, SIX_RIGHTS_EVENT_ALL, &root);
+	if (error != 0)
+		goto out;
+	six_handle_test_gate_init(&gate, table,
+	    SIX_HANDLE_TEST_CONSUME_ACTIVE);
+	error = six_handle_test_work_start(&signal, &gate, table,
+	    SIX_HANDLE_TEST_SIGNAL, &root, 1, 0);
+	if (error == 0)
+		error = six_handle_test_wait(&gate, &gate.shtg_reached);
+	if (error == 0) {
+		mac_six_grant_set_snapshot(table->sht_grant_set, &state,
+		    &active_effects);
+		if (state != MAC_SIX_GRANT_SET_ACTIVE || active_effects != 1)
+			error = EIO;
+	}
+	if (error == 0)
+		error = six_handle_test_work_start(&revoke, &gate, table,
+		    SIX_HANDLE_TEST_DOMAIN_REVOKE, &root, 0, 0);
+	if (error == 0) {
+		for (i = 0; i < 5 * hz; i++) {
+			mac_six_grant_set_snapshot(table->sht_grant_set,
+			    &state, NULL);
+			if (state == MAC_SIX_GRANT_SET_REVOKING)
+				break;
+			pause("sixgrv", 1);
+		}
+		if (state != MAC_SIX_GRANT_SET_REVOKING ||
+		    six_handle_test_done(&revoke))
+			error = EIO;
+	}
+	if (error == 0) {
+		admit_error = mac_six_effect_guard_enter(table->sht_grant_set,
+		    table->sht_domain_generation, table->sht_policy_epoch,
+		    &rejected);
+		if (admit_error == 0) {
+			mac_six_effect_guard_exit(&rejected);
+			error = EIO;
+		} else if (admit_error != ECANCELED ||
+		    six_event_create_value(table, 0, SIX_RIGHTS_EVENT_ALL,
+		    &created) != ECANCELED ||
+		    six_handle_derive_value(table, &root,
+		    SIX_RIGHT_QUERY | SIX_RIGHT_EVENT_SIGNAL,
+		    &derived) != ECANCELED ||
+		    six_handle_restrict_value(table, &root,
+		    SIX_RIGHT_QUERY) != ECANCELED ||
+		    six_handle_revoke_value(table, &root) != ECANCELED)
+			error = EIO;
+	}
+	stop_error = six_handle_test_gate_stop(&gate, &signal, &revoke);
+	if (stop_error != 0)
+		return (stop_error);
+	mac_six_grant_set_snapshot(table->sht_grant_set, &state,
+	    &active_effects);
+	if (error == 0 && (signal.shtw_error != 0 ||
+	    revoke.shtw_error != 0 || state != MAC_SIX_GRANT_SET_DEAD ||
+	    active_effects != 0 ||
+	    six_event_signal_value(table, &root, 1) != ECANCELED))
+		error = EIO;
+out:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+static int
 six_handle_authority_race_tests(void)
 {
 	int error;
@@ -2627,6 +3106,8 @@ six_handle_authority_race_tests(void)
 		error = six_handle_test_restrict_drain();
 	if (error == 0)
 		error = six_handle_test_derive_revoke();
+	if (error == 0)
+		error = six_handle_test_effect_guard_revoke();
 	return (error);
 }
 
@@ -2637,6 +3118,8 @@ six_handle_authority_race_main(void)
 
 	error = six_handle_authority_race_tests();
 	if (error == 0) {
+		printf("SIX_EFFECT_GUARD_OK domain_revoke=1 active_drain=1 "
+		    "new_ops=denied post_return=denied\n");
 		printf("SIX_AUTHORITY_RACE_OK close_reuse=1 revoke_drain=1 "
 		    "restrict_consume=1 derive_revoke=2\n");
 		atomic_store_rel_int(&six_authority_race_status, 1);

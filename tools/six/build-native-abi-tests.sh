@@ -80,10 +80,12 @@ build_machine()
 	toolsysroot=${toolbin%/usr/bin}
 	kernel_obj=$obj_root/$arch/$kernel_run$root/$arch.$target_arch/sys/SIX
 	authority_source=$root/tools/six/native-abi/authority.c
+	context_fault_source=$root/tools/six/native-abi/context-fault.c
 	task_source=$root/tools/six/native-abi/task-replace.c
 	atom_source=$root/tools/six/native-abi/native-atom.c
 
-	for artifact in "$source" "$authority_source" "$task_source" \
+	for artifact in "$source" "$authority_source" "$context_fault_source" \
+	    "$task_source" \
 	    "$atom_source" \
 	    "$toolbin/ld"; do
 		if [ ! -e "$artifact" ]; then
@@ -114,6 +116,9 @@ build_machine()
 	    -fno-stack-protector -Wall -Wextra -Werror "$task_source"
 	build_native native-atom -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$atom_source"
+	build_native native-context-fault -DSIX_AUTHORITY_START -ffreestanding \
+	    -fno-stack-protector -Wall -Wextra -Werror \
+	    "$context_fault_source"
 	build_native native-root -DSIX_AUTHORITY_START \
 	    -DSIX_AUTHORITY_LIBRARY -DSIX_NATIVE_ROOT_TEST -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$task_source" \
@@ -179,12 +184,17 @@ build_machine()
 	"$readelf" -l "$out/native-valid" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-root" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-atom" | grep -q ' NOTE '
+	"$readelf" -l "$out/native-context-fault" | grep -q ' NOTE '
 	if "$readelf" -l "$out/native-root" | grep -q ' INTERP '; then
 		echo "$arch native launch root contains an ELF interpreter" >&2
 		exit 1
 	fi
 	if "$readelf" -l "$out/native-atom" | grep -q ' INTERP '; then
 		echo "$arch native Atom contains an ELF interpreter" >&2
+		exit 1
+	fi
+	if "$readelf" -l "$out/native-context-fault" | grep -q ' INTERP '; then
+		echo "$arch context-fault launch root contains an ELF interpreter" >&2
 		exit 1
 	fi
 	"$readelf" -l "$out/native-with-interp" | grep -q ' INTERP '
@@ -211,6 +221,8 @@ build_machine()
 		    "$(sha256sum "$out/native-root" | awk '{ print $1 }')"
 		printf 'native_atom_sha256=%s\n' \
 		    "$(sha256sum "$out/native-atom" | awk '{ print $1 }')"
+		printf 'native_context_fault_sha256=%s\n' \
+		    "$(sha256sum "$out/native-context-fault" | awk '{ print $1 }')"
 		printf 'native_root_power_restricted_sha256=%s\n' \
 		    "$(sha256sum "$out/native-root-power-restricted" | awk '{ print $1 }')"
 		printf 'native_root_power_revoked_sha256=%s\n' \

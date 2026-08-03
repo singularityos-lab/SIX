@@ -12,6 +12,12 @@ native-osabi-only native-oversized-note native-reserved-set
 native-truncated-note native-unaligned-note native-unsupported-feature
 native-with-interp'
 
+cleanup_faults()
+{
+	/sbin/sysctl debug.six.fail_after_transition_mark=0 >/dev/null 2>&1 || :
+}
+trap cleanup_faults EXIT HUP INT TERM
+
 race_attempt=0
 race_status=$(/sbin/sysctl -n debug.six.authority_race_status)
 while [ "$race_status" = 0 ] && [ "$race_attempt" -lt 30 ]; do
@@ -20,6 +26,15 @@ while [ "$race_status" = 0 ] && [ "$race_attempt" -lt 30 ]; do
 	race_status=$(/sbin/sysctl -n debug.six.authority_race_status)
 done
 test "$race_status" = 1
+
+mac_attempt=0
+mac_status=$(/sbin/sysctl -n security.mac.six.selftest_status)
+while [ "$mac_status" = 0 ] && [ "$mac_attempt" -lt 30 ]; do
+	/bin/sleep 1
+	mac_attempt=$((mac_attempt + 1))
+	mac_status=$(/sbin/sysctl -n security.mac.six.selftest_status)
+done
+test "$mac_status" = 1
 
 test "$(/sbin/sha256 -q /etc/six/native-abi-artifacts.sha256)" = \
     "$native_artifacts_manifest_sha256"
@@ -45,6 +60,7 @@ done
 /sbin/sysctl debug.six.fail_after_transition_mark=1 >/dev/null
 "$checker" abort "$artifact_dir/native-valid" > /dev/console
 /sbin/sysctl debug.six.fail_after_transition_mark=0 >/dev/null
+printf 'SIX_S0_NEGATIVE_GATE_OK mac=1 transition=1\n' > /dev/console
 
 rejected_count=0
 for artifact in $rejected; do

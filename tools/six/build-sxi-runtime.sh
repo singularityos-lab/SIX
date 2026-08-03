@@ -1,0 +1,57 @@
+#!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
+set -eu
+
+if [ "$#" -ne 1 ]; then
+	echo "usage: $0 output-binary" >&2
+	exit 2
+fi
+
+root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
+output=$1
+output_parent=$(dirname "$output")
+cc=${SIX_HOST_CC:-cc}
+source=$root/tools/six/sxi/sxi-v1.c
+inspect=$root/tools/six/sxi/sxi-inspect.c
+staging=
+
+for input in "$source" "$inspect" "$root/tools/six/sxi/sxi-v1.h"; do
+	if [ ! -f "$input" ]; then
+		echo "missing SXI runtime input: $input" >&2
+		exit 1
+	fi
+done
+if [ ! -d "$output_parent" ]; then
+	echo "SXI runtime output parent does not exist: $output_parent" >&2
+	exit 1
+fi
+if [ -e "$output" ]; then
+	echo "SXI runtime output already exists: $output" >&2
+	exit 1
+fi
+command -v "$cc" >/dev/null 2>&1 || {
+	echo "missing C compiler: $cc" >&2
+	exit 1
+}
+
+staging=$(mktemp "$output_parent/.sxi-inspect.XXXXXX")
+cleanup()
+{
+	if [ -n "$staging" ] && [ -e "$staging" ]; then
+		rm -f "$staging"
+	fi
+}
+trap cleanup EXIT HUP INT TERM
+
+if [ "${SIX_SXI_SANITIZE:-0}" = 1 ]; then
+	"$cc" -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic \
+	    -fno-omit-frame-pointer -fsanitize=address,undefined \
+	    "$source" "$inspect" -lcrypto -o "$staging"
+else
+	"$cc" -std=c11 -O2 -g -Wall -Wextra -Werror -Wpedantic \
+	    "$source" "$inspect" -lcrypto -o "$staging"
+fi
+chmod 0555 "$staging"
+mv "$staging" "$output"
+staging=
+printf 'SXI runtime built: %s\n' "$output"

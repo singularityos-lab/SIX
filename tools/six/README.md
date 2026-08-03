@@ -125,6 +125,18 @@ note, policy, and content identity. Renaming a BSD, Linux, or malformed ELF file
 cannot turn it into a native image. The M3 runtime uses a raw extensionless SXI;
 bundle loading remains a later application-model milestone.
 
+The Atom Loops file-slot checkpoint models signed two-slot update selection,
+activation, commit, rollback, and interrupted-write recovery without a kernel
+build:
+
+```sh
+tools/six/atom-loops/run-tests.sh
+```
+
+Its [contract](../../six/specs/ATOM-LOOPS-FILE-SLOTS.md) records the exact
+durability order and the runtime boundaries that remain outside this host
+model.
+
 The M3 native launch-root gate authenticates each layer. Firmware Secure Boot
 checks the signed EFI loader. The loader checks a signed strict manifest for
 its configuration, kernel, and modules. The kernel then checks the signed

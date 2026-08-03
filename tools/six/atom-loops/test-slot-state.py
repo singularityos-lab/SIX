@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+HERE = pathlib.Path(__file__).resolve().parent
+TOOL = HERE / "slot-state.py"
+SYSTEM_ID = "sinty-os"
+CRASH_EXIT = 97
+
+
+class AtomLoopsTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="six-atom-loops-")
+        self.root = pathlib.Path(self.temporary.name)
+        self.private = self.root / "private.pem"
+        self.public = self.root / "public.pem"
+        self.openssl(
+            "genpkey", "-algorithm", "Ed25519", "-out", str(self.private)
+        )
+        self.openssl(
+            "pkey",
+            "-in",
+            str(self.private),
+            "-pubout",
+            "-out",
+            str(self.public),
+        )
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def openssl(self, *arguments):
+        return subprocess.run(
+            ["openssl", *arguments],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+    def run_tool(self, *arguments, check=True, env=None):
+        environment = os.environ.copy()
+        if env:
+            environment.update(env)
+        return subprocess.run(
+            [sys.executable, str(TOOL), *map(str, arguments)],
+            check=check,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=environment,
+        )
+
+    def initialize(self, name="store"):
+        store = self.root / name
+        self.run_tool("init", "--system-id", SYSTEM_ID, store, self.public)
+        return store
+
+    def release(self, name, sequence, content=None, minimum=1, key=None):
+        directory = self.root / f"release-{name}-{sequence}"
+        directory.mkdir()
+        payload = directory / "payload"
+        payload.write_bytes(content or f"SIX release {name}\n".encode("ascii"))
+        manifest = directory / "manifest.json"
+        signature = directory / "signature.bin"
+        self.run_tool(
+            "manifest",
+            "--system-id",
+            SYSTEM_ID,
+            "--release-id",
+            name,
+            "--sequence",
+            str(sequence),
+            "--minimum-sequence",
+            str(minimum),
+            payload,
+            manifest,
+        )
+        self.openssl(
+            "pkeyutl",
+            "-sign",
+            "-inkey",
+            str(key or self.private),
+            "-rawin",
+            "-in",
+            str(manifest),
+            "-out",
+            str(signature),
+        )
+        return payload, manifest, signature
+
+    def stage(self, store, release):
+        self.run_tool("stage", store, *release)
+
+    def status(self, store):
+        result = self.run_tool("status", store)
+        return json.loads(result.stdout)
+
+    def commit_first(self, store, release):
+        self.stage(store, release)
+        self.run_tool("activate", store)
+        self.run_tool("commit", store)
+
+    def assert_failure(self, *arguments):
+        result = self.run_tool(*arguments, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(result.stderr.startswith(b"atom-loops:"), result.stderr)
+        return result
+
+    def test_activate_commit_and_rollback(self):
+        store = self.initialize()
+        first = self.release("r1", 1)
+        second = self.release("r2", 2)
+        self.commit_first(store, first)
+        active = self.status(store)["active"]
+        active_path = store / "slots" / active["slot"] / "payload"
+        self.assertEqual(active_path.read_bytes(), first[0].read_bytes())
+        removed_api = self.run_tool("active-path", store, check=False)
+        self.assertEqual(removed_api.returncode, 2)
+        self.assertNotIn(b"/slots/", removed_api.stdout)
+
+        self.stage(store, second)
+        ready = self.status(store)
+        self.assertEqual(ready["phase"], "ready")
+        self.assertEqual(ready["active"]["release_id"], "r1")
+        self.assertEqual(ready["candidate"]["release_id"], "r2")
+        self.run_tool("activate", store)
+        trial = self.status(store)
+        self.assertEqual(trial["phase"], "trial")
+        self.assertEqual(trial["active"]["release_id"], "r2")
+        self.assertEqual(trial["previous"]["release_id"], "r1")
+
+        self.run_tool("rollback", store)
+        rolled_back = self.status(store)
+        self.assertEqual(rolled_back["phase"], "steady")
+        self.assertEqual(rolled_back["active"]["release_id"], "r1")
+        self.assertIsNone(rolled_back["previous"])
+        self.assertEqual(rolled_back["highest_sequence"], 2)
+
+    def test_signature_and_payload_fail_closed(self):
+        store = self.initialize()
+        release = self.release("r1", 1)
+        bad_signature = release[2].with_name("bad-signature.bin")
+        bad_signature.write_bytes(b"x" * 64)
+        before = (store / "state.json").read_bytes()
+        self.assert_failure("stage", store, release[0], release[1], bad_signature)
+        self.assertEqual((store / "state.json").read_bytes(), before)
+
+        tampered_payload = release[0].with_name("tampered-payload")
+        tampered_payload.write_bytes(release[0].read_bytes() + b"tampered\n")
+        self.assert_failure(
+            "stage", store, tampered_payload, release[1], release[2]
+        )
+        self.assertEqual((store / "state.json").read_bytes(), before)
+
+        other_private = self.root / "other-private.pem"
+        self.openssl(
+            "genpkey", "-algorithm", "Ed25519", "-out", str(other_private)
+        )
+        substituted = self.release("r1-other", 1, key=other_private)
+        self.assert_failure("stage", store, *substituted)
+        self.assertEqual((store / "state.json").read_bytes(), before)
+
+        noncanonical = release[1].with_name("noncanonical.json")
+        value = json.loads(release[1].read_text(encoding="ascii"))
+        noncanonical.write_text(json.dumps(value, indent=2) + "\n", encoding="ascii")
+        noncanonical_signature = release[2].with_name("noncanonical-signature.bin")
+        self.openssl(
+            "pkeyutl",
+            "-sign",
+            "-inkey",
+            str(self.private),
+            "-rawin",
+            "-in",
+            str(noncanonical),
+            "-out",
+            str(noncanonical_signature),
+        )
+        self.assert_failure(
+            "stage", store, release[0], noncanonical, noncanonical_signature
+        )
+
+        boolean_version = release[1].with_name("boolean-version.json")
+        value["version"] = True
+        boolean_version.write_text(
+            json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="ascii",
+        )
+        boolean_signature = release[2].with_name("boolean-signature.bin")
+        self.openssl(
+            "pkeyutl",
+            "-sign",
+            "-inkey",
+            str(self.private),
+            "-rawin",
+            "-in",
+            str(boolean_version),
+            "-out",
+            str(boolean_signature),
+        )
+        self.assert_failure(
+            "stage", store, release[0], boolean_version, boolean_signature
+        )
+
+        nested = release[1].with_name("nested.json")
+        nested.write_bytes(b'{"value":' + b"[" * 1200 + b"0" + b"]" * 1200 + b"}\n")
+        nested_result = self.assert_failure(
+            "stage", store, release[0], nested, bad_signature
+        )
+        self.assertNotIn(b"Traceback", nested_result.stderr)
+
+    def test_stored_tamper_and_state_corruption_fail_closed(self):
+        store = self.initialize()
+        release = self.release("r1", 1)
+        self.stage(store, release)
+        state_before = (store / "state.json").read_bytes()
+        candidate = self.status(store)["candidate"]["slot"]
+        stored_payload = store / "slots" / candidate / "payload"
+        stored_payload.chmod(0o644)
+        stored_payload.write_bytes(stored_payload.read_bytes() + b"tampered\n")
+        self.assert_failure("status", store)
+        self.assert_failure("activate", store)
+        self.assertEqual((store / "state.json").read_bytes(), state_before)
+
+        clean_store = self.initialize("corrupt-store")
+        envelope = json.loads((clean_store / "state.json").read_text(encoding="ascii"))
+        envelope["checksum"] = "0" * 64
+        (clean_store / "state.json").write_text(
+            json.dumps(envelope, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="ascii",
+        )
+        self.assert_failure("status", clean_store)
+        self.assert_failure("recover", clean_store)
+
+        malformed_store = self.initialize("malformed-store")
+        malformed_release = self.release("malformed-r1", 1)
+        self.stage(malformed_store, malformed_release)
+        malformed_path = malformed_store / "state.json"
+        malformed = json.loads(malformed_path.read_text(encoding="ascii"))
+        malformed["record"]["candidate"]["slot"] = []
+        record_data = (
+            json.dumps(
+                malformed["record"], sort_keys=True, separators=(",", ":")
+            ).encode("ascii")
+            + b"\n"
+        )
+        malformed["checksum"] = hashlib.sha256(record_data).hexdigest()
+        malformed_path.write_text(
+            json.dumps(malformed, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="ascii",
+        )
+        malformed_result = self.assert_failure("status", malformed_store)
+        self.assertNotIn(b"Traceback", malformed_result.stderr)
+
+    def test_monotonic_sequence_and_committed_floor(self):
+        store = self.initialize()
+        first = self.release("r1", 1)
+        second = self.release("r2", 2, minimum=2)
+        self.commit_first(store, first)
+        self.stage(store, second)
+        self.run_tool("activate", store)
+        self.run_tool("commit", store)
+        committed = self.status(store)
+        self.assertEqual(committed["minimum_sequence"], 2)
+        self.assertEqual(committed["previous"]["release_id"], "r1")
+        state_before = (store / "state.json").read_bytes()
+        self.assert_failure("rollback", store)
+        self.assertEqual((store / "state.json").read_bytes(), state_before)
+
+        replay = self.release("r1-replay", 1)
+        self.assert_failure("stage", store, *replay)
+        self.assertEqual((store / "state.json").read_bytes(), state_before)
+
+    def test_power_loss_recovery_preserves_valid_selection(self):
+        base = self.initialize("crash-base")
+        first = self.release("crash-r1", 1)
+        second = self.release("crash-r2", 2)
+        third = self.release("crash-r3", 3)
+        self.commit_first(base, first)
+        self.stage(base, second)
+        self.run_tool("activate", base)
+        self.run_tool("commit", base)
+        points = (
+            "before-previous-clear-rename",
+            "after-previous-clear-rename",
+            "after-previous-clear-sync",
+            "before-payload-rename",
+            "after-payload-rename",
+            "after-payload-sync",
+            "before-manifest-rename",
+            "after-manifest-rename",
+            "after-manifest-sync",
+            "before-signature-rename",
+            "after-signature-rename",
+            "after-signature-sync",
+            "after-slot-sync",
+            "before-candidate-publish-rename",
+            "after-candidate-publish-rename",
+            "after-candidate-publish-sync",
+        )
+        for index, point in enumerate(points):
+            with self.subTest(point=point):
+                store = self.root / f"crash-store-{index}"
+                shutil.copytree(base, store)
+                result = self.run_tool(
+                    "stage",
+                    store,
+                    *third,
+                    check=False,
+                    env={"SIX_ATOM_LOOPS_TEST_CRASH": point},
+                )
+                self.assertEqual(result.returncode, CRASH_EXIT)
+                before_recovery = self.status(store)
+                self.assertEqual(before_recovery["active"]["sequence"], 2)
+                if point.startswith("after-candidate-publish-"):
+                    self.assertEqual(before_recovery["phase"], "ready")
+                    self.assertEqual(before_recovery["candidate"]["sequence"], 3)
+                else:
+                    self.assertEqual(before_recovery["phase"], "steady")
+                    self.assertIsNone(before_recovery["candidate"])
+                if point == "before-previous-clear-rename":
+                    self.assertEqual(before_recovery["previous"]["sequence"], 1)
+                else:
+                    self.assertIsNone(before_recovery["previous"])
+                self.run_tool("recover", store)
+                recovered = self.status(store)
+                self.assertEqual(recovered, before_recovery)
+                temporary = [
+                    path
+                    for path in store.rglob("*")
+                    if path.name.startswith(".")
+                ]
+                self.assertEqual(temporary, [])
+
+    def test_transition_state_replacements_are_atomic(self):
+        transitions = {
+            "activate": ("ready", "trial"),
+            "commit": ("trial", "steady"),
+            "rollback": ("trial", "steady"),
+        }
+        for command, phases in transitions.items():
+            for point, expected_phase in (
+                (f"before-{command}-state-rename", phases[0]),
+                (f"after-{command}-state-rename", phases[1]),
+            ):
+                with self.subTest(command=command, point=point):
+                    name = f"{command}-{point}"
+                    store = self.initialize(f"store-{name}")
+                    first = self.release(f"{name}-r1", 1)
+                    second = self.release(f"{name}-r2", 2)
+                    self.commit_first(store, first)
+                    self.stage(store, second)
+                    if command in ("commit", "rollback"):
+                        self.run_tool("activate", store)
+                    result = self.run_tool(
+                        command,
+                        store,
+                        check=False,
+                        env={"SIX_ATOM_LOOPS_TEST_CRASH": point},
+                    )
+                    self.assertEqual(result.returncode, CRASH_EXIT)
+                    current = self.status(store)
+                    self.assertEqual(current["phase"], expected_phase)
+                    if command == "rollback" and point.startswith(
+                        "after-rollback-state-"
+                    ):
+                        self.assertEqual(current["active"]["sequence"], 1)
+                        self.assertIsNone(current["previous"])
+                    else:
+                        expected_sequence = 1 if expected_phase == "ready" else 2
+                        self.assertEqual(
+                            current["active"]["sequence"], expected_sequence
+                        )
+                    self.run_tool("recover", store)
+                    self.assertEqual(self.status(store), current)
+
+    def test_symlinks_and_orphan_slots_never_select_a_release(self):
+        store = self.initialize()
+        release = self.release("r1", 1)
+        linked = self.root / "linked-payload"
+        linked.symlink_to(release[0])
+        state_before = (store / "state.json").read_bytes()
+        self.assert_failure("stage", store, linked, release[1], release[2])
+        self.assertEqual((store / "state.json").read_bytes(), state_before)
+
+        orphan = store / "slots" / "a"
+        (orphan / "payload").write_bytes(release[0].read_bytes())
+        (orphan / "manifest.json").write_bytes(release[1].read_bytes())
+        (orphan / "signature.bin").write_bytes(release[2].read_bytes())
+        empty = self.status(store)
+        self.assertEqual(empty["phase"], "empty")
+        self.assertIsNone(empty["active"])
+        self.run_tool("recover", store)
+        self.assertEqual(list(orphan.iterdir()), [])
+
+        outside = self.root / "outside"
+        outside.mkdir()
+        sentinel = outside / "sentinel"
+        sentinel.write_text("keep\n", encoding="ascii")
+        slot_b = store / "slots" / "b"
+        slot_b.rmdir()
+        slot_b.symlink_to(outside, target_is_directory=True)
+        self.assert_failure("recover", store)
+        self.assertEqual(sentinel.read_text(encoding="ascii"), "keep\n")
+
+
+def main():
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(AtomLoopsTests)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if result.wasSuccessful():
+        print(
+            "SIX_ATOM_LOOPS_TESTS_OK "
+            f"tests={result.testsRun} errors=0 failures=0"
+        )
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

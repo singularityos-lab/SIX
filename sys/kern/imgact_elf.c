@@ -32,6 +32,7 @@
  */
 
 #include "opt_capsicum.h"
+#include "opt_six.h"
 
 #include <sys/param.h>
 #include <sys/capsicum.h>
@@ -80,6 +81,10 @@
 
 #include <machine/elf.h>
 #include <machine/md_var.h>
+
+#ifdef SIX
+#include <six/six_handle.h>
+#endif
 
 #define ELF_NOTE_ROUNDSIZE	4
 #define OLD_EI_BRAND	8
@@ -1285,6 +1290,12 @@ __CONCAT(exec_, __elfN(imgact))(struct image_params *imgp)
 		goto ret;
 	}
 	sv = brand_info->sysvec;
+
+#ifdef SIX
+	error = six_handle_exec_check(imgp, sv);
+	if (error != 0)
+		goto ret;
+#endif
 
 	/*
 	 * Avoid a possible deadlock if the current address space is destroyed

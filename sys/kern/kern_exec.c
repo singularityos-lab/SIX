@@ -769,7 +769,7 @@ interpret:
 	}
 
 #ifdef SIX
-	error = six_handle_exec_check(imgp);
+	error = six_handle_exec_check(imgp, imgp->sysent);
 	if (error != 0)
 		goto exec_fail_dealloc;
 #endif

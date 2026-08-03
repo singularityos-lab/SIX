@@ -8,10 +8,11 @@
 struct image_params;
 struct image_args;
 struct proc;
+struct sysentvec;
 struct thread;
 
 int	six_handle_bootstrap_args(struct thread *, struct image_args *);
-int	six_handle_exec_check(struct image_params *);
+int	six_handle_exec_check(struct image_params *, const struct sysentvec *);
 int	six_handle_onexec(struct proc *, struct image_params *);
 int	six_handle_onexec_pre(struct proc *, struct image_params *);
 void	six_handle_onexec_old(struct thread *);

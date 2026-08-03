@@ -837,7 +837,7 @@ six_task_transition_free(void *data)
 }
 
 int
-six_handle_exec_check(struct image_params *imgp)
+six_handle_exec_check(struct image_params *imgp, const struct sysentvec *sv)
 {
 	struct six_task_transition *transition;
 
@@ -845,8 +845,7 @@ six_handle_exec_check(struct image_params *imgp)
 		return (0);
 	transition = imgp->args->exec_data;
 	if (!six_task_transition_valid(transition) || imgp->interpreted ||
-	    imgp->sysent == NULL ||
-	    (imgp->sysent->sv_flags & SV_ABI_MASK) != SV_ABI_SIX)
+	    sv == NULL || (sv->sv_flags & SV_ABI_MASK) != SV_ABI_SIX)
 		return (EAUTH);
 	return (0);
 }

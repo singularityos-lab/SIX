@@ -1203,6 +1203,21 @@ proc_to_reap(struct thread *td, struct proc *p, idtype_t idtype, id_t id,
 		return (0);
 	}
 
+#ifdef SIX
+	/*
+	 * Managed procdesc tasks are observed through their task handle.  Keep
+	 * the existing direct-parent exception for P_ALL and P_PID so a
+	 * permitted debugger can still observe stop and trap transitions.
+	 */
+	if (p->p_procdesc != NULL && p->p_procdesc->pd_six_managed &&
+	    !((idtype == P_ALL || idtype == P_PID) &&
+	    p->p_pptr == td->td_proc &&
+	    (p->p_flag & P_TRACED) != 0)) {
+		PROC_UNLOCK(p);
+		return (0);
+	}
+#endif
+
 	if (p_canwait(td, p)) {
 		PROC_UNLOCK(p);
 		return (0);

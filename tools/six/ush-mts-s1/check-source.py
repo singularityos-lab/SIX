@@ -34,11 +34,20 @@ def require(source, marker, label):
         raise SystemExit(f"missing {label}: {marker}")
 
 
+def normalized(source):
+    return " ".join(source.split())
+
+
+def require_normalized(source, marker, label):
+    require(normalized(source), normalized(marker), label)
+
+
 mac = read("sys/security/mac_six/mac_six.c")
 procdesc = read("sys/kern/sys_procdesc.c")
 procdesc_header = read("sys/sys/procdesc.h")
 signal = read("sys/kern/kern_sig.c")
 wait = read("sys/kern/kern_exit.c")
+procctl = read("sys/kern/kern_procctl.c")
 handle = read("sys/six/six_handle.c")
 fork = read("sys/kern/kern_fork.c")
 abi = read("sys/sys/six_abi.h")
@@ -57,15 +66,31 @@ for name in (
     "mac_six_proc_check_debug",
     "mac_six_proc_check_sched",
     "mac_six_proc_check_signal",
-    "mac_six_proc_check_wait",
 ):
     require(function(mac, name), "mac_six_process_check", name)
 
 wait_hook = function(mac, "mac_six_proc_check_wait")
+wait_check = function(mac, "mac_six_process_check_wait")
+require(wait_hook, "mac_six_process_check_wait", "wait hook core")
+require(wait_check, "mac_six_process_check", "wait domain check")
+require(wait_check, "if (final_reap)", "final reap exception")
 reaper_check = wait_hook.find("p->p_reaper == curproc")
-domain_check = wait_hook.find("mac_six_process_check")
+domain_check = wait_hook.find("mac_six_process_check_wait")
 if reaper_check == -1 or domain_check == -1 or reaper_check > domain_check:
     raise SystemExit("designated reaper is not admitted before domain checks")
+for marker in (
+    "sx_assert(&proctree_lock, SA_LOCKED)",
+    "p->p_pptr == curproc",
+    "p->p_procdesc == NULL",
+    "p->p_state == PRS_ZOMBIE",
+):
+    require(wait_hook, marker, "detached zombie reaper boundary")
+require_normalized(
+    wait_hook,
+    "final_reap = p->p_reaper == curproc && p->p_pptr == curproc && "
+    "p->p_procdesc == NULL && p->p_state == PRS_ZOMBIE;",
+    "detached zombie reaper predicate",
+)
 for name in (
     "mac_six_cred_check_visible",
     "mac_six_proc_check_debug",
@@ -74,6 +99,70 @@ for name in (
 ):
     if "p_reaper" in function(mac, name):
         raise SystemExit(f"reaper exemption escaped the wait hook: {name}")
+
+direct_wait = function(wait, "proc_to_reap")
+require(direct_wait, "p->p_procdesc->pd_six_managed",
+        "managed direct-wait filter")
+for marker in (
+    "#ifdef SIX",
+    "idtype == P_ALL",
+    "idtype == P_PID",
+    "p->p_pptr == td->td_proc",
+    "(p->p_flag & P_TRACED) != 0",
+):
+    require(direct_wait, marker, "managed ptrace wait exception")
+require_normalized(
+    direct_wait,
+    "!((idtype == P_ALL || idtype == P_PID) && "
+    "p->p_pptr == td->td_proc && (p->p_flag & P_TRACED) != 0)",
+    "managed ptrace wait predicate",
+)
+filter_pos = direct_wait.find("p->p_procdesc->pd_six_managed")
+canwait_pos = direct_wait.find("p_canwait(td, p)")
+if filter_pos == -1 or canwait_pos == -1 or filter_pos > canwait_pos:
+    raise SystemExit("managed direct-wait filter follows authorization")
+
+observable = function(procctl, "reap_six_observable")
+require(observable, "P_SIX_TRANSITION", "transition enumeration filter")
+require(observable, "mac_six_cred_is_managed",
+        "managed enumeration filter")
+for name in ("reap_status", "reap_getpids"):
+    body = function(procctl, name)
+    require(body, "#ifdef SIX", f"{name} SIX isolation")
+    require(body, "#else", f"{name} non-SIX compatibility")
+    require(body, "reap_six_observable(p2)",
+            f"{name} descendant visibility")
+    require(body, "PROC_LOCK(p2)", f"{name} credential lock")
+    require(body, "PROC_UNLOCK(p2)", f"{name} credential unlock")
+status = function(procctl, "reap_status")
+require(status, "PROC_UNLOCK(p)", "reap_status target unlock")
+require(status, "PROC_LOCK(p)", "reap_status target relock")
+require(status, "&reap->p_children", "reap_status direct child preference")
+require_normalized(
+    status,
+    "if (!LIST_EMPTY(&reap->p_reaplist)) { PROC_UNLOCK(p);",
+    "reap_status baseline list gate",
+)
+require_normalized(
+    status,
+    "visible = p2->p_reaper == reap && reap_six_observable(p2);",
+    "reap_status tracked child preference",
+)
+if status.count("reap_six_observable(p2)") != 2:
+    raise SystemExit("reap_status visibility checks are incomplete")
+getpids = function(procctl, "reap_getpids")
+if getpids.count("reap_six_observable(p2)") != 2:
+    raise SystemExit("reap_getpids visibility checks are incomplete")
+require_normalized(
+    getpids,
+    "PROC_LOCK(p2); if (reap_six_observable(p2)) n++; PROC_UNLOCK(p2);",
+    "reap_getpids count filter",
+)
+require_normalized(
+    getpids,
+    "if (!reap_six_observable(p2)) { PROC_UNLOCK(p2); continue; }",
+    "reap_getpids copy filter",
+)
 
 checks = (
     (procdesc, "kern_pdgetpid", "MAC_SIX_PROCDESC_OBSERVE"),
@@ -301,5 +390,5 @@ for forbidden in (
     if forbidden in abi:
         raise SystemExit(f"unexpected public process-control ABI: {forbidden}")
 
-print("SIX_S1_PROCESS_SOURCE_OK hooks=5 effects=8 rights=2 exact_grant=1 close_arm=1 close_modes=2 terminal_close=1 zombie_drain=1 reaper_handoff=1 reaper_wait=1 pid_lifetime=1 noinstall=1 bind_before_publish=1 local_ref=1")
+print("SIX_S1_PROCESS_SOURCE_OK hooks=5 effects=8 rights=2 exact_grant=1 close_arm=1 close_modes=2 terminal_close=1 zombie_drain=1 reaper_handoff=1 reaper_wait=1 ptrace_wait=1 reaper_visibility=1 pid_lifetime=1 noinstall=1 bind_before_publish=1 local_ref=1")
 print("SIX_S1_PROCESS_SOURCE_NEGATIVE_OK generic_denials=8 null_subject=1 close_lifecycle=2 denied_cleanup=1 ordinary_close=1 managed_untagged=1 callerless_control=0 arm_grant_race=2 bind_revoke_race=0 close_drain=1 raw_fd=0 drain_lock=1 sleeping_alloc=0")

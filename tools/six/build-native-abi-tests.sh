@@ -239,8 +239,8 @@ six_task_wait'
 	build_native native-bad-epoch -DSIX_NOTE_EPOCH=0
 	build_native native-bad-struct-size -DSIX_NOTE_STRUCT_SIZE=39
 	build_native native-bad-desc-size -DSIX_NOTE_HEADER_DESCSZ=32
-	build_native native-unsupported-feature -DSIX_NOTE_FEATURES=32
-	build_native native-newer-kernel -DSIX_NOTE_MIN_BUILD_ID=7
+	build_native native-unsupported-feature -DSIX_NOTE_FEATURES=64
+	build_native native-newer-kernel -DSIX_NOTE_MIN_BUILD_ID=8
 	build_native native-reserved-set -DSIX_NOTE_RESERVED0=1
 	build_native native-duplicate-note -DSIX_NOTE_DUPLICATE
 	build_native native-malformed-note -DSIX_NOTE_HEADER_DESCSZ=4294967295

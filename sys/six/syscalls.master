@@ -101,3 +101,17 @@
 	    uint32_t size
 	);
 }
+16	AUE_NULL	STD|CAPENABLED {
+	int six_image_seal(
+	    _In_ const struct six_handle *image,
+	    _Out_ struct six_handle *seal,
+	    uint32_t size
+	);
+}
+17	AUE_NULL	STD|CAPENABLED {
+	int six_seal_consume(
+	    _In_ const struct six_handle *seal,
+	    _Out_ struct six_seal_info *info,
+	    uint32_t size
+	);
+}

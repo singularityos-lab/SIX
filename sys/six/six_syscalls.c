@@ -21,4 +21,6 @@ const char *six_syscallnames[] = {
 	"six_system_poweroff",			/* 13 = six_system_poweroff */
 	"six_task_clone",			/* 14 = six_task_clone */
 	"six_task_wait",			/* 15 = six_task_wait */
+	"six_image_seal",			/* 16 = six_image_seal */
+	"six_seal_consume",			/* 17 = six_seal_consume */
 };

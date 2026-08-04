@@ -29,4 +29,6 @@ struct sysent six_sysent[] = {
 	{ .sy_narg = AS(six_system_poweroff_args), .sy_call = (sy_call_t *)sys_six_system_poweroff, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 13 = six_system_poweroff */
 	{ .sy_narg = AS(six_task_clone_args), .sy_call = (sy_call_t *)sys_six_task_clone, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 14 = six_task_clone */
 	{ .sy_narg = AS(six_task_wait_args), .sy_call = (sy_call_t *)sys_six_task_wait, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 15 = six_task_wait */
+	{ .sy_narg = AS(six_image_seal_args), .sy_call = (sy_call_t *)sys_six_image_seal, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 16 = six_image_seal */
+	{ .sy_narg = AS(six_seal_consume_args), .sy_call = (sy_call_t *)sys_six_seal_consume, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 17 = six_seal_consume */
 };

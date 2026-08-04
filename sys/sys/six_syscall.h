@@ -19,4 +19,6 @@
 #define	SIX_SYS_six_system_poweroff	13
 #define	SIX_SYS_six_task_clone	14
 #define	SIX_SYS_six_task_wait	15
-#define	SIX_SYS_MAXSYSCALL	16
+#define	SIX_SYS_six_image_seal	16
+#define	SIX_SYS_six_seal_consume	17
+#define	SIX_SYS_MAXSYSCALL	18

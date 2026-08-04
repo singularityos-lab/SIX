@@ -120,6 +120,7 @@ struct six_handle_table {
 	struct six_grant_set *sht_grant_set;
 	uint64_t	sht_context[SIX_TASK_CONTEXT_WORDS];
 	bool		sht_kernel_launch_root;
+	bool		sht_supervised_task;
 	struct six_handle_entry sht_entries[SIX_HANDLE_SLOT_COUNT];
 };
 
@@ -1176,6 +1177,7 @@ six_handle_onexec_pre(struct proc *p, struct image_params *imgp)
 	struct six_handle_table *current;
 	struct pgrp *pgrp;
 	bool inherited_cpu_timer, inherited_group_sigio, inherited_procdesc;
+	bool supervised_task;
 	int error;
 
 	transition = imgp->args->exec_data;
@@ -1225,7 +1227,9 @@ six_handle_onexec_pre(struct proc *p, struct image_params *imgp)
 	PROC_ITIMUNLOCK(p);
 
 	sx_slock(&proctree_lock);
-	inherited_procdesc = p->p_procdesc != NULL;
+	supervised_task = transition->stt_kind == SIX_TASK_TRANSITION_REPLACE &&
+	    transition->stt_previous->sht_supervised_task;
+	inherited_procdesc = p->p_procdesc != NULL && !supervised_task;
 	pgrp = p->p_pgrp;
 	PGRP_LOCK(pgrp);
 	inherited_group_sigio = !SLIST_EMPTY(&pgrp->pg_sigiolst);
@@ -1333,6 +1337,8 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 		    transition->stt_previous->sht_domain_generation;
 		table->sht_confinement_flags =
 		    transition->stt_previous->sht_confinement_flags;
+		table->sht_supervised_task =
+		    transition->stt_previous->sht_supervised_task;
 		mtx_lock(&transition->stt_previous->sht_lock);
 		table->sht_task_clones =
 		    transition->stt_previous->sht_task_clones;
@@ -1706,6 +1712,7 @@ six_handle_table_clone(struct six_handle_table *parent,
 	mac_six_grant_set_hold(child->sht_grant_set);
 	child->sht_task_generation = 1;
 	child->sht_authority_ceiling = SIX_RIGHT_TASK_REPLACE;
+	child->sht_supervised_task = true;
 	memcpy(child->sht_context, desc->stc_context,
 	    sizeof(child->sht_context));
 
@@ -2029,6 +2036,8 @@ sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
 	PROC_LOCK(child);
 	KASSERT(child->p_six_handles == NULL,
 	    ("forked SIX task already has handles"));
+	KASSERT(child->p_procdesc != NULL && child_table->sht_supervised_task,
+	    ("forked SIX task lost managed supervision"));
 	error = six_handle_context_match(child_table, child->p_ucred);
 	if (error == 0) {
 		child->p_six_handles = child_table;

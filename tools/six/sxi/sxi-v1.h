@@ -10,7 +10,18 @@
 
 #define	SXI_V1_APPLICATION_ID_MAX	255
 #define	SXI_V1_DIGEST_SIZE		32
+#define	SXI_V1_INVENTORY_MAX		4096
 #define	SXI_V1_MANIFEST_MAX		262144
+#define	SXI_V1_PATH_MAX			1024
+
+struct sxi_v1_untrusted_inventory_entry {
+	char		 path[SXI_V1_PATH_MAX + 1];
+	uint16_t	 path_length;
+	uint8_t		 kind;
+	uint16_t	 mode;
+	uint64_t	 size;
+	uint8_t		 digest[SXI_V1_DIGEST_SIZE];
+};
 
 struct sxi_v1_untrusted_manifest {
 	char		 application_id[SXI_V1_APPLICATION_ID_MAX + 1];
@@ -21,6 +32,7 @@ struct sxi_v1_untrusted_manifest {
 	uint8_t		 application_identity[SXI_V1_DIGEST_SIZE];
 	uint8_t		 payload_digest[SXI_V1_DIGEST_SIZE];
 	uint8_t		 release_id[SXI_V1_DIGEST_SIZE];
+	struct sxi_v1_untrusted_inventory_entry *inventory;
 };
 
 enum sxi_v1_failure {
@@ -67,6 +79,7 @@ enum sxi_v1_failure {
 
 int	sxi_v1_decode(const uint8_t *, size_t,
 	    struct sxi_v1_untrusted_manifest *, enum sxi_v1_failure *);
+void	sxi_v1_manifest_free(struct sxi_v1_untrusted_manifest *);
 const char *sxi_v1_failure_name(enum sxi_v1_failure);
 
 #endif

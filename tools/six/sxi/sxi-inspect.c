@@ -139,7 +139,6 @@ main(int argc, char **argv)
 		free(data);
 		return (wire_reject(failure));
 	}
-	free(data);
 	printf("SXI_V1_UNTRUSTED_OK application_id=%s release_sequence=%" PRIu64
 	    " entry_points=%" PRIu32 " inventory=%" PRIu32,
 	    manifest.application_id, manifest.release_sequence,
@@ -153,5 +152,7 @@ main(int argc, char **argv)
 	printf(" release_id=");
 	print_digest(manifest.release_id);
 	printf("\n");
+	sxi_v1_manifest_free(&manifest);
+	free(data);
 	return (0);
 }

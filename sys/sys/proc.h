@@ -173,6 +173,7 @@ struct pargs {
  * for write access.
  */
 struct cpuset;
+struct file;
 struct filecaps;
 struct filemon;
 struct kaioinfo;
@@ -1117,6 +1118,7 @@ struct	fork_req {
 	int 		*fr_pidp;
 	struct proc 	**fr_procp;
 	int 		*fr_pd_fd;
+	struct file	**fr_pd_fp;
 	int 		fr_pd_flags;
 	struct filecaps	*fr_pd_fcaps;
 	int 		fr_flags2;

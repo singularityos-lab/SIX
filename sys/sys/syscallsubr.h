@@ -50,6 +50,7 @@ struct kevent_copyops;
 struct kld_file_stat;
 struct ksiginfo;
 struct mbuf;
+struct mac_six_procdesc_grant;
 struct mq_attr;
 struct msghdr;
 struct msqid_ds;
@@ -288,7 +289,8 @@ int	kern_fspacectl(struct thread *td, int fd, int cmd,
 int	kern_pdwait(struct thread *td, int fd, int *status,
 	    int options, struct __wrusage *wrusage, siginfo_t *sip);
 int	kern_pdwait_file(struct thread *td, struct file *fp, int *status,
-	    int options, struct __wrusage *wrusage, siginfo_t *sip);
+	    int options, struct __wrusage *wrusage, siginfo_t *sip,
+	    struct mac_six_procdesc_grant *);
 int	kern_procctl(struct thread *td, enum idtype idtype, id_t id, int com,
 	    void *data);
 int	kern_pread(struct thread *td, int fd, void *buf, size_t nbyte,

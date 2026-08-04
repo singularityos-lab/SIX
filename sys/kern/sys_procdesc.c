@@ -34,6 +34,8 @@
  * SUCH DAMAGE.
  */
 
+#include "opt_six.h"
+
 /*-
  * FreeBSD process descriptor facility.
  *
@@ -84,6 +86,10 @@
 
 #include <security/audit/audit.h>
 
+#ifdef SIX
+#include <security/mac_six/mac_six.h>
+#endif
+
 #include <vm/uma.h>
 
 FEATURE(process_descriptors, "Process Descriptors");
@@ -96,6 +102,7 @@ static fo_stat_t	procdesc_stat;
 static fo_close_t	procdesc_close;
 static fo_fill_kinfo_t	procdesc_fill_kinfo;
 static fo_cmp_t		procdesc_cmp;
+static void		procdesc_free(struct procdesc *);
 
 static const struct fileops procdesc_ops = {
 	.fo_read = invfo_rdwr,
@@ -120,7 +127,8 @@ static const struct fileops procdesc_ops = {
  */
 int
 procdesc_find(struct thread *td, int fd, const cap_rights_t *rightsp,
-    struct proc **p)
+    struct proc **p, struct mac_six_procdesc_grant *six_grant,
+    struct mac_six_procdesc_guard *six_guard)
 {
 	struct procdesc *pd;
 	struct file *fp;
@@ -138,6 +146,14 @@ procdesc_find(struct thread *td, int fd, const cap_rights_t *rightsp,
 	if (pd->pd_proc != NULL) {
 		*p = pd->pd_proc;
 		PROC_LOCK(*p);
+#ifdef SIX
+		error = procdesc_six_guard_enter(pd, td->td_ucred, six_grant,
+		    MAC_SIX_PROCDESC_CONTROL, six_guard);
+		if (error != 0) {
+			PROC_UNLOCK(*p);
+			*p = NULL;
+		}
+#endif
 	} else
 		error = ESRCH;
 	sx_sunlock(&proctree_lock);
@@ -169,6 +185,10 @@ int
 kern_pdgetpid(struct thread *td, int fd, const cap_rights_t *rightsp,
     pid_t *pidp)
 {
+#ifdef SIX
+	struct mac_six_procdesc_guard guard;
+	struct procdesc *pd;
+#endif
 	struct file *fp;
 	int error;
 
@@ -179,7 +199,17 @@ kern_pdgetpid(struct thread *td, int fd, const cap_rights_t *rightsp,
 		error = EBADF;
 		goto out;
 	}
+#ifdef SIX
+	pd = fp->f_data;
+	error = procdesc_six_guard_enter(pd, td->td_ucred,
+	    NULL, MAC_SIX_PROCDESC_OBSERVE, &guard);
+	if (error != 0)
+		goto out;
+#endif
 	*pidp = procdesc_pid(fp);
+#ifdef SIX
+	mac_six_procdesc_guard_exit(&guard);
+#endif
 out:
 	fdrop(fp, td);
 	return (error);
@@ -217,6 +247,9 @@ procdesc_new(struct proc *p, int flags)
 	pd->pd_pid = p->p_pid;
 	p->p_procdesc = pd;
 	pd->pd_flags = 0;
+#ifdef SIX
+	pd->pd_six_managed = mac_six_cred_is_managed(p->p_ucred);
+#endif
 	if (flags & PD_DAEMON)
 		pd->pd_flags |= PDF_DAEMON;
 	PROCDESC_LOCK_INIT(pd);
@@ -255,6 +288,89 @@ procdesc_finit(struct procdesc *pdp, struct file *fp)
 	finit(fp, FREAD | FWRITE, DTYPE_PROCDESC, pdp, &procdesc_ops);
 }
 
+#ifdef SIX
+void
+procdesc_six_attach(struct procdesc *pd, struct mac_six_procdesc_tag *tag)
+{
+
+	KASSERT(pd->pd_six_tag == NULL, ("SIX procdesc already tagged"));
+	KASSERT(KNLIST_EMPTY(&pd->pd_selinfo.si_note),
+	    ("tagging SIX procdesc with knotes"));
+	mac_six_procdesc_tag_hold(tag);
+	pd->pd_six_tag = tag;
+}
+
+int
+procdesc_six_guard_enter(struct procdesc *pd, const struct ucred *cred,
+    struct mac_six_procdesc_grant *grant, uint32_t rights,
+    struct mac_six_procdesc_guard *guard)
+{
+
+	return (mac_six_procdesc_guard_enter(pd->pd_six_tag, grant, cred,
+	    rights, guard));
+}
+
+int
+procdesc_six_close_guard_enter(struct procdesc *pd, struct thread *td,
+    bool *controlp, struct mac_six_procdesc_guard *guard)
+{
+	int error;
+
+	error = mac_six_procdesc_close_guard_enter_mode(pd->pd_six_tag, td,
+	    td == NULL ? NULL : td->td_ucred, controlp, guard);
+	if (error == 0 && pd->pd_six_tag == NULL && controlp != NULL)
+		*controlp = !pd->pd_six_managed;
+	return (error);
+}
+
+/*
+ * Release a managed descriptor without granting control over its process.
+ * A live process is detached and handed to its reaper without being killed.
+ */
+static void
+procdesc_six_cleanup(struct procdesc *pd)
+{
+	struct proc *p;
+
+	sx_xlock(&proctree_lock);
+	p = pd->pd_proc;
+	if (p == NULL) {
+		PROCDESC_LOCK(pd);
+		pd->pd_flags |= PDF_CLOSED;
+		PROCDESC_UNLOCK(pd);
+		sx_xunlock(&proctree_lock);
+	} else {
+		PROC_LOCK(p);
+		if (p->p_state == PRS_ZOMBIE) {
+			PROCDESC_LOCK(pd);
+			pd->pd_flags |= PDF_CLOSED;
+			PROCDESC_UNLOCK(pd);
+			proc_reap(curthread, p, NULL, 0);
+		} else {
+			PROCDESC_LOCK(pd);
+			pd->pd_flags |= PDF_CLOSED;
+			PROCDESC_UNLOCK(pd);
+			pd->pd_proc = NULL;
+			p->p_procdesc = NULL;
+			pd->pd_pid = -1;
+			procdesc_free(pd);
+
+			p->p_sigparent = SIGCHLD;
+			if ((p->p_flag & P_TRACED) == 0) {
+				proc_reparent(p, p->p_reaper, true);
+			} else {
+				proc_clear_orphan(p);
+				p->p_oppid = p->p_reaper->p_pid;
+				proc_add_orphan(p, p->p_reaper);
+			}
+			PROC_UNLOCK(p);
+			sx_xunlock(&proctree_lock);
+		}
+	}
+	procdesc_free(pd);
+}
+#endif
+
 static void
 procdesc_free(struct procdesc *pd)
 {
@@ -276,6 +392,10 @@ procdesc_free(struct procdesc *pd)
 
 		seldrain(&pd->pd_selinfo);
 		knlist_destroy(&pd->pd_selinfo.si_note);
+#ifdef SIX
+		mac_six_procdesc_tag_drop(pd->pd_six_tag);
+		pd->pd_six_tag = NULL;
+#endif
 		PROCDESC_LOCK_DESTROY(pd);
 		free(pd, M_PROCDESC);
 	}
@@ -353,14 +473,44 @@ procdesc_reap(struct proc *p)
 static int
 procdesc_close(struct file *fp, struct thread *td)
 {
+#ifdef SIX
+	struct mac_six_procdesc_guard guard;
+	bool control;
+#endif
 	struct procdesc *pd;
 	struct proc *p;
+	int error;
 
 	KASSERT(fp->f_type == DTYPE_PROCDESC, ("procdesc_close: !procdesc"));
 
 	pd = fp->f_data;
+	error = 0;
+#ifdef SIX
+	control = false;
+	error = procdesc_six_close_guard_enter(pd, td, &control, &guard);
+	if (error != 0) {
+		fp->f_ops = &badfileops;
+		fp->f_data = NULL;
+
+		if (pd->pd_six_tag != NULL) {
+			mac_six_procdesc_tag_revoke_begin(pd->pd_six_tag);
+			mac_six_procdesc_tag_revoke_drain(pd->pd_six_tag);
+		}
+		procdesc_six_cleanup(pd);
+		mac_six_procdesc_guard_exit(&guard);
+		return (error);
+	}
+#endif
 	fp->f_ops = &badfileops;
 	fp->f_data = NULL;
+
+#ifdef SIX
+	if (!control) {
+		procdesc_six_cleanup(pd);
+		mac_six_procdesc_guard_exit(&guard);
+		return (0);
+	}
+#endif
 
 	sx_xlock(&proctree_lock);
 	PROCDESC_LOCK(pd);
@@ -421,24 +571,38 @@ procdesc_close(struct file *fp, struct thread *td)
 	 * Release the file descriptor's reference on the process descriptor.
 	 */
 	procdesc_free(pd);
-	return (0);
+#ifdef SIX
+	mac_six_procdesc_guard_exit(&guard);
+#endif
+	return (error);
 }
 
 static int
 procdesc_poll(struct file *fp, int events, struct ucred *active_cred,
     struct thread *td)
 {
+#ifdef SIX
+	struct mac_six_procdesc_guard guard;
+#endif
 	struct procdesc *pd;
 	int revents;
 
 	revents = 0;
 	pd = fp->f_data;
+#ifdef SIX
+	if (procdesc_six_guard_enter(pd, active_cred,
+	    NULL, MAC_SIX_PROCDESC_OBSERVE, &guard) != 0)
+		return (POLLERR | POLLHUP);
+#endif
 	PROCDESC_LOCK(pd);
 	if (pd->pd_flags & PDF_EXITED)
 		revents |= POLLHUP;
 	else
 		selrecord(td, &pd->pd_selinfo);
 	PROCDESC_UNLOCK(pd);
+#ifdef SIX
+	mac_six_procdesc_guard_exit(&guard);
+#endif
 	return (revents);
 }
 
@@ -458,6 +622,13 @@ procdesc_kqops_event(struct knote *kn, long hint)
 	u_int event;
 
 	pd = kn->kn_fp->f_data;
+#ifdef SIX
+	if (pd->pd_six_tag != NULL) {
+		kn->kn_flags |= EV_EOF | EV_ERROR | EV_ONESHOT;
+		kn->kn_data = EAUTH;
+		return (1);
+	}
+#endif
 	if (hint == 0) {
 		/*
 		 * Initial test after registration. Generate a NOTE_EXIT in
@@ -496,25 +667,45 @@ static const struct filterops procdesc_kqops = {
 static int
 procdesc_kqfilter(struct file *fp, struct knote *kn)
 {
+#ifdef SIX
+	struct mac_six_procdesc_guard guard;
+#endif
 	struct procdesc *pd;
+	int error;
 
 	pd = fp->f_data;
+#ifdef SIX
+	error = procdesc_six_guard_enter(pd, curthread->td_ucred,
+	    NULL, MAC_SIX_PROCDESC_OBSERVE, &guard);
+	if (error != 0)
+		return (error);
+#endif
 	switch (kn->kn_filter) {
 	case EVFILT_PROCDESC:
 		kn->kn_fop = &procdesc_kqops;
 		kn->kn_flags |= EV_CLEAR;
 		knlist_add(&pd->pd_selinfo.si_note, kn, 0);
-		return (0);
+		error = 0;
+		break;
 	default:
-		return (EINVAL);
+		error = EINVAL;
+		break;
 	}
+#ifdef SIX
+	mac_six_procdesc_guard_exit(&guard);
+#endif
+	return (error);
 }
 
 static int
 procdesc_stat(struct file *fp, struct stat *sb, struct ucred *active_cred)
 {
+#ifdef SIX
+	struct mac_six_procdesc_guard guard;
+#endif
 	struct procdesc *pd;
 	struct timeval pstart, boottime;
+	int error;
 
 	/*
 	 * XXXRW: Perhaps we should cache some more information from the
@@ -523,6 +714,14 @@ procdesc_stat(struct file *fp, struct stat *sb, struct ucred *active_cred)
 	 */
 	bzero(sb, sizeof(*sb));
 	pd = fp->f_data;
+#ifdef SIX
+	error = procdesc_six_guard_enter(pd, active_cred,
+	    NULL, MAC_SIX_PROCDESC_OBSERVE, &guard);
+	if (error != 0)
+		return (error);
+#else
+	error = 0;
+#endif
 	sx_slock(&proctree_lock);
 	if (pd->pd_proc != NULL) {
 		PROC_LOCK(pd->pd_proc);
@@ -546,7 +745,10 @@ procdesc_stat(struct file *fp, struct stat *sb, struct ucred *active_cred)
 	} else
 		sb->st_mode = S_IFREG;
 	sx_sunlock(&proctree_lock);
-	return (0);
+#ifdef SIX
+	mac_six_procdesc_guard_exit(&guard);
+#endif
+	return (error);
 }
 
 static int
@@ -557,6 +759,10 @@ procdesc_fill_kinfo(struct file *fp, struct kinfo_file *kif,
 
 	kif->kf_type = KF_TYPE_PROCDESC;
 	pdp = fp->f_data;
+#ifdef SIX
+	if (pdp->pd_six_tag != NULL)
+		return (EAUTH);
+#endif
 	kif->kf_un.kf_proc.kf_pid = pdp->pd_pid;
 	return (0);
 }
@@ -570,5 +776,9 @@ procdesc_cmp(struct file *fp1, struct file *fp2, struct thread *td)
 		return (3);
 	pdp1 = fp1->f_data;
 	pdp2 = fp2->f_data;
+#ifdef SIX
+	if (pdp1->pd_six_tag != NULL || pdp2->pd_six_tag != NULL)
+		return (3);
+#endif
 	return (kcmp_cmp((uintptr_t)pdp1->pd_pid, (uintptr_t)pdp2->pd_pid));
 }

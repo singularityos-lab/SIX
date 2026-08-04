@@ -795,7 +795,10 @@ do_fork(struct thread *td, struct fork_req *fr, struct proc *p2, struct thread *
 
 	if (fr->fr_flags & RFPROCDESC) {
 		procdesc_finit(p2->p_procdesc, fp_procdesc);
-		fdrop(fp_procdesc, td);
+		if (fr->fr_pd_fp != NULL)
+			*fr->fr_pd_fp = fp_procdesc;
+		else
+			fdrop(fp_procdesc, td);
 	}
 
 	/*
@@ -938,9 +941,13 @@ fork1(struct thread *td, struct fork_req *fr)
 			return (EXTERROR(EINVAL,
 	    "Can not not create a process yet get a process descriptor"));
 
-		if (fr->fr_pd_fd == NULL)
+		if ((fr->fr_pd_fd == NULL) == (fr->fr_pd_fp == NULL))
 			return (EXTERROR(EINVAL,
-		    "Must provide a place to put a procdesc if creating one"));
+		    "Must provide exactly one procdesc output"));
+
+		if (fr->fr_pd_fp != NULL && fr->fr_pd_fcaps != NULL)
+			return (EXTERROR(EINVAL,
+		    "Direct procdesc output does not accept filecaps"));
 
 		if ((fr->fr_pd_flags & ~PD_ALLOWED_AT_FORK) != 0)
 			return (EXTERROR(EINVAL,
@@ -1047,11 +1054,18 @@ fork1(struct thread *td, struct fork_req *fr)
 	 * later.
 	 */
 	if (flags & RFPROCDESC) {
-		error = procdesc_falloc(td, &fp_procdesc, fr->fr_pd_fd,
-		    fr->fr_pd_flags, fr->fr_pd_fcaps);
+		if (fr->fr_pd_fp != NULL) {
+			*fr->fr_pd_fp = NULL;
+			error = falloc_noinstall(td, &fp_procdesc);
+		} else {
+			error = procdesc_falloc(td, &fp_procdesc,
+			    fr->fr_pd_fd, fr->fr_pd_flags,
+			    fr->fr_pd_fcaps);
+		}
 		if (error != 0)
 			goto fail2;
-		AUDIT_ARG_FD(*fr->fr_pd_fd);
+		if (fr->fr_pd_fd != NULL)
+			AUDIT_ARG_FD(*fr->fr_pd_fd);
 	}
 
 	mem_charged = 0;
@@ -1141,7 +1155,8 @@ fail2:
 		vmspace_free(vm2);
 	uma_zfree(proc_zone, newproc);
 	if ((flags & RFPROCDESC) != 0 && fp_procdesc != NULL) {
-		fdclose(td, fp_procdesc, *fr->fr_pd_fd);
+		if (fr->fr_pd_fd != NULL)
+			fdclose(td, fp_procdesc, *fr->fr_pd_fd);
 		fdrop(fp_procdesc, td);
 	}
 	atomic_add_int(&nprocs, -1);

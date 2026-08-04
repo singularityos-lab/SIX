@@ -194,19 +194,21 @@ static struct sysentvec elf64_six_sysvec = {
 static void
 amd64_init_sysvecs(void *arg)
 {
+#ifdef SIX
 	struct sysentvec *host_sv;
+#endif
 
 	amd64_lower_shared_page(&elf64_freebsd_sysvec_la48);
 	if (la57) {
 		exec_sysvec_init(&elf64_freebsd_sysvec_la57);
 		exec_sysvec_init_secondary(&elf64_freebsd_sysvec_la57,
 		    &elf64_freebsd_sysvec_la48);
-		host_sv = &elf64_freebsd_sysvec_la57;
 	} else {
 		exec_sysvec_init(&elf64_freebsd_sysvec_la48);
-		host_sv = &elf64_freebsd_sysvec_la48;
 	}
 #ifdef SIX
+	host_sv = la57 ? &elf64_freebsd_sysvec_la57 :
+	    &elf64_freebsd_sysvec_la48;
 	amd64_lower_shared_page(&elf64_six_sysvec);
 	exec_sysvec_init_secondary_abi(host_sv, &elf64_six_sysvec);
 #endif

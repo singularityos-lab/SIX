@@ -47,6 +47,11 @@ int	mac_six_grant_set_revoke(struct six_grant_set *);
 void	mac_six_grant_set_snapshot(struct six_grant_set *,
 	    enum mac_six_grant_set_state *, u_int *);
 
+/*
+ * mac_six_cred_bind() holds a guard until context publication completes.
+ * mac_six_cred_bind_guarded() requires a caller-owned guard that remains
+ * active until the function returns.
+ */
 int	mac_six_cred_bind(struct ucred *, struct six_grant_set *, uint64_t,
 	    uint64_t, uint64_t, uint64_t, uint32_t, uint32_t);
 int	mac_six_cred_bind_guarded(struct ucred *, struct six_grant_set *,

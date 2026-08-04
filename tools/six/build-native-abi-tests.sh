@@ -13,6 +13,7 @@ llvm_bindir=$(dirname "$(readlink -f "$cc")")
 ar=${SIX_AR:-$llvm_bindir/llvm-ar}
 nm=${SIX_NM:-$llvm_bindir/llvm-nm}
 allow_dirty=${SIX_ALLOW_DIRTY:-0}
+mac_six_source_gate=$root/tools/six/test-mac-six-enforcement.py
 mutator_source=$root/tools/six/native-abi/elf-note-mutate.c
 mutator=$(mktemp "${TMPDIR:-/tmp}/six-elf-note-mutate.XXXXXX")
 trap 'rm -f "$mutator"' EXIT HUP INT TERM
@@ -84,12 +85,14 @@ verify_source()
 
 verify_source
 
-for artifact in "$cc" "$readelf" "$ar" "$nm" "$mutator_source"; do
+for artifact in "$cc" "$readelf" "$ar" "$nm" \
+    "$mac_six_source_gate" "$mutator_source"; do
 	if [ ! -e "$artifact" ]; then
 		echo "missing native ABI input: $artifact" >&2
 		exit 1
 	fi
 done
+PYTHONDONTWRITEBYTECODE=1 python3 "$mac_six_source_gate"
 "$cc" -O2 -Wall -Wextra -Werror "$mutator_source" -o "$mutator"
 
 build_machine()

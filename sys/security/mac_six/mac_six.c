@@ -53,6 +53,10 @@ struct mac_six_context {
 static MALLOC_DEFINE(M_MAC_SIX, "mac_six", "SIX security contexts");
 static int mac_six_slot;
 
+#ifdef SIX_DEVELOPMENT_NATIVE
+static void mac_six_bind_test_pause(struct six_grant_set *);
+#endif
+
 #define	MAC_SIX_SLOT(label)	((struct mac_six_context *)mac_label_get( \
 				    (label), mac_six_slot))
 #define	MAC_SIX_SLOT_SET(label, context)	mac_label_set((label), \
@@ -256,7 +260,8 @@ mac_six_effect_guard_check(const struct mac_six_effect_guard *guard,
 	    guard->meg_grant_set != grant_set)
 		return (EAUTH);
 	mtx_lock(&grant_set->mgs_lock);
-	if (grant_set->mgs_state == MAC_SIX_GRANT_SET_DEAD)
+	if (grant_set->mgs_state != MAC_SIX_GRANT_SET_ACTIVE &&
+	    grant_set->mgs_state != MAC_SIX_GRANT_SET_REVOKING)
 		error = ECANCELED;
 	else if (grant_set->mgs_domain_generation != domain_generation ||
 	    grant_set->mgs_policy_epoch != policy_epoch)
@@ -268,15 +273,12 @@ mac_six_effect_guard_check(const struct mac_six_effect_guard *guard,
 }
 
 static int
-mac_six_cred_bind_impl(struct ucred *cred,
+mac_six_cred_bind_validate(struct ucred *cred,
     struct six_grant_set *grant_set,
     uint64_t principal_id, uint64_t domain_id, uint64_t domain_generation,
-    uint64_t policy_epoch, uint32_t personality, uint32_t confinement_flags,
-    const struct mac_six_effect_guard *guard)
+    uint64_t policy_epoch, uint32_t personality, uint32_t confinement_flags)
 {
-	struct mac_six_context *context, *old_context;
 	bool private;
-	int error;
 
 	if (cred == NULL || grant_set == NULL || cred->cr_label == NULL ||
 	    principal_id == 0 || domain_id == 0 || domain_generation == 0 ||
@@ -290,12 +292,26 @@ mac_six_cred_bind_impl(struct ucred *cred,
 	mtx_unlock(&cred->cr_mtx);
 	if (!private)
 		return (EBUSY);
-	if (guard == NULL)
-		error = mac_six_grant_set_check(grant_set, domain_generation,
-		    policy_epoch);
-	else
-		error = mac_six_effect_guard_check(guard, grant_set,
-		    domain_generation, policy_epoch);
+	return (0);
+}
+
+static int
+mac_six_cred_bind_impl(struct ucred *cred,
+    struct six_grant_set *grant_set,
+    uint64_t principal_id, uint64_t domain_id, uint64_t domain_generation,
+    uint64_t policy_epoch, uint32_t personality, uint32_t confinement_flags,
+    const struct mac_six_effect_guard *guard)
+{
+	struct mac_six_context *context, *old_context;
+	int error;
+
+	error = mac_six_cred_bind_validate(cred, grant_set, principal_id,
+	    domain_id, domain_generation, policy_epoch, personality,
+	    confinement_flags);
+	if (error != 0)
+		return (error);
+	error = mac_six_effect_guard_check(guard, grant_set,
+	    domain_generation, policy_epoch);
 	if (error != 0)
 		return (error);
 	context = mac_six_context_alloc(grant_set, principal_id, domain_id,
@@ -312,10 +328,26 @@ mac_six_cred_bind(struct ucred *cred, struct six_grant_set *grant_set,
     uint64_t principal_id, uint64_t domain_id, uint64_t domain_generation,
     uint64_t policy_epoch, uint32_t personality, uint32_t confinement_flags)
 {
+	struct mac_six_effect_guard guard;
+	int error;
 
-	return (mac_six_cred_bind_impl(cred, grant_set, principal_id,
+	error = mac_six_cred_bind_validate(cred, grant_set, principal_id,
 	    domain_id, domain_generation, policy_epoch, personality,
-	    confinement_flags, NULL));
+	    confinement_flags);
+	if (error != 0)
+		return (error);
+	error = mac_six_effect_guard_enter(grant_set, domain_generation,
+	    policy_epoch, &guard);
+	if (error != 0)
+		return (error);
+#ifdef SIX_DEVELOPMENT_NATIVE
+	mac_six_bind_test_pause(grant_set);
+#endif
+	error = mac_six_cred_bind_impl(cred, grant_set, principal_id,
+	    domain_id, domain_generation, policy_epoch, personality,
+	    confinement_flags, &guard);
+	mac_six_effect_guard_exit(&guard);
+	return (error);
 }
 
 int
@@ -604,6 +636,288 @@ mac_six_priv_check(struct ucred *cred, int priv __unused)
 #ifdef SIX_DEVELOPMENT_NATIVE
 static volatile u_int mac_six_selftest_status;
 
+enum mac_six_bind_test_operation {
+	MAC_SIX_BIND_TEST_BIND = 1,
+	MAC_SIX_BIND_TEST_REVOKE,
+};
+
+struct mac_six_bind_test_gate {
+	struct mtx	mbtg_lock;
+	struct cv	mbtg_cv;
+	struct cv	mbtg_drain_cv;
+	struct six_grant_set *mbtg_grant_set;
+	u_int		mbtg_readers;
+	bool		mbtg_reached;
+	bool		mbtg_release;
+};
+
+struct mac_six_bind_test_work {
+	struct mac_six_bind_test_gate *mbtw_gate;
+	struct six_grant_set *mbtw_grant_set;
+	struct ucred	*mbtw_cred;
+	enum mac_six_bind_test_operation mbtw_operation;
+	uint64_t	mbtw_domain_generation;
+	uint64_t	mbtw_policy_epoch;
+	int		mbtw_error;
+	bool		mbtw_created;
+	bool		mbtw_done;
+};
+
+static struct mac_six_bind_test_gate *mac_six_bind_test_gate;
+static struct mtx mac_six_bind_test_registry_lock;
+MTX_SYSINIT(mac_six_bind_test_registry, &mac_six_bind_test_registry_lock,
+    "SIX MAC bind test registry", MTX_DEF);
+
+static void
+mac_six_bind_test_pause(struct six_grant_set *grant_set)
+{
+	struct mac_six_bind_test_gate *gate;
+
+	mtx_lock(&mac_six_bind_test_registry_lock);
+	gate = mac_six_bind_test_gate;
+	if (gate != NULL && gate->mbtg_grant_set == grant_set)
+		gate->mbtg_readers++;
+	else
+		gate = NULL;
+	mtx_unlock(&mac_six_bind_test_registry_lock);
+	if (gate == NULL)
+		return;
+	mtx_lock(&gate->mbtg_lock);
+	gate->mbtg_reached = true;
+	cv_broadcast(&gate->mbtg_cv);
+	while (!gate->mbtg_release)
+		cv_wait(&gate->mbtg_cv, &gate->mbtg_lock);
+	mtx_unlock(&gate->mbtg_lock);
+	mtx_lock(&mac_six_bind_test_registry_lock);
+	KASSERT(gate->mbtg_readers != 0,
+	    ("SIX MAC bind test reader underflow"));
+	gate->mbtg_readers--;
+	if (gate->mbtg_readers == 0)
+		cv_broadcast(&gate->mbtg_drain_cv);
+	mtx_unlock(&mac_six_bind_test_registry_lock);
+}
+
+static void
+mac_six_bind_test_gate_init(struct mac_six_bind_test_gate *gate,
+    struct six_grant_set *grant_set)
+{
+
+	memset(gate, 0, sizeof(*gate));
+	mtx_init(&gate->mbtg_lock, "SIX MAC bind test", NULL, MTX_DEF);
+	cv_init(&gate->mbtg_cv, "SIX MAC bind test");
+	cv_init(&gate->mbtg_drain_cv, "SIX MAC bind test drain");
+	gate->mbtg_grant_set = grant_set;
+	mtx_lock(&mac_six_bind_test_registry_lock);
+	KASSERT(mac_six_bind_test_gate == NULL,
+	    ("SIX MAC bind test gate already active"));
+	mac_six_bind_test_gate = gate;
+	mtx_unlock(&mac_six_bind_test_registry_lock);
+}
+
+static int
+mac_six_bind_test_wait(struct mac_six_bind_test_gate *gate, bool *condition)
+{
+	int error;
+
+	error = 0;
+	mtx_lock(&gate->mbtg_lock);
+	while (!*condition) {
+		error = cv_timedwait(&gate->mbtg_cv, &gate->mbtg_lock, 5 * hz);
+		if (error != 0)
+			break;
+	}
+	mtx_unlock(&gate->mbtg_lock);
+	return (error == EWOULDBLOCK ? ETIMEDOUT : error);
+}
+
+static bool
+mac_six_bind_test_done(struct mac_six_bind_test_work *work)
+{
+	bool done;
+
+	mtx_lock(&work->mbtw_gate->mbtg_lock);
+	done = work->mbtw_done;
+	mtx_unlock(&work->mbtw_gate->mbtg_lock);
+	return (done);
+}
+
+static void
+mac_six_bind_test_worker(void *arg)
+{
+	struct mac_six_bind_test_work *work;
+	int error;
+
+	work = arg;
+	switch (work->mbtw_operation) {
+	case MAC_SIX_BIND_TEST_BIND:
+		error = mac_six_cred_bind(work->mbtw_cred,
+		    work->mbtw_grant_set, 1, 2,
+		    work->mbtw_domain_generation, work->mbtw_policy_epoch, 1,
+		    MAC_SIX_CONTEXT_MANAGED | MAC_SIX_CONTEXT_NATIVE);
+		break;
+	case MAC_SIX_BIND_TEST_REVOKE:
+		error = mac_six_grant_set_revoke(work->mbtw_grant_set);
+		break;
+	default:
+		error = EINVAL;
+		break;
+	}
+	mtx_lock(&work->mbtw_gate->mbtg_lock);
+	work->mbtw_error = error;
+	work->mbtw_done = true;
+	cv_broadcast(&work->mbtw_gate->mbtg_cv);
+	mtx_unlock(&work->mbtw_gate->mbtg_lock);
+	kthread_exit();
+}
+
+static int
+mac_six_bind_test_work_start(struct mac_six_bind_test_work *work,
+    struct mac_six_bind_test_gate *gate, struct six_grant_set *grant_set,
+    struct ucred *cred, enum mac_six_bind_test_operation operation,
+    uint64_t domain_generation, uint64_t policy_epoch)
+{
+	int error;
+
+	memset(work, 0, sizeof(*work));
+	work->mbtw_gate = gate;
+	work->mbtw_grant_set = grant_set;
+	work->mbtw_cred = cred;
+	work->mbtw_operation = operation;
+	work->mbtw_domain_generation = domain_generation;
+	work->mbtw_policy_epoch = policy_epoch;
+	error = kthread_add(mac_six_bind_test_worker, work, curproc, NULL, 0, 0,
+	    "six MAC bind race");
+	if (error == 0)
+		work->mbtw_created = true;
+	return (error);
+}
+
+static int
+mac_six_bind_test_gate_stop(struct mac_six_bind_test_gate *gate,
+    struct mac_six_bind_test_work *bind_work,
+    struct mac_six_bind_test_work *revoke_work)
+{
+	int error;
+
+	mtx_lock(&gate->mbtg_lock);
+	gate->mbtg_release = true;
+	cv_broadcast(&gate->mbtg_cv);
+	mtx_unlock(&gate->mbtg_lock);
+	error = 0;
+	if (bind_work->mbtw_created)
+		error = mac_six_bind_test_wait(gate, &bind_work->mbtw_done);
+	if (error == 0 && revoke_work->mbtw_created)
+		error = mac_six_bind_test_wait(gate, &revoke_work->mbtw_done);
+	if (error != 0)
+		panic("SIX MAC bind race worker timeout");
+	mtx_lock(&mac_six_bind_test_registry_lock);
+	KASSERT(mac_six_bind_test_gate == gate,
+	    ("SIX MAC bind test gate changed during test"));
+	mac_six_bind_test_gate = NULL;
+	while (gate->mbtg_readers != 0)
+		cv_wait(&gate->mbtg_drain_cv,
+		    &mac_six_bind_test_registry_lock);
+	mtx_unlock(&mac_six_bind_test_registry_lock);
+	cv_destroy(&gate->mbtg_drain_cv);
+	cv_destroy(&gate->mbtg_cv);
+	mtx_destroy(&gate->mbtg_lock);
+	return (0);
+}
+
+static int
+mac_six_bind_test_wait_revoking(struct six_grant_set *grant_set,
+    struct mac_six_bind_test_work *revoke_work)
+{
+	enum mac_six_grant_set_state state;
+	u_int active_effects, attempt;
+
+	for (attempt = 0; attempt < 5 * hz; attempt++) {
+		mac_six_grant_set_snapshot(grant_set, &state, &active_effects);
+		if (state == MAC_SIX_GRANT_SET_REVOKING)
+			return (active_effects == 1 &&
+			    !mac_six_bind_test_done(revoke_work) ? 0 : EIO);
+		if (state != MAC_SIX_GRANT_SET_ACTIVE ||
+		    mac_six_bind_test_done(revoke_work))
+			return (EIO);
+		pause("sixmrv", 1);
+	}
+	return (ETIMEDOUT);
+}
+
+static int
+mac_six_effect_guard_selftest(void)
+{
+	const uint64_t domain_generation = UINT64_C(0x707);
+	const uint64_t policy_epoch = UINT64_C(0x808);
+	struct mac_six_bind_test_work bind_work, revoke_work;
+	struct mac_six_bind_test_gate gate;
+	struct six_grant_set *grant_set;
+	struct ucred *admitted, *rejected;
+	u_int active_effects;
+	enum mac_six_grant_set_state state;
+	int error, stop_error;
+
+	memset(&bind_work, 0, sizeof(bind_work));
+	memset(&revoke_work, 0, sizeof(revoke_work));
+	grant_set = mac_six_grant_set_alloc(domain_generation, policy_epoch);
+	admitted = crdup(curthread->td_ucred);
+	rejected = crdup(curthread->td_ucred);
+	admitted->cr_flags |= CRED_FLAG_SIX_SHADOW;
+	rejected->cr_flags |= CRED_FLAG_SIX_SHADOW;
+	if (mac_six_cred_bind(rejected, grant_set, 1, 2,
+	    domain_generation + 1, policy_epoch, 1,
+	    MAC_SIX_CONTEXT_MANAGED | MAC_SIX_CONTEXT_NATIVE) != ESTALE ||
+	    mac_six_cred_bind(rejected, grant_set, 1, 2,
+	    domain_generation, policy_epoch + 1, 1,
+	    MAC_SIX_CONTEXT_MANAGED | MAC_SIX_CONTEXT_NATIVE) != ESTALE) {
+		error = EIO;
+		goto out;
+	}
+	mac_six_bind_test_gate_init(&gate, grant_set);
+	error = mac_six_bind_test_work_start(&bind_work, &gate, grant_set,
+	    admitted, MAC_SIX_BIND_TEST_BIND, domain_generation, policy_epoch);
+	if (error == 0)
+		error = mac_six_bind_test_wait(&gate, &gate.mbtg_reached);
+	if (error == 0) {
+		mac_six_grant_set_snapshot(grant_set, &state, &active_effects);
+		if (state != MAC_SIX_GRANT_SET_ACTIVE || active_effects != 1 ||
+		    mac_six_bind_test_done(&bind_work))
+			error = EIO;
+	}
+	if (error == 0)
+		error = mac_six_bind_test_work_start(&revoke_work, &gate,
+		    grant_set, NULL, MAC_SIX_BIND_TEST_REVOKE,
+		    domain_generation, policy_epoch);
+	if (error == 0)
+		error = mac_six_bind_test_wait_revoking(grant_set,
+		    &revoke_work);
+	if (error == 0 &&
+	    mac_six_cred_bind(rejected, grant_set, 1, 2,
+	    domain_generation, policy_epoch, 1,
+	    MAC_SIX_CONTEXT_MANAGED | MAC_SIX_CONTEXT_NATIVE) != ECANCELED)
+		error = EIO;
+	stop_error = mac_six_bind_test_gate_stop(&gate, &bind_work,
+	    &revoke_work);
+	if (error == 0)
+		error = stop_error;
+	mac_six_grant_set_snapshot(grant_set, &state, &active_effects);
+	if (error == 0 && (bind_work.mbtw_error != 0 ||
+	    revoke_work.mbtw_error != 0 ||
+	    state != MAC_SIX_GRANT_SET_DEAD || active_effects != 0 ||
+	    mac_six_cred_match(admitted, grant_set, 1, 2,
+	    domain_generation, policy_epoch, 1,
+	    MAC_SIX_CONTEXT_MANAGED | MAC_SIX_CONTEXT_NATIVE) != 0 ||
+	    mac_six_cred_bind(rejected, grant_set, 1, 2,
+	    domain_generation, policy_epoch, 1,
+	    MAC_SIX_CONTEXT_MANAGED | MAC_SIX_CONTEXT_NATIVE) != ECANCELED))
+		error = EIO;
+out:
+	crfree(admitted);
+	crfree(rejected);
+	mac_six_grant_set_drop(grant_set);
+	return (error);
+}
+
 static int
 mac_six_selftest(void)
 {
@@ -616,6 +930,11 @@ mac_six_selftest(void)
 	int error;
 
 	grant_set = mac_six_grant_set_alloc(1, 1);
+	error = mac_six_effect_guard_selftest();
+	if (error != 0) {
+		mac_six_grant_set_drop(grant_set);
+		return (error);
+	}
 	cred = crdup(curthread->td_ucred);
 	corrupt = crdup(curthread->td_ucred);
 	plain = crdup(curthread->td_ucred);
@@ -740,6 +1059,9 @@ mac_six_selftest_main(void)
 	if (error == 0) {
 		printf("SIX_MAC_CONTEXT_OK immutable=1 credentials=locked "
 		    "subject=kernel\n");
+		printf("SIX_MAC_EFFECT_GUARD_OK bind-race=1 "
+		    "stale-generation=1 stale-epoch=1 revoking=1 "
+		    "revoked=1 drain=1\n");
 		printf("SIX_MAC_NEGATIVE_OK missing=1 zero=4 relabel=2 "
 		    "credentials=11 privilege=1 corrupt=6 lifetime=1 "
 		    "mismatch=2 stale=2\n");

@@ -240,25 +240,30 @@ class AtomLoopsTests(unittest.TestCase):
         self.assert_failure("status", clean_store)
         self.assert_failure("recover", clean_store)
 
-        malformed_store = self.initialize("malformed-store")
-        malformed_release = self.release("malformed-r1", 1)
-        self.stage(malformed_store, malformed_release)
-        malformed_path = malformed_store / "state.json"
-        malformed = json.loads(malformed_path.read_text(encoding="ascii"))
-        malformed["record"]["candidate"]["slot"] = []
-        record_data = (
-            json.dumps(
-                malformed["record"], sort_keys=True, separators=(",", ":")
-            ).encode("ascii")
-            + b"\n"
-        )
-        malformed["checksum"] = hashlib.sha256(record_data).hexdigest()
-        malformed_path.write_text(
-            json.dumps(malformed, sort_keys=True, separators=(",", ":")) + "\n",
-            encoding="ascii",
-        )
-        malformed_result = self.assert_failure("status", malformed_store)
-        self.assertNotIn(b"Traceback", malformed_result.stderr)
+        for index, invalid_slot in enumerate(([], {})):
+            with self.subTest(invalid_slot=type(invalid_slot).__name__):
+                malformed_store = self.initialize(f"malformed-store-{index}")
+                malformed_release = self.release(f"malformed-r{index}", 1)
+                self.stage(malformed_store, malformed_release)
+                malformed_path = malformed_store / "state.json"
+                malformed = json.loads(malformed_path.read_text(encoding="ascii"))
+                malformed["record"]["candidate"]["slot"] = invalid_slot
+                record_data = (
+                    json.dumps(
+                        malformed["record"],
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode("ascii")
+                    + b"\n"
+                )
+                malformed["checksum"] = hashlib.sha256(record_data).hexdigest()
+                malformed_path.write_text(
+                    json.dumps(malformed, sort_keys=True, separators=(",", ":"))
+                    + "\n",
+                    encoding="ascii",
+                )
+                malformed_result = self.assert_failure("status", malformed_store)
+                self.assertNotIn(b"Traceback", malformed_result.stderr)
 
     def test_monotonic_sequence_and_committed_floor(self):
         store = self.initialize()

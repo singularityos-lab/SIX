@@ -55,6 +55,8 @@ struct mac_six_procdesc_guard {
 	bool		mpg_close;
 };
 
+uint64_t mac_six_random_cookie(void);
+
 struct six_grant_set *mac_six_grant_set_alloc(uint64_t, uint64_t);
 void	mac_six_grant_set_hold(struct six_grant_set *);
 void	mac_six_grant_set_drop(struct six_grant_set *);

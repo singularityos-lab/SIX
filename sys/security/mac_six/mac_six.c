@@ -10,6 +10,7 @@
 #include <sys/errno.h>
 #include <sys/kernel.h>
 #include <sys/kthread.h>
+#include <sys/libkern.h>
 #include <sys/lock.h>
 #include <sys/mac.h>
 #include <sys/malloc.h>
@@ -110,6 +111,21 @@ mac_six_cred_is_managed(const struct ucred *cred)
 {
 
 	return (mac_six_cred_managed(cred));
+}
+
+/*
+ * A cookie proves that its holder received a kernel-issued reference rather
+ * than fabricating the structure that carries it.  It is never exported.
+ */
+uint64_t
+mac_six_random_cookie(void)
+{
+	uint64_t cookie;
+
+	do {
+		arc4random_buf(&cookie, sizeof(cookie));
+	} while (cookie == 0);
+	return (cookie);
 }
 
 struct six_grant_set *

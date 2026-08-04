@@ -46,9 +46,20 @@
 #include <security/mac_veriexec/mac_veriexec.h>
 #include <security/mac_veriexec/mac_veriexec_internal.h>
 #include <security/mac_six/mac_six.h>
+#include <security/mac_six/six_domain.h>
 
 #include <six/six_handle.h>
 #include <six/six_sysproto.h>
+
+/*
+ * Domain control rights are kernel private and must never be confusable with
+ * a right that an application handle can carry.
+ */
+_Static_assert((SIX_DOMAIN_RIGHTS_CONTROLLER & (SIX_RIGHT_QUERY |
+    SIX_RIGHT_DERIVE | SIX_RIGHT_REVOKE | SIX_RIGHTS_EVENT_ALL |
+    SIX_RIGHTS_IMAGE_ALL | SIX_RIGHTS_TASK_ALL | SIX_RIGHTS_PRINCIPAL_SELF |
+    SIX_RIGHTS_DOMAIN_SELF | SIX_RIGHTS_POWER_ALL)) == 0,
+    "MTS domain control rights overlap the public SIX right namespace");
 
 #define	SIX_HANDLE_SLOT_COUNT	256
 #define	SIX_GRANT_MAX_DEPTH	64
@@ -96,6 +107,7 @@ struct six_object {
 	uint32_t	so_ticket_personality;
 	uint32_t	so_ticket_authority_profile;
 	uint32_t	so_ticket_confinement_flags;
+	struct six_domain_charge *so_task_charge;
 	bool		so_task_reaped;
 	bool		so_task_waiting;
 	bool		so_ticket_consumed;
@@ -138,6 +150,10 @@ struct six_handle_table {
 	uint64_t	sht_task_waits;
 	uint64_t	sht_task_failures;
 	uint64_t	sht_domain_generation;
+	/*
+	 * The policy epoch this task was bound under.  It is immutable for the
+	 * life of the table; the domain control record owns the live epoch.
+	 */
 	uint64_t	sht_policy_epoch;
 	uint32_t	sht_flags;
 	uint32_t	sht_confinement_flags;
@@ -151,7 +167,11 @@ struct six_handle_table {
 	struct six_object *sht_domain_object;
 	struct six_object *sht_power_object;
 	struct six_grant_set *sht_grant_set;
+	struct six_domain *sht_domain_control;
+	struct six_domain_charge *sht_domain_charge;
+	struct six_domain_controller sht_domain_controller;
 	uint64_t	sht_context[SIX_TASK_CONTEXT_WORDS];
+	bool		sht_domain_controller_held;
 	bool		sht_kernel_launch_root;
 	bool		sht_supervised_task;
 	struct six_handle_entry sht_entries[SIX_HANDLE_SLOT_COUNT];
@@ -232,6 +252,7 @@ MTX_SYSINIT(six_handle_test_registry, &six_handle_test_registry_lock,
     "six handle test registry", MTX_DEF);
 static volatile u_int six_authority_race_status;
 static volatile u_int six_compat_launch_status;
+static volatile u_int six_domain_control_status;
 static bool six_development_fail_after_transition_mark;
 
 static int
@@ -240,6 +261,15 @@ six_authority_race_sysctl(SYSCTL_HANDLER_ARGS)
 	int status;
 
 	status = atomic_load_acq_int(&six_authority_race_status);
+	return (sysctl_handle_int(oidp, &status, 0, req));
+}
+
+static int
+six_domain_control_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	int status;
+
+	status = atomic_load_acq_int(&six_domain_control_status);
 	return (sysctl_handle_int(oidp, &status, 0, req));
 }
 
@@ -261,6 +291,9 @@ six_compat_launch_sysctl(SYSCTL_HANDLER_ARGS)
 SYSCTL_PROC(_debug_six, OID_AUTO, compat_launch_status,
     CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
     six_compat_launch_sysctl, "I", "Compatibility launch test status");
+SYSCTL_PROC(_debug_six, OID_AUTO, domain_control_status,
+    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
+    six_domain_control_sysctl, "I", "MTS domain control test status");
 #ifdef SIX_DEVELOPMENT_NATIVE
 SYSCTL_BOOL(_debug_six, OID_AUTO, fail_after_transition_mark, CTLFLAG_RW,
     &six_development_fail_after_transition_mark, 0,
@@ -778,6 +811,7 @@ static void
 six_object_drop(struct six_object *object)
 {
 	struct mac_six_procdesc_tag *procdesc_tag;
+	struct six_domain_charge *charge;
 	struct file *task_file;
 
 	if (!refcount_release(&object->so_refs))
@@ -797,6 +831,8 @@ six_object_drop(struct six_object *object)
 	object->so_procdesc_tag = NULL;
 	task_file = object->so_task_file;
 	object->so_task_file = NULL;
+	charge = object->so_task_charge;
+	object->so_task_charge = NULL;
 	if (task_file != NULL && procdesc_tag != NULL)
 		(void)mac_six_procdesc_close_arm(procdesc_tag, curthread);
 	if (task_file != NULL)
@@ -804,6 +840,12 @@ six_object_drop(struct six_object *object)
 	if (procdesc_tag != NULL)
 		mac_six_procdesc_close_disarm(procdesc_tag, curthread);
 	mac_six_procdesc_tag_drop(procdesc_tag);
+	/*
+	 * Dropping the process descriptor reaps the task and frees its
+	 * address space, so the domain charge is released only afterwards.
+	 */
+	if (charge != NULL)
+		six_domain_charge_release(charge);
 	mtx_destroy(&object->so_lock);
 	free(object, M_SIX_HANDLE);
 }
@@ -985,6 +1027,18 @@ six_handle_context_match(struct six_handle_table *table,
 	    table->sht_domain_object->so_generation !=
 	    table->sht_domain_generation)
 		return (EAUTH);
+	/*
+	 * The domain control record is the authority for identity and
+	 * generation.  A table that disagrees with it is stale.
+	 */
+	if (table->sht_domain_control != NULL &&
+	    (six_domain_id(table->sht_domain_control) !=
+	    table->sht_domain_object->so_id ||
+	    six_domain_generation(table->sht_domain_control) !=
+	    table->sht_domain_generation ||
+	    six_domain_grant_set(table->sht_domain_control) !=
+	    table->sht_grant_set))
+		return (EAUTH);
 	return (mac_six_cred_match(cred, table->sht_grant_set,
 	    table->sht_principal_object->so_id,
 	    table->sht_domain_object->so_id,
@@ -1002,6 +1056,17 @@ six_handle_context_verify(struct six_handle_table *table,
 	error = six_handle_context_match(table, cred);
 	if (error != 0)
 		return (error);
+	/*
+	 * sht_policy_epoch records the epoch this task was bound under and is
+	 * never rewritten in place: doing so would silently promote a grant
+	 * taken under an older policy into the current one.  A controller
+	 * epoch advance therefore makes every already bound task stale here
+	 * until a new exec transition rebinds its context.
+	 */
+	if (table->sht_domain_control != NULL &&
+	    six_domain_policy_epoch(table->sht_domain_control) !=
+	    table->sht_policy_epoch)
+		return (ESTALE);
 	return (mac_six_cred_verify(cred, table->sht_grant_set,
 	    table->sht_principal_object->so_id,
 	    table->sht_domain_object->so_id,
@@ -1323,6 +1388,16 @@ six_handle_table_drop(struct six_handle_table *table)
 		six_object_drop(table->sht_domain_object);
 	if (table->sht_power_object != NULL)
 		six_object_drop(table->sht_power_object);
+	if (table->sht_domain_charge != NULL) {
+		six_domain_charge_release(table->sht_domain_charge);
+		table->sht_domain_charge = NULL;
+	}
+	if (table->sht_domain_controller_held) {
+		six_domain_controller_release(&table->sht_domain_controller);
+		table->sht_domain_controller_held = false;
+	}
+	if (table->sht_domain_control != NULL)
+		six_domain_drop(table->sht_domain_control);
 	mac_six_grant_set_drop(table->sht_grant_set);
 	mtx_destroy(&table->sht_lock);
 	free(table, M_SIX_HANDLE);
@@ -1736,6 +1811,71 @@ six_handle_onexec_pre(struct proc *p, struct image_params *imgp)
 	return (error);
 }
 
+/*
+ * Build the MTS domain control record for an authenticated bootstrap, hand
+ * its controller to the launch root, and charge the bootstrap task itself.
+ * Every step rolls back through the table teardown path.
+ */
+static int
+six_handle_domain_bootstrap(struct six_handle_table *table)
+{
+	struct six_domain_config config;
+	int error;
+
+	KASSERT(table->sht_domain_control == NULL &&
+	    table->sht_domain_charge == NULL &&
+	    !table->sht_domain_controller_held,
+	    ("SIX domain bootstrap on a bound table"));
+	memset(&config, 0, sizeof(config));
+	config.sdc_id = table->sht_domain_object->so_id;
+	config.sdc_generation = table->sht_domain_generation;
+	config.sdc_policy_epoch = table->sht_policy_epoch;
+	config.sdc_image_id = table->sht_image_object->so_id;
+	config.sdc_grant_set = table->sht_grant_set;
+	six_domain_limits_default(&config.sdc_limits);
+	table->sht_domain_control = six_domain_alloc(&config);
+	if (table->sht_domain_control == NULL)
+		return (EINVAL);
+	if (table->sht_kernel_launch_root) {
+		error = six_domain_controller_bind(table->sht_domain_control,
+		    SIX_DOMAIN_RIGHTS_CONTROLLER,
+		    &table->sht_domain_controller);
+		if (error != 0)
+			return (error);
+		table->sht_domain_controller_held = true;
+	}
+	return (six_domain_charge_acquire(table->sht_domain_control,
+	    SIX_DOMAIN_CHARGE_TASK, 1, table->sht_domain_generation,
+	    &table->sht_domain_charge));
+}
+
+/*
+ * Move the task charge and the controller reference from the replaced task
+ * to its replacement.  The caller runs at the exec commit point, which cannot
+ * fail, so the transfer never leaves the domain double charged or without a
+ * controller.
+ */
+static void
+six_handle_domain_transfer(struct six_handle_table *previous,
+    struct six_handle_table *next)
+{
+
+	KASSERT(previous->sht_domain_control == next->sht_domain_control,
+	    ("SIX replacement changed the domain control record"));
+	KASSERT(next->sht_domain_charge == NULL &&
+	    !next->sht_domain_controller_held,
+	    ("SIX replacement already holds domain state"));
+	next->sht_domain_charge = previous->sht_domain_charge;
+	previous->sht_domain_charge = NULL;
+	if (previous->sht_domain_controller_held) {
+		next->sht_domain_controller = previous->sht_domain_controller;
+		next->sht_domain_controller_held = true;
+		memset(&previous->sht_domain_controller, 0,
+		    sizeof(previous->sht_domain_controller));
+		previous->sht_domain_controller_held = false;
+	}
+}
+
 int
 six_handle_onexec(struct proc *p, struct image_params *imgp)
 {
@@ -1810,6 +1950,11 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 		table->sht_power_object = six_power_alloc();
 		table->sht_authority_ceiling = SIX_RIGHT_TASK_REPLACE |
 		    SIX_RIGHT_TASK_CLONE | SIX_RIGHT_COMPAT_LAUNCH;
+		error = six_handle_domain_bootstrap(table);
+		if (error != 0) {
+			six_handle_table_drop(table);
+			return (error);
+		}
 	} else {
 		mac_six_grant_set_drop(table->sht_grant_set);
 		table->sht_grant_set =
@@ -1821,6 +1966,19 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 		    transition->stt_previous->sht_domain_generation;
 		table->sht_supervised_task =
 		    transition->stt_previous->sht_supervised_task;
+		/*
+		 * A replacement keeps the domain control record.  The task
+		 * charge and the controller reference move only at commit,
+		 * so a failed replacement leaves the previous task holding
+		 * exactly what it held before.
+		 */
+		table->sht_domain_control =
+		    transition->stt_previous->sht_domain_control;
+		if (table->sht_domain_control == NULL) {
+			six_handle_table_drop(table);
+			return (ESTALE);
+		}
+		six_domain_hold(table->sht_domain_control);
 		mtx_lock(&transition->stt_previous->sht_lock);
 		table->sht_task_clones =
 		    transition->stt_previous->sht_task_clones;
@@ -2007,6 +2165,8 @@ six_handle_onexec_commit(struct proc *p, struct image_params *imgp)
 			    "domain=preserved credentials=locked\n",
 			    transition->stt_personality);
 #endif
+		six_handle_domain_transfer(transition->stt_previous,
+		    transition->stt_next);
 	}
 	p->p_six_handles = transition->stt_next;
 	transition->stt_next = NULL;
@@ -2461,10 +2621,14 @@ six_handle_table_clone(struct six_handle_table *parent,
 	struct six_handle domain, image, principal;
 	int error;
 
+	if (parent->sht_domain_control == NULL)
+		return (EAUTH);
 	child = six_handle_table_alloc();
 	mac_six_grant_set_drop(child->sht_grant_set);
 	child->sht_grant_set = parent->sht_grant_set;
 	mac_six_grant_set_hold(child->sht_grant_set);
+	child->sht_domain_control = parent->sht_domain_control;
+	six_domain_hold(child->sht_domain_control);
 	child->sht_task_generation = 1;
 	child->sht_authority_ceiling = SIX_RIGHT_TASK_REPLACE;
 	child->sht_supervised_task = true;
@@ -2496,6 +2660,17 @@ six_handle_table_clone(struct six_handle_table *parent,
 		error = ESTALE;
 		goto fail;
 	}
+
+	/*
+	 * Charge the domain task budget before the child exists.  The child
+	 * table owns the charge, so every rollback below and every later exit
+	 * releases it exactly once.  The child never receives a controller.
+	 */
+	error = six_domain_charge_acquire(child->sht_domain_control,
+	    SIX_DOMAIN_CHARGE_TASK, 1, child->sht_domain_generation,
+	    &child->sht_domain_charge);
+	if (error != 0)
+		goto fail;
 
 	error = six_handle_clone_to_table(parent, &image,
 	    SIX_RIGHTS_IMAGE_ALL, child, &child->sht_image);
@@ -2763,6 +2938,7 @@ int
 sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
 {
 	struct mac_six_effect_guard effect_guard;
+	struct six_domain_effect domain_effect;
 	struct six_handle_table *child_table, *parent_table;
 	struct six_task_clone_desc desc;
 	struct six_handle task_handle;
@@ -2785,9 +2961,24 @@ sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
 	if (error != 0)
 		return (error);
 	memset(&effect_guard, 0, sizeof(effect_guard));
+	memset(&domain_effect, 0, sizeof(domain_effect));
+	if (parent_table->sht_domain_control == NULL) {
+		error = EAUTH;
+		goto out_parent;
+	}
 	error = mac_six_effect_guard_enter(parent_table->sht_grant_set,
 	    parent_table->sht_domain_generation,
 	    parent_table->sht_policy_epoch, &effect_guard);
+	if (error != 0)
+		goto out_parent;
+	/*
+	 * The domain-level guard makes the clone visible to a concurrent
+	 * policy advance or session teardown, which must wait for it or
+	 * refuse to start.
+	 */
+	error = six_domain_effect_enter(parent_table->sht_domain_control,
+	    parent_table->sht_domain_generation,
+	    parent_table->sht_policy_epoch, &domain_effect);
 	if (error != 0)
 		goto out_parent;
 	mtx_lock(&parent_table->sht_lock);
@@ -2807,6 +2998,14 @@ sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
 
 	task_object = six_task_alloc();
 	six_object_hold(task_object);
+	/*
+	 * The task object holds a second reference to the child charge so
+	 * that the budget slot is returned only once the process descriptor
+	 * is gone, that is after the child is reaped and its address space
+	 * is freed.
+	 */
+	task_object->so_task_charge = child_table->sht_domain_charge;
+	six_domain_charge_ref(task_object->so_task_charge);
 	task_grant = six_grant_alloc_root(task_object, SIX_RIGHTS_TASK_ALL);
 	memset(&fr, 0, sizeof(fr));
 	task_file = NULL;
@@ -2867,6 +3066,7 @@ sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
 	td->td_retval[0] = SIX_TASK_CLONE_PARENT;
 	six_grant_drop(task_grant);
 	six_object_drop(task_object);
+	six_domain_effect_exit(&domain_effect);
 	mac_six_effect_guard_exit(&effect_guard);
 	six_handle_table_drop(parent_table);
 	return (0);
@@ -2892,6 +3092,7 @@ out_grant:
 	if (child_table != NULL)
 		six_handle_table_drop(child_table);
 out_parent:
+	six_domain_effect_exit(&domain_effect);
 	mac_six_effect_guard_exit(&effect_guard);
 	six_handle_table_drop(parent_table);
 	return (error);
@@ -4610,6 +4811,112 @@ out:
 	return (error);
 }
 
+/*
+ * Exercise the task-charge boundaries that only exist inside the kernel: the
+ * charge a clone takes before its child exists, the transfer an exec commit
+ * performs, and the release an exit performs through the table teardown path.
+ */
+static int
+six_handle_domain_control_tests(void)
+{
+	struct six_domain_controller application;
+	struct six_domain_config config;
+	struct six_domain_status status;
+	struct six_handle_table *next, *previous;
+	struct six_domain_charge *refused;
+	struct six_domain *domain;
+	int error;
+
+	previous = six_handle_table_alloc();
+	next = six_handle_table_alloc();
+	memset(&config, 0, sizeof(config));
+	config.sdc_id = six_random_id();
+	config.sdc_generation = previous->sht_domain_generation;
+	config.sdc_policy_epoch = previous->sht_policy_epoch;
+	config.sdc_image_id = six_random_id();
+	config.sdc_grant_set = previous->sht_grant_set;
+	six_domain_limits_default(&config.sdc_limits);
+	config.sdc_limits.sdl_limit[SIX_DOMAIN_CHARGE_TASK] = 1;
+	domain = six_domain_alloc(&config);
+	if (domain == NULL) {
+		six_handle_table_drop(previous);
+		six_handle_table_drop(next);
+		return (EIO);
+	}
+	previous->sht_domain_control = domain;
+	six_domain_hold(domain);
+	next->sht_domain_control = domain;
+	six_domain_hold(domain);
+
+	error = six_domain_charge_acquire(domain, SIX_DOMAIN_CHARGE_TASK, 1,
+	    previous->sht_domain_generation, &previous->sht_domain_charge);
+	if (error != 0)
+		goto out;
+	refused = NULL;
+	if (six_domain_charge_acquire(domain, SIX_DOMAIN_CHARGE_TASK, 1,
+	    previous->sht_domain_generation, &refused) != EDQUOT ||
+	    six_domain_charge_acquire(domain, SIX_DOMAIN_CHARGE_TASK, 1,
+	    previous->sht_domain_generation + 1, &refused) != ESTALE ||
+	    refused != NULL) {
+		error = EIO;
+		goto out;
+	}
+
+	/* A table without a controller cannot drive the domain. */
+	memset(&application, 0, sizeof(application));
+	if (six_domain_advance_epoch(&application, 2) != EPERM ||
+	    six_domain_teardown(&application) != EPERM ||
+	    six_domain_set_limit(&application, SIX_DOMAIN_CHARGE_TASK,
+	    64) != EPERM) {
+		error = EIO;
+		goto out;
+	}
+
+	if (six_domain_controller_bind(domain, SIX_DOMAIN_RIGHTS_CONTROLLER,
+	    &previous->sht_domain_controller) != 0) {
+		error = EIO;
+		goto out;
+	}
+	previous->sht_domain_controller_held = true;
+
+	/* The exec commit moves the charge and the controller, not both. */
+	six_handle_domain_transfer(previous, next);
+	six_domain_snapshot(domain, &status);
+	if (previous->sht_domain_charge != NULL ||
+	    previous->sht_domain_controller_held ||
+	    next->sht_domain_charge == NULL ||
+	    !next->sht_domain_controller_held ||
+	    status.sds_used[SIX_DOMAIN_CHARGE_TASK] != 1 ||
+	    six_domain_advance_epoch(&next->sht_domain_controller, 2) != 0) {
+		error = EIO;
+		goto out;
+	}
+
+	/* Dropping the replaced table returns nothing to the budget. */
+	six_handle_table_drop(previous);
+	previous = NULL;
+	six_domain_snapshot(domain, &status);
+	if (status.sds_used[SIX_DOMAIN_CHARGE_TASK] != 1) {
+		error = EIO;
+		goto out;
+	}
+
+	/* The exit path is the only thing that returns the slot. */
+	six_handle_table_drop(next);
+	next = NULL;
+	six_domain_snapshot(domain, &status);
+	if (status.sds_used[SIX_DOMAIN_CHARGE_TASK] != 0 ||
+	    status.sds_references != 1 || status.sds_controller_bound)
+		error = EIO;
+out:
+	if (previous != NULL)
+		six_handle_table_drop(previous);
+	if (next != NULL)
+		six_handle_table_drop(next);
+	six_domain_drop(domain);
+	return (error);
+}
+
 static int
 six_handle_authority_race_tests(void)
 {
@@ -4633,6 +4940,16 @@ static void
 six_handle_authority_race_main(void)
 {
 	int error;
+
+	error = six_handle_domain_control_tests();
+	if (error == 0) {
+		printf("SIX_S2_DOMAIN_KERNEL_OK charge=1 budget=1 stale=1 "
+		    "unauthorized=3 transfer=1 exit_release=1\n");
+		atomic_store_rel_int(&six_domain_control_status, 1);
+	} else {
+		printf("SIX_S2_DOMAIN_KERNEL_FAIL error=%d\n", error);
+		atomic_store_rel_int(&six_domain_control_status, 2);
+	}
 
 	error = six_handle_authority_race_tests();
 	if (error == 0) {

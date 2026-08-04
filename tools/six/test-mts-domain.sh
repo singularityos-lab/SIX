@@ -18,7 +18,8 @@ case "$repeats" in
 		;;
 esac
 
-expected='SIX_S2_DOMAIN_OK checks=3836 control=1 stale=1 epoch=1 '
+expected='SIX_S2_DOMAIN_OK checks=3855 control=1 stale=1 '
+expected="${expected}epoch_precheck=1 epoch=1 "
 expected="${expected}request_race=1 budget=1 release_races=1 teardown=1 "
 expected="${expected}rollback=1 reuse=1 "
 expected="${expected}successor_single_use=1 "
@@ -95,3 +96,36 @@ if [ "$mutant_status" -eq 0 ] || ! grep -Eq \
 	exit 1
 fi
 printf 'SIX_S2_MUTATION_OK race_revert=1 status=%s\n' "$mutant_status"
+
+mutant=$work/six-domain-precheck-mutation.c
+python3 -B - "$root/sys/security/mac_six/six_domain.c" "$mutant" <<'PY'
+import pathlib
+import sys
+
+source = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+old = """\telse
+\t\terror = mac_six_grant_set_epoch_check(domain->sdm_grant_set,
+\t\t    policy_epoch);
+"""
+new = """\telse
+\t\terror = mac_six_grant_set_advance_epoch(domain->sdm_grant_set,
+\t\t    policy_epoch);
+"""
+if source.count(old) != 1:
+    raise SystemExit("epoch precheck mutation anchor mismatch")
+pathlib.Path(sys.argv[2]).write_text(source.replace(old, new), encoding="ascii")
+PY
+SIX_MTS_DOMAIN_SOURCE=$mutant "$root/tools/six/build-mts-domain-tests.sh" \
+    "$work/precheck-mutation" >/dev/null
+set +e
+"$work/precheck-mutation" >"$work/precheck-mutation.out" \
+    2>"$work/precheck-mutation.err"
+mutant_status=$?
+set -e
+if [ "$mutant_status" -eq 0 ] || ! grep -Fq 'SIX_S2_CHECK_FAIL' \
+    "$work/precheck-mutation.err"; then
+	echo "MTS epoch precheck mutation escaped the purity assertion" >&2
+	exit 1
+fi
+printf 'SIX_S2_MUTATION_OK epoch_precheck_purity=1 status=%s\n' \
+    "$mutant_status"

@@ -324,6 +324,33 @@ six_domain_controller_check(const struct six_domain_controller *controller,
 }
 
 int
+six_domain_epoch_precheck(const struct six_domain_controller *controller,
+    uint64_t policy_epoch)
+{
+	struct six_domain *domain;
+	int error;
+
+	error = six_domain_controller_resolve(controller,
+	    SIX_DOMAIN_RIGHT_POLICY_EPOCH, &domain);
+	if (error != 0)
+		return (error);
+	if (policy_epoch == 0)
+		return (EINVAL);
+	mtx_lock(&domain->sdm_lock);
+	if (domain->sdm_state != SIX_DOMAIN_ACTIVE)
+		error = ECANCELED;
+	else if (policy_epoch <= domain->sdm_policy_epoch)
+		error = ESTALE;
+	else if (domain->sdm_active_effects != 0)
+		error = EBUSY;
+	else
+		error = mac_six_grant_set_epoch_check(domain->sdm_grant_set,
+		    policy_epoch);
+	mtx_unlock(&domain->sdm_lock);
+	return (error);
+}
+
+int
 six_domain_advance_epoch(const struct six_domain_controller *controller,
     uint64_t policy_epoch)
 {

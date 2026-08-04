@@ -36,6 +36,7 @@
 
 #include "opt_capsicum.h"
 #include "opt_ktrace.h"
+#include "opt_six.h"
 
 #include <sys/param.h>
 #include <sys/capsicum.h>
@@ -91,6 +92,10 @@
 #include <machine/cpu.h>
 
 #include <security/audit/audit.h>
+
+#ifdef SIX
+#include <security/mac_six/mac_six.h>
+#endif
 
 #define	ONSIG	32		/* NSIG for osig* syscalls.  XXX. */
 
@@ -1955,6 +1960,9 @@ kern_kill(struct thread *td, pid_t pid, int signum)
 int
 sys_pdkill(struct thread *td, struct pdkill_args *uap)
 {
+#ifdef SIX
+	struct mac_six_procdesc_guard guard;
+#endif
 	struct proc *p;
 	int error;
 
@@ -1963,13 +1971,22 @@ sys_pdkill(struct thread *td, struct pdkill_args *uap)
 	if ((u_int)uap->signum > _SIG_MAXSIG)
 		return (EINVAL);
 
-	error = procdesc_find(td, uap->fd, &cap_pdkill_rights, &p);
+#ifdef SIX
+	error = procdesc_find(td, uap->fd, &cap_pdkill_rights, &p, NULL,
+	    &guard);
+#else
+	error = procdesc_find(td, uap->fd, &cap_pdkill_rights, &p, NULL,
+	    NULL);
+#endif
 	if (error)
 		return (error);
 	AUDIT_ARG_PROCESS(p);
 	error = p_cansignal(td, p, uap->signum);
 	if (error == 0 && uap->signum)
 		kern_psignal(p, uap->signum);
+#ifdef SIX
+	mac_six_procdesc_guard_exit(&guard);
+#endif
 	PROC_UNLOCK(p);
 	return (error);
 }

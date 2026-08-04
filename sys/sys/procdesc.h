@@ -54,6 +54,11 @@
  */
 struct proc;
 struct sigio;
+struct mac_six_procdesc_guard;
+struct mac_six_procdesc_grant;
+struct mac_six_procdesc_tag;
+struct thread;
+struct ucred;
 struct procdesc {
 	/*
 	 * Basic process descriptor state: the process, a cache of its pid to
@@ -71,6 +76,10 @@ struct procdesc {
 	u_short		 pd_xstat;		/* (p) Exit status. */
 	struct selinfo	 pd_selinfo;		/* (p) Event notification. */
 	struct mtx	 pd_lock;		/* Protect data + events. */
+#ifdef SIX
+	struct mac_six_procdesc_tag *pd_six_tag;	/* (c) SIX authority. */
+	bool		 pd_six_managed;	/* (c) SIX target provenance. */
+#endif
 };
 
 /*
@@ -94,7 +103,8 @@ struct procdesc {
  */
 int	 procdesc_exit(struct proc *);
 int	 procdesc_find(struct thread *, int fd, const cap_rights_t *,
-	    struct proc **);
+	    struct proc **, struct mac_six_procdesc_grant *,
+	    struct mac_six_procdesc_guard *);
 int	 kern_pdgetpid(struct thread *, int fd, const cap_rights_t *,
 	    pid_t *pidp);
 void	 procdesc_new(struct proc *, int);
@@ -104,6 +114,16 @@ void	 procdesc_reap(struct proc *);
 
 int	 procdesc_falloc(struct thread *, struct file **, int *, int,
 	    struct filecaps *);
+
+#ifdef SIX
+void	 procdesc_six_attach(struct procdesc *,
+	    struct mac_six_procdesc_tag *);
+int	 procdesc_six_guard_enter(struct procdesc *, const struct ucred *,
+	    struct mac_six_procdesc_grant *, uint32_t,
+	    struct mac_six_procdesc_guard *);
+int	 procdesc_six_close_guard_enter(struct procdesc *,
+	    struct thread *, bool *, struct mac_six_procdesc_guard *);
+#endif
 
 #else /* !_KERNEL */
 

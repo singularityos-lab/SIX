@@ -6,7 +6,6 @@
 
 #include <sys/condvar.h>
 #include <sys/param.h>
-#include <sys/caprights.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
 #include <sys/event.h>
@@ -23,6 +22,7 @@
 #include <sys/namei.h>
 #include <sys/priv.h>
 #include <sys/proc.h>
+#include <sys/procdesc.h>
 #include <sys/refcount.h>
 #include <sys/reboot.h>
 #include <sys/resourcevar.h>
@@ -84,6 +84,7 @@ struct six_object {
 	char		so_seal_digest_type[SIX_SEAL_DIGEST_TYPE_SIZE];
 	uint8_t		so_seal_digest[SIX_SEAL_DIGEST_SIZE];
 	struct six_grant *so_seal_source_grant;
+	struct mac_six_procdesc_tag *so_procdesc_tag;
 	struct file	*so_task_file;
 	struct six_object *so_ticket_image;
 	struct six_object *so_ticket_principal;
@@ -114,7 +115,11 @@ struct six_grant {
 	uint64_t	sg_rights;
 	uint64_t	sg_generation;
 	uint32_t	sg_depth;
+	struct mac_six_procdesc_grant *sg_procdesc_grant;
+	struct mac_six_procdesc_tag *sg_procdesc_tag;
 	bool		sg_revoked;
+	bool		sg_procdesc_registered;
+	bool		sg_procdesc_root;
 };
 
 struct six_handle_entry {
@@ -707,6 +712,61 @@ six_compat_ticket_alloc(struct six_handle_table *table,
 	return (object);
 }
 
+static uint32_t
+six_task_procdesc_rights(uint64_t rights)
+{
+	uint32_t procdesc_rights;
+
+	procdesc_rights = 0;
+	if ((rights & SIX_RIGHT_TASK_WAIT) != 0)
+		procdesc_rights |= MAC_SIX_PROCDESC_OBSERVE;
+	if ((rights & SIX_RIGHT_REVOKE) != 0)
+		procdesc_rights |= MAC_SIX_PROCDESC_CONTROL;
+	return (procdesc_rights);
+}
+
+static bool six_grant_lineage_live(struct six_grant *);
+
+static int
+six_task_procdesc_bind(struct six_grant *grant, struct proc *p)
+{
+	struct six_object *object;
+	struct mac_six_procdesc_tag *tag;
+	uint32_t rights;
+	int error;
+
+	PROC_LOCK_ASSERT(p, MA_OWNED);
+	sx_assert(&grant->sg_authority->sa_lock, SA_XLOCKED);
+	KASSERT(grant->sg_authority->sa_object->so_type == SIX_OBJECT_TASK,
+	    ("binding non-task SIX procdesc"));
+	KASSERT(grant->sg_procdesc_tag == NULL && p->p_procdesc != NULL,
+	    ("invalid SIX procdesc bind state"));
+	if (!six_grant_lineage_live(grant))
+		return (ECANCELED);
+	error = mac_six_procdesc_tag_alloc(p->p_ucred, &tag);
+	if (error != 0)
+		return (error);
+	rights = six_task_procdesc_rights(grant->sg_rights);
+	error = mac_six_procdesc_grant_alloc(tag, NULL, rights,
+	    &grant->sg_procdesc_grant);
+	if (error != 0) {
+		mac_six_procdesc_tag_drop(tag);
+		return (error);
+	}
+	grant->sg_procdesc_tag = tag;
+	grant->sg_procdesc_registered = true;
+	grant->sg_procdesc_root = true;
+	object = grant->sg_authority->sa_object;
+	mtx_lock(&object->so_lock);
+	KASSERT(object->so_procdesc_tag == NULL,
+	    ("SIX task object already has a procdesc tag"));
+	mac_six_procdesc_tag_hold(tag);
+	object->so_procdesc_tag = tag;
+	mtx_unlock(&object->so_lock);
+	procdesc_six_attach(p->p_procdesc, tag);
+	return (0);
+}
+
 static void
 six_object_hold(struct six_object *object)
 {
@@ -717,6 +777,7 @@ six_object_hold(struct six_object *object)
 static void
 six_object_drop(struct six_object *object)
 {
+	struct mac_six_procdesc_tag *procdesc_tag;
 	struct file *task_file;
 
 	if (!refcount_release(&object->so_refs))
@@ -732,10 +793,17 @@ six_object_drop(struct six_object *object)
 		six_object_drop(object->so_ticket_domain);
 		mac_six_grant_set_drop(object->so_ticket_grant_set);
 	}
+	procdesc_tag = object->so_procdesc_tag;
+	object->so_procdesc_tag = NULL;
 	task_file = object->so_task_file;
 	object->so_task_file = NULL;
+	if (task_file != NULL && procdesc_tag != NULL)
+		(void)mac_six_procdesc_close_arm(procdesc_tag, curthread);
 	if (task_file != NULL)
 		fdrop(task_file, curthread);
+	if (procdesc_tag != NULL)
+		mac_six_procdesc_close_disarm(procdesc_tag, curthread);
+	mac_six_procdesc_tag_drop(procdesc_tag);
 	mtx_destroy(&object->so_lock);
 	free(object, M_SIX_HANDLE);
 }
@@ -798,13 +866,21 @@ static void
 six_grant_drop(struct six_grant *grant)
 {
 	struct six_authority *authority;
+	struct mac_six_procdesc_grant *procdesc_grant;
+	struct mac_six_procdesc_tag *procdesc_tag;
 	struct six_grant *parent;
 
 	if (!refcount_release(&grant->sg_refs))
 		return;
+	KASSERT(!grant->sg_procdesc_registered,
+	    ("destroying registered SIX procdesc grant"));
 	authority = grant->sg_authority;
+	procdesc_grant = grant->sg_procdesc_grant;
+	procdesc_tag = grant->sg_procdesc_tag;
 	parent = grant->sg_parent;
 	free(grant, M_SIX_HANDLE);
+	mac_six_procdesc_grant_drop(procdesc_grant);
+	mac_six_procdesc_tag_drop(procdesc_tag);
 	if (parent != NULL)
 		six_grant_drop(parent);
 	six_authority_drop(authority);
@@ -825,6 +901,9 @@ six_grant_alloc_child(struct six_grant *parent, uint64_t rights)
 	grant->sg_rights = rights;
 	grant->sg_generation = 1;
 	grant->sg_depth = parent->sg_depth + 1;
+	grant->sg_procdesc_tag = parent->sg_procdesc_tag;
+	if (grant->sg_procdesc_tag != NULL)
+		mac_six_procdesc_tag_hold(grant->sg_procdesc_tag);
 	return (grant);
 }
 
@@ -1000,7 +1079,9 @@ six_handle_install_locked(struct six_handle_table *table,
     struct six_grant *grant, uint64_t rights, struct six_handle *handle)
 {
 	struct six_handle_entry *entry;
+	uint32_t procdesc_rights;
 	uint32_t slot;
+	int error;
 
 	mtx_assert(&table->sht_lock, MA_OWNED);
 	for (slot = 0; slot < SIX_HANDLE_SLOT_COUNT; slot++) {
@@ -1010,6 +1091,25 @@ six_handle_install_locked(struct six_handle_table *table,
 	}
 	if (slot == SIX_HANDLE_SLOT_COUNT)
 		return (EMFILE);
+	if (grant->sg_procdesc_tag != NULL &&
+	    !grant->sg_procdesc_registered) {
+		KASSERT(!grant->sg_procdesc_registered,
+		    ("installing registered SIX procdesc grant"));
+		KASSERT(grant->sg_parent != NULL,
+		    ("installing unbound root SIX procdesc grant"));
+		procdesc_rights = six_task_procdesc_rights(rights);
+		error = mac_six_procdesc_grant_alloc(grant->sg_procdesc_tag,
+		    grant->sg_parent->sg_procdesc_grant, procdesc_rights,
+		    &grant->sg_procdesc_grant);
+		if (error != 0)
+			return (error);
+		grant->sg_procdesc_registered = true;
+	} else if (grant->sg_procdesc_tag != NULL) {
+		KASSERT(grant->sg_procdesc_root && grant->sg_parent == NULL,
+		    ("installing pre-bound non-root SIX procdesc grant"));
+		if (!six_grant_lineage_live(grant))
+			return (ECANCELED);
+	}
 	entry->she_grant = grant;
 	entry->she_rights = rights;
 	handle->sh_table = table->sht_id;
@@ -1035,27 +1135,56 @@ six_handle_install_object(struct six_handle_table *table,
 	return (error);
 }
 
+static int six_handle_pin(struct six_handle_table *,
+    const struct six_handle *, struct six_grant **);
+
 static int
 six_handle_close_value(struct six_handle_table *table,
     const struct six_handle *handle)
 {
 	struct six_handle_entry *entry;
-	struct six_grant *grant;
+	struct six_authority *authority;
+	struct six_grant *entry_grant, *grant;
+	uint64_t rights;
+	bool close_authorized;
+	bool drain_procdesc;
 	int error;
 
+	error = six_handle_pin(table, handle, &grant);
+	if (error != 0)
+		return (error);
+	authority = grant->sg_authority;
+	drain_procdesc = false;
+	sx_xlock(&authority->sa_lock);
 	mtx_lock(&table->sht_lock);
 	error = six_handle_validate_locked(table, handle, &entry);
+	if (error == 0 && entry->she_grant != grant)
+		error = ESTALE;
 	if (error == 0) {
-		grant = entry->she_grant;
+		rights = entry->she_rights & grant->sg_rights &
+		    six_object_rights(authority->sa_object);
+		close_authorized = six_grant_lineage_live(grant) &&
+		    six_rights_subset(SIX_RIGHT_REVOKE, rights);
+		if (grant->sg_procdesc_registered) {
+			mac_six_procdesc_grant_unregister_begin(
+			    grant->sg_procdesc_grant, close_authorized);
+			grant->sg_procdesc_registered = false;
+			drain_procdesc = true;
+		}
+		entry_grant = entry->she_grant;
 		entry->she_grant = NULL;
 		entry->she_rights = 0;
 		entry->she_generation++;
 	} else {
-		grant = NULL;
+		entry_grant = NULL;
 	}
 	mtx_unlock(&table->sht_lock);
-	if (grant != NULL)
-		six_grant_drop(grant);
+	sx_xunlock(&authority->sa_lock);
+	if (drain_procdesc)
+		mac_six_procdesc_grant_drain(grant->sg_procdesc_grant);
+	if (entry_grant != NULL)
+		six_grant_drop(entry_grant);
+	six_grant_drop(grant);
 	return (error);
 }
 
@@ -1156,15 +1285,35 @@ six_handle_release(struct six_consumed_handle *consumed)
 static void
 six_handle_table_drop(struct six_handle_table *table)
 {
+	struct six_authority *authority;
 	struct six_grant *grant;
+	uint64_t rights;
+	bool close_authorized;
 	uint32_t slot;
 
 	if (!refcount_release(&table->sht_refs))
 		return;
 	for (slot = 0; slot < SIX_HANDLE_SLOT_COUNT; slot++) {
 		grant = table->sht_entries[slot].she_grant;
-		if (grant != NULL)
+		if (grant != NULL) {
+			authority = grant->sg_authority;
+			sx_xlock(&authority->sa_lock);
+			rights = table->sht_entries[slot].she_rights &
+			    grant->sg_rights &
+			    six_object_rights(authority->sa_object);
+			close_authorized = six_grant_lineage_live(grant) &&
+			    six_rights_subset(SIX_RIGHT_REVOKE, rights);
+			if (grant->sg_procdesc_registered) {
+				mac_six_procdesc_grant_unregister_begin(
+				    grant->sg_procdesc_grant,
+				    close_authorized);
+				grant->sg_procdesc_registered = false;
+			}
+			sx_xunlock(&authority->sa_lock);
+			mac_six_procdesc_grant_drain(
+			    grant->sg_procdesc_grant);
 			six_grant_drop(grant);
+		}
 	}
 	if (table->sht_image_object != NULL)
 		six_object_drop(table->sht_image_object);
@@ -2376,6 +2525,8 @@ six_handle_restrict_value(struct six_handle_table *table,
 	struct six_authority *authority;
 	struct six_grant *grant;
 	uint64_t rights;
+	uint32_t new_procdesc_rights;
+	bool drain_procdesc;
 	int error;
 
 	if (!six_rights_subset(requested,
@@ -2395,6 +2546,7 @@ six_handle_restrict_value(struct six_handle_table *table,
 		return (error);
 	}
 	authority = grant->sg_authority;
+	drain_procdesc = false;
 	SIX_HANDLE_TEST_XLOCK(table, &authority->sa_lock,
 	    SIX_HANDLE_TEST_RESTRICT_XLOCK);
 	mtx_lock(&table->sht_lock);
@@ -2409,13 +2561,26 @@ six_handle_restrict_value(struct six_handle_table *table,
 		else if (!six_grant_lineage_live(grant))
 			error = ECANCELED;
 		else {
-			entry->she_rights = requested;
-			SIX_HANDLE_TEST_PAUSE(table,
-			    SIX_HANDLE_TEST_RESTRICT_COMMIT);
+			if (grant->sg_procdesc_registered) {
+				new_procdesc_rights =
+				    six_task_procdesc_rights(requested);
+				error = mac_six_procdesc_grant_update_begin(
+				    grant->sg_procdesc_grant,
+				    new_procdesc_rights);
+				if (error == 0)
+					drain_procdesc = true;
+			}
+			if (error == 0) {
+				entry->she_rights = requested;
+				SIX_HANDLE_TEST_PAUSE(table,
+				    SIX_HANDLE_TEST_RESTRICT_COMMIT);
+			}
 		}
 	}
 	mtx_unlock(&table->sht_lock);
 	sx_xunlock(&authority->sa_lock);
+	if (drain_procdesc)
+		mac_six_procdesc_grant_drain(grant->sg_procdesc_grant);
 	six_grant_drop(grant);
 	mac_six_effect_guard_exit(&effect_guard);
 	return (error);
@@ -2430,6 +2595,7 @@ six_handle_revoke_value(struct six_handle_table *table,
 	struct six_authority *authority;
 	struct six_grant *grant;
 	uint64_t rights;
+	bool drain_procdesc_grant, drain_procdesc_tag;
 	int error;
 
 	error = mac_six_effect_guard_enter(table->sht_grant_set,
@@ -2443,6 +2609,8 @@ six_handle_revoke_value(struct six_handle_table *table,
 		return (error);
 	}
 	authority = grant->sg_authority;
+	drain_procdesc_grant = false;
+	drain_procdesc_tag = false;
 	SIX_HANDLE_TEST_XLOCK(table, &authority->sa_lock,
 	    SIX_HANDLE_TEST_REVOKE_XLOCK);
 	mtx_lock(&table->sht_lock);
@@ -2459,12 +2627,27 @@ six_handle_revoke_value(struct six_handle_table *table,
 		else {
 			grant->sg_revoked = true;
 			grant->sg_generation++;
+			if (grant->sg_procdesc_registered) {
+				mac_six_procdesc_grant_revoke_begin(
+				    grant->sg_procdesc_grant);
+				grant->sg_procdesc_registered = false;
+				drain_procdesc_grant = true;
+			}
+			if (grant->sg_procdesc_root) {
+				mac_six_procdesc_tag_revoke_begin(
+				    grant->sg_procdesc_tag);
+				drain_procdesc_tag = true;
+			}
 			SIX_HANDLE_TEST_PAUSE(table,
 			    SIX_HANDLE_TEST_REVOKE_COMMIT);
 		}
 	}
 	mtx_unlock(&table->sht_lock);
 	sx_xunlock(&authority->sa_lock);
+	if (drain_procdesc_tag)
+		mac_six_procdesc_tag_revoke_drain(grant->sg_procdesc_tag);
+	else if (drain_procdesc_grant)
+		mac_six_procdesc_grant_drain(grant->sg_procdesc_grant);
 	six_grant_drop(grant);
 	mac_six_effect_guard_exit(&effect_guard);
 	return (error);
@@ -2588,7 +2771,7 @@ sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
 	struct fork_req fr;
 	struct proc *child;
 	struct file *task_file;
-	int error, pd_fd;
+	int error;
 
 	if (uap->size != sizeof(desc))
 		return (EINVAL);
@@ -2625,29 +2808,29 @@ sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
 	task_object = six_task_alloc();
 	six_object_hold(task_object);
 	task_grant = six_grant_alloc_root(task_object, SIX_RIGHTS_TASK_ALL);
-	mtx_lock(&parent_table->sht_lock);
-	error = six_handle_install_locked(parent_table, task_grant,
-	    SIX_RIGHTS_TASK_ALL, &task_handle);
-	mtx_unlock(&parent_table->sht_lock);
-	if (error != 0) {
-		six_grant_drop(task_grant);
-		goto out_object;
-	}
 	memset(&fr, 0, sizeof(fr));
-	pd_fd = -1;
+	task_file = NULL;
 	fr.fr_flags = RFCFDG | RFPROC | RFSTOPPED | RFPROCDESC;
 	fr.fr_procp = &child;
-	fr.fr_pd_fd = &pd_fd;
+	fr.fr_pd_fp = &task_file;
 	error = fork1(td, &fr);
 	if (error != 0)
-		goto out_handle;
+		goto out_grant;
+	KASSERT(task_file != NULL && task_file->f_type == DTYPE_PROCDESC,
+	    ("SIX task clone lost direct procdesc"));
+	mtx_lock(&task_object->so_lock);
+	task_object->so_task_file = task_file;
+	mtx_unlock(&task_object->so_lock);
 
+	sx_xlock(&task_grant->sg_authority->sa_lock);
 	PROC_LOCK(child);
 	KASSERT(child->p_six_handles == NULL,
 	    ("forked SIX task already has handles"));
 	KASSERT(child->p_procdesc != NULL && child_table->sht_supervised_task,
 	    ("forked SIX task lost managed supervision"));
 	error = six_handle_context_match(child_table, child->p_ucred);
+	if (error == 0)
+		error = six_task_procdesc_bind(task_grant, child);
 	if (error == 0) {
 		child->p_six_handles = child_table;
 #ifdef SIX_DEVELOPMENT_NATIVE
@@ -2656,24 +2839,22 @@ sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
 #endif
 	}
 	PROC_UNLOCK(child);
-	if (error != 0) {
-		(void)kern_close(td, pd_fd);
-		pd_fd = -1;
-		goto out_child;
-	}
+	sx_xunlock(&task_grant->sg_authority->sa_lock);
+	if (error != 0)
+		goto out_unpublished_child;
 	child_table = NULL;
 
-	error = fget(td, pd_fd, &cap_no_rights, &task_file);
+	six_grant_hold(task_grant);
+	sx_xlock(&task_grant->sg_authority->sa_lock);
+	mtx_lock(&parent_table->sht_lock);
+	error = six_handle_install_locked(parent_table, task_grant,
+	    SIX_RIGHTS_TASK_ALL, &task_handle);
+	mtx_unlock(&parent_table->sht_lock);
+	sx_xunlock(&task_grant->sg_authority->sa_lock);
 	if (error != 0) {
-		(void)kern_close(td, pd_fd);
-		pd_fd = -1;
-		goto out_child;
+		six_grant_drop(task_grant);
+		goto out_unpublished_child;
 	}
-	fdclose(td, task_file, pd_fd);
-	pd_fd = -1;
-	mtx_lock(&task_object->so_lock);
-	task_object->so_task_file = task_file;
-	mtx_unlock(&task_object->so_lock);
 
 	error = copyout(&task_handle, uap->task, sizeof(task_handle));
 	if (error != 0)
@@ -2684,25 +2865,32 @@ sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
 	mtx_unlock(&parent_table->sht_lock);
 	six_task_schedule(child);
 	td->td_retval[0] = SIX_TASK_CLONE_PARENT;
+	six_grant_drop(task_grant);
 	six_object_drop(task_object);
 	mac_six_effect_guard_exit(&effect_guard);
 	six_handle_table_drop(parent_table);
 	return (0);
 
 out_child:
-	if (pd_fd >= 0)
-		(void)kern_close(td, pd_fd);
 	six_task_abort(child);
 	(void)six_handle_close_value(parent_table, &task_handle);
+	six_grant_drop(task_grant);
+	six_object_drop(task_object);
+	goto out_parent;
+out_unpublished_child:
+	six_task_abort(child);
+	if (task_grant->sg_procdesc_registered) {
+		mac_six_procdesc_grant_revoke_begin(
+		    task_grant->sg_procdesc_grant);
+		task_grant->sg_procdesc_registered = false;
+		mac_six_procdesc_tag_revoke_begin(task_grant->sg_procdesc_tag);
+		mac_six_procdesc_tag_revoke_drain(task_grant->sg_procdesc_tag);
+	}
+out_grant:
+	six_grant_drop(task_grant);
 	six_object_drop(task_object);
 	if (child_table != NULL)
 		six_handle_table_drop(child_table);
-	goto out_parent;
-out_handle:
-	(void)six_handle_close_value(parent_table, &task_handle);
-out_object:
-	six_object_drop(task_object);
-	six_handle_table_drop(child_table);
 out_parent:
 	mac_six_effect_guard_exit(&effect_guard);
 	six_handle_table_drop(parent_table);
@@ -2752,7 +2940,7 @@ sys_six_task_wait(struct thread *td, struct six_task_wait_args *uap)
 	wakeup_active = false;
 	status = 0;
 	error = kern_pdwait_file(td, task_file, &status, WEXITED | WNOWAIT,
-	    NULL, NULL);
+	    NULL, NULL, consumed.sch_grant->sg_procdesc_grant);
 	if (error == 0) {
 		error = six_handle_consume(table, &task, SIX_RIGHT_TASK_WAIT,
 		    SIX_OBJECT_TASK, &wakeup);
@@ -2767,7 +2955,7 @@ sys_six_task_wait(struct thread *td, struct six_task_wait_args *uap)
 		    ("SIX task reap lost its effect guard"));
 		sx_assert(&wakeup.sch_authority->sa_lock, SA_SLOCKED);
 		error = kern_pdwait_file(td, task_file, &status, WEXITED, NULL,
-		    NULL);
+		    NULL, wakeup.sch_grant->sg_procdesc_grant);
 	}
 	mtx_lock(&consumed.sch_object->so_lock);
 	consumed.sch_object->so_task_waiting = false;

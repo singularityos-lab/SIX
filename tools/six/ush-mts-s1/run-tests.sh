@@ -18,6 +18,7 @@ for input in "$cc" "$readelf" "$source"; do
 done
 
 python3 -B "$root/tools/six/ush-mts-s1/check-source.py" "$root"
+python3 -B "$root/tools/six/ush-mts-s1/test-check-source.py" "$root"
 
 "$cc" -DSIX_S1_TEST_MAIN -O2 -g0 -fno-ident -Wall -Wextra -Werror \
 	-fsanitize=address,undefined "$source" -o "$work/process-control-model"

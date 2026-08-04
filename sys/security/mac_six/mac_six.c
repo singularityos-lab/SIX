@@ -1193,17 +1193,30 @@ mac_six_proc_check_signal(struct ucred *cred, struct proc *p,
 }
 
 static int
-mac_six_proc_check_wait(struct ucred *cred, struct proc *p)
+mac_six_process_check_wait(const struct ucred *cred,
+    const struct ucred *target, bool final_reap)
 {
 
-	/*
-	 * A detached managed task is handed to p_reaper so its zombie and PID
-	 * have a final owner.  Permit only that designated reaper to collect it;
-	 * every other cross-domain observer remains hidden.
-	 */
-	if (p->p_reaper == curproc)
+	if (final_reap)
 		return (0);
-	return (mac_six_process_check(cred, p->p_ucred));
+	return (mac_six_process_check(cred, target));
+}
+
+static int
+mac_six_proc_check_wait(struct ucred *cred, struct proc *p)
+{
+	bool final_reap;
+
+	/*
+	 * p_canwait binds cred to curproc and enters this hook with both the
+	 * process tree and target process locked.  A detached managed task is
+	 * handed to p_reaper so its zombie and PID have a final owner.  Admit
+	 * only that final reap; live state remains hidden across domains.
+	 */
+	sx_assert(&proctree_lock, SA_LOCKED);
+	final_reap = p->p_reaper == curproc && p->p_pptr == curproc &&
+	    p->p_procdesc == NULL && p->p_state == PRS_ZOMBIE;
+	return (mac_six_process_check_wait(cred, p->p_ucred, final_reap));
 }
 
 #ifdef SIX_DEVELOPMENT_NATIVE
@@ -1697,7 +1710,9 @@ mac_six_process_selftest(void)
 	    mac_six_proc_check_debug(first, &target) != 0 ||
 	    mac_six_proc_check_sched(first, &target) != 0 ||
 	    mac_six_proc_check_signal(first, &target, 1) != 0 ||
-	    mac_six_proc_check_wait(first, &target) != 0 ||
+	    mac_six_process_check_wait(first, second, false) != 0 ||
+	    mac_six_process_check_wait(first, cross, false) != ESRCH ||
+	    mac_six_process_check_wait(first, cross, true) != 0 ||
 	    mac_six_process_check(first, cross) != ESRCH ||
 	    mac_six_process_check(cross, first) != ESRCH ||
 	    mac_six_process_check(first, plain) != ESRCH ||

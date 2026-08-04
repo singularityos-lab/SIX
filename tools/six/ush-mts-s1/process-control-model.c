@@ -137,10 +137,11 @@ model_process_check(const struct model_subject *subject,
 
 static int
 model_wait_check(const struct model_subject *subject,
-	const struct model_subject *target, uint32_t designated_reaper)
+	const struct model_subject *target, uint32_t designated_reaper,
+	uint32_t direct_parent, uint32_t detached, uint32_t zombie)
 {
 
-	if (designated_reaper)
+	if (designated_reaper && direct_parent && detached && zombie)
 		return (MODEL_OK);
 	return (model_process_check(subject, target));
 }
@@ -344,14 +345,39 @@ model_natural_exit(struct model_target *target,
 		return;
 	target->live = 0;
 	target->zombie = 1;
-	if (model_wait_check(reaper, target_subject, designated_reaper) ==
-	    MODEL_OK) {
+	if (model_wait_check(reaper, target_subject, designated_reaper, 1, 1,
+	    1) == MODEL_OK) {
 		target->reaped = 1;
 		target->procdesc_refs = 0;
 	}
 }
 
 #ifdef SIX_S1_TEST_MAIN
+static int
+model_direct_wait(uint32_t managed_procdesc, uint32_t selected,
+    uint32_t ptrace_parent, uint32_t traced)
+{
+
+	return (managed_procdesc &&
+	    !(selected && ptrace_parent && traced) ? MODEL_AUTH : MODEL_OK);
+}
+
+static void
+model_reap_status(uint32_t child_visible, uint32_t child_tracked,
+    uint32_t descendant_visible, int *pid, uint32_t *descendants)
+{
+
+	*pid = -1;
+	*descendants = 0;
+	if (child_visible && child_tracked)
+		*pid = 11;
+	if (descendant_visible) {
+		if (*pid == -1)
+			*pid = 12;
+		(*descendants)++;
+	}
+}
+
 static int
 model_ordinary_close(uint32_t target_managed, uint32_t subject_managed,
 	uint32_t subject_present, struct model_target *target)
@@ -473,22 +499,49 @@ main(void)
 	struct model_tag active_tag, tag;
 	struct model_task_binding binding;
 	struct model_target target;
-	int failures;
+	uint32_t descendants;
+	int failures, pid;
 
 	same = (struct model_subject){ 41, 7, 1, 1, 1, 0 };
 	cross = (struct model_subject){ 42, 7, 1, 1, 1, 1 };
 	stale = (struct model_subject){ 41, 6, 1, 1, 0, 1 };
 	plain = (struct model_subject){ 0, 0, 0, 0, 1, 1 };
 	failures = 0;
+	model_reap_status(1, 0, 0, &pid, &descendants);
+	failures += check(pid == -1 && descendants == 0);
+	model_reap_status(1, 1, 1, &pid, &descendants);
+	failures += check(pid == 11 && descendants == 1);
+	model_reap_status(0, 0, 1, &pid, &descendants);
+	failures += check(pid == 12 && descendants == 1);
 	failures += check(model_process_check(&same, &same) == MODEL_OK);
 	failures += check(model_process_check(&same, &cross) == MODEL_AUTH);
 	failures += check(model_process_check(&cross, &same) == MODEL_AUTH);
 	failures += check(model_process_check(&same, &stale) == MODEL_AUTH);
 	failures += check(model_process_check(&same, &plain) == MODEL_AUTH);
 	failures += check(model_process_check(&plain, &same) == MODEL_AUTH);
-	failures += check(model_wait_check(&plain, &same, 0) == MODEL_AUTH);
-	failures += check(model_wait_check(&plain, &same, 1) == MODEL_OK);
-	failures += check(model_wait_check(&cross, &same, 0) == MODEL_AUTH);
+	failures += check(model_wait_check(&plain, &same, 0, 0, 1, 1) ==
+	    MODEL_AUTH);
+	failures += check(model_wait_check(&plain, &same, 1, 1, 1, 1) ==
+	    MODEL_OK);
+	failures += check(model_wait_check(&cross, &same, 0, 0, 1, 1) ==
+	    MODEL_AUTH);
+	failures += check(model_wait_check(&cross, &same, 1, 1, 1, 1) ==
+	    MODEL_OK);
+	failures += check(model_wait_check(&same, &same, 1, 1, 1, 1) ==
+	    MODEL_OK);
+	failures += check(model_wait_check(&cross, &same, 0, 1, 1, 1) ==
+	    MODEL_AUTH);
+	failures += check(model_wait_check(&cross, &same, 1, 0, 1, 1) ==
+	    MODEL_AUTH);
+	failures += check(model_wait_check(&cross, &same, 1, 1, 0, 1) ==
+	    MODEL_AUTH);
+	failures += check(model_wait_check(&cross, &same, 1, 1, 1, 0) ==
+	    MODEL_AUTH);
+	failures += check(model_direct_wait(1, 1, 0, 1) == MODEL_AUTH);
+	failures += check(model_direct_wait(1, 1, 1, 0) == MODEL_AUTH);
+	failures += check(model_direct_wait(1, 0, 1, 1) == MODEL_AUTH);
+	failures += check(model_direct_wait(1, 1, 1, 1) == MODEL_OK);
+	failures += check(model_direct_wait(0, 0, 0, 0) == MODEL_OK);
 
 	target = (struct model_target){ 1, 0, 0, 0, 0, 0, 0, 2 };
 	failures += check(model_ordinary_close(0, 0, 1, &target) == MODEL_OK);
@@ -675,8 +728,10 @@ main(void)
 
 	if (failures != 0)
 		return (1);
-	puts("SIX_S1_PROCESS_MODEL_OK checks=86 exact_grant=1 close_modes=2 "
+	puts("SIX_S1_PROCESS_MODEL_OK checks=100 exact_grant=1 close_modes=2 "
 	    "terminal_close=1 reaper_handoff=1 reaper_wait=1 pid_lifetime=1 "
+	    "direct_wait_filter=1 ptrace_wait=1 reaper_zombie_only=1 "
+	    "reap_status_hidden=1 "
 	    "bind_before_publish=1 local_ref=1");
 	puts("SIX_S1_PROCESS_MODEL_NEGATIVE_OK close_order=4 arm_window=5 "
 	    "close_lifecycle=11 zombie_drain=3 ordinary_close=3 lineage=3 "

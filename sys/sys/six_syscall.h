@@ -21,4 +21,7 @@
 #define	SIX_SYS_six_task_wait	15
 #define	SIX_SYS_six_image_seal	16
 #define	SIX_SYS_six_seal_consume	17
-#define	SIX_SYS_MAXSYSCALL	18
+#define	SIX_SYS_six_compat_image_admit	18
+#define	SIX_SYS_six_compat_ticket_create	19
+#define	SIX_SYS_six_compat_launch	20
+#define	SIX_SYS_MAXSYSCALL	21

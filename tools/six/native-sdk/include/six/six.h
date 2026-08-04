@@ -16,7 +16,7 @@
 #include <sys/six_abi.h>
 
 #define	SIX_SDK_VERSION_MAJOR	1
-#define	SIX_SDK_VERSION_MINOR	1
+#define	SIX_SDK_VERSION_MINOR	2
 #define	SIX_STATUS_OK		0
 
 typedef uint32_t six_status_t;
@@ -59,5 +59,9 @@ six_status_t	six_task_clone(const struct six_task_clone_desc *,
 		    struct six_handle *, uint64_t *);
 six_status_t	six_task_wait(const struct six_handle *,
 		    struct six_task_wait_info *);
+six_status_t	six_compat_image_admit(const char *, struct six_handle *);
+six_status_t	six_compat_ticket_create(const struct six_handle *,
+		    const struct six_compat_ticket_desc *, struct six_handle *);
+six_status_t	six_compat_launch(const struct six_handle *);
 
 #endif /* !_SIX_SIX_H_ */

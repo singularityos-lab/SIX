@@ -125,6 +125,24 @@ SIX_ASSERT_OFFSET(struct six_seal_info, si_digest,
     SIX_SEAL_INFO_DIGEST_OFFSET);
 SIX_ASSERT_OFFSET(struct six_seal_info, si_reserved,
     SIX_SEAL_INFO_RESERVED_OFFSET);
+SIX_ASSERT_SIZE(struct six_compat_ticket_desc,
+    SIX_COMPAT_TICKET_DESC_SIZE);
+SIX_ASSERT_OFFSET(struct six_compat_ticket_desc, sct_size,
+    SIX_COMPAT_TICKET_SIZE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_compat_ticket_desc, sct_flags,
+    SIX_COMPAT_TICKET_FLAGS_OFFSET);
+SIX_ASSERT_OFFSET(struct six_compat_ticket_desc, sct_expected_generation,
+    SIX_COMPAT_TICKET_GENERATION_OFFSET);
+SIX_ASSERT_OFFSET(struct six_compat_ticket_desc, sct_personality,
+    SIX_COMPAT_TICKET_PERSONALITY_OFFSET);
+SIX_ASSERT_OFFSET(struct six_compat_ticket_desc, sct_authority_profile,
+    SIX_COMPAT_TICKET_PROFILE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_compat_ticket_desc, sct_confinement_flags,
+    SIX_COMPAT_TICKET_CONFINEMENT_OFFSET);
+SIX_ASSERT_OFFSET(struct six_compat_ticket_desc, sct_reserved0,
+    SIX_COMPAT_TICKET_RESERVED0_OFFSET);
+SIX_ASSERT_OFFSET(struct six_compat_ticket_desc, sct_reserved,
+    SIX_COMPAT_TICKET_RESERVED_OFFSET);
 
 six_status_t
 six_abi_query(struct six_abi_info *info)
@@ -272,4 +290,31 @@ six_task_wait(const struct six_handle *task, struct six_task_wait_info *info)
 	return (__six_syscall4(SIX_SYS_six_task_wait,
 	    (uint64_t)(uintptr_t)task, (uint64_t)(uintptr_t)info,
 	    SIX_TASK_WAIT_INFO_SIZE, 0, 0));
+}
+
+six_status_t
+six_compat_image_admit(const char *path, struct six_handle *image)
+{
+
+	return (__six_syscall4(SIX_SYS_six_compat_image_admit,
+	    (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)image,
+	    SIX_HANDLE_SIZE, 0, 0));
+}
+
+six_status_t
+six_compat_ticket_create(const struct six_handle *image,
+    const struct six_compat_ticket_desc *desc, struct six_handle *ticket)
+{
+
+	return (__six_syscall4(SIX_SYS_six_compat_ticket_create,
+	    (uint64_t)(uintptr_t)image, (uint64_t)(uintptr_t)desc,
+	    (uint64_t)(uintptr_t)ticket, SIX_COMPAT_TICKET_DESC_SIZE, 0));
+}
+
+six_status_t
+six_compat_launch(const struct six_handle *ticket)
+{
+
+	return (__six_syscall4(SIX_SYS_six_compat_launch,
+	    (uint64_t)(uintptr_t)ticket, 0, 0, 0, 0));
 }

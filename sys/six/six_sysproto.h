@@ -107,6 +107,20 @@ struct six_seal_consume_args {
 	char info_l_[PADL_(struct six_seal_info *)]; struct six_seal_info * info; char info_r_[PADR_(struct six_seal_info *)];
 	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
 };
+struct six_compat_image_admit_args {
+	char path_l_[PADL_(const char *)]; const char * path; char path_r_[PADR_(const char *)];
+	char image_l_[PADL_(struct six_handle *)]; struct six_handle * image; char image_r_[PADR_(struct six_handle *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_compat_ticket_create_args {
+	char image_l_[PADL_(const struct six_handle *)]; const struct six_handle * image; char image_r_[PADR_(const struct six_handle *)];
+	char desc_l_[PADL_(const struct six_compat_ticket_desc *)]; const struct six_compat_ticket_desc * desc; char desc_r_[PADR_(const struct six_compat_ticket_desc *)];
+	char ticket_l_[PADL_(struct six_handle *)]; struct six_handle * ticket; char ticket_r_[PADR_(struct six_handle *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_compat_launch_args {
+	char ticket_l_[PADL_(const struct six_handle *)]; const struct six_handle * ticket; char ticket_r_[PADR_(const struct six_handle *)];
+};
 int	sys_six_abi_query(struct thread *, struct six_abi_query_args *);
 int	sys_six_task_exit(struct thread *, struct six_task_exit_args *);
 int	sys_six_event_create(struct thread *, struct six_event_create_args *);
@@ -124,6 +138,9 @@ int	sys_six_task_clone(struct thread *, struct six_task_clone_args *);
 int	sys_six_task_wait(struct thread *, struct six_task_wait_args *);
 int	sys_six_image_seal(struct thread *, struct six_image_seal_args *);
 int	sys_six_seal_consume(struct thread *, struct six_seal_consume_args *);
+int	sys_six_compat_image_admit(struct thread *, struct six_compat_image_admit_args *);
+int	sys_six_compat_ticket_create(struct thread *, struct six_compat_ticket_create_args *);
+int	sys_six_compat_launch(struct thread *, struct six_compat_launch_args *);
 #define	SIX_SYS_AUE_six_abi_query	AUE_NULL
 #define	SIX_SYS_AUE_six_task_exit	AUE_EXIT
 #define	SIX_SYS_AUE_six_event_create	AUE_NULL
@@ -141,6 +158,9 @@ int	sys_six_seal_consume(struct thread *, struct six_seal_consume_args *);
 #define	SIX_SYS_AUE_six_task_wait	AUE_NULL
 #define	SIX_SYS_AUE_six_image_seal	AUE_NULL
 #define	SIX_SYS_AUE_six_seal_consume	AUE_NULL
+#define	SIX_SYS_AUE_six_compat_image_admit	AUE_NULL
+#define	SIX_SYS_AUE_six_compat_ticket_create	AUE_NULL
+#define	SIX_SYS_AUE_six_compat_launch	AUE_EXECVE
 
 #undef PAD_
 #undef PADL_

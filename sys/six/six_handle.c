@@ -11,6 +11,7 @@
 #include <sys/errno.h>
 #include <sys/event.h>
 #include <sys/file.h>
+#include <sys/fcntl.h>
 #include <sys/filedesc.h>
 #include <sys/imgact.h>
 #include <sys/kernel.h>
@@ -19,6 +20,7 @@
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mutex.h>
+#include <sys/namei.h>
 #include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/refcount.h>
@@ -27,6 +29,7 @@
 #include <sys/sched.h>
 #include <sys/signalvar.h>
 #include <sys/six_abi.h>
+#include <sys/stat.h>
 #include <sys/sx.h>
 #include <sys/sysent.h>
 #include <sys/sysctl.h>
@@ -58,6 +61,7 @@
 enum six_task_transition_kind {
 	SIX_TASK_TRANSITION_BOOTSTRAP = 1,
 	SIX_TASK_TRANSITION_REPLACE,
+	SIX_TASK_TRANSITION_COMPAT,
 };
 
 struct six_object {
@@ -81,8 +85,19 @@ struct six_object {
 	uint8_t		so_seal_digest[SIX_SEAL_DIGEST_SIZE];
 	struct six_grant *so_seal_source_grant;
 	struct file	*so_task_file;
+	struct six_object *so_ticket_image;
+	struct six_object *so_ticket_principal;
+	struct six_object *so_ticket_domain;
+	struct six_grant_set *so_ticket_grant_set;
+	uint64_t	so_ticket_task_generation;
+	uint64_t	so_ticket_domain_generation;
+	uint64_t	so_ticket_policy_epoch;
+	uint32_t	so_ticket_personality;
+	uint32_t	so_ticket_authority_profile;
+	uint32_t	so_ticket_confinement_flags;
 	bool		so_task_reaped;
 	bool		so_task_waiting;
+	bool		so_ticket_consumed;
 };
 
 struct six_authority {
@@ -121,6 +136,7 @@ struct six_handle_table {
 	uint64_t	sht_policy_epoch;
 	uint32_t	sht_flags;
 	uint32_t	sht_confinement_flags;
+	uint32_t	sht_personality;
 	struct six_handle sht_image;
 	struct six_handle sht_principal;
 	struct six_handle sht_domain;
@@ -152,7 +168,11 @@ struct six_task_transition {
 	struct six_grant *stt_effect_grant;
 	struct six_authority *stt_effect_authority;
 	struct mac_six_effect_guard stt_effect_guard;
+	uint32_t	stt_personality;
+	uint32_t	stt_authority_profile;
+	uint32_t	stt_confinement_flags;
 	bool		stt_kernel_launch_root;
+	bool		stt_activated;
 };
 
 struct six_consumed_handle {
@@ -169,6 +189,8 @@ struct six_seal_consumption {
 };
 
 typedef int (*six_seal_handoff_t)(const void *, void *, size_t);
+
+static void	six_object_hold(struct six_object *);
 
 #ifdef SIX_DEVELOPMENT_NATIVE
 enum six_handle_test_point {
@@ -204,6 +226,7 @@ static struct mtx six_handle_test_registry_lock;
 MTX_SYSINIT(six_handle_test_registry, &six_handle_test_registry_lock,
     "six handle test registry", MTX_DEF);
 static volatile u_int six_authority_race_status;
+static volatile u_int six_compat_launch_status;
 static bool six_development_fail_after_transition_mark;
 
 static int
@@ -220,6 +243,19 @@ SYSCTL_NODE(_debug, OID_AUTO, six, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
 SYSCTL_PROC(_debug_six, OID_AUTO, authority_race_status,
     CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
     six_authority_race_sysctl, "I", "Native authority race test status");
+
+static int
+six_compat_launch_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	int status;
+
+	status = atomic_load_acq_int(&six_compat_launch_status);
+	return (sysctl_handle_int(oidp, &status, 0, req));
+}
+
+SYSCTL_PROC(_debug_six, OID_AUTO, compat_launch_status,
+    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
+    six_compat_launch_sysctl, "I", "Compatibility launch test status");
 #ifdef SIX_DEVELOPMENT_NATIVE
 SYSCTL_BOOL(_debug_six, OID_AUTO, fail_after_transition_mark, CTLFLAG_RW,
     &six_development_fail_after_transition_mark, 0,
@@ -342,6 +378,8 @@ six_handle_test_xlock(struct six_handle_table *table, struct sx *lock,
 static MALLOC_DEFINE(M_SIX_HANDLE, "six_handle", "SIX native handles");
 
 static void	six_handle_table_drop(struct six_handle_table *);
+static int	six_compat_image_policy_check(struct thread *, struct vnode *,
+	    struct vattr *, bool);
 
 _Static_assert(sizeof(struct six_handle) == SIX_HANDLE_SIZE,
     "SIX handle size changed");
@@ -475,6 +513,32 @@ _Static_assert(offsetof(struct six_seal_info, si_digest) ==
     SIX_SEAL_INFO_DIGEST_OFFSET, "SIX seal digest offset changed");
 _Static_assert(offsetof(struct six_seal_info, si_reserved) ==
     SIX_SEAL_INFO_RESERVED_OFFSET, "SIX seal reserved offset changed");
+_Static_assert(sizeof(struct six_compat_ticket_desc) ==
+    SIX_COMPAT_TICKET_DESC_SIZE, "SIX compatibility ticket size changed");
+_Static_assert(offsetof(struct six_compat_ticket_desc, sct_size) ==
+    SIX_COMPAT_TICKET_SIZE_OFFSET,
+    "SIX compatibility ticket size offset changed");
+_Static_assert(offsetof(struct six_compat_ticket_desc, sct_flags) ==
+    SIX_COMPAT_TICKET_FLAGS_OFFSET,
+    "SIX compatibility ticket flags offset changed");
+_Static_assert(offsetof(struct six_compat_ticket_desc,
+    sct_expected_generation) == SIX_COMPAT_TICKET_GENERATION_OFFSET,
+    "SIX compatibility ticket generation offset changed");
+_Static_assert(offsetof(struct six_compat_ticket_desc, sct_personality) ==
+    SIX_COMPAT_TICKET_PERSONALITY_OFFSET,
+    "SIX compatibility ticket personality offset changed");
+_Static_assert(offsetof(struct six_compat_ticket_desc,
+    sct_authority_profile) == SIX_COMPAT_TICKET_PROFILE_OFFSET,
+    "SIX compatibility ticket profile offset changed");
+_Static_assert(offsetof(struct six_compat_ticket_desc,
+    sct_confinement_flags) == SIX_COMPAT_TICKET_CONFINEMENT_OFFSET,
+    "SIX compatibility ticket confinement offset changed");
+_Static_assert(offsetof(struct six_compat_ticket_desc, sct_reserved0) ==
+    SIX_COMPAT_TICKET_RESERVED0_OFFSET,
+    "SIX compatibility ticket reserved offset changed");
+_Static_assert(offsetof(struct six_compat_ticket_desc, sct_reserved) ==
+    SIX_COMPAT_TICKET_RESERVED_OFFSET,
+    "SIX compatibility ticket reserved array offset changed");
 
 static uint64_t
 six_random_id(void)
@@ -502,6 +566,7 @@ six_handle_table_alloc(void)
 	    ("failed to allocate SIX grant set"));
 	table->sht_domain_generation = 1;
 	table->sht_policy_epoch = 1;
+	table->sht_personality = SIX_PERSONALITY_NATIVE;
 	for (slot = 0; slot < SIX_HANDLE_SLOT_COUNT; slot++)
 		table->sht_entries[slot].she_generation = 1;
 	return (table);
@@ -614,6 +679,34 @@ six_task_alloc(void)
 	return (object);
 }
 
+static struct six_object *
+six_compat_ticket_alloc(struct six_handle_table *table,
+    struct six_object *image, const struct six_compat_ticket_desc *desc)
+{
+	struct six_object *object;
+
+	object = malloc(sizeof(*object), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	refcount_init(&object->so_refs, 1);
+	object->so_id = six_random_id();
+	object->so_type = SIX_OBJECT_COMPAT_TICKET;
+	object->so_ticket_image = image;
+	six_object_hold(object->so_ticket_image);
+	object->so_ticket_principal = table->sht_principal_object;
+	six_object_hold(object->so_ticket_principal);
+	object->so_ticket_domain = table->sht_domain_object;
+	six_object_hold(object->so_ticket_domain);
+	object->so_ticket_grant_set = table->sht_grant_set;
+	mac_six_grant_set_hold(object->so_ticket_grant_set);
+	object->so_ticket_task_generation = desc->sct_expected_generation;
+	object->so_ticket_domain_generation = table->sht_domain_generation;
+	object->so_ticket_policy_epoch = table->sht_policy_epoch;
+	object->so_ticket_personality = desc->sct_personality;
+	object->so_ticket_authority_profile = desc->sct_authority_profile;
+	object->so_ticket_confinement_flags = desc->sct_confinement_flags;
+	mtx_init(&object->so_lock, "six compat ticket", NULL, MTX_DEF);
+	return (object);
+}
+
 static void
 six_object_hold(struct six_object *object)
 {
@@ -633,6 +726,12 @@ six_object_drop(struct six_object *object)
 		vrele(object->so_image_vp);
 	if (object->so_seal_source_grant != NULL)
 		six_grant_drop(object->so_seal_source_grant);
+	if (object->so_type == SIX_OBJECT_COMPAT_TICKET) {
+		six_object_drop(object->so_ticket_image);
+		six_object_drop(object->so_ticket_principal);
+		six_object_drop(object->so_ticket_domain);
+		mac_six_grant_set_drop(object->so_ticket_grant_set);
+	}
 	task_file = object->so_task_file;
 	object->so_task_file = NULL;
 	if (task_file != NULL)
@@ -780,6 +879,8 @@ six_object_rights(const struct six_object *object)
 		return (SIX_RIGHTS_TASK_ALL);
 	case SIX_OBJECT_SEAL:
 		return (SIX_RIGHTS_SEAL_ALL);
+	case SIX_OBJECT_COMPAT_TICKET:
+		return (SIX_RIGHTS_COMPAT_TICKET_ALL);
 	default:
 		return (0);
 	}
@@ -809,7 +910,7 @@ six_handle_context_match(struct six_handle_table *table,
 	    table->sht_principal_object->so_id,
 	    table->sht_domain_object->so_id,
 	    table->sht_domain_generation,
-	    table->sht_policy_epoch, SIX_PERSONALITY_NATIVE,
+	    table->sht_policy_epoch, table->sht_personality,
 	    table->sht_confinement_flags));
 }
 
@@ -826,7 +927,7 @@ six_handle_context_verify(struct six_handle_table *table,
 	    table->sht_principal_object->so_id,
 	    table->sht_domain_object->so_id,
 	    table->sht_domain_generation,
-	    table->sht_policy_epoch, SIX_PERSONALITY_NATIVE,
+	    table->sht_policy_epoch, table->sht_personality,
 	    table->sht_confinement_flags));
 }
 
@@ -1099,7 +1200,8 @@ six_task_transition_valid(const struct six_task_transition *transition)
 	    transition->stt_magic == SIX_TASK_TRANSITION_MAGIC &&
 	    transition->stt_reserved == 0 &&
 	    (transition->stt_kind == SIX_TASK_TRANSITION_BOOTSTRAP ||
-	    transition->stt_kind == SIX_TASK_TRANSITION_REPLACE));
+	    transition->stt_kind == SIX_TASK_TRANSITION_REPLACE ||
+	    transition->stt_kind == SIX_TASK_TRANSITION_COMPAT));
 }
 
 static void
@@ -1143,16 +1245,100 @@ six_task_transition_free(void *data)
 	free(transition, M_SIX_HANDLE);
 }
 
+static uint32_t
+six_compat_personality(const struct sysentvec *sv)
+{
+	uint32_t abi;
+
+	if (sv == NULL)
+		return (0);
+	abi = sv->sv_flags & SV_ABI_MASK;
+	if (abi == SV_ABI_FREEBSD)
+		return (SIX_PERSONALITY_BSD);
+	if (abi == SV_ABI_LINUX)
+		return (SIX_PERSONALITY_LINUX);
+	return (0);
+}
+
+static bool
+six_compat_image_valid(struct image_params *imgp)
+{
+	struct vattr attr;
+
+	return (imgp != NULL && imgp->vp != NULL && imgp->textset &&
+	    six_compat_image_policy_check(curthread, imgp->vp, &attr, true) == 0);
+}
+
+int
+six_handle_exec_activate(struct image_params *imgp,
+    const struct sysentvec *sv, bool has_interp)
+{
+	struct six_object *ticket;
+	struct six_task_transition *transition;
+	uint32_t personality;
+	int error;
+
+	if (imgp->args->exec_data_free != six_task_transition_free) {
+		if (mac_six_cred_managed(curthread->td_ucred))
+			return (EAUTH);
+		return (0);
+	}
+	transition = imgp->args->exec_data;
+	if (!six_task_transition_valid(transition) || imgp->interpreted ||
+	    sv == NULL || transition->stt_activated)
+		return (EAUTH);
+	if (transition->stt_kind != SIX_TASK_TRANSITION_COMPAT) {
+		if ((sv->sv_flags & SV_ABI_MASK) != SV_ABI_SIX)
+			return (EAUTH);
+		transition->stt_activated = true;
+		return (0);
+	}
+	personality = six_compat_personality(sv);
+	ticket = transition->stt_effect_authority == NULL ? NULL :
+	    transition->stt_effect_authority->sa_object;
+	if (personality == 0 || personality != transition->stt_personality)
+		return (EPROTONOSUPPORT);
+	if (has_interp ||
+	    transition->stt_authority_profile !=
+	    SIX_COMPAT_AUTHORITY_PROFILE_MANAGED ||
+	    transition->stt_confinement_flags !=
+	    SIX_COMPAT_CONFINEMENT_MANAGED ||
+	    !imgp->args->exec_vp_authorized || imgp->credential_setid ||
+	    transition->stt_previous == NULL || ticket == NULL ||
+	    ticket->so_type != SIX_OBJECT_COMPAT_TICKET ||
+	    ticket->so_ticket_image == NULL ||
+	    ticket->so_ticket_image->so_image_vp != imgp->vp ||
+	    !six_compat_image_valid(imgp))
+		return (EAUTH);
+	error = six_handle_context_verify(transition->stt_previous,
+	    curthread->td_ucred);
+	if (error != 0)
+		return (error);
+	transition->stt_activated = true;
+	return (0);
+}
+
 int
 six_handle_exec_check(struct image_params *imgp, const struct sysentvec *sv)
 {
 	struct six_task_transition *transition;
+	uint32_t personality;
 
-	if (imgp->args->exec_data_free != six_task_transition_free)
+	if (imgp->args->exec_data_free != six_task_transition_free) {
+		if (mac_six_cred_managed(curthread->td_ucred))
+			return (EAUTH);
 		return (0);
+	}
 	transition = imgp->args->exec_data;
-	if (!six_task_transition_valid(transition) || imgp->interpreted ||
-	    sv == NULL || (sv->sv_flags & SV_ABI_MASK) != SV_ABI_SIX)
+	if (!six_task_transition_valid(transition) ||
+	    !transition->stt_activated || imgp->interpreted || sv == NULL)
+		return (EAUTH);
+	if (transition->stt_kind == SIX_TASK_TRANSITION_COMPAT) {
+		personality = six_compat_personality(sv);
+		if (personality == 0 ||
+		    personality != transition->stt_personality)
+			return (EPROTONOSUPPORT);
+	} else if ((sv->sv_flags & SV_ABI_MASK) != SV_ABI_SIX)
 		return (EAUTH);
 	return (0);
 }
@@ -1305,6 +1491,8 @@ six_handle_onexec_pre(struct proc *p, struct image_params *imgp)
 	if (!six_task_transition_valid(transition) ||
 	    imgp->args->exec_data_free != six_task_transition_free)
 		return (EACCES);
+	if (!transition->stt_activated)
+		return (EACCES);
 	if (transition->stt_kind == SIX_TASK_TRANSITION_BOOTSTRAP) {
 		if (!transition->stt_kernel_launch_root ||
 		    transition->stt_generation != 1 ||
@@ -1318,7 +1506,8 @@ six_handle_onexec_pre(struct proc *p, struct image_params *imgp)
 		if (error != 0)
 			return (error);
 	} else {
-		if (transition->stt_kind != SIX_TASK_TRANSITION_REPLACE ||
+		if ((transition->stt_kind != SIX_TASK_TRANSITION_REPLACE &&
+		    transition->stt_kind != SIX_TASK_TRANSITION_COMPAT) ||
 		    !imgp->args->exec_vp_authorized ||
 		    transition->stt_previous == NULL ||
 		    transition->stt_next != NULL ||
@@ -1334,8 +1523,11 @@ six_handle_onexec_pre(struct proc *p, struct image_params *imgp)
 		    transition->stt_previous->sht_task_generation + 1 ||
 		    transition->stt_previous->sht_principal_object == NULL ||
 		    transition->stt_previous->sht_domain_object == NULL ||
+		    (transition->stt_kind == SIX_TASK_TRANSITION_REPLACE &&
 		    transition->stt_kernel_launch_root !=
-		    transition->stt_previous->sht_kernel_launch_root)
+		    transition->stt_previous->sht_kernel_launch_root) ||
+		    (transition->stt_kind == SIX_TASK_TRANSITION_COMPAT &&
+		    transition->stt_kernel_launch_root))
 			return (ESTALE);
 	}
 
@@ -1346,7 +1538,8 @@ six_handle_onexec_pre(struct proc *p, struct image_params *imgp)
 	PROC_ITIMUNLOCK(p);
 
 	sx_slock(&proctree_lock);
-	supervised_task = transition->stt_kind == SIX_TASK_TRANSITION_REPLACE &&
+	supervised_task =
+	    transition->stt_kind != SIX_TASK_TRANSITION_BOOTSTRAP &&
 	    transition->stt_previous->sht_supervised_task;
 	inherited_procdesc = p->p_procdesc != NULL && !supervised_task;
 	pgrp = p->p_pgrp;
@@ -1397,10 +1590,12 @@ six_handle_onexec_pre(struct proc *p, struct image_params *imgp)
 int
 six_handle_onexec(struct proc *p, struct image_params *imgp)
 {
+	struct six_object *ticket;
 	struct six_task_transition *transition;
 	struct six_handle_table *table;
 	uint64_t bind_principal_id, domain_generation, principal_id;
-	bool bind_context;
+	uint64_t image_rights;
+	bool bind_context, compatibility;
 #ifdef SIX_DEVELOPMENT_NATIVE
 	uint64_t domain_id;
 	u_int context_fault;
@@ -1412,6 +1607,14 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 	if (!six_task_transition_valid(transition) ||
 	    transition->stt_shadow_cred == NULL ||
 	    transition->stt_next != NULL)
+		return (EACCES);
+	compatibility =
+	    transition->stt_kind == SIX_TASK_TRANSITION_COMPAT;
+	ticket = compatibility && transition->stt_effect_authority != NULL ?
+	    transition->stt_effect_authority->sa_object : NULL;
+	if (compatibility && (ticket == NULL ||
+	    ticket->so_type != SIX_OBJECT_COMPAT_TICKET ||
+	    ticket->so_ticket_image == NULL))
 		return (EACCES);
 	table = six_handle_table_alloc();
 	bind_context = true;
@@ -1429,13 +1632,26 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 	table->sht_task_generation = transition->stt_generation;
 	table->sht_flags = transition->stt_flags;
 	table->sht_kernel_launch_root = transition->stt_kernel_launch_root;
-	table->sht_confinement_flags = MAC_SIX_CONTEXT_MANAGED |
-	    MAC_SIX_CONTEXT_NATIVE;
-	if (transition->stt_kernel_launch_root)
-		table->sht_confinement_flags |= MAC_SIX_CONTEXT_LAUNCH_ROOT;
+	if (compatibility) {
+		table->sht_personality = transition->stt_personality;
+		table->sht_confinement_flags = MAC_SIX_CONTEXT_MANAGED |
+		    MAC_SIX_CONTEXT_COMPAT;
+	} else {
+		table->sht_personality = SIX_PERSONALITY_NATIVE;
+		table->sht_confinement_flags = MAC_SIX_CONTEXT_MANAGED |
+		    MAC_SIX_CONTEXT_NATIVE;
+		if (transition->stt_kernel_launch_root)
+			table->sht_confinement_flags |=
+			    MAC_SIX_CONTEXT_LAUNCH_ROOT;
+	}
 	memcpy(table->sht_context, transition->stt_context,
 	    sizeof(table->sht_context));
-	table->sht_image_object = six_image_alloc(imgp->vp);
+	if (compatibility) {
+		table->sht_image_object = ticket->so_ticket_image;
+		six_object_hold(table->sht_image_object);
+	} else {
+		table->sht_image_object = six_image_alloc(imgp->vp);
+	}
 	if (transition->stt_kind == SIX_TASK_TRANSITION_BOOTSTRAP) {
 		domain_generation = table->sht_domain_generation;
 		table->sht_principal_object =
@@ -1444,7 +1660,7 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 		    domain_generation);
 		table->sht_power_object = six_power_alloc();
 		table->sht_authority_ceiling = SIX_RIGHT_TASK_REPLACE |
-		    SIX_RIGHT_TASK_CLONE;
+		    SIX_RIGHT_TASK_CLONE | SIX_RIGHT_COMPAT_LAUNCH;
 	} else {
 		mac_six_grant_set_drop(table->sht_grant_set);
 		table->sht_grant_set =
@@ -1454,8 +1670,6 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 		    transition->stt_previous->sht_policy_epoch;
 		table->sht_domain_generation =
 		    transition->stt_previous->sht_domain_generation;
-		table->sht_confinement_flags =
-		    transition->stt_previous->sht_confinement_flags;
 		table->sht_supervised_task =
 		    transition->stt_previous->sht_supervised_task;
 		mtx_lock(&transition->stt_previous->sht_lock);
@@ -1480,9 +1694,18 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 		}
 		table->sht_authority_ceiling =
 		    transition->stt_previous->sht_authority_ceiling;
+		if (compatibility) {
+			table->sht_authority_ceiling = 0;
+			table->sht_kernel_launch_root = false;
+		} else {
+			table->sht_confinement_flags =
+			    transition->stt_previous->sht_confinement_flags;
+		}
 	}
+	image_rights = compatibility ? SIX_RIGHT_QUERY :
+	    SIX_RIGHTS_IMAGE_ALL;
 	error = six_handle_install_object(table, table->sht_image_object,
-	    SIX_RIGHTS_IMAGE_ALL, &table->sht_image);
+	    image_rights, &table->sht_image);
 	if (error == 0)
 		error = six_handle_install_object(table,
 		    table->sht_principal_object, SIX_RIGHTS_PRINCIPAL_SELF,
@@ -1522,7 +1745,7 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 		    table->sht_grant_set, bind_principal_id,
 		    table->sht_domain_object->so_id,
 		    table->sht_domain_generation,
-		    table->sht_policy_epoch, SIX_PERSONALITY_NATIVE,
+		    table->sht_policy_epoch, table->sht_personality,
 		    table->sht_confinement_flags,
 		    &transition->stt_effect_guard);
 	else if (error == 0 && bind_context)
@@ -1530,7 +1753,7 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 		    table->sht_grant_set, bind_principal_id,
 		    table->sht_domain_object->so_id,
 		    table->sht_domain_generation,
-		    table->sht_policy_epoch, SIX_PERSONALITY_NATIVE,
+		    table->sht_policy_epoch, table->sht_personality,
 		    table->sht_confinement_flags);
 	if (error == 0)
 		error = six_handle_context_match(table,
@@ -1618,21 +1841,108 @@ six_handle_onexec_commit(struct proc *p, struct image_params *imgp)
 	error = six_handle_context_match(transition->stt_next, p->p_ucred);
 	if (error != 0)
 		panic("invalid SIX security context at exec commit: %d", error);
-	if (transition->stt_kind == SIX_TASK_TRANSITION_REPLACE) {
+	if (transition->stt_kind == SIX_TASK_TRANSITION_REPLACE ||
+	    transition->stt_kind == SIX_TASK_TRANSITION_COMPAT) {
 		KASSERT(transition->stt_effect_authority != NULL &&
 		    transition->stt_effect_guard.meg_active,
-		    ("SIX replacement lost its effect guard"));
+		    ("SIX exec transition lost its effect guard"));
 		sx_assert(&transition->stt_effect_authority->sa_lock,
 		    SA_SLOCKED);
 #ifdef SIX_DEVELOPMENT_NATIVE
-		printf("SIX_S0_REPLACE_GUARD_OK authority=held domain=held "
-		    "context=matched\n");
+		if (transition->stt_kind == SIX_TASK_TRANSITION_REPLACE)
+			printf("SIX_S0_REPLACE_GUARD_OK authority=held "
+			    "domain=held context=matched\n");
+		else
+			printf("SIX_S3_COMPAT_LAUNCH_OK personality=%u "
+			    "ticket=consumed principal=preserved "
+			    "domain=preserved credentials=locked\n",
+			    transition->stt_personality);
 #endif
 	}
 	p->p_six_handles = transition->stt_next;
 	transition->stt_next = NULL;
 	p->p_flag &= ~P_SIX_TRANSITION;
 	transition->stt_marked_proc = NULL;
+}
+
+int
+six_handle_compat_onexec_pre(struct proc *p, struct image_params *imgp)
+{
+	struct six_task_transition *transition;
+
+	if (imgp->args->exec_data_free != six_task_transition_free)
+		return (0);
+	transition = imgp->args->exec_data;
+	if (!six_task_transition_valid(transition))
+		return (EAUTH);
+	if (transition->stt_kind != SIX_TASK_TRANSITION_COMPAT)
+		return (0);
+	return (six_handle_onexec_pre(p, imgp));
+}
+
+int
+six_handle_compat_onexec(struct proc *p, struct image_params *imgp)
+{
+	struct six_task_transition *transition;
+
+	if (imgp->args->exec_data_free != six_task_transition_free)
+		return (0);
+	transition = imgp->args->exec_data;
+	if (!six_task_transition_valid(transition))
+		return (EAUTH);
+	if (transition->stt_kind != SIX_TASK_TRANSITION_COMPAT)
+		return (0);
+	if (!transition->stt_activated ||
+	    six_compat_personality(imgp->sysent) !=
+	    transition->stt_personality)
+		return (EAUTH);
+	return (six_handle_onexec(p, imgp));
+}
+
+void
+six_handle_compat_onexec_cred(struct proc *p, struct image_params *imgp)
+{
+	struct six_task_transition *transition;
+
+	if (imgp->args->exec_data_free != six_task_transition_free)
+		return;
+	transition = imgp->args->exec_data;
+	if (!six_task_transition_valid(transition) ||
+	    transition->stt_kind != SIX_TASK_TRANSITION_COMPAT)
+		return;
+	six_handle_onexec_cred(p, imgp);
+}
+
+void
+six_handle_compat_onexec_commit(struct proc *p, struct image_params *imgp)
+{
+	struct six_task_transition *transition;
+
+	if (imgp->args->exec_data_free != six_task_transition_free)
+		return;
+	transition = imgp->args->exec_data;
+	if (!six_task_transition_valid(transition) ||
+	    transition->stt_kind != SIX_TASK_TRANSITION_COMPAT)
+		return;
+	six_handle_onexec_commit(p, imgp);
+}
+
+void
+six_handle_compat_onexit(struct proc *p)
+{
+
+	if (p->p_six_handles != NULL)
+		six_handle_table_destroy(p);
+}
+
+int
+six_handle_fork_check(struct thread *td)
+{
+
+	if (SV_PROC_ABI(td->td_proc) != SV_ABI_SIX &&
+	    mac_six_cred_managed(td->td_ucred))
+		return (EPERM);
+	return (0);
 }
 
 void
@@ -2017,6 +2327,7 @@ six_handle_table_clone(struct six_handle_table *parent,
 	child->sht_domain_generation = parent->sht_domain_generation;
 	child->sht_policy_epoch = parent->sht_policy_epoch;
 	child->sht_confinement_flags = parent->sht_confinement_flags;
+	child->sht_personality = parent->sht_personality;
 	child->sht_image_object = parent->sht_image_object;
 	child->sht_principal_object = parent->sht_principal_object;
 	child->sht_domain_object = parent->sht_domain_object;
@@ -2070,7 +2381,8 @@ six_handle_restrict_value(struct six_handle_table *table,
 	if (!six_rights_subset(requested,
 	    SIX_RIGHTS_EVENT_ALL | SIX_RIGHTS_IMAGE_ALL |
 	    SIX_RIGHTS_TASK_ALL | SIX_RIGHTS_POWER_ALL |
-	    SIX_RIGHTS_SEAL_ALL))
+	    SIX_RIGHTS_SEAL_ALL |
+	    SIX_RIGHTS_COMPAT_TICKET_ALL))
 		return (EINVAL);
 	error = mac_six_effect_guard_enter(table->sht_grant_set,
 	    table->sht_domain_generation, table->sht_policy_epoch,
@@ -2706,6 +3018,573 @@ out_post:
 	return (error);
 }
 
+static int
+six_compat_issuer_check(struct six_handle_table *table)
+{
+	int error;
+
+	mtx_lock(&table->sht_lock);
+	if (table->sht_personality != SIX_PERSONALITY_NATIVE ||
+	    !table->sht_kernel_launch_root || table->sht_supervised_task ||
+	    table->sht_confinement_flags != (MAC_SIX_CONTEXT_MANAGED |
+	    MAC_SIX_CONTEXT_NATIVE | MAC_SIX_CONTEXT_LAUNCH_ROOT))
+		error = ENOTCAPABLE;
+	else
+		error = 0;
+	mtx_unlock(&table->sht_lock);
+	return (error);
+}
+
+static int
+six_compat_image_policy_check(struct thread *td, struct vnode *vp,
+    struct vattr *attr, bool text_active)
+{
+	const int required_state = VERIEXEC_STATE_ACTIVE |
+	    VERIEXEC_STATE_LOCKED | VERIEXEC_STATE_ENFORCE;
+	int error, flags;
+
+	if (vp->v_type != VREG ||
+	    (text_active ? vp->v_writecount >= 0 : vp->v_writecount != 0) ||
+	    (mac_veriexec_in_state(required_state) & required_state) !=
+	    required_state)
+		return (EAUTH);
+	error = VOP_GETATTR(vp, attr, td->td_ucred);
+	if (error != 0)
+		return (error);
+	if ((attr->va_mode & (S_ISUID | S_ISGID)) != 0)
+		return (EAUTH);
+	error = mac_veriexec_metadata_fetch_fingerprint_status(vp, attr, td, 0);
+	if (error != 0 ||
+	    mac_veriexec_get_fingerprint_status(vp) != FINGERPRINT_VALID)
+		return (error != 0 ? error : EAUTH);
+	error = mac_veriexec_metadata_get_file_flags(attr->va_fsid,
+	    attr->va_fileid, attr->va_gen, &flags, 0);
+	if (error != 0)
+		return (error);
+	if ((flags & VERIEXEC_SIX_COMPAT_IMAGE) == 0)
+		return (EAUTH);
+	return (0);
+}
+
+int
+sys_six_compat_image_admit(struct thread *td,
+    struct six_compat_image_admit_args *uap)
+{
+	struct mac_six_effect_guard effect_guard;
+	struct six_handle_table *table;
+	struct six_handle image;
+	struct six_object *object;
+	struct six_grant *grant;
+	struct nameidata nd;
+	struct vattr attr;
+	int error;
+
+	if (uap->size != sizeof(image))
+		return (EINVAL);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	memset(&effect_guard, 0, sizeof(effect_guard));
+	error = six_compat_issuer_check(table);
+	if (error != 0)
+		goto out_table;
+	error = mac_six_effect_guard_enter(table->sht_grant_set,
+	    table->sht_domain_generation, table->sht_policy_epoch,
+	    &effect_guard);
+	if (error != 0)
+		goto out_table;
+	NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF | AUDITVNODE1, UIO_USERSPACE,
+	    uap->path);
+	error = namei(&nd);
+	if (error != 0)
+		goto out_guard;
+	NDFREE_PNBUF(&nd);
+	error = six_compat_image_policy_check(td, nd.ni_vp, &attr, false);
+	if (error != 0)
+		goto out_vnode;
+	object = six_image_alloc(nd.ni_vp);
+	grant = six_grant_alloc_root(object, SIX_RIGHTS_COMPAT_IMAGE);
+	mtx_lock(&table->sht_lock);
+	error = six_handle_install_locked(table, grant,
+	    SIX_RIGHTS_COMPAT_IMAGE, &image);
+	mtx_unlock(&table->sht_lock);
+	if (error != 0)
+		six_grant_drop(grant);
+	if (error == 0) {
+		error = copyout(&image, uap->image, sizeof(image));
+		if (error != 0)
+			(void)six_handle_close_value(table, &image);
+	}
+out_vnode:
+	vput(nd.ni_vp);
+out_guard:
+	mac_six_effect_guard_exit(&effect_guard);
+out_table:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+static int
+six_compat_ticket_desc_check(struct six_handle_table *table,
+    const struct six_compat_ticket_desc *desc)
+{
+	uint64_t generation;
+	int error;
+
+	if (desc->sct_size != sizeof(*desc) || desc->sct_flags != 0 ||
+	    desc->sct_expected_generation == 0 ||
+	    (desc->sct_personality != SIX_PERSONALITY_BSD &&
+	    desc->sct_personality != SIX_PERSONALITY_LINUX) ||
+	    desc->sct_authority_profile !=
+	    SIX_COMPAT_AUTHORITY_PROFILE_MANAGED ||
+	    desc->sct_confinement_flags !=
+	    SIX_COMPAT_CONFINEMENT_MANAGED ||
+	    desc->sct_reserved0 != 0 || desc->sct_reserved[0] != 0 ||
+	    desc->sct_reserved[1] != 0)
+		return (EINVAL);
+	error = six_compat_issuer_check(table);
+	if (error != 0)
+		return (error);
+	mtx_lock(&table->sht_lock);
+	generation = table->sht_task_generation;
+	mtx_unlock(&table->sht_lock);
+	if (desc->sct_expected_generation != generation)
+		return (ESTALE);
+	if (generation == UINT64_MAX)
+		return (EOVERFLOW);
+	return (0);
+}
+
+int
+sys_six_compat_ticket_create(struct thread *td,
+    struct six_compat_ticket_create_args *uap)
+{
+	struct six_compat_ticket_desc desc;
+	struct six_consumed_handle consumed;
+	struct six_handle_table *table;
+	struct six_handle image, ticket;
+	struct six_object *object;
+	struct six_grant *grant;
+	struct vattr attr;
+	int error;
+
+	if (uap->size != sizeof(desc))
+		return (EINVAL);
+	error = copyin(uap->desc, &desc, sizeof(desc));
+	if (error != 0)
+		return (error);
+	error = six_handle_copyin(uap->image, &image);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_compat_ticket_desc_check(table, &desc);
+	if (error != 0)
+		goto out_table;
+	error = six_handle_consume(table, &image,
+	    SIX_RIGHT_COMPAT_TICKET_CREATE, SIX_OBJECT_IMAGE, &consumed);
+	if (error != 0)
+		goto out_table;
+	error = vn_lock(consumed.sch_object->so_image_vp, LK_SHARED | LK_RETRY);
+	if (error == 0) {
+		error = six_compat_image_policy_check(td,
+		    consumed.sch_object->so_image_vp, &attr, false);
+		VOP_UNLOCK(consumed.sch_object->so_image_vp);
+	}
+	if (error != 0) {
+		six_handle_release(&consumed);
+		goto out_table;
+	}
+	object = six_compat_ticket_alloc(table, consumed.sch_object, &desc);
+	grant = six_grant_alloc_root(object, SIX_RIGHTS_COMPAT_TICKET_ALL);
+	mtx_lock(&table->sht_lock);
+	error = six_handle_install_locked(table, grant,
+	    SIX_RIGHTS_COMPAT_TICKET_ALL, &ticket);
+	mtx_unlock(&table->sht_lock);
+	if (error != 0)
+		six_grant_drop(grant);
+	six_handle_release(&consumed);
+	if (error == 0) {
+		error = copyout(&ticket, uap->ticket, sizeof(ticket));
+		if (error != 0)
+			(void)six_handle_close_value(table, &ticket);
+	}
+out_table:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+static int
+six_compat_ticket_validate_and_mark(struct six_handle_table *table,
+    struct six_object *ticket)
+{
+	uint64_t generation;
+	int error;
+
+	mtx_lock(&table->sht_lock);
+	generation = table->sht_task_generation;
+	mtx_unlock(&table->sht_lock);
+	mtx_lock(&ticket->so_lock);
+	if (generation == UINT64_MAX)
+		error = EOVERFLOW;
+	else if (ticket->so_ticket_consumed)
+		error = EALREADY;
+	else if (ticket->so_ticket_image == NULL ||
+	    ticket->so_ticket_image->so_type != SIX_OBJECT_IMAGE ||
+	    ticket->so_ticket_image->so_image_vp == NULL ||
+	    ticket->so_ticket_principal != table->sht_principal_object ||
+	    ticket->so_ticket_domain != table->sht_domain_object ||
+	    ticket->so_ticket_grant_set != table->sht_grant_set ||
+	    ticket->so_ticket_task_generation != generation ||
+	    ticket->so_ticket_domain_generation !=
+	    table->sht_domain_generation ||
+	    ticket->so_ticket_policy_epoch != table->sht_policy_epoch ||
+	    (ticket->so_ticket_personality != SIX_PERSONALITY_BSD &&
+	    ticket->so_ticket_personality != SIX_PERSONALITY_LINUX) ||
+	    ticket->so_ticket_authority_profile !=
+	    SIX_COMPAT_AUTHORITY_PROFILE_MANAGED ||
+	    ticket->so_ticket_confinement_flags !=
+	    SIX_COMPAT_CONFINEMENT_MANAGED)
+		error = ESTALE;
+	else {
+		ticket->so_ticket_consumed = true;
+		error = 0;
+	}
+	mtx_unlock(&ticket->so_lock);
+	return (error);
+}
+
+static int
+six_compat_ticket_consume(struct six_handle_table *table,
+    struct six_consumed_handle *consumed,
+    struct six_task_transition **transitionp, struct vnode **vpp)
+{
+	struct six_task_transition *transition;
+	struct six_object *ticket;
+	uint64_t generation;
+	int error;
+
+	ticket = consumed->sch_object;
+	mtx_lock(&table->sht_lock);
+	generation = table->sht_task_generation;
+	mtx_unlock(&table->sht_lock);
+	error = six_compat_ticket_validate_and_mark(table, ticket);
+	if (error != 0)
+		return (error);
+
+	transition = malloc(sizeof(*transition), M_SIX_HANDLE,
+	    M_WAITOK | M_ZERO);
+	transition->stt_magic = SIX_TASK_TRANSITION_MAGIC;
+	transition->stt_kind = SIX_TASK_TRANSITION_COMPAT;
+	transition->stt_generation = generation + 1;
+	transition->stt_previous = table;
+	transition->stt_effect_grant = consumed->sch_grant;
+	transition->stt_effect_authority = consumed->sch_authority;
+	transition->stt_effect_guard = consumed->sch_effect_guard;
+	transition->stt_personality = ticket->so_ticket_personality;
+	transition->stt_authority_profile =
+	    ticket->so_ticket_authority_profile;
+	transition->stt_confinement_flags =
+	    ticket->so_ticket_confinement_flags;
+	memset(consumed, 0, sizeof(*consumed));
+	*vpp = ticket->so_ticket_image->so_image_vp;
+	vrefact(*vpp);
+	*transitionp = transition;
+	return (0);
+}
+
+int
+sys_six_compat_launch(struct thread *td,
+    struct six_compat_launch_args *uap)
+{
+	struct six_consumed_handle consumed;
+	struct six_handle_table *table;
+	struct six_task_transition *transition;
+	struct image_args args;
+	struct six_handle ticket;
+	struct vmspace *oldvmspace;
+	struct vnode *vp;
+	int error;
+
+	error = six_handle_copyin(uap->ticket, &ticket);
+	if (error != 0)
+		return (error);
+	error = pre_execve(td, &oldvmspace);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		goto out_post;
+	mtx_lock(&table->sht_lock);
+	if (!six_rights_subset(SIX_RIGHT_COMPAT_LAUNCH,
+	    table->sht_authority_ceiling))
+		error = ENOTCAPABLE;
+	else
+		error = 0;
+	mtx_unlock(&table->sht_lock);
+	if (error != 0)
+		goto out_table;
+	error = six_handle_consume(table, &ticket, SIX_RIGHT_COMPAT_LAUNCH,
+	    SIX_OBJECT_COMPAT_TICKET, &consumed);
+	if (error != 0)
+		goto out_table;
+	error = six_compat_ticket_consume(table, &consumed, &transition, &vp);
+	if (error != 0) {
+		six_handle_release(&consumed);
+		goto out_table;
+	}
+
+	memset(&args, 0, sizeof(args));
+	args.exec_vp = vp;
+	args.exec_vp_authorized = true;
+	args.exec_data = transition;
+	args.exec_data_free = six_task_transition_free;
+	error = exec_alloc_args(&args);
+	if (error == 0)
+		error = exec_args_add_fname(&args, NULL, UIO_SYSSPACE);
+	if (error == 0)
+		error = exec_args_add_arg(&args, "six-compat", UIO_SYSSPACE);
+	if (error == 0)
+		error = kern_execve(td, &args, NULL, oldvmspace);
+	else
+		exec_free_args(&args);
+	post_execve(td, error, oldvmspace);
+	return (error);
+
+out_table:
+	six_handle_table_drop(table);
+out_post:
+	post_execve(td, error, oldvmspace);
+	return (error);
+}
+
+#ifdef SIX_DEVELOPMENT_NATIVE
+static int
+six_compat_launch_tests(void)
+{
+	struct six_compat_ticket_desc desc;
+	struct six_handle_table *table;
+	struct six_object image, ticket;
+	struct sysentvec sv;
+	int error;
+
+	table = six_handle_table_alloc();
+	table->sht_task_generation = 7;
+	table->sht_kernel_launch_root = true;
+	table->sht_confinement_flags = MAC_SIX_CONTEXT_MANAGED |
+	    MAC_SIX_CONTEXT_NATIVE | MAC_SIX_CONTEXT_LAUNCH_ROOT;
+	table->sht_principal_object =
+	    six_identity_alloc(SIX_OBJECT_PRINCIPAL, 1);
+	table->sht_domain_object =
+	    six_identity_alloc(SIX_OBJECT_DOMAIN,
+	    table->sht_domain_generation);
+	memset(&desc, 0, sizeof(desc));
+	desc.sct_size = sizeof(desc);
+	desc.sct_expected_generation = table->sht_task_generation;
+	desc.sct_personality = SIX_PERSONALITY_BSD;
+	desc.sct_authority_profile =
+	    SIX_COMPAT_AUTHORITY_PROFILE_MANAGED;
+	desc.sct_confinement_flags = SIX_COMPAT_CONFINEMENT_MANAGED;
+	error = six_compat_ticket_desc_check(table, &desc);
+	if (error != 0)
+		goto out;
+	desc.sct_personality = SIX_PERSONALITY_NATIVE;
+	if (six_compat_ticket_desc_check(table, &desc) != EINVAL) {
+		error = EIO;
+		goto out;
+	}
+	desc.sct_personality = SIX_PERSONALITY_LINUX;
+	desc.sct_expected_generation++;
+	if (six_compat_ticket_desc_check(table, &desc) != ESTALE) {
+		error = EIO;
+		goto out;
+	}
+	desc.sct_expected_generation--;
+	desc.sct_authority_profile = 0;
+	if (six_compat_ticket_desc_check(table, &desc) != EINVAL) {
+		error = EIO;
+		goto out;
+	}
+	desc.sct_authority_profile =
+	    SIX_COMPAT_AUTHORITY_PROFILE_MANAGED;
+	desc.sct_confinement_flags = 0;
+	if (six_compat_ticket_desc_check(table, &desc) != EINVAL) {
+		error = EIO;
+		goto out;
+	}
+	desc.sct_confinement_flags = SIX_COMPAT_CONFINEMENT_MANAGED;
+	table->sht_supervised_task = true;
+	if (six_compat_ticket_desc_check(table, &desc) != ENOTCAPABLE) {
+		error = EIO;
+		goto out;
+	}
+	table->sht_supervised_task = false;
+	table->sht_kernel_launch_root = false;
+	if (six_compat_ticket_desc_check(table, &desc) != ENOTCAPABLE) {
+		error = EIO;
+		goto out;
+	}
+	table->sht_kernel_launch_root = true;
+	table->sht_task_generation = UINT64_MAX;
+	desc.sct_expected_generation = UINT64_MAX;
+	if (six_compat_ticket_desc_check(table, &desc) != EOVERFLOW) {
+		error = EIO;
+		goto out;
+	}
+	table->sht_task_generation = 7;
+	desc.sct_expected_generation = 7;
+
+	memset(&sv, 0, sizeof(sv));
+	sv.sv_flags = SV_ABI_FREEBSD;
+	if (six_compat_personality(&sv) != SIX_PERSONALITY_BSD) {
+		error = EIO;
+		goto out;
+	}
+	sv.sv_flags = SV_ABI_LINUX;
+	if (six_compat_personality(&sv) != SIX_PERSONALITY_LINUX) {
+		error = EIO;
+		goto out;
+	}
+	sv.sv_flags = SV_ABI_SIX;
+	if (six_compat_personality(&sv) != 0) {
+		error = EIO;
+		goto out;
+	}
+
+	memset(&image, 0, sizeof(image));
+	image.so_type = SIX_OBJECT_IMAGE;
+	image.so_image_vp = (struct vnode *)(uintptr_t)1;
+	memset(&ticket, 0, sizeof(ticket));
+	mtx_init(&ticket.so_lock, "six compat test", NULL, MTX_DEF);
+	ticket.so_type = SIX_OBJECT_COMPAT_TICKET;
+	ticket.so_ticket_image = &image;
+	ticket.so_ticket_principal = table->sht_principal_object;
+	ticket.so_ticket_domain = table->sht_domain_object;
+	ticket.so_ticket_grant_set = table->sht_grant_set;
+	ticket.so_ticket_task_generation = table->sht_task_generation;
+	ticket.so_ticket_domain_generation = table->sht_domain_generation;
+	ticket.so_ticket_policy_epoch = table->sht_policy_epoch;
+	ticket.so_ticket_personality = SIX_PERSONALITY_LINUX;
+	ticket.so_ticket_authority_profile =
+	    SIX_COMPAT_AUTHORITY_PROFILE_MANAGED;
+	ticket.so_ticket_confinement_flags =
+	    SIX_COMPAT_CONFINEMENT_MANAGED;
+	if (six_compat_ticket_validate_and_mark(table, &ticket) != 0 ||
+	    six_compat_ticket_validate_and_mark(table, &ticket) != EALREADY) {
+		error = EIO;
+		goto out_ticket;
+	}
+	ticket.so_ticket_consumed = false;
+	ticket.so_ticket_domain_generation++;
+	if (six_compat_ticket_validate_and_mark(table, &ticket) != ESTALE ||
+	    ticket.so_ticket_consumed) {
+		error = EIO;
+		goto out_ticket;
+	}
+	ticket.so_ticket_domain_generation--;
+	ticket.so_ticket_principal = table->sht_domain_object;
+	if (six_compat_ticket_validate_and_mark(table, &ticket) != ESTALE ||
+	    ticket.so_ticket_consumed) {
+		error = EIO;
+		goto out_ticket;
+	}
+	ticket.so_ticket_principal = table->sht_principal_object;
+	ticket.so_ticket_domain = table->sht_principal_object;
+	if (six_compat_ticket_validate_and_mark(table, &ticket) != ESTALE ||
+	    ticket.so_ticket_consumed) {
+		error = EIO;
+		goto out_ticket;
+	}
+	ticket.so_ticket_domain = table->sht_domain_object;
+	ticket.so_ticket_image = NULL;
+	if (six_compat_ticket_validate_and_mark(table, &ticket) != ESTALE ||
+	    ticket.so_ticket_consumed) {
+		error = EIO;
+		goto out_ticket;
+	}
+	ticket.so_ticket_image = &image;
+	ticket.so_ticket_personality = SIX_PERSONALITY_NATIVE;
+	if (six_compat_ticket_validate_and_mark(table, &ticket) != ESTALE ||
+	    ticket.so_ticket_consumed) {
+		error = EIO;
+		goto out_ticket;
+	}
+	ticket.so_ticket_personality = SIX_PERSONALITY_LINUX;
+	ticket.so_ticket_authority_profile = 0;
+	if (six_compat_ticket_validate_and_mark(table, &ticket) != ESTALE ||
+	    ticket.so_ticket_consumed) {
+		error = EIO;
+		goto out_ticket;
+	}
+	ticket.so_ticket_authority_profile =
+	    SIX_COMPAT_AUTHORITY_PROFILE_MANAGED;
+	ticket.so_ticket_confinement_flags = 0;
+	if (six_compat_ticket_validate_and_mark(table, &ticket) != ESTALE ||
+	    ticket.so_ticket_consumed) {
+		error = EIO;
+		goto out_ticket;
+	}
+	ticket.so_ticket_confinement_flags =
+	    SIX_COMPAT_CONFINEMENT_MANAGED;
+	ticket.so_ticket_policy_epoch++;
+	if (six_compat_ticket_validate_and_mark(table, &ticket) != ESTALE ||
+	    ticket.so_ticket_consumed) {
+		error = EIO;
+		goto out_ticket;
+	}
+	ticket.so_ticket_policy_epoch--;
+	ticket.so_ticket_task_generation++;
+	if (six_compat_ticket_validate_and_mark(table, &ticket) != ESTALE ||
+	    ticket.so_ticket_consumed) {
+		error = EIO;
+		goto out_ticket;
+	}
+	ticket.so_ticket_task_generation--;
+	ticket.so_ticket_grant_set =
+	    (struct six_grant_set *)(uintptr_t)1;
+	if (six_compat_ticket_validate_and_mark(table, &ticket) != ESTALE ||
+	    ticket.so_ticket_consumed) {
+		error = EIO;
+		goto out_ticket;
+	}
+	error = 0;
+out_ticket:
+	mtx_destroy(&ticket.so_lock);
+out:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+static void
+six_compat_launch_test_main(void)
+{
+	int error;
+
+	error = six_compat_launch_tests();
+	if (error == 0) {
+		printf("SIX_S3_COMPAT_TICKET_OK single_use=1 "
+		    "personality=bound image=bound principal=bound "
+		    "domain_generation=bound profile=bound\n");
+		printf("SIX_S3_COMPAT_NEGATIVE_OK replay=1 stale=10 "
+		    "native=1 profile=2 confinement=2 "
+		    "unapproved_issuer=2 overflow=1\n");
+		atomic_store_rel_int(&six_compat_launch_status, 1);
+	} else {
+		printf("SIX_S3_COMPAT_TICKET_FAIL error=%d\n", error);
+		atomic_store_rel_int(&six_compat_launch_status, 2);
+	}
+	kproc_exit(0);
+}
+
+static struct kproc_desc six_compat_launch_test_kp = {
+	.arg0 = "six_compat_launch",
+	.func = six_compat_launch_test_main,
+};
+SYSINIT(six_compat_launch, SI_SUB_KTHREAD_INIT, SI_ORDER_ANY, kproc_start,
+    &six_compat_launch_test_kp);
+#endif
+
 int
 sys_six_event_create(struct thread *td, struct six_event_create_args *uap)
 {
@@ -2790,7 +3669,8 @@ sys_six_handle_restrict(struct thread *td,
 	if (!six_rights_subset(uap->rights,
 	    SIX_RIGHTS_EVENT_ALL | SIX_RIGHTS_IMAGE_ALL |
 	    SIX_RIGHTS_TASK_ALL | SIX_RIGHTS_POWER_ALL |
-	    SIX_RIGHTS_SEAL_ALL))
+	    SIX_RIGHTS_SEAL_ALL |
+	    SIX_RIGHTS_COMPAT_TICKET_ALL))
 		return (EINVAL);
 	error = six_handle_copyin(uap->handle, &handle);
 	if (error != 0)

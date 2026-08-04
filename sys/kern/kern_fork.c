@@ -36,6 +36,7 @@
 
 #include "opt_ktrace.h"
 #include "opt_kstack_pages.h"
+#include "opt_six.h"
 
 #define EXTERR_CATEGORY	EXTERR_CAT_FORK
 #include <sys/systm.h>
@@ -74,6 +75,10 @@
 
 #include <security/audit/audit.h>
 #include <security/mac/mac_framework.h>
+
+#ifdef SIX
+#include <six/six_handle.h>
+#endif
 
 #include <vm/vm.h>
 #include <vm/pmap.h>
@@ -960,6 +965,11 @@ fork1(struct thread *td, struct fork_req *fr)
 			*fr->fr_pidp = 0;
 		return (fork_norfproc(td, flags));
 	}
+#ifdef SIX
+	error = six_handle_fork_check(td);
+	if (error != 0)
+		return (error);
+#endif
 
 	fp_procdesc = NULL;
 	newproc = NULL;

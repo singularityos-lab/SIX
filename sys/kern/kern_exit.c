@@ -36,6 +36,7 @@
 
 #include "opt_ddb.h"
 #include "opt_ktrace.h"
+#include "opt_six.h"
 
 #define EXTERR_CATEGORY	EXTERR_CAT_PROCEXIT
 #include <sys/systm.h>
@@ -79,6 +80,10 @@
 
 #include <security/audit/audit.h>
 #include <security/mac/mac_framework.h>
+
+#ifdef SIX
+#include <six/six_handle.h>
+#endif
 
 #include <vm/vm.h>
 #include <vm/vm_extern.h>
@@ -388,6 +393,9 @@ exit1(struct thread *td, int rval, int signo)
 
 	if (p->p_sysent->sv_onexit != NULL)
 		p->p_sysent->sv_onexit(p);
+#ifdef SIX
+	six_handle_compat_onexit(p);
+#endif
 	seltdfini(td);
 
 	/*

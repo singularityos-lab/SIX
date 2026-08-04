@@ -106,6 +106,7 @@ Recorded build evidence:
 - [arm64 kernel reproducibility](evidence/arm64-kernel-reproducibility.md)
 - [amd64 world portability](evidence/amd64-world-portability.md)
 - [amd64 world reproducibility](evidence/amd64-world-reproducibility.md)
+- [compatibility launch binding](evidence/compatibility-launch-binding.md)
 
 This is an M1 engineering spike. It cannot satisfy the replacement contract
 until M0 is frozen and signed.

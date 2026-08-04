@@ -17,6 +17,7 @@
 #include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/refcount.h>
+#include <sys/six_abi.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/ucred.h>
@@ -71,7 +72,7 @@ mac_six_context_get(const struct ucred *cred)
 	return (MAC_SIX_SLOT(cred->cr_label));
 }
 
-static bool
+bool
 mac_six_cred_managed(const struct ucred *cred)
 {
 
@@ -272,6 +273,25 @@ mac_six_effect_guard_check(const struct mac_six_effect_guard *guard,
 	return (error);
 }
 
+static bool
+mac_six_context_valid(uint32_t personality, uint32_t confinement_flags)
+{
+	uint32_t kind;
+
+	if ((confinement_flags & MAC_SIX_CONTEXT_MANAGED) == 0 ||
+	    (confinement_flags & ~MAC_SIX_CONTEXT_FLAGS_ALL) != 0)
+		return (false);
+	kind = confinement_flags &
+	    (MAC_SIX_CONTEXT_NATIVE | MAC_SIX_CONTEXT_COMPAT);
+	if (personality == SIX_PERSONALITY_NATIVE)
+		return (kind == MAC_SIX_CONTEXT_NATIVE);
+	if (personality == SIX_PERSONALITY_BSD ||
+	    personality == SIX_PERSONALITY_LINUX)
+		return (kind == MAC_SIX_CONTEXT_COMPAT &&
+		    (confinement_flags & MAC_SIX_CONTEXT_LAUNCH_ROOT) == 0);
+	return (false);
+}
+
 static int
 mac_six_cred_bind_validate(struct ucred *cred,
     struct six_grant_set *grant_set,
@@ -282,9 +302,8 @@ mac_six_cred_bind_validate(struct ucred *cred,
 
 	if (cred == NULL || grant_set == NULL || cred->cr_label == NULL ||
 	    principal_id == 0 || domain_id == 0 || domain_generation == 0 ||
-	    policy_epoch == 0 || personality == 0 ||
-	    (confinement_flags & MAC_SIX_CONTEXT_MANAGED) == 0 ||
-	    (confinement_flags & ~MAC_SIX_CONTEXT_FLAGS_ALL) != 0 ||
+	    policy_epoch == 0 ||
+	    !mac_six_context_valid(personality, confinement_flags) ||
 	    (cred->cr_flags & CRED_FLAG_SIX_SHADOW) == 0)
 		return (EINVAL);
 	mtx_lock(&cred->cr_mtx);
@@ -633,6 +652,19 @@ mac_six_priv_check(struct ucred *cred, int priv __unused)
 	return (mac_six_cred_managed(cred) ? EPERM : 0);
 }
 
+static int
+mac_six_system_check_sysctl(struct ucred *cred,
+    struct sysctl_oid *oidp __unused, void *arg1 __unused,
+    int arg2 __unused, struct sysctl_req *req __unused)
+{
+	struct mac_six_context *context;
+
+	context = mac_six_context_get(cred);
+	return (context != NULL &&
+	    (context->msc_confinement_flags & MAC_SIX_CONTEXT_COMPAT) != 0 ?
+	    EPERM : 0);
+}
+
 #ifdef SIX_DEVELOPMENT_NATIVE
 static volatile u_int mac_six_selftest_status;
 
@@ -926,7 +958,7 @@ mac_six_selftest(void)
 	struct mac_six_subject_token token;
 	struct six_grant_set *grant_set;
 	struct label *newlabel;
-	struct ucred *copy, *corrupt, *cred, *plain, *unbound;
+	struct ucred *compat, *copy, *corrupt, *cred, *plain, *unbound;
 	int error;
 
 	grant_set = mac_six_grant_set_alloc(1, 1);
@@ -936,6 +968,7 @@ mac_six_selftest(void)
 		return (error);
 	}
 	cred = crdup(curthread->td_ucred);
+	compat = crdup(curthread->td_ucred);
 	corrupt = crdup(curthread->td_ucred);
 	plain = crdup(curthread->td_ucred);
 	unbound = crdup(curthread->td_ucred);
@@ -945,6 +978,7 @@ mac_six_selftest(void)
 	if (error != 0)
 		goto out;
 	cred->cr_flags |= CRED_FLAG_SIX_SHADOW;
+	compat->cr_flags |= CRED_FLAG_SIX_SHADOW;
 	corrupt->cr_flags |= CRED_FLAG_SIX_SHADOW;
 	unbound->cr_flags |= CRED_FLAG_SIX_SHADOW;
 	error = mac_six_cred_verify(unbound, grant_set, principal_id,
@@ -973,6 +1007,31 @@ mac_six_selftest(void)
 	    1, 1, 1, MAC_SIX_CONTEXT_MANAGED | MAC_SIX_CONTEXT_NATIVE);
 	if (error != 0)
 		goto out;
+	if (mac_six_cred_bind(compat, grant_set, principal_id, domain_id,
+	    1, 1, SIX_PERSONALITY_BSD, MAC_SIX_CONTEXT_MANAGED |
+	    MAC_SIX_CONTEXT_NATIVE) != EINVAL ||
+	    mac_six_cred_bind(compat, grant_set, principal_id, domain_id,
+	    1, 1, SIX_PERSONALITY_BSD, MAC_SIX_CONTEXT_MANAGED |
+	    MAC_SIX_CONTEXT_COMPAT | MAC_SIX_CONTEXT_LAUNCH_ROOT) != EINVAL) {
+		error = EIO;
+		goto out;
+	}
+	error = mac_six_cred_bind(compat, grant_set, principal_id, domain_id,
+	    1, 1, SIX_PERSONALITY_BSD, MAC_SIX_CONTEXT_MANAGED |
+	    MAC_SIX_CONTEXT_COMPAT);
+	if (error != 0)
+		goto out;
+	if (mac_six_subject_token(compat, &token) != 0 ||
+	    token.mst_personality != SIX_PERSONALITY_BSD ||
+	    token.mst_confinement_flags != (MAC_SIX_CONTEXT_MANAGED |
+	    MAC_SIX_CONTEXT_COMPAT) ||
+	    mac_six_system_check_sysctl(compat, NULL, NULL, 0, NULL) !=
+	    EPERM || mac_six_system_check_sysctl(plain, NULL, NULL, 0,
+	    NULL) != 0 || mac_six_system_check_sysctl(cred, NULL, NULL, 0,
+	    NULL) != 0) {
+		error = EIO;
+		goto out;
+	}
 	if (mac_six_cred_verify(cred, grant_set, principal_id, domain_id,
 	    1, 1, 1, MAC_SIX_CONTEXT_MANAGED | MAC_SIX_CONTEXT_NATIVE) != 0 ||
 	    mac_six_cred_verify(cred, grant_set, principal_id + 1, domain_id,
@@ -1042,6 +1101,7 @@ out_users:
 	    mac_six_subject_token(cred, &token) != ESTALE)
 		error = EIO;
 out:
+	crfree(compat);
 	crfree(corrupt);
 	crfree(plain);
 	crfree(unbound);
@@ -1064,7 +1124,7 @@ mac_six_selftest_main(void)
 		    "revoked=1 drain=1\n");
 		printf("SIX_MAC_NEGATIVE_OK missing=1 zero=4 relabel=2 "
 		    "credentials=11 privilege=1 corrupt=6 lifetime=1 "
-		    "mismatch=2 stale=2\n");
+		    "mismatch=2 stale=2 compat=3 sysctl=1\n");
 		atomic_store_rel_int(&mac_six_selftest_status, 1);
 	} else {
 		printf("SIX_MAC_CONTEXT_FAIL error=%d\n", error);
@@ -1112,6 +1172,7 @@ static struct mac_policy_ops mac_six_ops = {
 	.mpo_cred_destroy_label = mac_six_cred_destroy_label,
 	.mpo_cred_init_label = mac_six_cred_init_label,
 	.mpo_priv_check = mac_six_priv_check,
+	.mpo_system_check_sysctl = mac_six_system_check_sysctl,
 };
 
 MAC_POLICY_SET(&mac_six_ops, mac_six, "SIX immutable security context",

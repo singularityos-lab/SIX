@@ -10,9 +10,11 @@
 #define	MAC_SIX_CONTEXT_MANAGED		0x00000001
 #define	MAC_SIX_CONTEXT_NATIVE		0x00000002
 #define	MAC_SIX_CONTEXT_LAUNCH_ROOT	0x00000004
+#define	MAC_SIX_CONTEXT_COMPAT		0x00000008
 #define	MAC_SIX_CONTEXT_FLAGS_ALL	(MAC_SIX_CONTEXT_MANAGED | \
 					 MAC_SIX_CONTEXT_NATIVE | \
-					 MAC_SIX_CONTEXT_LAUNCH_ROOT)
+					 MAC_SIX_CONTEXT_LAUNCH_ROOT | \
+					 MAC_SIX_CONTEXT_COMPAT)
 
 enum mac_six_grant_set_state {
 	MAC_SIX_GRANT_SET_ACTIVE = 1,
@@ -63,6 +65,7 @@ int	mac_six_cred_verify(const struct ucred *, struct six_grant_set *,
 	    uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t);
 int	mac_six_subject_token(const struct ucred *,
 	    struct mac_six_subject_token *);
+bool	mac_six_cred_managed(const struct ucred *);
 
 int	mac_six_effect_guard_enter(struct six_grant_set *, uint64_t,
 	    uint64_t, struct mac_six_effect_guard *);

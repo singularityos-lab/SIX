@@ -141,9 +141,12 @@ build_machine()
 	sdk_source=$sdk_dir/libsix.c
 	sdk_internal=$sdk_dir/libsix_internal.h
 	sdk_syscall_source=$sdk_dir/syscall.S
+	compat_launch_source=$root/tools/six/native-abi/compat-launch.c
+	compat_target_source=$root/tools/six/native-abi/compat-freebsd.S
 
 	for artifact in "$source" "$authority_source" "$context_fault_source" \
-	    "$task_source" "$atom_source" "$sdk_source" "$sdk_internal" \
+	    "$task_source" "$atom_source" "$compat_launch_source" \
+	    "$compat_target_source" "$sdk_source" "$sdk_internal" \
 	    "$sdk_syscall_source" "$sdk_include/six/six.h" \
 	    "$toolbin/ld"; do
 		if [ ! -e "$artifact" ]; then
@@ -240,6 +243,12 @@ build_machine()
 	    -fno-stack-protector -Wall -Wextra -Werror "$task_source"
 	build_native native-atom -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$atom_source"
+	build_native native-compat-launch -DSIX_AUTHORITY_START -ffreestanding \
+	    -fno-stack-protector -Wall -Wextra -Werror \
+	    "$compat_launch_source"
+	"$cc" --target="$target" --sysroot="$toolsysroot" -B"$toolbin" \
+	    -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
+	    "$compat_target_source" -o "$out/compat-freebsd-target"
 	build_native native-context-fault -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror \
 	    "$context_fault_source"
@@ -306,11 +315,13 @@ build_machine()
 	fi
 
 	chmod 0755 "$out"/native-*
+	chmod 0755 "$out/compat-freebsd-target"
 	[ ! -e "$out/exec-check" ] || chmod 0755 "$out/exec-check"
 	"$readelf" -l "$out/native-valid" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-root" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-authority" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-atom" | grep -q ' NOTE '
+	"$readelf" -l "$out/native-compat-launch" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-context-fault" | grep -q ' NOTE '
 	if "$readelf" -l "$out/native-authority" | grep -q ' INTERP '; then
 		echo "$arch native authority test contains an ELF interpreter" >&2
@@ -322,6 +333,14 @@ build_machine()
 	fi
 	if "$readelf" -l "$out/native-atom" | grep -q ' INTERP '; then
 		echo "$arch native Atom contains an ELF interpreter" >&2
+		exit 1
+	fi
+	if "$readelf" -l "$out/native-compat-launch" | grep -q ' INTERP '; then
+		echo "$arch compatibility launch root contains an ELF interpreter" >&2
+		exit 1
+	fi
+	if "$readelf" -l "$out/compat-freebsd-target" | grep -q ' INTERP '; then
+		echo "$arch compatibility target contains an ELF interpreter" >&2
 		exit 1
 	fi
 	if "$readelf" -l "$out/native-context-fault" | grep -q ' INTERP '; then
@@ -345,6 +364,7 @@ build_machine()
 	    grep -q ' six_task_clone$'
 	"$readelf" -l "$out/native-with-interp" | grep -q ' INTERP '
 	"$readelf" -h "$out/native-valid" | grep -q 'FreeBSD'
+	"$readelf" -h "$out/compat-freebsd-target" | grep -q 'FreeBSD'
 	"$readelf" -h "$out/native-valid-osabi-six" | grep -q '<unknown: 53>'
 	"$readelf" -h "$out/native-osabi-only" | grep -q '<unknown: 53>'
 	verify_source
@@ -352,6 +372,7 @@ build_machine()
 	(
 		cd "$out"
 		sha256sum native-* > artifacts.sha256
+		sha256sum compat-freebsd-target >> artifacts.sha256
 		[ ! -e exec-check ] || sha256sum exec-check >> artifacts.sha256
 	)
 	artifact_count=$(wc -l < "$out/artifacts.sha256" | tr -d ' ')
@@ -371,6 +392,10 @@ build_machine()
 		    "$(sha256sum "$out/native-root" | awk '{ print $1 }')"
 		printf 'native_atom_sha256=%s\n' \
 		    "$(sha256sum "$out/native-atom" | awk '{ print $1 }')"
+		printf 'native_compat_launch_sha256=%s\n' \
+		    "$(sha256sum "$out/native-compat-launch" | awk '{ print $1 }')"
+		printf 'compat_freebsd_target_sha256=%s\n' \
+		    "$(sha256sum "$out/compat-freebsd-target" | awk '{ print $1 }')"
 		printf 'native_context_fault_sha256=%s\n' \
 		    "$(sha256sum "$out/native-context-fault" | awk '{ print $1 }')"
 		printf 'native_root_power_restricted_sha256=%s\n' \

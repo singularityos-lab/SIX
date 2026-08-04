@@ -115,3 +115,23 @@
 	    uint32_t size
 	);
 }
+18	AUE_NULL	STD|CAPENABLED {
+	int six_compat_image_admit(
+	    _In_z_ const char *path,
+	    _Out_ struct six_handle *image,
+	    uint32_t size
+	);
+}
+19	AUE_NULL	STD|CAPENABLED {
+	int six_compat_ticket_create(
+	    _In_ const struct six_handle *image,
+	    _In_ const struct six_compat_ticket_desc *desc,
+	    _Out_ struct six_handle *ticket,
+	    uint32_t size
+	);
+}
+20	AUE_EXECVE	STD|CAPENABLED {
+	int six_compat_launch(
+	    _In_ const struct six_handle *ticket
+	);
+}

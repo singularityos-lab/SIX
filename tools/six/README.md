@@ -125,6 +125,12 @@ note, policy, and content identity. Renaming a BSD, Linux, or malformed ELF file
 cannot turn it into a native image. The M3 runtime uses a raw extensionless SXI;
 bundle loading remains a later application-model milestone.
 
+Native freestanding C programs link the static SDK in
+`tools/six/native-sdk`. Its [v1 contract](../../six/specs/NATIVE-SDK.md)
+defines the supported architectures, syscall wrappers, versioning, and status
+handling. `build-native-abi-tests.sh` builds and checks the archive before it
+links the migrated native utilities.
+
 The Atom Loops file-slot checkpoint models signed two-slot update selection,
 activation, commit, rollback, and interrupted-write recovery without a kernel
 build:

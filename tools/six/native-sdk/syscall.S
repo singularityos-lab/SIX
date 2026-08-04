@@ -1,0 +1,54 @@
+/*-
+ * SPDX-License-Identifier: MPL-2.0
+ */
+
+#if defined(__amd64__) && !defined(__aarch64__)
+	.text
+	.globl	__six_syscall4
+	.hidden	__six_syscall4
+	.type	__six_syscall4,@function
+__six_syscall4:
+	movq	%rdi, %rax
+	movq	%rsi, %rdi
+	movq	%rdx, %rsi
+	movq	%rcx, %rdx
+	movq	%r8, %r10
+	syscall
+	jc	1f
+	testq	%r9, %r9
+	je	2f
+	movq	%rax, (%r9)
+2:
+	xorl	%eax, %eax
+1:
+	ret
+	.size	__six_syscall4, .-__six_syscall4
+#elif defined(__aarch64__) && !defined(__amd64__)
+	.text
+	.globl	__six_syscall4
+	.hidden	__six_syscall4
+	.type	__six_syscall4,%function
+__six_syscall4:
+	mov	x8, x0
+	mov	x0, x1
+	mov	x1, x2
+	mov	x2, x3
+	mov	x3, x4
+	svc	#0
+	b.cs	1f
+	cbz	x5, 2f
+	str	x0, [x5]
+2:
+	mov	w0, #0
+1:
+	ret
+	.size	__six_syscall4, .-__six_syscall4
+#else
+#error unsupported SIX native SDK architecture
+#endif
+
+#if defined(__amd64__)
+	.section .note.GNU-stack,"",@progbits
+#else
+	.section .note.GNU-stack,"",%progbits
+#endif

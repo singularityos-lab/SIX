@@ -39,6 +39,7 @@
 #define	SXI_IMPORT_CRASH_STATUS	86
 #define	SXI_IMPORT_DEPTH_MAX	256
 #define	SXI_IMPORT_MARKER_MAGIC	"SIX-SXI-IMPORT-v1\n"
+#define	SXI_IMPORT_RECOVERY_BATCH	64
 
 enum sxi_import_result {
 	SXI_IMPORT_REJECT = -1,
@@ -89,6 +90,10 @@ struct sxi_import_marker {
 	uint8_t payload_digest[SXI_V1_DIGEST_SIZE];
 	uint8_t signature_digest[SXI_V1_DIGEST_SIZE];
 	uint8_t certificate_digest[SXI_V1_DIGEST_SIZE];
+};
+
+struct sxi_import_marker_name {
+	char	 name[80];
 };
 
 static int
@@ -1149,6 +1154,8 @@ marker_read(struct sxi_import *import, const char *name,
 	    !S_ISREG(before.st_mode) || before.st_nlink != 1 ||
 	    (before.st_mode & 07777) != 0444 || before.st_size <= 0 ||
 	    (uintmax_t)before.st_size >= sizeof(buffer) ||
+	    before.st_uid != geteuid() ||
+	    before.st_dev != import->target_device ||
 	    !mount_is(descriptor, import->target_mount) ||
 	    !metadata_is_exact(descriptor)) {
 		if (descriptor != -1)
@@ -1258,6 +1265,7 @@ open_placed_directory(struct sxi_import *import, int parent, const char *name,
 	    O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
 	if (*descriptor == -1 || fstat(*descriptor, status) == -1 ||
 	    !S_ISDIR(status->st_mode) || (status->st_mode & 07777) != 0555 ||
+	    status->st_uid != geteuid() ||
 	    status->st_dev != import->target_device ||
 	    mount_matches(import, *descriptor, import->target_mount,
 	    "SXI_IMPORT_MOUNT_CROSSING") != 0 ||
@@ -1419,6 +1427,7 @@ validate_recovered_placement(struct sxi_import *import, int destination)
 	if (fstat(destination, &destination_status) == -1 ||
 	    !S_ISDIR(destination_status.st_mode) ||
 	    (destination_status.st_mode & 07777) != 0555 ||
+	    destination_status.st_uid != geteuid() ||
 	    destination_status.st_dev != import->target_device ||
 	    !mount_is(destination, import->target_mount) ||
 	    !metadata_is_exact(destination) ||
@@ -1504,85 +1513,203 @@ done:
 }
 
 static int
-recover_transactions(struct sxi_import *import)
+read_recovery_manifest(struct sxi_import *import, int destination,
+    const struct sxi_import_marker *marker, uint8_t **data, size_t *length)
 {
-	struct stat destination_status, transaction_status;
+	struct stat after, before, control_status;
+	uint8_t digest[SXI_V1_DIGEST_SIZE];
+	ssize_t received;
+	size_t offset;
+	int control, descriptor, result;
+
+	control = -1;
+	descriptor = -1;
+	result = -1;
+	*data = NULL;
+	*length = 0;
+	if (open_placed_directory(import, destination, "SXI", &control,
+	    &control_status) != 0)
+		goto done;
+	descriptor = openat(control, "Manifest.cbor",
+	    O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	if (descriptor == -1 || fstat(descriptor, &before) == -1 ||
+	    !S_ISREG(before.st_mode) || before.st_nlink != 1 ||
+	    (before.st_mode & 07777) != 0444 ||
+	    before.st_uid != geteuid() ||
+	    before.st_dev != import->target_device || before.st_size < 0 ||
+	    (uintmax_t)before.st_size > SXI_V1_MANIFEST_MAX ||
+	    !mount_is(descriptor, import->target_mount) ||
+	    !metadata_is_exact(descriptor)) {
+		(void)import_fail(import, "SXI_IMPORT_RECOVERY");
+		goto done;
+	}
+	*length = (size_t)before.st_size;
+	*data = malloc(*length == 0 ? 1 : *length);
+	if (*data == NULL) {
+		(void)import_fail(import, "SXI_IMPORT_MEMORY");
+		goto done;
+	}
+	offset = 0;
+	while (offset < *length) {
+		received = read(descriptor, *data + offset, *length - offset);
+		if (received == -1 && errno == EINTR)
+			continue;
+		if (received <= 0) {
+			(void)import_fail(import, "SXI_IMPORT_RECOVERY");
+			goto done;
+		}
+		offset += (size_t)received;
+	}
+	if (fstat(descriptor, &after) == -1 ||
+	    !stat_stable(&before, &after) ||
+	    !metadata_is_exact(descriptor) ||
+	    digest_memory(import, *data, *length, digest) != 0 ||
+	    memcmp(digest, marker->manifest_digest,
+	    SXI_V1_DIGEST_SIZE) != 0) {
+		(void)import_fail(import, "SXI_IMPORT_RECOVERY");
+		goto done;
+	}
+	result = 0;
+done:
+	if (descriptor != -1)
+		(void)close(descriptor);
+	if (control != -1)
+		(void)close(control);
+	if (result != 0) {
+		free(*data);
+		*data = NULL;
+		*length = 0;
+	}
+	return (result);
+}
+
+static bool
+recovery_manifest_matches(const struct sxi_v1_untrusted_manifest *manifest,
+    const struct sxi_import_marker *marker)
+{
+
+	return (strcmp(manifest->application_id, marker->application_id) == 0 &&
+	    manifest->release_sequence == marker->release_sequence &&
+	    manifest->inventory_count == marker->inventory_count &&
+	    memcmp(manifest->release_id, marker->release_id,
+	    SXI_V1_DIGEST_SIZE) == 0 &&
+	    memcmp(manifest->payload_digest, marker->payload_digest,
+	    SXI_V1_DIGEST_SIZE) == 0);
+}
+
+static int
+validate_marker_placement(struct sxi_import *import,
+    const struct sxi_import_marker *marker, int destination,
+    bool *candidate)
+{
+	struct sxi_v1_untrusted_manifest recovered, saved_manifest;
+	enum sxi_v1_failure failure;
+	uint8_t saved_certificate[SXI_V1_DIGEST_SIZE];
+	uint8_t saved_manifest_digest[SXI_V1_DIGEST_SIZE];
+	uint8_t saved_signature[SXI_V1_DIGEST_SIZE];
+	uint8_t *manifest_data;
+	bool *recovered_seen, *saved_seen;
+	size_t manifest_length;
+	int result;
+
+	memset(&recovered, 0, sizeof(recovered));
+	manifest_data = NULL;
+	recovered_seen = NULL;
+	result = -1;
+	*candidate = marker_matches_candidate(import, marker);
+	if (read_recovery_manifest(import, destination, marker,
+	    &manifest_data, &manifest_length) != 0)
+		goto done;
+	if (sxi_v1_decode(manifest_data, manifest_length, &recovered,
+	    &failure) != 0 || !recovery_manifest_matches(&recovered, marker)) {
+		(void)import_fail(import, "SXI_IMPORT_RECOVERY");
+		goto done;
+	}
+	recovered_seen = calloc(recovered.inventory_count,
+	    sizeof(*recovered_seen));
+	if (recovered_seen == NULL) {
+		(void)import_fail(import, "SXI_IMPORT_MEMORY");
+		goto done;
+	}
+	saved_manifest = import->manifest;
+	saved_seen = import->seen;
+	memcpy(saved_manifest_digest, import->manifest_digest,
+	    sizeof(saved_manifest_digest));
+	memcpy(saved_signature, import->signature_digest,
+	    sizeof(saved_signature));
+	memcpy(saved_certificate, import->certificate_digest,
+	    sizeof(saved_certificate));
+	import->manifest = recovered;
+	import->seen = recovered_seen;
+	memcpy(import->manifest_digest, marker->manifest_digest,
+	    sizeof(import->manifest_digest));
+	memcpy(import->signature_digest, marker->signature_digest,
+	    sizeof(import->signature_digest));
+	memcpy(import->certificate_digest, marker->certificate_digest,
+	    sizeof(import->certificate_digest));
+	result = validate_recovered_placement(import, destination);
+	recovered = import->manifest;
+	recovered_seen = import->seen;
+	import->manifest = saved_manifest;
+	import->seen = saved_seen;
+	memcpy(import->manifest_digest, saved_manifest_digest,
+	    sizeof(import->manifest_digest));
+	memcpy(import->signature_digest, saved_signature,
+	    sizeof(import->signature_digest));
+	memcpy(import->certificate_digest, saved_certificate,
+	    sizeof(import->certificate_digest));
+done:
+	free(manifest_data);
+	free(recovered_seen);
+	sxi_v1_manifest_free(&recovered);
+	return (result);
+}
+
+static int
+recovery_scan_batch(struct sxi_import *import,
+    struct sxi_import_marker_name *markers, size_t capacity, size_t *count)
+{
 	struct sxi_import_marker marker;
 	struct dirent *entry;
 	DIR *stream;
-	bool destination_exists, transaction_exists;
-	int destination_descriptor, result;
+	char marker_name[80];
+	int result;
 
 	stream = NULL;
 	result = -1;
-	if (directory_stream(import, import->applications, &stream) != 0 ||
+	*count = 0;
+	if (lseek(import->applications, 0, SEEK_SET) == -1 ||
+	    directory_stream(import, import->applications, &stream) != 0 ||
 	    stream == NULL)
-		return (-1);
+		return (import_fail(import, "SXI_IMPORT_RECOVERY"));
 	for (;;) {
 		errno = 0;
 		entry = readdir(stream);
 		if (entry == NULL)
 			break;
-		if (!marker_read(import, entry->d_name, &marker))
+		if (strncmp(entry->d_name, ".six-import-", 12) != 0)
 			continue;
-		if (!marker_matches_candidate(import, &marker))
-			continue;
-		transaction_exists = fstatat(import->applications,
-		    marker.transaction,
-		    &transaction_status, AT_SYMLINK_NOFOLLOW) == 0;
-		if (!transaction_exists && errno != ENOENT) {
-			(void)import_fail(import, "SXI_IMPORT_RECOVERY");
-			goto done;
-		}
-		destination_exists = fstatat(import->applications,
-		    marker.destination,
-		    &destination_status, AT_SYMLINK_NOFOLLOW) == 0;
-		if (!destination_exists && errno != ENOENT) {
-			(void)import_fail(import, "SXI_IMPORT_RECOVERY");
-			goto done;
-		}
-		if (transaction_exists && destination_exists) {
-			(void)import_fail(import, "SXI_IMPORT_RECOVERY");
-			goto done;
-		}
-		if (transaction_exists &&
-		    (!S_ISDIR(transaction_status.st_mode) ||
-		    transaction_status.st_dev != import->target_device ||
-		    ((transaction_status.st_mode & 07777) != 0700 &&
-		    (transaction_status.st_mode & 07777) != 0555))) {
-			(void)import_fail(import, "SXI_IMPORT_RECOVERY");
-			goto done;
-		}
-		if (transaction_exists &&
-		    remove_tree_at(import, import->applications,
-		    marker.transaction, 0) != 0)
-			goto done;
-		if (destination_exists) {
-			destination_descriptor = openat(import->applications,
-			    marker.destination,
-			    O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
-			if (!S_ISDIR(destination_status.st_mode) ||
-			    destination_status.st_dev !=
-			    import->target_device ||
-			    destination_descriptor == -1 ||
-			    !mount_is(destination_descriptor,
-			    import->target_mount) ||
-			    !metadata_is_exact(destination_descriptor) ||
-			    validate_recovered_placement(import,
-			    destination_descriptor) != 0 ||
-			    fsync(import->applications) == -1) {
-				if (destination_descriptor != -1)
-					(void)close(destination_descriptor);
+		if (transaction_name_valid(entry->d_name)) {
+			memcpy(marker_name, entry->d_name, 44);
+			memcpy(marker_name + 44, ".marker", 8);
+			if (!marker_read(import, marker_name, &marker)) {
 				(void)import_fail(import,
 				    "SXI_IMPORT_RECOVERY");
 				goto done;
 			}
-			(void)close(destination_descriptor);
-			import->recovered = true;
+			continue;
 		}
-		if (marker_remove(import, entry->d_name,
-		    !destination_exists) != 0)
+		if (!marker_read(import, entry->d_name, &marker)) {
+			(void)import_fail(import, "SXI_IMPORT_RECOVERY");
 			goto done;
+		}
+		memcpy(markers[*count].name, entry->d_name,
+		    strlen(entry->d_name) + 1);
+		(*count)++;
+		if (*count == capacity) {
+			errno = 0;
+			break;
+		}
 	}
 	if (errno != 0) {
 		(void)import_fail(import, "SXI_IMPORT_RECOVERY");
@@ -1594,19 +1721,203 @@ done:
 	return (result);
 }
 
+static int
+recover_marker(struct sxi_import *import, const char *marker_name,
+    const struct sxi_import_marker *marker, bool apply)
+{
+	struct stat destination_after, destination_opened;
+	struct stat destination_status, transaction_opened;
+	struct stat transaction_status;
+	bool candidate, destination_exists, transaction_exists;
+	int destination, transaction;
+
+	destination = -1;
+	transaction_exists = fstatat(import->applications,
+	    marker->transaction, &transaction_status,
+	    AT_SYMLINK_NOFOLLOW) == 0;
+	if (!transaction_exists && errno != ENOENT)
+		return (import_fail(import, "SXI_IMPORT_RECOVERY"));
+	destination_exists = fstatat(import->applications,
+	    marker->destination, &destination_status,
+	    AT_SYMLINK_NOFOLLOW) == 0;
+	if (!destination_exists && errno != ENOENT)
+		return (import_fail(import, "SXI_IMPORT_RECOVERY"));
+	if (transaction_exists && destination_exists)
+		return (import_fail(import, "SXI_IMPORT_RECOVERY"));
+	if (transaction_exists) {
+		transaction = openat(import->applications, marker->transaction,
+		    O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+		if (!S_ISDIR(transaction_status.st_mode) ||
+		    transaction_status.st_uid != geteuid() ||
+		    transaction_status.st_dev != import->target_device ||
+		    ((transaction_status.st_mode & 07777) != 0700 &&
+		    (transaction_status.st_mode & 07777) != 0555) ||
+		    transaction == -1 || fstat(transaction,
+		    &transaction_opened) == -1 ||
+		    !stat_stable(&transaction_status, &transaction_opened) ||
+		    !mount_is(transaction, import->target_mount) ||
+		    !metadata_is_exact(transaction)) {
+			if (transaction != -1)
+				(void)close(transaction);
+			return (import_fail(import, "SXI_IMPORT_RECOVERY"));
+		}
+		(void)close(transaction);
+		if (apply && remove_tree_at(import, import->applications,
+		    marker->transaction, 0) != 0)
+			return (-1);
+	}
+	candidate = false;
+	if (destination_exists) {
+		destination = openat(import->applications, marker->destination,
+		    O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+		if (!S_ISDIR(destination_status.st_mode) ||
+		    (destination_status.st_mode & 07777) != 0555 ||
+		    destination_status.st_uid != geteuid() ||
+		    destination_status.st_dev != import->target_device ||
+		    destination == -1 || fstat(destination,
+		    &destination_opened) == -1 ||
+		    !stat_stable(&destination_status, &destination_opened) ||
+		    !mount_is(destination, import->target_mount) ||
+		    !metadata_is_exact(destination) ||
+		    validate_marker_placement(import, marker, destination,
+		    &candidate) != 0 ||
+		    fstat(destination, &destination_after) == -1 ||
+		    !stat_stable(&destination_opened, &destination_after) ||
+		    fstatat(import->applications, marker->destination,
+		    &destination_after, AT_SYMLINK_NOFOLLOW) == -1 ||
+		    !stat_stable(&destination_opened, &destination_after)) {
+			if (destination != -1)
+				(void)close(destination);
+			return (import_fail(import, "SXI_IMPORT_RECOVERY"));
+		}
+	}
+	if (!apply) {
+		if (destination != -1)
+			(void)close(destination);
+		return (0);
+	}
+	if (marker_remove(import, marker_name, true) != 0) {
+		if (destination != -1)
+			(void)close(destination);
+		return (-1);
+	}
+	if (destination != -1)
+		(void)close(destination);
+	if (destination_exists && candidate)
+		import->recovered = true;
+	return (0);
+}
+
+static int
+recovery_preflight(struct sxi_import *import, struct stat *namespace_status)
+{
+	struct sxi_import_marker marker;
+	struct dirent *entry;
+	struct stat before, after;
+	DIR *stream;
+	char marker_name[80];
+	int result;
+
+	stream = NULL;
+	result = -1;
+	if (fstat(import->applications, &before) == -1 ||
+	    lseek(import->applications, 0, SEEK_SET) == -1 ||
+	    directory_stream(import, import->applications, &stream) != 0 ||
+	    stream == NULL)
+		return (import_fail(import, "SXI_IMPORT_RECOVERY"));
+	for (;;) {
+		errno = 0;
+		entry = readdir(stream);
+		if (entry == NULL)
+			break;
+		if (strncmp(entry->d_name, ".six-import-", 12) != 0)
+			continue;
+		if (transaction_name_valid(entry->d_name)) {
+			memcpy(marker_name, entry->d_name, 44);
+			memcpy(marker_name + 44, ".marker", 8);
+			if (!marker_read(import, marker_name, &marker)) {
+				(void)import_fail(import,
+				    "SXI_IMPORT_RECOVERY");
+				goto done;
+			}
+			continue;
+		}
+		if (!marker_read(import, entry->d_name, &marker) ||
+		    recover_marker(import, entry->d_name, &marker,
+		    false) != 0) {
+			(void)import_fail(import, "SXI_IMPORT_RECOVERY");
+			goto done;
+		}
+	}
+	if (errno != 0 || fstat(import->applications, &after) == -1 ||
+	    !stat_stable(&before, &after)) {
+		(void)import_fail(import, "SXI_IMPORT_RECOVERY");
+		goto done;
+	}
+	*namespace_status = after;
+	result = 0;
+done:
+	(void)closedir(stream);
+	return (result);
+}
+
+static int
+recover_transactions(struct sxi_import *import)
+{
+	struct sxi_import_marker_name markers[SXI_IMPORT_RECOVERY_BATCH];
+	struct sxi_import_marker marker;
+	struct stat namespace_before, namespace_status;
+	size_t count, index;
+
+	memset(&namespace_status, 0, sizeof(namespace_status));
+restart:
+	if (recovery_preflight(import, &namespace_status) != 0)
+		return (-1);
+	for (;;) {
+		if (fstat(import->applications, &namespace_before) == -1)
+			return (import_fail(import, "SXI_IMPORT_RECOVERY"));
+		if (!stat_stable(&namespace_status, &namespace_before))
+			goto restart;
+		if (recovery_scan_batch(import, markers,
+		    SXI_IMPORT_RECOVERY_BATCH, &count) != 0)
+			return (-1);
+		if (fstat(import->applications, &namespace_status) == -1)
+			return (import_fail(import, "SXI_IMPORT_RECOVERY"));
+		if (!stat_stable(&namespace_before, &namespace_status))
+			goto restart;
+		if (count == 0)
+			return (0);
+		for (index = 0; index < count; index++) {
+			if (!marker_read(import, markers[index].name, &marker))
+				return (import_fail(import,
+				    "SXI_IMPORT_RECOVERY"));
+			if (recover_marker(import, markers[index].name,
+			    &marker, true) != 0)
+				return (-1);
+		}
+		if (fstat(import->applications, &namespace_status) == -1)
+			return (import_fail(import, "SXI_IMPORT_RECOVERY"));
+	}
+}
+
 static void
 crash_at(const char *point)
 {
+#ifdef SIX_SXI_TESTING
 	const char *wanted;
 
 	wanted = getenv("SIX_SXI_CRASH_POINT");
 	if (wanted != NULL && strcmp(wanted, point) == 0)
 		_exit(SXI_IMPORT_CRASH_STATUS);
+#else
+	(void)point;
+#endif
 }
 
 static int
 lock_checkpoint(struct sxi_import *import, const char *name)
 {
+#ifdef SIX_SXI_TESTING
 	const char *value;
 	char *end;
 	long descriptor;
@@ -1622,6 +1933,11 @@ lock_checkpoint(struct sxi_import *import, const char *name)
 	    name) < 0)
 		return (import_fail(import, "SXI_IMPORT_TEST_CHECKPOINT"));
 	return (0);
+#else
+	(void)import;
+	(void)name;
+	return (0);
+#endif
 }
 
 static int
@@ -1633,7 +1949,10 @@ random_transaction_name(struct sxi_import *import, unsigned attempt)
 	ssize_t received;
 	size_t index, offset;
 
+	forced = NULL;
+#ifdef SIX_SXI_TESTING
 	forced = getenv("SIX_SXI_TEST_TRANSACTION_ID");
+#endif
 	if (attempt == 0 && forced != NULL) {
 		if (strlen(forced) != sizeof(random) * 2)
 			return (import_fail(import, "SXI_IMPORT_TEST_ID"));
@@ -1811,6 +2130,7 @@ prepare_target(struct sxi_import *import, const char *path)
 			continue;
 		if (marker_result != 0)
 			return (-1);
+		crash_at("after-marker");
 		if (mkdirat(import->applications, import->transaction_name,
 		    0700) == -1) {
 			if (errno != EEXIST)
@@ -1939,8 +2259,10 @@ atomic_publish(struct sxi_import *import)
 	import->transaction_created = false;
 	import->committed = true;
 	crash_at("after-rename");
+#ifdef SIX_SXI_TESTING
 	if (getenv("SIX_SXI_TEST_PARENT_SYNC_FAIL") != NULL)
 		return (SXI_IMPORT_SYNC_UNCERTAIN);
+#endif
 	if (fsync(import->applications) == -1)
 		return (SXI_IMPORT_SYNC_UNCERTAIN);
 	if (unlinkat(import->applications, import->marker_name, 0) == -1)
@@ -1977,8 +2299,10 @@ run_import(struct sxi_import *import, const char *bundle, const char *test_root,
 	    "SXI_IMPORT_MOUNT_ID_UNAVAILABLE") != 0 ||
 	    metadata_exact(import, import->source) != 0)
 		return (-1);
+#ifdef SIX_SXI_TESTING
 	if (getenv("SIX_SXI_TEST_MOUNT_MISMATCH") != NULL)
 		import->source_mount++;
+#endif
 	if (open_control_directory(import, import->source, "SXI",
 	    &import->control, &import->control_before) != 0 ||
 	    directory_exact(import, import->control, control_entries,
@@ -2049,8 +2373,12 @@ import_cleanup(struct sxi_import *import)
 	if (!import->committed && import->transaction_owned &&
 	    import->transaction_name[0] != '\0' &&
 	    import->applications != -1) {
-		if (getenv("SIX_SXI_TEST_CLEANUP_FAIL") != NULL ||
-		    remove_tree_at(import, import->applications,
+#ifdef SIX_SXI_TESTING
+		if (getenv("SIX_SXI_TEST_CLEANUP_FAIL") != NULL)
+			failed = true;
+		else
+#endif
+		if (remove_tree_at(import, import->applications,
 		    import->transaction_name, 0) != 0)
 			failed = true;
 		else {

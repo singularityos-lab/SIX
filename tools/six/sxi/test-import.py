@@ -101,6 +101,29 @@ def stale_paths(root):
     return list(applications.glob(".six-import-*"))
 
 
+def reserved_snapshot(root):
+    snapshot = {}
+    for path in stale_paths(root):
+        status = path.lstat()
+        if stat.S_ISREG(status.st_mode):
+            content = path.read_bytes()
+        elif stat.S_ISLNK(status.st_mode):
+            content = os.readlink(path).encode("utf-8")
+        else:
+            content = b""
+        snapshot[path.name] = (
+            status.st_dev,
+            status.st_ino,
+            status.st_mode,
+            status.st_uid,
+            status.st_gid,
+            status.st_nlink,
+            status.st_size,
+            content,
+        )
+    return snapshot
+
+
 def expect_success(result, label):
     expected = (
         "SXI_IMPORT_PLACED application_id=org.sinty.fixture "
@@ -307,15 +330,25 @@ def test_rejections(importer, workspace):
     socket_path = bundle / "Images/amd64/main"
     chmod(socket_path.parent, 0o755)
     socket_path.unlink()
-    endpoint = socket.socket(socket.AF_UNIX)
-    try:
-        endpoint.bind(str(socket_path))
-        chmod(socket_path.parent, 0o555)
-        expect_reject(
-            run(importer, target, bundle), "SXI_IMPORT_OBJECT_TYPE", "socket"
-        )
-    finally:
-        endpoint.close()
+    with tempfile.TemporaryDirectory(prefix="sxi-socket-", dir="/tmp") as name:
+        socket_alias = pathlib.Path(name) / "b"
+        socket_alias.symlink_to(bundle, target_is_directory=True)
+        socket_bind_path = socket_alias / "Images/amd64/main"
+        if len(os.fsencode(socket_bind_path)) >= 108:
+            raise AssertionError(
+                "short socket fixture path exceeds sockaddr_un.sun_path"
+            )
+        endpoint = socket.socket(socket.AF_UNIX)
+        try:
+            endpoint.bind(str(socket_bind_path))
+            chmod(socket_path.parent, 0o555)
+            expect_reject(
+                run(importer, target, bundle),
+                "SXI_IMPORT_OBJECT_TYPE",
+                "socket",
+            )
+        finally:
+            endpoint.close()
 
     rejection_case(
         importer,
@@ -434,7 +467,13 @@ def test_bounds(importer, workspace):
 
 
 def test_crash_recovery(importer, workspace):
-    for point in ("after-temp", "after-control", "after-payload", "before-rename"):
+    for point in (
+        "after-marker",
+        "after-temp",
+        "after-control",
+        "after-payload",
+        "before-rename",
+    ):
         case = workspace / f"crash-{point}"
         source = case / "source"
         target = case / "target"
@@ -462,37 +501,45 @@ def test_crash_recovery(importer, workspace):
     expect_recovered(run(importer, target, bundle), "recover-after-rename")
     verify_placement(target)
 
-    case = workspace / "stale-link"
+    case = workspace / "transaction-only"
     source = case / "source"
     target = case / "target"
     source.mkdir(parents=True)
     target.mkdir()
     bundle = create_bundle(source)
     applications = target / "Applications"
+    applications.mkdir()
     stale = applications / (".six-import-" + "a" * 32)
     stale.mkdir(parents=True)
-    malformed_name = ".six-import-" + "b" * 32
-    malformed = applications / malformed_name
-    malformed.mkdir()
-    malformed_marker = applications / f"{malformed_name}.marker"
-    malformed_marker.write_text("foreign\n", encoding="ascii")
-    chmod(malformed_marker, 0o444)
     outside = case / "outside"
     outside.write_text("keep\n", encoding="ascii")
     (stale / "escape").symlink_to(outside)
-    expect_success(run(importer, target, bundle), "stale-link-recovery")
+    expect_reject(
+        run(importer, target, bundle),
+        "SXI_IMPORT_RECOVERY",
+        "transaction-only",
+    )
     if outside.read_text(encoding="ascii") != "keep\n":
         raise AssertionError("stale recovery followed a link")
     if not stale.exists():
-        raise AssertionError("unmarked transaction was treated as owned")
-    if not malformed.exists() or not malformed_marker.exists():
-        raise AssertionError("malformed marker was treated as owned")
-    (stale / "escape").unlink()
-    stale.rmdir()
-    malformed.rmdir()
-    chmod(malformed_marker, 0o644)
-    malformed_marker.unlink()
-    verify_placement(target)
+        raise AssertionError("transaction-only state was modified")
+
+    case = workspace / "malformed-reserved"
+    source = case / "source"
+    target = case / "target"
+    source.mkdir(parents=True)
+    applications = target / "Applications"
+    applications.mkdir(parents=True)
+    bundle = create_bundle(source)
+    malformed = applications / ".six-import-not-canonical"
+    malformed.write_bytes(b"keep\n")
+    expect_reject(
+        run(importer, target, bundle),
+        "SXI_IMPORT_RECOVERY",
+        "malformed-reserved",
+    )
+    if malformed.read_bytes() != b"keep\n":
+        raise AssertionError("malformed reserved state was modified")
 
 
 def test_commit_state(importer, workspace):
@@ -558,15 +605,13 @@ def test_transaction_collisions(importer, workspace):
     marker = applications / f"{transaction_name}.marker"
     marker.write_bytes(b"unrelated marker\n")
     chmod(marker, 0o444)
-    expect_success(
+    expect_reject(
         run(importer, target, bundle, variables=variables),
+        "SXI_IMPORT_RECOVERY",
         "marker-collision",
     )
     if marker.read_bytes() != b"unrelated marker\n":
         raise AssertionError("marker collision changed unrelated content")
-    chmod(marker, 0o644)
-    marker.unlink()
-    verify_placement(target)
 
     case = workspace / "directory-collision"
     source = case / "source"
@@ -578,17 +623,15 @@ def test_transaction_collisions(importer, workspace):
     unrelated = collision / "unrelated"
     unrelated.write_bytes(b"keep\n")
     bundle = create_bundle(source)
-    expect_success(
+    expect_reject(
         run(importer, target, bundle, variables=variables),
+        "SXI_IMPORT_RECOVERY",
         "directory-collision",
     )
     if unrelated.read_bytes() != b"keep\n":
         raise AssertionError("directory collision changed unrelated content")
     if (applications / f"{transaction_name}.marker").exists():
-        raise AssertionError("directory collision left an owned marker")
-    unrelated.unlink()
-    collision.rmdir()
-    verify_placement(target)
+        raise AssertionError("directory collision created a marker")
 
 
 def test_recovery_binding(importer, workspace):
@@ -615,12 +658,8 @@ def test_recovery_binding(importer, workspace):
     foreign_file = foreign_transaction / "unrelated"
     foreign_file.write_bytes(b"keep\n")
     expect_success(run(importer, target, bundle_b), "foreign-binding-import")
-    if foreign_file.read_bytes() != b"keep\n" or not foreign_marker.exists():
-        raise AssertionError("foreign candidate transaction was treated as owned")
-    foreign_file.unlink()
-    foreign_transaction.rmdir()
-    chmod(foreign_marker, 0o644)
-    foreign_marker.unlink()
+    if foreign_transaction.exists() or foreign_marker.exists():
+        raise AssertionError("foreign candidate transaction was not recovered")
     verify_placement(target)
 
     case = workspace / "recovery-ambiguous-state"
@@ -690,8 +729,8 @@ def test_recovery_binding(importer, workspace):
         "SXI_IMPORT_DESTINATION_EXISTS",
         "release-binding-mismatch",
     )
-    verify_placement(target, allow_transaction=True)
-    expect_recovered(run(importer, target, bundle_a), "release-binding-match")
+    if stale_paths(target):
+        raise AssertionError("foreign post-rename marker was not recovered")
     verify_placement(target)
 
     case = workspace / "recovery-placement-binding"
@@ -717,6 +756,183 @@ def test_recovery_binding(importer, workspace):
     chmod(placed_main, 0o555)
     expect_recovered(run(importer, target, bundle), "placement-binding-match")
     verify_placement(target)
+
+
+def test_reserved_marker_integrity(importer, workspace):
+    for kind in ("content", "mode", "directory", "symlink"):
+        case = workspace / f"reserved-marker-{kind}"
+        source = case / "source"
+        target = case / "target"
+        source.mkdir(parents=True)
+        target.mkdir()
+        bundle = create_bundle(source)
+        crashed = run(importer, target, bundle, "after-marker")
+        if crashed.returncode != 86 or crashed.stdout or crashed.stderr:
+            raise AssertionError(f"{kind}: marker crash mismatch: {crashed}")
+        marker = next((target / "Applications").glob(".six-import-*.marker"))
+        if kind == "content":
+            chmod(marker, 0o644)
+            marker.write_bytes(b"changed\n")
+            chmod(marker, 0o444)
+        elif kind == "mode":
+            chmod(marker, 0o644)
+        elif kind == "directory":
+            chmod(marker, 0o644)
+            marker.unlink()
+            marker.mkdir()
+        else:
+            outside = case / "outside"
+            outside.write_bytes(b"keep\n")
+            chmod(marker, 0o644)
+            marker.unlink()
+            marker.symlink_to(outside)
+        expect_reject(
+            run(importer, target, bundle),
+            "SXI_IMPORT_RECOVERY",
+            f"reserved-marker-{kind}",
+        )
+        if not marker.exists() and not marker.is_symlink():
+            raise AssertionError(f"{kind}: malformed marker was modified")
+
+
+def test_recovery_volume(importer, workspace):
+    case = workspace / "recovery-marker-volume"
+    source = case / "source"
+    target = case / "target"
+    source.mkdir(parents=True)
+    target.mkdir()
+    bundle = create_bundle(source)
+    variables = {"SIX_SXI_TEST_TRANSACTION_ID": "f" * 32}
+    crashed = run(importer, target, bundle, "after-marker", variables)
+    if crashed.returncode != 86 or crashed.stdout or crashed.stderr:
+        raise AssertionError(f"marker-volume crash mismatch: {crashed}")
+    applications = target / "Applications"
+    original = next(applications.glob(".six-import-*.marker"))
+    old_transaction = original.name.removesuffix(".marker")
+    template = original.read_bytes()
+    chmod(original, 0o644)
+    original.unlink()
+    marker_count = FIXTURES.MAX_INVENTORY_ENTRIES + 1
+    for index in range(marker_count):
+        transaction = f".six-import-{index:032x}"
+        marker = applications / f"{transaction}.marker"
+        marker.write_bytes(
+            template.replace(
+                old_transaction.encode("ascii"),
+                transaction.encode("ascii"),
+                1,
+            )
+        )
+        chmod(marker, 0o444)
+    expect_success(run(importer, target, bundle), "recovery-marker-volume")
+    remaining = stale_paths(target)
+    if remaining:
+        raise AssertionError(
+            "marker volume left reserved recovery state: "
+            f"count={len(remaining)} "
+            f"names={[path.name for path in remaining[:5]]}"
+        )
+    verify_placement(target)
+
+    case = workspace / "recovery-multiple-batches"
+    source = case / "source"
+    target = case / "target"
+    source.mkdir(parents=True)
+    target.mkdir()
+    bundle = create_bundle(source)
+    variables = {"SIX_SXI_TEST_TRANSACTION_ID": "e" * 32}
+    crashed = run(importer, target, bundle, "after-temp", variables)
+    if crashed.returncode != 86 or crashed.stdout or crashed.stderr:
+        raise AssertionError(f"multiple-batches crash mismatch: {crashed}")
+    applications = target / "Applications"
+    original = next(applications.glob(".six-import-*.marker"))
+    old_transaction = original.name.removesuffix(".marker")
+    template = original.read_bytes()
+    transaction = applications / old_transaction
+    transaction.rmdir()
+    chmod(original, 0o644)
+    original.unlink()
+    pair_count = 2 * 64 + 1
+    for index in range(pair_count):
+        transaction_name = f".six-import-{index + 8192:032x}"
+        transaction = applications / transaction_name
+        transaction.mkdir()
+        chmod(transaction, 0o700)
+        marker = applications / f"{transaction_name}.marker"
+        marker.write_bytes(
+            template.replace(
+                old_transaction.encode("ascii"),
+                transaction_name.encode("ascii"),
+                1,
+            )
+        )
+        chmod(marker, 0o444)
+    expect_success(run(importer, target, bundle), "recovery-multiple-batches")
+    remaining = stale_paths(target)
+    if remaining:
+        raise AssertionError(
+            "multiple recovery batches left reserved state: "
+            f"count={len(remaining)} "
+            f"names={[path.name for path in remaining[:5]]}"
+        )
+    verify_placement(target)
+
+
+def test_recovery_global_preflight(importer, workspace):
+    case = workspace / "recovery-global-preflight"
+    source = case / "source"
+    target = case / "target"
+    source.mkdir(parents=True)
+    target.mkdir()
+    bundle = create_bundle(source)
+    variables = {"SIX_SXI_TEST_TRANSACTION_ID": "d" * 32}
+    crashed = run(importer, target, bundle, "after-marker", variables)
+    if crashed.returncode != 86 or crashed.stdout or crashed.stderr:
+        raise AssertionError(f"global-preflight crash mismatch: {crashed}")
+    applications = target / "Applications"
+    original = next(applications.glob(".six-import-*.marker"))
+    old_transaction = original.name.removesuffix(".marker")
+    template = original.read_bytes()
+    chmod(original, 0o644)
+    original.unlink()
+    for index in range(2 * 64):
+        transaction = f".six-import-{index + 16384:032x}"
+        marker = applications / f"{transaction}.marker"
+        marker.write_bytes(
+            template.replace(
+                old_transaction.encode("ascii"),
+                transaction.encode("ascii"),
+                1,
+            )
+        )
+        chmod(marker, 0o444)
+    order = [
+        entry.name
+        for entry in os.scandir(applications)
+        if entry.name.startswith(".six-import-")
+    ]
+    malformed = applications / order[96]
+    chmod(malformed, 0o644)
+    malformed.write_bytes(b"malformed\n")
+    chmod(malformed, 0o444)
+    before = reserved_snapshot(target)
+    expect_reject(
+        run(importer, target, bundle),
+        "SXI_IMPORT_RECOVERY",
+        "recovery-global-preflight",
+    )
+    after = reserved_snapshot(target)
+    if after != before:
+        removed = sorted(set(before) - set(after))
+        changed = sorted(
+            name
+            for name in set(before) & set(after)
+            if before[name] != after[name]
+        )
+        raise AssertionError(
+            "global preflight modified reserved state: "
+            f"removed={removed[:5]} changed={changed[:5]}"
+        )
 
 
 def read_checkpoint(descriptor, expected, timeout):
@@ -905,11 +1121,15 @@ def main():
         test_cleanup_failure(importer, workspace)
         test_transaction_collisions(importer, workspace)
         test_recovery_binding(importer, workspace)
+        test_reserved_marker_integrity(importer, workspace)
+        test_recovery_volume(importer, workspace)
+        test_recovery_global_preflight(importer, workspace)
         test_serialization(importer, workspace)
     print("SXI_IMPORT_INVENTORY_OK cases=17")
     print(
-        "SXI_IMPORT_TRANSACTION_OK crash_points=5 recovery=5 "
-        "collisions=2 candidate_bindings=5"
+        "SXI_IMPORT_TRANSACTION_OK crash_points=6 recovery=6 "
+        "collisions=2 candidate_bindings=5 reserved=5 batches=4 "
+        "volume=4097"
     )
     print(
         "SXI_IMPORT_PLACEMENT_OK destinations=1 real_applications=0 "

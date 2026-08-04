@@ -16,7 +16,7 @@
 #include <sys/six_abi.h>
 
 #define	SIX_SDK_VERSION_MAJOR	1
-#define	SIX_SDK_VERSION_MINOR	0
+#define	SIX_SDK_VERSION_MINOR	1
 #define	SIX_STATUS_OK		0
 
 typedef uint32_t six_status_t;
@@ -47,6 +47,10 @@ six_status_t	six_handle_revoke(const struct six_handle *);
 six_status_t	six_event_signal(const struct six_handle *, uint64_t);
 six_status_t	six_event_take(const struct six_handle *, uint64_t);
 six_status_t	six_handle_close(const struct six_handle *);
+six_status_t	six_image_seal(const struct six_handle *,
+		    struct six_handle *);
+six_status_t	six_seal_consume(const struct six_handle *,
+		    struct six_seal_info *);
 six_status_t	six_task_query(struct six_task_info *);
 six_status_t	six_task_replace(const struct six_handle *,
 		    const struct six_task_replace_desc *);

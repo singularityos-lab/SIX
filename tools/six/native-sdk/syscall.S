@@ -8,6 +8,8 @@
 	.hidden	__six_syscall4
 	.type	__six_syscall4,@function
 __six_syscall4:
+	pushq	%r12
+	movq	%r9, %r12
 	movq	%rdi, %rax
 	movq	%rsi, %rdi
 	movq	%rdx, %rsi
@@ -15,12 +17,13 @@ __six_syscall4:
 	movq	%r8, %r10
 	syscall
 	jc	1f
-	testq	%r9, %r9
+	testq	%r12, %r12
 	je	2f
-	movq	%rax, (%r9)
+	movq	%rax, (%r12)
 2:
 	xorl	%eax, %eax
 1:
+	popq	%r12
 	ret
 	.size	__six_syscall4, .-__six_syscall4
 #elif defined(__aarch64__) && !defined(__amd64__)

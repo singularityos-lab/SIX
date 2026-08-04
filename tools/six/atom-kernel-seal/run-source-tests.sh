@@ -16,10 +16,14 @@ require_fixed()
 	grep -F "$1" "$2" >/dev/null
 }
 
-require_fixed '#define	SIX_ABI_KERNEL_BUILD_ID		7' "$abi"
+require_fixed '#define	SIX_ABI_KERNEL_BUILD_ID		8' "$abi"
 require_fixed \
     '#define	SIX_ABI_FEATURE_IMAGE_SEAL	0x0000000000000020' "$abi"
 require_fixed '#define	SIX_OBJECT_SEAL			7' "$abi"
+require_fixed \
+    '#define	SIX_RIGHT_IMAGE_SEAL		0x0000000000000800' "$abi"
+require_fixed \
+    '#define	SIX_RIGHTS_IMAGE_ALL		0x0000000000001807' "$abi"
 require_fixed \
     '#define	SIX_RIGHT_SEAL_CONSUME		0x0000000000008000' "$abi"
 require_fixed \
@@ -70,11 +74,30 @@ require_fixed 'table->sht_policy_epoch != object->so_seal_policy_epoch' \
     "$handle"
 require_fixed 'memcmp(file_info->fingerprint, object->so_seal_digest,' \
     "$handle"
+require_fixed 'six_handle_consume(table, image, SIX_RIGHT_IMAGE_SEAL,' \
+    "$handle"
 require_fixed 'six_handle_consume(table, seal, SIX_RIGHT_SEAL_CONSUME,' \
     "$handle"
 require_fixed 'vrefact(vp);' "$handle"
 require_fixed 'object->so_type == SIX_OBJECT_SEAL)' "$handle"
+require_fixed 'object->so_seal_source_grant = source_grant;' "$handle"
+require_fixed '*authorityp = authority;' "$handle"
+require_fixed 'if (!six_seal_source_lock(object,' "$handle"
+require_fixed '&consumption->ssc_source_authority)) {' "$handle"
+require_fixed 'sx_sunlock(&consumption->ssc_source_authority->sa_lock);' \
+    "$handle"
+require_fixed 'six_handle_test_seal_handoff_revoke(void)' "$handle"
+require_fixed 'six_handle_test_seal_handoff_copy);' "$handle"
+require_fixed 'uap->info, copyout);' "$handle"
 require_fixed 'six_handle_release(&consumed);' "$handle"
+handoff_body=$(sed -n '/^six_seal_consume_handoff(/,/^}/p' "$handle")
+handoff_line=$(printf '%s\n' "$handoff_body" |
+    grep -n 'error = handoff(info, destination' | cut -d: -f1)
+release_line=$(printf '%s\n' "$handoff_body" |
+    grep -n 'six_seal_consumption_release(consumption);' | cut -d: -f1)
+test -n "$handoff_line"
+test -n "$release_line"
+test "$handoff_line" -lt "$release_line"
 
 require_fixed 'SIX_STATUS_WRONG_OBJECT' "$native"
 require_fixed 'SIX_STATUS_RIGHTS_DENIED' "$native"
@@ -95,8 +118,8 @@ require_fixed 'six_handle_derive(&seal_handle, SIX_RIGHT_SEAL_CONSUME,' \
 require_fixed 'six_image_seal(&restricted_image_handle, &seal_handle,' \
     "$native"
 seal_test=$(sed -n '/^six_atom_seal_test(/,/^}/p' "$native")
-test "$(printf '%s\n' "$seal_test" | grep -c 'SIX_STATUS_')" = 10
+test "$(printf '%s\n' "$seal_test" | grep -c 'SIX_STATUS_')" = 12
 
 printf '%s%s\n' \
     'SIX_ATOM_KERNEL_SEAL_SOURCE_OK syscalls=2 generated=4 ' \
-    'identity=4 context=4 digest=1 lifetime=3 least=4 negative=10'
+    'identity=4 context=4 digest=1 lifetime=5 least=5 negative=12'

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -694,6 +695,48 @@ class AtomLoopsTests(unittest.TestCase):
                     )
             finally:
                 os.close(descriptor)
+
+    def test_sealed_receipt_bytes_checked_before_handoff(self):
+        store = self.initialize("receipt-seal-store")
+        release = self.release("receipt-seal-r1", 1)
+        self.commit_first(store, release)
+        attacker = {"descriptor": -1}
+        real_memfd_create = SLOT_STATE.os.memfd_create
+        real_fcntl = SLOT_STATE.fcntl.fcntl
+
+        def duplicate_memfd(*arguments):
+            descriptor = real_memfd_create(*arguments)
+            attacker["descriptor"] = os.dup(descriptor)
+            return descriptor
+
+        def tamper_before_seal(descriptor, command, argument=0):
+            if command == fcntl.F_ADD_SEALS:
+                staged = os.pread(attacker["descriptor"], 1024 * 1024, 0)
+                changed = bytes([staged[0] ^ 1]) + staged[1:]
+                self.assertEqual(
+                    os.pwrite(attacker["descriptor"], changed, 0),
+                    len(changed),
+                )
+                os.close(attacker["descriptor"])
+                attacker["descriptor"] = -1
+            return real_fcntl(descriptor, command, argument)
+
+        arguments = SLOT_STATE.argparse.Namespace(
+            root=store,
+            consumer=["/usr/bin/touch", str(self.root / "receipt-consumer")],
+        )
+        try:
+            with mock.patch.object(
+                SLOT_STATE.os, "memfd_create", side_effect=duplicate_memfd
+            ), mock.patch.object(
+                SLOT_STATE.fcntl, "fcntl", side_effect=tamper_before_seal
+            ):
+                with self.assertRaises(SLOT_STATE.SlotError):
+                    SLOT_STATE.command_consume(arguments)
+                self.assertFalse((self.root / "receipt-consumer").exists())
+        finally:
+            if attacker["descriptor"] >= 0:
+                os.close(attacker["descriptor"])
 
 
 def main():

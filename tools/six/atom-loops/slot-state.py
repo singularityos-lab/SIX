@@ -921,10 +921,47 @@ def command_consume(arguments):
     receipt_read = -1
     receipt_write = -1
     try:
-        receipt_read, receipt_write = os.pipe2(os.O_CLOEXEC)
+        try:
+            receipt_write = os.memfd_create(
+                "six-atom-receipt",
+                os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING,
+            )
+            receipt_seals = (
+                fcntl.F_SEAL_WRITE
+                | fcntl.F_SEAL_GROW
+                | fcntl.F_SEAL_SHRINK
+                | fcntl.F_SEAL_SEAL
+            )
+        except AttributeError as error:
+            raise SlotError("sealed anonymous receipt unavailable") from error
+        os.fchmod(receipt_write, 0o400)
         offset = 0
         while offset != len(receipt):
-            offset += os.write(receipt_write, receipt[offset:])
+            written = os.write(receipt_write, receipt[offset:])
+            if written <= 0:
+                raise SlotError("consumption receipt staging stopped")
+            offset += written
+        os.fsync(receipt_write)
+        fcntl.fcntl(receipt_write, fcntl.F_ADD_SEALS, receipt_seals)
+        if fcntl.fcntl(receipt_write, fcntl.F_GET_SEALS) != receipt_seals:
+            raise SlotError("consumption receipt sealing changed")
+        receipt_status = os.fstat(receipt_write)
+        receipt_read = os.open(
+            f"/proc/self/fd/{receipt_write}",
+            os.O_RDONLY | os.O_CLOEXEC,
+        )
+        readable_status = os.fstat(receipt_read)
+        if (
+            receipt_status.st_dev != readable_status.st_dev
+            or receipt_status.st_ino != readable_status.st_ino
+            or not stat.S_ISREG(readable_status.st_mode)
+            or stat.S_IMODE(readable_status.st_mode) != 0o400
+            or readable_status.st_nlink != 0
+            or readable_status.st_size != len(receipt)
+            or fcntl.fcntl(receipt_read, fcntl.F_GET_SEALS) != receipt_seals
+            or os.pread(receipt_read, len(receipt) + 1, 0) != receipt
+        ):
+            raise SlotError("consumption receipt staging changed")
         os.close(receipt_write)
         receipt_write = -1
         environment = os.environ.copy()

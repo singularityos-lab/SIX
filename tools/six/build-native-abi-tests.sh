@@ -4,6 +4,7 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 obj_root=${SIX_OBJROOT:-$root/../six-obj}
+object_source_root=${SIX_OBJECT_SOURCE_ROOT:-$root}
 machine=${1:-all}
 run_id=${2:-}
 world_run=${SIX_WORLD_RUN:-repro1}
@@ -12,6 +13,7 @@ readelf=${SIX_READELF:-/usr/bin/readelf}
 llvm_bindir=$(dirname "$(readlink -f "$cc")")
 ar=${SIX_AR:-$llvm_bindir/llvm-ar}
 nm=${SIX_NM:-$llvm_bindir/llvm-nm}
+objdump=${SIX_OBJDUMP:-$llvm_bindir/llvm-objdump}
 allow_dirty=${SIX_ALLOW_DIRTY:-0}
 mac_six_source_gate=$root/tools/six/test-mac-six-enforcement.py
 mutator_source=$root/tools/six/native-abi/elf-note-mutate.c
@@ -41,6 +43,14 @@ case "$allow_dirty" in
 		echo "SIX_ALLOW_DIRTY must be 0 or 1" >&2
 		exit 2
 		;;
+esac
+case "$object_source_root" in
+/*)
+	;;
+*)
+	echo "SIX_OBJECT_SOURCE_ROOT must be an absolute path" >&2
+	exit 2
+	;;
 esac
 
 source_commit=$(git -C "$root" rev-parse HEAD)
@@ -85,7 +95,7 @@ verify_source()
 
 verify_source
 
-for artifact in "$cc" "$readelf" "$ar" "$nm" \
+for artifact in "$cc" "$readelf" "$ar" "$nm" "$objdump" \
     "$mac_six_source_gate" "$mutator_source"; do
 	if [ ! -e "$artifact" ]; then
 		echo "missing native ABI input: $artifact" >&2
@@ -118,9 +128,10 @@ build_machine()
 	if [ -n "$run_id" ]; then
 		out=$out/$run_id
 	fi
-	toolbin=$obj_root/$arch/$kernel_run$root/$arch.$target_arch/tmp/usr/bin
+	object_run_root=$obj_root/$arch/$kernel_run$object_source_root
+	toolbin=$object_run_root/$arch.$target_arch/tmp/usr/bin
 	toolsysroot=${toolbin%/usr/bin}
-	kernel_obj=$obj_root/$arch/$kernel_run$root/$arch.$target_arch/sys/SIX
+	kernel_obj=$object_run_root/$arch.$target_arch/sys/SIX
 	authority_source=$root/tools/six/native-abi/authority.c
 	context_fault_source=$root/tools/six/native-abi/context-fault.c
 	task_source=$root/tools/six/native-abi/task-replace.c
@@ -158,23 +169,41 @@ build_machine()
 	    -ffreestanding -Wall -Wextra -Werror -c "$sdk_syscall_source" \
 	    -o "$sdk_syscall_object"
 	"$ar" crsD "$sdk_archive" "$sdk_object" "$sdk_syscall_object"
+	if [ "$arch" = amd64 ]; then
+		sdk_syscall_text=$("$objdump" --x86-asm-syntax=att \
+		    --no-show-raw-insn --disassemble-symbols=__six_syscall4 \
+		    "$sdk_syscall_object")
+		sdk_syscall_return=$(printf '%s\n' "$sdk_syscall_text" |
+		    sed -n '/[[:space:]]syscall$/,$p')
+		for instruction in 'testq[[:space:]]+%r12, %r12' \
+		    'movq[[:space:]]+%rax, \(%r12\)' \
+		    'popq[[:space:]]+%r12'; do
+			printf '%s\n' "$sdk_syscall_return" |
+			    grep -E "$instruction" >/dev/null || {
+				echo "amd64 libsix loses the syscall result" \
+				    "pointer" >&2
+				exit 1
+			}
+		done
+		if printf '%s\n' "$sdk_syscall_return" |
+		    grep -F '%r9' >/dev/null
+		then
+			echo "amd64 libsix reuses a volatile syscall" \
+			    "register" >&2
+			exit 1
+		fi
+	fi
 
-	sdk_expected_symbols='__six_syscall4
-six_abi_query
-six_event_create
-six_event_signal
-six_event_take
-six_handle_close
-six_handle_derive
-six_handle_query
-six_handle_restrict
-six_handle_revoke
-six_system_poweroff
-six_task_clone
-six_task_exit
-six_task_query
-six_task_replace
-six_task_wait'
+	sdk_symbol_expression='s/^[[:space:]]*(int|void)'
+	sdk_symbol_expression=$sdk_symbol_expression'[[:space:]]+(six_'
+	sdk_symbol_expression=$sdk_symbol_expression'[A-Za-z0-9_]+)\(.*/\2/p'
+	sdk_expected_symbols=$(
+		{
+			printf '%s\n' __six_syscall4
+			sed -n -E "$sdk_symbol_expression" \
+			    "$root/sys/six/syscalls.master"
+		} | LC_ALL=C sort
+	)
 	sdk_symbols=$("$nm" -g --defined-only "$sdk_archive" |
 	    awk 'NF == 3 { print $3 }' | LC_ALL=C sort)
 	if [ "$sdk_symbols" != "$sdk_expected_symbols" ]; then
@@ -239,8 +268,10 @@ six_task_wait'
 	build_native native-bad-epoch -DSIX_NOTE_EPOCH=0
 	build_native native-bad-struct-size -DSIX_NOTE_STRUCT_SIZE=39
 	build_native native-bad-desc-size -DSIX_NOTE_HEADER_DESCSZ=32
-	build_native native-unsupported-feature -DSIX_NOTE_FEATURES=64
-	build_native native-newer-kernel -DSIX_NOTE_MIN_BUILD_ID=8
+	build_native native-unsupported-feature \
+	    -DSIX_NOTE_FEATURES=0x8000000000000000
+	build_native native-newer-kernel \
+	    -DSIX_NOTE_MIN_BUILD_ID=0xffffffffffffffff
 	build_native native-reserved-set -DSIX_NOTE_RESERVED0=1
 	build_native native-duplicate-note -DSIX_NOTE_DUPLICATE
 	build_native native-malformed-note -DSIX_NOTE_HEADER_DESCSZ=4294967295

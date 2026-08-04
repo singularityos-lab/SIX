@@ -14,6 +14,7 @@ static struct six_seal_info seal_info;
 static struct six_handle task_handle;
 static struct six_handle derived_task_handle;
 static struct six_handle restricted_image_handle;
+static struct six_handle revocable_image_handle;
 static struct six_handle seal_handle;
 static struct six_handle derived_seal_handle;
 static struct six_handle replacement_seal_handle;
@@ -28,9 +29,9 @@ six_call4(uint64_t number, uint64_t arg0, uint64_t arg1, uint64_t arg2,
 	unsigned char carry;
 
 	__asm volatile("syscall\n\tsetc %1"
-	    : "+a" (rax), "=qm" (carry)
-	    : "D" (arg0), "S" (arg1), "d" (arg2), "r" (r10)
-	    : "rcx", "r11", "memory", "cc");
+	    : "+a" (rax), "=qm" (carry), "+r" (r10)
+	    : "D" (arg0), "S" (arg1), "d" (arg2)
+	    : "rcx", "r8", "r9", "r11", "memory", "cc");
 	if (carry != 0)
 		return ((uint32_t)rax);
 	if (result != 0)
@@ -189,6 +190,11 @@ six_atom_seal_test(uint64_t principal_id, uint64_t domain_id)
 	    SIX_HANDLE_SIZE - 1) != SIX_STATUS_INVALID_ARGUMENT ||
 	    six_image_seal(&task_info.sti_principal, &seal_handle,
 	    SIX_HANDLE_SIZE) != SIX_STATUS_WRONG_OBJECT ||
+	    six_handle_derive(&task_info.sti_image, SIX_RIGHT_QUERY,
+	    &restricted_image_handle) != 0 ||
+	    six_image_seal(&restricted_image_handle, &seal_handle,
+	    SIX_HANDLE_SIZE) != SIX_STATUS_RIGHTS_DENIED ||
+	    six_handle_close(&restricted_image_handle) != 0 ||
 	    six_handle_derive(&task_info.sti_image, SIX_RIGHT_TASK_REPLACE,
 	    &restricted_image_handle) != 0 ||
 	    six_image_seal(&restricted_image_handle, &seal_handle,
@@ -244,9 +250,19 @@ six_atom_seal_test(uint64_t principal_id, uint64_t domain_id)
 	if (six_handle_close(&derived_seal_handle) != 0 ||
 	    six_handle_close(&seal_handle) != 0)
 		six_exit(120);
+	if (six_handle_derive(&task_info.sti_image, SIX_RIGHT_IMAGE_SEAL |
+	    SIX_RIGHT_REVOKE, &revocable_image_handle) != 0 ||
+	    six_image_seal(&revocable_image_handle, &seal_handle,
+	    SIX_HANDLE_SIZE) != 0 ||
+	    six_handle_revoke(&revocable_image_handle) != 0 ||
+	    six_seal_consume(&seal_handle, SIX_SEAL_INFO_SIZE) !=
+	    SIX_STATUS_REVOKED ||
+	    six_handle_close(&seal_handle) != 0 ||
+	    six_handle_close(&revocable_image_handle) != 0)
+		six_exit(121);
 	if (six_image_seal(&task_info.sti_image, &seal_handle,
 	    SIX_HANDLE_SIZE) != 0)
-		six_exit(121);
+		six_exit(122);
 	stale_seal = seal_handle;
 	if (six_handle_close(&seal_handle) != 0 ||
 	    six_image_seal(&task_info.sti_image, &replacement_seal_handle,
@@ -258,7 +274,7 @@ six_atom_seal_test(uint64_t principal_id, uint64_t domain_id)
 	    six_seal_consume(&replacement_seal_handle,
 	    SIX_SEAL_INFO_SIZE) != 0 ||
 	    six_handle_close(&replacement_seal_handle) != 0)
-		six_exit(122);
+		six_exit(123);
 }
 
 static __attribute__((noreturn)) void
@@ -330,6 +346,7 @@ six_atom_parent(void)
 		clone_desc.stc_size = SIX_TASK_CLONE_DESC_SIZE;
 		clone_desc.stc_context[0] = SIX_TASK_CONTEXT_ATOM_WORKER;
 		clone_desc.stc_context[1] = attempt;
+		role = (uint64_t)-1;
 		status = six_task_clone(&role);
 		if (status != 0)
 			six_exit(105);

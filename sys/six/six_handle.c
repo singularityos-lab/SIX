@@ -79,6 +79,7 @@ struct six_object {
 	uint32_t	so_seal_digest_size;
 	char		so_seal_digest_type[SIX_SEAL_DIGEST_TYPE_SIZE];
 	uint8_t		so_seal_digest[SIX_SEAL_DIGEST_SIZE];
+	struct six_grant *so_seal_source_grant;
 	struct file	*so_task_file;
 	bool		so_task_reaped;
 	bool		so_task_waiting;
@@ -161,6 +162,13 @@ struct six_consumed_handle {
 	struct mac_six_effect_guard sch_effect_guard;
 	uint64_t	sch_rights;
 };
+
+struct six_seal_consumption {
+	struct six_consumed_handle ssc_seal;
+	struct six_authority *ssc_source_authority;
+};
+
+typedef int (*six_seal_handoff_t)(const void *, void *, size_t);
 
 #ifdef SIX_DEVELOPMENT_NATIVE
 enum six_handle_test_point {
@@ -457,6 +465,9 @@ _Static_assert(offsetof(struct six_seal_info, si_policy_epoch) ==
 _Static_assert(offsetof(struct six_seal_info, si_digest_size) ==
     SIX_SEAL_INFO_DIGEST_SIZE_OFFSET,
     "SIX seal digest size offset changed");
+_Static_assert(offsetof(struct six_seal_info, si_reserved0) ==
+    SIX_SEAL_INFO_RESERVED0_OFFSET,
+    "SIX seal reserved0 offset changed");
 _Static_assert(offsetof(struct six_seal_info, si_digest_type) ==
     SIX_SEAL_INFO_DIGEST_TYPE_OFFSET,
     "SIX seal digest type offset changed");
@@ -496,6 +507,9 @@ six_handle_table_alloc(void)
 	return (table);
 }
 
+static void	six_grant_hold(struct six_grant *);
+static void	six_grant_drop(struct six_grant *);
+
 static struct six_object *
 six_image_alloc(struct vnode *vp)
 {
@@ -514,7 +528,7 @@ six_image_alloc(struct vnode *vp)
 static struct six_object *
 six_seal_alloc(struct vnode *vp, const struct vattr *va,
     const struct mac_veriexec_file_info *file_info,
-    const struct six_handle_table *table)
+    const struct six_handle_table *table, struct six_grant *source_grant)
 {
 	struct six_object *object;
 
@@ -532,6 +546,8 @@ six_seal_alloc(struct vnode *vp, const struct vattr *va,
 	object->so_seal_domain_id = table->sht_domain_object->so_id;
 	object->so_seal_domain_generation = table->sht_domain_generation;
 	object->so_seal_policy_epoch = table->sht_policy_epoch;
+	object->so_seal_source_grant = source_grant;
+	six_grant_hold(source_grant);
 	object->so_seal_digest_size = file_info->ops->digest_len;
 	strlcpy(object->so_seal_digest_type, file_info->ops->type,
 	    sizeof(object->so_seal_digest_type));
@@ -615,6 +631,8 @@ six_object_drop(struct six_object *object)
 	if (object->so_type == SIX_OBJECT_IMAGE ||
 	    object->so_type == SIX_OBJECT_SEAL)
 		vrele(object->so_image_vp);
+	if (object->so_seal_source_grant != NULL)
+		six_grant_drop(object->so_seal_source_grant);
 	task_file = object->so_task_file;
 	object->so_task_file = NULL;
 	if (task_file != NULL)
@@ -719,6 +737,27 @@ six_grant_lineage_live(struct six_grant *grant)
 		if (grant->sg_revoked)
 			return (false);
 	}
+	return (true);
+}
+
+static bool
+six_seal_source_lock(const struct six_object *object,
+    struct six_authority **authorityp)
+{
+	struct six_authority *authority;
+	struct six_grant *grant;
+
+	*authorityp = NULL;
+	grant = object->so_seal_source_grant;
+	if (grant == NULL)
+		return (false);
+	authority = grant->sg_authority;
+	sx_slock(&authority->sa_lock);
+	if (!six_grant_lineage_live(grant)) {
+		sx_sunlock(&authority->sa_lock);
+		return (false);
+	}
+	*authorityp = authority;
 	return (true);
 }
 
@@ -1686,7 +1725,7 @@ six_image_seal_value(struct thread *td, struct six_handle_table *table,
 	bool locked;
 	int error;
 
-	error = six_handle_consume(table, image, SIX_RIGHT_QUERY,
+	error = six_handle_consume(table, image, SIX_RIGHT_IMAGE_SEAL,
 	    SIX_OBJECT_IMAGE, &consumed);
 	if (error != 0)
 		return (error);
@@ -1698,12 +1737,13 @@ six_image_seal_value(struct thread *td, struct six_handle_table *table,
 		error = VOP_GETATTR(vp, &va, td->td_ucred);
 	}
 	if (error == 0 && (vp->v_type != VREG || va.va_type != VREG ||
-	    va.va_size < 0 || vp->v_writecount != 0))
+	    vp->v_writecount != 0))
 		error = ESTALE;
 	if (error == 0)
 		error = six_seal_veriexec_info(vp, &va, &file_info);
 	if (error == 0)
-		object = six_seal_alloc(vp, &va, file_info, table);
+		object = six_seal_alloc(vp, &va, file_info, table,
+		    consumed.sch_grant);
 	else
 		object = NULL;
 	if (locked)
@@ -1721,22 +1761,54 @@ six_image_seal_value(struct thread *td, struct six_handle_table *table,
 	return (error);
 }
 
+static void
+six_seal_consumption_release(struct six_seal_consumption *consumption)
+{
+
+	if (consumption->ssc_source_authority != NULL) {
+		sx_sunlock(&consumption->ssc_source_authority->sa_lock);
+		consumption->ssc_source_authority = NULL;
+	}
+	if (consumption->ssc_seal.sch_grant != NULL) {
+		six_handle_release(&consumption->ssc_seal);
+		consumption->ssc_seal.sch_grant = NULL;
+	}
+}
+
+static int
+six_seal_consume_handoff(struct six_seal_consumption *consumption,
+    const struct six_seal_info *info, void *destination,
+    six_seal_handoff_t handoff)
+{
+	int error;
+
+	error = handoff(info, destination, sizeof(*info));
+	six_seal_consumption_release(consumption);
+	return (error);
+}
+
 static int
 six_seal_consume_value(struct thread *td, struct six_handle_table *table,
-    const struct six_handle *seal, struct six_seal_info *info)
+    const struct six_handle *seal, struct six_seal_info *info,
+    struct six_seal_consumption *consumption)
 {
 	struct mac_veriexec_file_info *file_info;
-	struct six_consumed_handle consumed;
 	struct six_object *object;
 	struct vattr va;
 	struct vnode *vp;
 	int error;
 
+	memset(consumption, 0, sizeof(*consumption));
 	error = six_handle_consume(table, seal, SIX_RIGHT_SEAL_CONSUME,
-	    SIX_OBJECT_SEAL, &consumed);
+	    SIX_OBJECT_SEAL, &consumption->ssc_seal);
 	if (error != 0)
 		return (error);
-	object = consumed.sch_object;
+	object = consumption->ssc_seal.sch_object;
+	if (!six_seal_source_lock(object,
+	    &consumption->ssc_source_authority)) {
+		error = ECANCELED;
+		goto out;
+	}
 	if (table->sht_principal_object->so_id !=
 	    object->so_seal_principal_id ||
 	    table->sht_domain_object->so_id != object->so_seal_domain_id ||
@@ -1752,7 +1824,7 @@ six_seal_consume_value(struct thread *td, struct six_handle_table *table,
 		goto out;
 	error = VOP_GETATTR(vp, &va, td->td_ucred);
 	if (error == 0 && (vp->v_type != VREG || va.va_type != VREG ||
-	    va.va_size < 0 || vp->v_writecount != 0 ||
+	    vp->v_writecount != 0 ||
 	    (uint64_t)va.va_fsid != object->so_seal_file_system ||
 	    (uint64_t)va.va_fileid != object->so_seal_file_id ||
 	    (uint64_t)va.va_gen != object->so_seal_file_generation ||
@@ -1786,7 +1858,8 @@ six_seal_consume_value(struct thread *td, struct six_handle_table *table,
 	memcpy(info->si_digest, object->so_seal_digest,
 	    object->so_seal_digest_size);
 out:
-	six_handle_release(&consumed);
+	if (error != 0)
+		six_seal_consumption_release(consumption);
 	return (error);
 }
 
@@ -2835,6 +2908,7 @@ sys_six_image_seal(struct thread *td, struct six_image_seal_args *uap)
 int
 sys_six_seal_consume(struct thread *td, struct six_seal_consume_args *uap)
 {
+	struct six_seal_consumption consumption;
 	struct six_handle_table *table;
 	struct six_seal_info info;
 	struct six_handle seal;
@@ -2848,9 +2922,11 @@ sys_six_seal_consume(struct thread *td, struct six_seal_consume_args *uap)
 	error = six_handle_table_get(td->td_proc, &table);
 	if (error != 0)
 		return (error);
-	error = six_seal_consume_value(td, table, &seal, &info);
+	error = six_seal_consume_value(td, table, &seal, &info,
+	    &consumption);
 	if (error == 0)
-		error = copyout(&info, uap->info, sizeof(info));
+		error = six_seal_consume_handoff(&consumption, &info,
+		    uap->info, copyout);
 	six_handle_table_drop(table);
 	return (error);
 }
@@ -3376,6 +3452,96 @@ out:
 	return (error);
 }
 
+struct six_handle_test_seal_handoff {
+	struct six_handle_test_gate *sht_gate;
+	struct six_handle_test_work *sht_revoke;
+	struct six_handle_table *sht_table;
+	const struct six_handle *sht_source;
+	struct six_seal_info sht_info;
+};
+
+static int
+six_handle_test_seal_handoff_copy(const void *source, void *destination,
+    size_t length)
+{
+	struct six_handle_test_seal_handoff *handoff;
+	int error;
+
+	handoff = destination;
+	if (source != &handoff->sht_info || length != sizeof(handoff->sht_info))
+		return (EINVAL);
+	error = six_handle_test_work_start(handoff->sht_revoke,
+	    handoff->sht_gate, handoff->sht_table, SIX_HANDLE_TEST_REVOKE,
+	    handoff->sht_source, 0, 0);
+	if (error == 0)
+		error = six_handle_test_wait_xlock(handoff->sht_gate,
+		    SIX_HANDLE_TEST_REVOKE_XLOCK);
+	if (error == 0 && six_handle_test_done(handoff->sht_revoke))
+		error = EIO;
+	return (error);
+}
+
+static int
+six_handle_test_seal_handoff_revoke(void)
+{
+	struct six_handle_test_gate gate;
+	struct six_handle_test_seal_handoff handoff;
+	struct six_handle_test_work revoke;
+	struct six_seal_consumption consumption;
+	struct six_handle_table *table;
+	struct six_authority *source_authority;
+	struct six_grant *source_grant;
+	struct six_object seal;
+	struct six_handle root;
+	int error, stop_error;
+
+	table = six_handle_table_alloc();
+	source_authority = NULL;
+	source_grant = NULL;
+	memset(&consumption, 0, sizeof(consumption));
+	memset(&handoff, 0, sizeof(handoff));
+	memset(&revoke, 0, sizeof(revoke));
+	memset(&seal, 0, sizeof(seal));
+	error = six_event_create_value(table, 0, SIX_RIGHTS_EVENT_ALL, &root);
+	if (error != 0)
+		goto out;
+	error = six_handle_pin(table, &root, &source_grant);
+	if (error != 0)
+		goto out;
+	seal.so_seal_source_grant = source_grant;
+	if (!six_seal_source_lock(&seal, &source_authority)) {
+		error = EIO;
+		goto out;
+	}
+	consumption.ssc_source_authority = source_authority;
+	source_authority = NULL;
+	six_handle_test_gate_init(&gate, table,
+	    SIX_HANDLE_TEST_CONSUME_ACTIVE);
+	handoff.sht_gate = &gate;
+	handoff.sht_revoke = &revoke;
+	handoff.sht_table = table;
+	handoff.sht_source = &root;
+	handoff.sht_info.si_size = sizeof(handoff.sht_info);
+	error = six_seal_consume_handoff(&consumption, &handoff.sht_info,
+	    &handoff, six_handle_test_seal_handoff_copy);
+	stop_error = six_handle_test_gate_stop(&gate, &revoke, NULL);
+	if (stop_error != 0) {
+		error = stop_error;
+		goto out;
+	}
+	if (error == 0 && (revoke.shtw_error != 0 ||
+	    six_seal_source_lock(&seal, &source_authority)))
+		error = EIO;
+out:
+	if (source_authority != NULL)
+		sx_sunlock(&source_authority->sa_lock);
+	six_seal_consumption_release(&consumption);
+	if (source_grant != NULL)
+		six_grant_drop(source_grant);
+	six_handle_table_drop(table);
+	return (error);
+}
+
 static int
 six_handle_authority_race_tests(void)
 {
@@ -3390,6 +3556,8 @@ six_handle_authority_race_tests(void)
 		error = six_handle_test_derive_revoke();
 	if (error == 0)
 		error = six_handle_test_effect_guard_revoke();
+	if (error == 0)
+		error = six_handle_test_seal_handoff_revoke();
 	return (error);
 }
 

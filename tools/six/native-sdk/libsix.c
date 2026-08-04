@@ -95,6 +95,36 @@ SIX_ASSERT_OFFSET(struct six_task_wait_info, swi_reason,
     SIX_TASK_WAIT_REASON_OFFSET);
 SIX_ASSERT_OFFSET(struct six_task_wait_info, swi_reserved,
     SIX_TASK_WAIT_RESERVED_OFFSET);
+SIX_ASSERT_SIZE(struct six_seal_info, SIX_SEAL_INFO_SIZE);
+SIX_ASSERT_OFFSET(struct six_seal_info, si_size, SIX_SEAL_INFO_SIZE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_seal_info, si_flags,
+    SIX_SEAL_INFO_FLAGS_OFFSET);
+SIX_ASSERT_OFFSET(struct six_seal_info, si_file_system,
+    SIX_SEAL_INFO_FSID_OFFSET);
+SIX_ASSERT_OFFSET(struct six_seal_info, si_file_id,
+    SIX_SEAL_INFO_FILE_ID_OFFSET);
+SIX_ASSERT_OFFSET(struct six_seal_info, si_file_generation,
+    SIX_SEAL_INFO_FILE_GEN_OFFSET);
+SIX_ASSERT_OFFSET(struct six_seal_info, si_file_size,
+    SIX_SEAL_INFO_FILE_SIZE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_seal_info, si_principal_id,
+    SIX_SEAL_INFO_PRINCIPAL_OFFSET);
+SIX_ASSERT_OFFSET(struct six_seal_info, si_domain_id,
+    SIX_SEAL_INFO_DOMAIN_OFFSET);
+SIX_ASSERT_OFFSET(struct six_seal_info, si_domain_generation,
+    SIX_SEAL_INFO_DOMAIN_GEN_OFFSET);
+SIX_ASSERT_OFFSET(struct six_seal_info, si_policy_epoch,
+    SIX_SEAL_INFO_POLICY_EPOCH_OFFSET);
+SIX_ASSERT_OFFSET(struct six_seal_info, si_digest_size,
+    SIX_SEAL_INFO_DIGEST_SIZE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_seal_info, si_reserved0,
+    SIX_SEAL_INFO_RESERVED0_OFFSET);
+SIX_ASSERT_OFFSET(struct six_seal_info, si_digest_type,
+    SIX_SEAL_INFO_DIGEST_TYPE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_seal_info, si_digest,
+    SIX_SEAL_INFO_DIGEST_OFFSET);
+SIX_ASSERT_OFFSET(struct six_seal_info, si_reserved,
+    SIX_SEAL_INFO_RESERVED_OFFSET);
 
 six_status_t
 six_abi_query(struct six_abi_info *info)
@@ -179,6 +209,24 @@ six_handle_close(const struct six_handle *handle)
 
 	return (__six_syscall4(SIX_SYS_six_handle_close,
 	    (uint64_t)(uintptr_t)handle, 0, 0, 0, 0));
+}
+
+six_status_t
+six_image_seal(const struct six_handle *image, struct six_handle *seal)
+{
+
+	return (__six_syscall4(SIX_SYS_six_image_seal,
+	    (uint64_t)(uintptr_t)image, (uint64_t)(uintptr_t)seal,
+	    SIX_HANDLE_SIZE, 0, 0));
+}
+
+six_status_t
+six_seal_consume(const struct six_handle *seal, struct six_seal_info *info)
+{
+
+	return (__six_syscall4(SIX_SYS_six_seal_consume,
+	    (uint64_t)(uintptr_t)seal, (uint64_t)(uintptr_t)info,
+	    SIX_SEAL_INFO_SIZE, 0, 0));
 }
 
 six_status_t

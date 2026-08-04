@@ -89,6 +89,7 @@ six_fault_parent(void)
 		clone_desc.stc_context[2] = principal_id;
 		clone_desc.stc_context[3] = domain_id;
 		clone_desc.stc_context[4] = 1;
+		role = (uint64_t)-1;
 		if (six_task_clone(&clone_desc, &task_handle, &role) != 0)
 			six_exit(131);
 		if (role == SIX_TASK_CLONE_CHILD)

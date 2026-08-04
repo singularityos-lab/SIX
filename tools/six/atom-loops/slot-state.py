@@ -43,6 +43,21 @@ REF_KEYS = {
     "sequence",
     "slot",
 }
+RECEIPT_KEYS = {
+    "file_device",
+    "file_gid",
+    "file_inode",
+    "file_mode",
+    "file_mtime_ns",
+    "file_uid",
+    "generation",
+    "payload_sha256",
+    "payload_size",
+    "release_id",
+    "sequence",
+    "system_id",
+    "version",
+}
 SYSTEM_RE = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,62}[a-z0-9])?\Z")
 RELEASE_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._+-]{0,62}[A-Za-z0-9])?\Z")
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
@@ -115,6 +130,11 @@ def require_sha256(value, label):
 
 def require_identifier(value, pattern, label):
     if not isinstance(value, str) or pattern.fullmatch(value) is None:
+        raise SlotError(f"invalid {label}")
+
+
+def require_integer(value, label, minimum=0):
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         raise SlotError(f"invalid {label}")
 
 
@@ -199,6 +219,85 @@ def hash_stored_payload(path):
         return size, digest.hexdigest()
     finally:
         os.close(descriptor)
+
+
+def hash_descriptor(descriptor):
+    digest = hashlib.sha256()
+    size = 0
+    while True:
+        chunk = os.pread(descriptor, 1024 * 1024, size)
+        if not chunk:
+            break
+        size += len(chunk)
+        digest.update(chunk)
+    return size, digest.hexdigest()
+
+
+def parse_receipt(data):
+    value = decode_canonical(data, "consumption receipt")
+    require_keys(value, RECEIPT_KEYS, "consumption receipt")
+    if type(value["version"]) is not int or value["version"] != 1:
+        raise SlotError("unsupported consumption receipt")
+    require_identifier(value["system_id"], SYSTEM_RE, "system ID")
+    require_identifier(value["release_id"], RELEASE_RE, "release ID")
+    require_sequence(value["generation"], "state generation", allow_zero=True)
+    require_sequence(value["sequence"], "release sequence")
+    require_sequence(value["payload_size"], "payload size", allow_zero=True)
+    require_sha256(value["payload_sha256"], "payload digest")
+    for field in (
+        "file_device",
+        "file_gid",
+        "file_inode",
+        "file_mode",
+        "file_mtime_ns",
+        "file_uid",
+    ):
+        require_integer(value[field], field.replace("_", " "))
+    return value
+
+
+def validate_lease(descriptor, receipt_data, record=None, reference=None,
+                   require_link=False):
+    receipt = parse_receipt(receipt_data)
+    flags = fcntl.fcntl(descriptor, fcntl.F_GETFL)
+    if flags & os.O_ACCMODE != os.O_RDONLY:
+        raise SlotError("consumption descriptor is not read-only")
+    info = os.fstat(descriptor)
+    if not stat.S_ISREG(info.st_mode):
+        raise SlotError("consumption descriptor is not a regular file")
+    if stat.S_IMODE(info.st_mode) != 0o444:
+        raise SlotError("invalid consumption descriptor mode")
+    if require_link and info.st_nlink != 1:
+        raise SlotError("invalid consumption descriptor link count")
+    metadata = {
+        "file_device": info.st_dev,
+        "file_gid": info.st_gid,
+        "file_inode": info.st_ino,
+        "file_mode": stat.S_IMODE(info.st_mode),
+        "file_mtime_ns": info.st_mtime_ns,
+        "file_uid": info.st_uid,
+        "payload_size": info.st_size,
+    }
+    for field, value in metadata.items():
+        if receipt[field] != value:
+            raise SlotError("consumption receipt metadata mismatch")
+    size, digest = hash_descriptor(descriptor)
+    if size != receipt["payload_size"] or digest != receipt["payload_sha256"]:
+        raise SlotError("consumption receipt payload mismatch")
+    if record is not None:
+        if (
+            receipt["generation"] != record["generation"]
+            or receipt["system_id"] != record["system_id"]
+        ):
+            raise SlotError("consumption receipt state mismatch")
+    if reference is not None:
+        if (
+            receipt["release_id"] != reference["release_id"]
+            or receipt["sequence"] != reference["sequence"]
+            or receipt["payload_sha256"] != reference["payload_sha256"]
+        ):
+            raise SlotError("consumption receipt release mismatch")
+    return receipt
 
 
 def require_directory(path, mode=0o700):
@@ -521,6 +620,57 @@ def load_state(root):
     return envelope["record"], manifests
 
 
+def open_active_lease(root, record, manifests):
+    reference = record["active"]
+    if reference is None:
+        raise SlotError("no active release is available")
+    manifest = manifests["active"]
+    path = slot_path(root, reference["slot"]) / "payload"
+    flags = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = -1
+    try:
+        descriptor = os.open(path, flags)
+        info = os.fstat(descriptor)
+        path_info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or stat.S_IMODE(info.st_mode) != 0o444
+            or info.st_nlink != 1
+            or not stat.S_ISREG(path_info.st_mode)
+            or (info.st_dev, info.st_ino) != (path_info.st_dev, path_info.st_ino)
+        ):
+            raise SlotError("active payload changed during lease acquisition")
+        receipt = canonical(
+            {
+                "file_device": info.st_dev,
+                "file_gid": info.st_gid,
+                "file_inode": info.st_ino,
+                "file_mode": stat.S_IMODE(info.st_mode),
+                "file_mtime_ns": info.st_mtime_ns,
+                "file_uid": info.st_uid,
+                "generation": record["generation"],
+                "payload_sha256": reference["payload_sha256"],
+                "payload_size": manifest["payload_size"],
+                "release_id": reference["release_id"],
+                "sequence": reference["sequence"],
+                "system_id": record["system_id"],
+                "version": 1,
+            }
+        )
+        validate_lease(
+            descriptor,
+            receipt,
+            record=record,
+            reference=reference,
+            require_link=True,
+        )
+        return descriptor, receipt
+    except Exception:
+        if descriptor >= 0:
+            os.close(descriptor)
+        raise
+
+
 class StoreLock:
     def __init__(self, root):
         self.root = pathlib.Path(root)
@@ -755,6 +905,50 @@ def command_status(arguments):
         sys.stdout.buffer.write(canonical(record))
 
 
+def command_consume(arguments):
+    if not arguments.consumer:
+        raise SlotError("consume requires a controlled consumer")
+    descriptor = -1
+    try:
+        with StoreLock(arguments.root) as root:
+            record, manifests = load_state(root)
+            descriptor, receipt = open_active_lease(root, record, manifests)
+    except (OSError, SlotError) as error:
+        if descriptor >= 0:
+            os.close(descriptor)
+        raise SlotError("active consumption lease rejected") from error
+
+    receipt_read = -1
+    receipt_write = -1
+    try:
+        receipt_read, receipt_write = os.pipe2(os.O_CLOEXEC)
+        offset = 0
+        while offset != len(receipt):
+            offset += os.write(receipt_write, receipt[offset:])
+        os.close(receipt_write)
+        receipt_write = -1
+        environment = os.environ.copy()
+        environment["SIX_ATOM_PAYLOAD_FD"] = str(descriptor)
+        environment["SIX_ATOM_RECEIPT_FD"] = str(receipt_read)
+        try:
+            result = subprocess.run(
+                arguments.consumer,
+                check=False,
+                env=environment,
+                pass_fds=(descriptor, receipt_read),
+            )
+        except OSError as error:
+            raise SlotError("cannot start controlled consumer") from error
+        if result.returncode != 0:
+            raise SlotError("controlled consumer rejected the lease")
+    finally:
+        os.close(descriptor)
+        if receipt_read >= 0:
+            os.close(receipt_read)
+        if receipt_write >= 0:
+            os.close(receipt_write)
+
+
 def parser():
     root = argparse.ArgumentParser(description="SIX Atom Loops file-slot model")
     commands = root.add_subparsers(dest="command", required=True)
@@ -780,6 +974,11 @@ def parser():
     command.add_argument("manifest")
     command.add_argument("signature")
     command.set_defaults(handler=command_stage)
+
+    command = commands.add_parser("consume")
+    command.add_argument("root")
+    command.add_argument("consumer", nargs=argparse.REMAINDER)
+    command.set_defaults(handler=command_consume)
 
     for name, handler in (
         ("activate", command_activate),

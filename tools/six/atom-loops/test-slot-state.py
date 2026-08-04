@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
 
+import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -16,6 +20,100 @@ HERE = pathlib.Path(__file__).resolve().parent
 TOOL = HERE / "slot-state.py"
 SYSTEM_ID = "sinty-os"
 CRASH_EXIT = 97
+MODULE_SPEC = importlib.util.spec_from_file_location("six_slot_state", TOOL)
+SLOT_STATE = importlib.util.module_from_spec(MODULE_SPEC)
+MODULE_SPEC.loader.exec_module(SLOT_STATE)
+
+CONSUMER_SOURCE = r'''#!/usr/bin/env python3
+import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import stat
+import sys
+import time
+
+
+def stop(message):
+    print(message, file=sys.stderr)
+    raise SystemExit(1)
+
+
+payload_fd = int(os.environ["SIX_ATOM_PAYLOAD_FD"])
+receipt_fd = int(os.environ["SIX_ATOM_RECEIPT_FD"])
+receipt_data = b""
+while True:
+    chunk = os.read(receipt_fd, 4096)
+    if not chunk:
+        break
+    receipt_data += chunk
+try:
+    receipt = json.loads(receipt_data.decode("ascii"))
+except (UnicodeDecodeError, json.JSONDecodeError):
+    stop("invalid receipt")
+canonical = (
+    json.dumps(receipt, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    .encode("ascii")
+    + b"\n"
+)
+if canonical != receipt_data:
+    stop("non-canonical receipt")
+expected_keys = {
+    "file_device", "file_gid", "file_inode", "file_mode", "file_mtime_ns",
+    "file_uid", "generation", "payload_sha256", "payload_size", "release_id",
+    "sequence", "system_id", "version",
+}
+if set(receipt) != expected_keys or receipt["version"] != 1:
+    stop("invalid receipt schema")
+if fcntl.fcntl(payload_fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY:
+    stop("payload descriptor is not read-only")
+info = os.fstat(payload_fd)
+metadata = {
+    "file_device": info.st_dev,
+    "file_gid": info.st_gid,
+    "file_inode": info.st_ino,
+    "file_mode": stat.S_IMODE(info.st_mode),
+    "file_mtime_ns": info.st_mtime_ns,
+    "file_uid": info.st_uid,
+    "payload_size": info.st_size,
+}
+if not stat.S_ISREG(info.st_mode):
+    stop("payload descriptor is not regular")
+if any(receipt[field] != value for field, value in metadata.items()):
+    stop("receipt metadata mismatch")
+
+ready, proceed, output = map(pathlib.Path, sys.argv[1:4])
+ready.write_text("ready\n", encoding="ascii")
+deadline = time.monotonic() + 10
+while not proceed.exists():
+    if time.monotonic() >= deadline:
+        stop("consumer timed out")
+    time.sleep(0.01)
+
+payload = b""
+while True:
+    chunk = os.pread(payload_fd, 1024 * 1024, len(payload))
+    if not chunk:
+        break
+    payload += chunk
+if len(payload) != receipt["payload_size"]:
+    stop("payload size mismatch")
+if hashlib.sha256(payload).hexdigest() != receipt["payload_sha256"]:
+    stop("payload digest mismatch")
+output.write_text(
+    json.dumps(
+        {
+            "payload_hex": payload.hex(),
+            "receipt": receipt,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    + "\n",
+    encoding="ascii",
+)
+'''
 
 
 class AtomLoopsTests(unittest.TestCase):
@@ -35,6 +133,8 @@ class AtomLoopsTests(unittest.TestCase):
             "-out",
             str(self.public),
         )
+        self.consumer = self.root / "consumer.py"
+        self.consumer.write_text(CONSUMER_SOURCE, encoding="ascii")
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -52,12 +152,15 @@ class AtomLoopsTests(unittest.TestCase):
         if env:
             environment.update(env)
         return subprocess.run(
-            [sys.executable, str(TOOL), *map(str, arguments)],
+            self.tool_command(*arguments),
             check=check,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=environment,
         )
+
+    def tool_command(self, *arguments):
+        return [sys.executable, str(TOOL), *map(str, arguments)]
 
     def initialize(self, name="store"):
         store = self.root / name
@@ -114,6 +217,25 @@ class AtomLoopsTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(result.stderr.startswith(b"atom-loops:"), result.stderr)
         return result
+
+    def consume_once(self, store, check=True):
+        control = self.root / f"consume-{store.name}"
+        control.mkdir()
+        ready = control / "ready"
+        proceed = control / "proceed"
+        output = control / "output.json"
+        proceed.write_text("go\n", encoding="ascii")
+        result = self.run_tool(
+            "consume",
+            store,
+            sys.executable,
+            self.consumer,
+            ready,
+            proceed,
+            output,
+            check=check,
+        )
+        return result, output
 
     def test_activate_commit_and_rollback(self):
         store = self.initialize()
@@ -415,6 +537,163 @@ class AtomLoopsTests(unittest.TestCase):
         slot_b.symlink_to(outside, target_is_directory=True)
         self.assert_failure("recover", store)
         self.assertEqual(sentinel.read_text(encoding="ascii"), "keep\n")
+
+    def test_descriptor_lease_survives_slot_reuse(self):
+        store = self.initialize("lease-store")
+        first = self.release("lease-r1", 1)
+        second = self.release("lease-r2", 2)
+        third = self.release("lease-r3", 3)
+        fourth = self.release("lease-r4", 4)
+        self.commit_first(store, first)
+        self.stage(store, second)
+        self.run_tool("activate", store)
+        self.run_tool("commit", store)
+        leased = self.status(store)["active"]
+
+        control = self.root / "lease-control"
+        control.mkdir()
+        ready = control / "ready"
+        proceed = control / "proceed"
+        output = control / "output.json"
+        process = subprocess.Popen(
+            self.tool_command(
+                "consume",
+                store,
+                sys.executable,
+                self.consumer,
+                ready,
+                proceed,
+                output,
+            ),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        deadline = time.monotonic() + 10
+        while not ready.exists() and process.poll() is None:
+            if time.monotonic() >= deadline:
+                process.kill()
+                self.fail("controlled consumer did not acquire the lease")
+            time.sleep(0.01)
+        self.assertIsNone(process.poll())
+
+        self.stage(store, third)
+        self.run_tool("activate", store)
+        self.run_tool("commit", store)
+        self.stage(store, fourth)
+        reused = store / "slots" / leased["slot"] / "payload"
+        self.assertEqual(reused.read_bytes(), fourth[0].read_bytes())
+        proceed.write_text("go\n", encoding="ascii")
+        stdout, stderr = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertNotIn(b"/slots/", stdout + stderr)
+        observed = json.loads(output.read_text(encoding="ascii"))
+        self.assertEqual(
+            bytes.fromhex(observed["payload_hex"]), second[0].read_bytes()
+        )
+        self.assertEqual(observed["receipt"]["generation"], 6)
+        self.assertEqual(observed["receipt"]["system_id"], SYSTEM_ID)
+        self.assertEqual(observed["receipt"]["release_id"], "lease-r2")
+        self.assertEqual(observed["receipt"]["sequence"], 2)
+        self.assertEqual(
+            observed["receipt"]["payload_sha256"],
+            hashlib.sha256(second[0].read_bytes()).hexdigest(),
+        )
+
+    def test_lease_rejects_path_metadata_and_state_tampering(self):
+        def prepare(name):
+            store = self.initialize(name)
+            release = self.release(f"{name}-r1", 1)
+            self.commit_first(store, release)
+            active = self.status(store)["active"]
+            return store, release, store / "slots" / active["slot"] / "payload"
+
+        cases = []
+        store, _, payload = prepare("lease-hardlink")
+        os.link(payload, self.root / "lease-hardlink-alias")
+        cases.append((store, payload))
+
+        store, release, payload = prepare("lease-symlink")
+        payload.unlink()
+        payload.symlink_to(release[0])
+        cases.append((store, payload))
+
+        store, _, payload = prepare("lease-mode")
+        payload.chmod(0o400)
+        cases.append((store, payload))
+
+        store, _, payload = prepare("lease-state")
+        state_path = store / "state.json"
+        envelope = json.loads(state_path.read_text(encoding="ascii"))
+        envelope["checksum"] = "0" * 64
+        state_path.write_text(
+            json.dumps(envelope, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="ascii",
+        )
+        cases.append((store, payload))
+
+        store, _, payload = prepare("lease-state-reference")
+        state_path = store / "state.json"
+        envelope = json.loads(state_path.read_text(encoding="ascii"))
+        envelope["record"]["active"]["release_id"] = "substituted-release"
+        record_data = SLOT_STATE.canonical(envelope["record"])
+        envelope["checksum"] = hashlib.sha256(record_data).hexdigest()
+        state_path.write_bytes(SLOT_STATE.canonical(envelope))
+        cases.append((store, payload))
+
+        for store, payload in cases:
+            with self.subTest(store=store.name):
+                result, _ = self.consume_once(store, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(
+                    result.stderr,
+                    b"atom-loops: active consumption lease rejected\n",
+                )
+                self.assertNotIn(str(payload).encode("ascii"), result.stderr)
+                self.assertNotIn(b"/slots/", result.stderr)
+
+    def test_receipt_mismatch_fails_before_handoff(self):
+        store = self.initialize("receipt-store")
+        release = self.release("receipt-r1", 1)
+        self.commit_first(store, release)
+        with SLOT_STATE.StoreLock(store) as locked:
+            record, manifests = SLOT_STATE.load_state(locked)
+            descriptor, receipt_data = SLOT_STATE.open_active_lease(
+                locked, record, manifests
+            )
+            try:
+                receipt = json.loads(receipt_data)
+                changes = {
+                    "file_inode": receipt["file_inode"] + 1,
+                    "file_mode": 0o400,
+                    "generation": receipt["generation"] + 1,
+                    "payload_sha256": "0" * 64,
+                    "payload_size": receipt["payload_size"] + 1,
+                    "release_id": "receipt-other",
+                    "sequence": receipt["sequence"] + 1,
+                    "system_id": "other-os",
+                }
+                for field, value in changes.items():
+                    with self.subTest(field=field):
+                        changed = dict(receipt)
+                        changed[field] = value
+                        with self.assertRaises(SLOT_STATE.SlotError):
+                            SLOT_STATE.validate_lease(
+                                descriptor,
+                                SLOT_STATE.canonical(changed),
+                                record=record,
+                                reference=record["active"],
+                                require_link=True,
+                            )
+                with self.assertRaises(SLOT_STATE.SlotError):
+                    SLOT_STATE.validate_lease(
+                        descriptor,
+                        json.dumps(receipt, indent=2).encode("ascii") + b"\n",
+                        record=record,
+                        reference=record["active"],
+                        require_link=True,
+                    )
+            finally:
+                os.close(descriptor)
 
 
 def main():

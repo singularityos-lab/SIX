@@ -227,6 +227,49 @@ six_mts_freespace(vm_object_t object, vm_pindex_t start, vm_size_t size)
 	six_mts_uncharge(sc, (u_int)freed);
 }
 
+/*
+ * ------------------------------------------------------------------------
+ * Phase 2: admission control.
+ *
+ * pgo_can_alloc_page means three different things by caller: at
+ * vm_fault.c:1359 a false return is FAULT_FAILURE (a SIGSEGV -- a kill); at
+ * vm_page.c:2117 it is NULL then FAULT_RESTART; at vm_page.c:4977 it is
+ * VM_PAGER_AGAIN.  MTS treats an over-quota mapping as a kill and does NOT
+ * edit vm_fault.c to convert the kill into a stall; that choice is the one
+ * thing that would require touching the fault path, and it is declined.
+ * ------------------------------------------------------------------------
+ */
+
+/*
+ * six_mts_can_alloc_page()  <-  tmpfs_can_alloc_page (fs/tmpfs/tmpfs_subr.c:302)
+ *
+ * Admit a new page only if the bound domain has at least PAGE_SIZE of MEMORY
+ * headroom.  The relational operator is the mutation target of P2-N2 (> to >=)
+ * and the whole body is the target of P2-N1 (unconditional true).
+ */
+boolean_t
+six_mts_can_alloc_page(vm_object_t object, vm_pindex_t pindex)
+{
+	struct six_mts_softc *sc;
+	struct six_domain_status status;
+
+	if ((object->flags & OBJ_SIX_MTS) == 0)
+		return (TRUE);
+	sc = object->un_pager.swp.swp_priv;
+	if (sc == NULL || sc->sm_domain == NULL)
+		return (TRUE);
+	/*
+	 * A page already backed by swap is not a new charge, so never veto it:
+	 * this is the same double-count guard six_mts_page_inserted() applies.
+	 */
+	if (vm_pager_has_page(object, pindex, NULL, NULL))
+		return (TRUE);
+	six_domain_snapshot(sc->sm_domain, &status);
+	if (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] + PAGE_SIZE >
+	    status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY])
+		return (FALSE);
+	return (TRUE);
+}
 
 #ifndef SIX_MTS_HOST_HARNESS
 /*
@@ -252,6 +295,7 @@ struct pagerops six_mts_pager_ops = {
 	.pgo_freespace = six_mts_freespace,
 	.pgo_page_inserted = six_mts_page_inserted,
 	.pgo_page_removed = six_mts_page_removed,
+	.pgo_can_alloc_page = six_mts_can_alloc_page,
 };
 
 /*

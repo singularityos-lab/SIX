@@ -1106,6 +1106,46 @@ six_handle_table_get(struct proc *p, struct six_handle_table **tablep)
 	return (0);
 }
 
+/*
+ * six_handle_domain_borrow()
+ *
+ * Return a held reference to the MTS domain control record bound to p's task,
+ * together with the domain generation the task was admitted under, or NULL if
+ * p carries no SIX handle table or no bound domain.
+ *
+ * This is the cheap sibling of six_handle_table_get(): it takes PROC_LOCK only
+ * long enough to read p_six_handles and sht_domain_control, holds the domain
+ * with six_domain_hold(), and returns.  It deliberately skips the credential
+ * shadow gate and six_handle_context_verify() that six_handle_table_get()
+ * runs, because the only caller is the MTS pager's pgo_alloc (vm/six_mts_pager.c),
+ * which binds the domain once in the mmap/exec context of the mapping process.
+ * It is never called on the fault path, where PROC_LOCK cannot be taken under
+ * the vm_object write lock (the exact reason the pager binds at alloc time and
+ * never resolves a domain per fault).  The returned reference must be released
+ * with six_domain_drop().
+ */
+struct six_domain *
+six_handle_domain_borrow(struct proc *p, uint64_t *generationp)
+{
+	struct six_handle_table *table;
+	struct six_domain *domain;
+
+	if (SV_PROC_ABI(p) != SV_ABI_SIX)
+		return (NULL);
+	PROC_LOCK(p);
+	table = p->p_six_handles;
+	if (table == NULL || table->sht_domain_control == NULL) {
+		PROC_UNLOCK(p);
+		return (NULL);
+	}
+	domain = table->sht_domain_control;
+	six_domain_hold(domain);
+	if (generationp != NULL)
+		*generationp = table->sht_domain_generation;
+	PROC_UNLOCK(p);
+	return (domain);
+}
+
 static int
 six_handle_copyin(const struct six_handle *user_handle,
     struct six_handle *handle)

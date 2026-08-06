@@ -3,29 +3,43 @@
  *
  * SIX Memory-Tiering Subsystem (MTS) pager.
  *
- * Phase 0: dynamic pager-type registration and vm_object lifecycle only.
+ * Phase 0: dynamic pager-type registration and vm_object lifecycle.
+ * Phase 1: per-object domain binding + MEMORY charge accounting.
+ * Phase 2: admission control through pgo_can_alloc_page.
+ * Phase 5: sysctl reporting and SYSINIT registration.
  *
  * MTS claims exactly one dynamic pager type derived from OBJT_SWAP.  The swap
  * pager gates on the OBJ_SWAP object flag rather than on type == OBJT_SWAP
  * (swap_pager.c:581, 608, 1093, 1278, 1371, 1918, 2492), so an OBJT_SWAP-
  * derived dynamic type runs the swap machinery unmodified once its objects
  * carry OBJ_SWAP.  Every swap op left NULL in six_mts_pager_ops is inherited
- * from swappagerops through the FIX() mechanism in vm_pager_alloc_dyn_type()
- * (vm_pager.c:414-437).
+ * from swappagerops through FIX() in vm_pager_alloc_dyn_type()
+ * (vm_pager.c:414-437).  This mirrors, op-for-op, the in-tree template
+ * tmpfs_pager_ops (fs/tmpfs/tmpfs_subr.c:305).
  *
- * This mirrors, op-for-op, the in-tree template tmpfs_pager_ops
- * (fs/tmpfs/tmpfs_subr.c:305) and its allocator tmpfs_pager_alloc
- * (fs/tmpfs/tmpfs_subr.c:88).  No memory charging is performed here; that is
- * introduced in Phase 1.
+ * The accounting core (six_mts_charge/uncharge and the pgo_page_inserted,
+ * pgo_page_removed, pgo_freespace and pgo_can_alloc_page ops) carries the
+ * pager's own mtx_lock() calls and is compiled both into the kernel and into
+ * the host test harness so that the same source is raced and mutated by the
+ * suite in tools/six/mts/.
  */
 
+#ifdef SIX_MTS_HOST_HARNESS
+#include "six-mts-pager-harness.h"
+#else /* !SIX_MTS_HOST_HARNESS */
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mutex.h>
+#include <sys/proc.h>
+#include <sys/queue.h>
+#include <sys/rwlock.h>
+#include <sys/sysctl.h>
 #include <sys/user.h>		/* KVME_TYPE_SWAP */
+
+#include <machine/atomic.h>
 
 #include <vm/vm.h>
 #include <vm/vm_param.h>
@@ -33,11 +47,193 @@
 #include <vm/vm_page.h>
 #include <vm/vm_pager.h>
 #include <vm/swap_pager.h>
+
+#include <security/mac_six/six_domain.h>
+#include <six/six_handle.h>
+#endif /* SIX_MTS_HOST_HARNESS */
+
 #include <vm/six_mts_pager.h>
 
+#ifndef SIX_MTS_HOST_HARNESS
 static MALLOC_DEFINE(M_SIX_MTS, "six_mts", "SIX MTS pager private data");
 
 int	six_mts_pager_type = -1;
+#endif
+
+volatile uint64_t six_mts_total_charged;
+
+/*
+ * ------------------------------------------------------------------------
+ * Phase 1: MEMORY charge accounting.
+ *
+ * Every resident page of an MTS object costs one SIX_DOMAIN_CHARGE_MEMORY
+ * charge of PAGE_SIZE against the object's bound domain.  The charge records
+ * are held on a fungible LIFO stack in the softc; sm_charged mirrors the stack
+ * depth in bytes and six_mts_total_charged mirrors the sum across all objects.
+ * Only the stack manipulation and the two counters are guarded by sm_lock; the
+ * domain charge_acquire/release calls (which take the domain's own lock) run
+ * outside sm_lock to keep sm_lock a leaf.
+ * ------------------------------------------------------------------------
+ */
+
+/*
+ * six_mts_charge()
+ *
+ * Add npages PAGE_SIZE charges.  Modelled on tmpfs_page_inserted's counter
+ * bump (fs/tmpfs/tmpfs_subr.c:262-263) but against the SIX domain rather than
+ * a tmpfs mount.  The increment of sm_charged is the mutation target of the
+ * P1-N1 negative control.
+ */
+void
+six_mts_charge(struct six_mts_softc *sc, u_int npages)
+{
+	struct six_mts_charge_node *node;
+	struct six_domain_charge *charge;
+	u_int i;
+	int error;
+
+	for (i = 0; i < npages; i++) {
+		error = six_domain_charge_acquire(sc->sm_domain,
+		    SIX_DOMAIN_CHARGE_MEMORY, PAGE_SIZE, sc->sm_generation,
+		    &charge);
+		/*
+		 * page_inserted runs after admission (six_mts_can_alloc_page)
+		 * has reserved headroom, so acquire is not expected to fail; a
+		 * failure means the resident state and the charge diverged, so
+		 * stop rather than leave a half charge.
+		 */
+		if (error != 0)
+			break;
+		node = malloc(sizeof(*node), M_SIX_MTS, M_WAITOK);
+		node->scn_charge = charge;
+
+		mtx_lock(&sc->sm_lock);
+		SLIST_INSERT_HEAD(&sc->sm_charges, node, scn_link);
+		sc->sm_charged += PAGE_SIZE;
+		mtx_unlock(&sc->sm_lock);
+
+		atomic_add_64(&six_mts_total_charged, PAGE_SIZE);
+	}
+}
+
+/*
+ * six_mts_uncharge()
+ *
+ * Release up to npages charges (SIX_MTS_UNCHARGE_ALL drains the stack).
+ * Modelled on tmpfs_page_removed's counter decrement
+ * (fs/tmpfs/tmpfs_subr.c:293-300).  The decrement of sm_charged is the
+ * mutation target of the P1-N2 negative control.
+ */
+void
+six_mts_uncharge(struct six_mts_softc *sc, u_int npages)
+{
+	struct six_mts_charge_node *node;
+	u_int i;
+
+	for (i = 0; i < npages; i++) {
+		mtx_lock(&sc->sm_lock);
+		node = SLIST_FIRST(&sc->sm_charges);
+		if (node == NULL) {
+			mtx_unlock(&sc->sm_lock);
+			break;
+		}
+		SLIST_REMOVE_HEAD(&sc->sm_charges, scn_link);
+		sc->sm_charged -= PAGE_SIZE;
+		mtx_unlock(&sc->sm_lock);
+
+		six_domain_charge_release(node->scn_charge);
+		free(node, M_SIX_MTS);
+
+		atomic_subtract_64(&six_mts_total_charged, PAGE_SIZE);
+	}
+}
+
+/*
+ * six_mts_charged()
+ *
+ * Read the object's current MEMORY footprint under sm_lock.
+ */
+uint64_t
+six_mts_charged(struct six_mts_softc *sc)
+{
+	uint64_t bytes;
+
+	mtx_lock(&sc->sm_lock);
+	bytes = sc->sm_charged;
+	mtx_unlock(&sc->sm_lock);
+	return (bytes);
+}
+
+/*
+ * six_mts_page_inserted()  <-  tmpfs_page_inserted (fs/tmpfs/tmpfs_subr.c:248)
+ *
+ * Charge one page unless it is already backed by swap, which would double
+ * count it.  The vm_pager_has_page() guard is the exact guard tmpfs uses and
+ * the one the P2-N3 negative control removes.
+ */
+void
+six_mts_page_inserted(vm_object_t object, vm_page_t m)
+{
+	struct six_mts_softc *sc;
+
+	if ((object->flags & OBJ_SIX_MTS) == 0)
+		return;
+	sc = object->un_pager.swp.swp_priv;
+	if (sc == NULL || sc->sm_domain == NULL)
+		return;
+	if (!vm_pager_has_page(object, m->pindex, NULL, NULL))
+		six_mts_charge(sc, 1);
+}
+
+/*
+ * six_mts_page_removed()  <-  tmpfs_page_removed (fs/tmpfs/tmpfs_subr.c:267)
+ *
+ * Uncharge one page unless it is still backed by swap.  Making this a no-op is
+ * the P1-N4 negative control (a leak the zero-final assertion catches).
+ */
+void
+six_mts_page_removed(vm_object_t object, vm_page_t m)
+{
+	struct six_mts_softc *sc;
+
+	if ((object->flags & OBJ_SIX_MTS) == 0)
+		return;
+	sc = object->un_pager.swp.swp_priv;
+	if (sc == NULL || sc->sm_domain == NULL)
+		return;
+	if (!vm_pager_has_page(object, m->pindex, NULL, NULL))
+		six_mts_uncharge(sc, 1);
+}
+
+/*
+ * six_mts_freespace()  <-  tmpfs_pager_freespace (fs/tmpfs/tmpfs_subr.c:224)
+ *
+ * Free the swap for [start, start+size) and uncharge exactly the count swap
+ * reports freed.  Uncharging a fixed 1 instead of that count is the P1-N5
+ * negative control (caught by a multi-page free).
+ */
+void
+six_mts_freespace(vm_object_t object, vm_pindex_t start, vm_size_t size)
+{
+	struct six_mts_softc *sc;
+	vm_size_t freed;
+
+	swap_pager_freespace(object, start, size, &freed);
+	if ((object->flags & OBJ_SIX_MTS) == 0 || freed == 0)
+		return;
+	sc = object->un_pager.swp.swp_priv;
+	if (sc == NULL || sc->sm_domain == NULL)
+		return;
+	six_mts_uncharge(sc, (u_int)freed);
+}
+
+
+#ifndef SIX_MTS_HOST_HARNESS
+/*
+ * ------------------------------------------------------------------------
+ * Kernel pager plumbing (not compiled into the host harness).
+ * ------------------------------------------------------------------------
+ */
 
 static vm_object_t	six_mts_pager_alloc(void *handle, vm_ooffset_t size,
 			    vm_prot_t prot, vm_ooffset_t offset,
@@ -45,48 +241,29 @@ static vm_object_t	six_mts_pager_alloc(void *handle, vm_ooffset_t size,
 static void		six_mts_pager_dealloc(vm_object_t object);
 
 /*
- * Only pgo_alloc and pgo_dealloc are provided; every other op is inherited
- * from swappagerops by FIX() at registration.  pgo_kvme_type is not a function
- * pointer and is therefore NOT touched by FIX(); it is set to KVME_TYPE_SWAP so
- * that procstat/kinfo report these objects as swap-backed, matching their
- * underlying storage.
- *
- * Fidelity: modelled on tmpfs_pager_ops (fs/tmpfs/tmpfs_subr.c:305-317).  MTS
- * overrides fewer ops than tmpfs because Phase 0 adds no accounting; the tmpfs
- * writecount / freespace / page_inserted / page_removed / can_alloc_page
- * overrides are Phase 1+ concerns and are intentionally absent here.
+ * Only pgo_alloc, pgo_dealloc and the four accounting ops are provided; every
+ * other op is inherited from swappagerops by FIX() at registration.
+ * pgo_kvme_type is an int, not in the FIX() list, so it keeps KVME_TYPE_SWAP.
  */
 struct pagerops six_mts_pager_ops = {
 	.pgo_kvme_type = KVME_TYPE_SWAP,
 	.pgo_alloc = six_mts_pager_alloc,
 	.pgo_dealloc = six_mts_pager_dealloc,
+	.pgo_freespace = six_mts_freespace,
+	.pgo_page_inserted = six_mts_page_inserted,
+	.pgo_page_removed = six_mts_page_removed,
 };
 
 /*
- * six_mts_pager_alloc()
+ * six_mts_pager_alloc()  <-  tmpfs_pager_alloc (fs/tmpfs/tmpfs_subr.c:88)
  *
- * Mirror of tmpfs_pager_alloc (fs/tmpfs/tmpfs_subr.c:88-101):
- *   - vm_object_allocate_dyn() with OBJ_COLORED | OBJ_SWAP.  The OBJ_SWAP flag
- *     is what makes _vm_object_allocate() initialise the swap pctrie
- *     (vm_object.c:236-239); without it the swap machinery's OBJ_SWAP asserts
- *     fail and the object has no swp_blks trie.
- *   - swap_pager_init_object() (swap_pager.c:776-789) completes swap-pager
- *     state.  Called with handle == NULL and cred == NULL, exactly as tmpfs
- *     does, so no swap reservation / crhold happens in Phase 0.
- *
- * The swp_priv attachment and the OBJ_SIX_MTS flag set mirror the assignment
- * tmpfs performs in its node-creation path (fs/tmpfs/tmpfs_subr.c:666-667:
- * "swp_priv = nnode; vm_object_set_flag(..., OBJ_TMPFS)").  MTS objects are
- * created through the generic vm_pager_allocate() path rather than a bespoke
- * node path, so the attachment is folded into pgo_alloc, on the freshly
- * allocated object before vm_pager_allocate() publishes it (the object is not
- * yet on any list and its type is set by vm_pager_allocate() only after this
- * returns, so no lock is required for vm_object_set_flag(), which is a plain
- * "flags |= bits" at vm_object.h:295-298).
- *
- * Like tmpfs_pager_alloc, this does not NULL-check the object:
- * vm_object_allocate_dyn() uses uma_zalloc(..., M_WAITOK) (vm_object.c:434-442)
- * and never returns NULL.
+ * Allocate the OBJT_SWAP-derived object (OBJ_COLORED | OBJ_SWAP so the swap
+ * pctrie is initialised at vm_object.c:236) and complete swap state with
+ * swap_pager_init_object().  Then resolve the caller's MTS domain ONCE here,
+ * in the mmap/exec context, with six_handle_domain_borrow(); the fault path
+ * never resolves a domain.  A caller with no bound domain gets a working
+ * swap-backed object with charging disabled, so an MTS mapping degrades to
+ * plain swap rather than failing.
  */
 static vm_object_t
 six_mts_pager_alloc(void *handle, vm_ooffset_t size, vm_prot_t prot,
@@ -94,14 +271,21 @@ six_mts_pager_alloc(void *handle, vm_ooffset_t size, vm_prot_t prot,
 {
 	vm_object_t object;
 	struct six_mts_softc *sc;
+	struct six_domain *domain;
+	uint64_t generation;
 
 	MPASS(handle == NULL);
 	MPASS(offset == 0);
+
+	generation = 0;
+	domain = six_handle_domain_borrow(curproc, &generation);
 
 	object = vm_object_allocate_dyn(six_mts_pager_type, size,
 	    OBJ_COLORED | OBJ_SWAP);
 	if (!swap_pager_init_object(object, NULL, NULL, size, 0)) {
 		vm_object_deallocate(object);
+		if (domain != NULL)
+			six_domain_drop(domain);
 		return (NULL);
 	}
 
@@ -109,6 +293,11 @@ six_mts_pager_alloc(void *handle, vm_ooffset_t size, vm_prot_t prot,
 	sc->sm_magic = SIX_MTS_SOFTC_MAGIC;
 	sc->sm_object = object;
 	sc->sm_size = object->size;
+	sc->sm_tier = -1;
+	sc->sm_domain = domain;
+	sc->sm_generation = generation;
+	mtx_init(&sc->sm_lock, "six mts", NULL, MTX_DEF);
+	SLIST_INIT(&sc->sm_charges);
 	object->un_pager.swp.swp_priv = sc;
 	vm_object_set_flag(object, OBJ_SIX_MTS);
 
@@ -118,22 +307,12 @@ six_mts_pager_alloc(void *handle, vm_ooffset_t size, vm_prot_t prot,
 /*
  * six_mts_pager_dealloc()
  *
- * Phase 0 teardown: release the MTS softc, then chain to the swap pager's own
- * teardown.  swap_pager_dealloc() (swap_pager.c:865-909) is static, so it is
- * reached through pagertab[OBJT_SWAP] -- the exact same function the FIX()
- * mechanism (vm_pager.c:414-437) would have inlined into pgo_dealloc had this
- * op been left NULL.  Overriding pgo_dealloc (instead of inheriting it) is the
- * minimal way to run MTS-owned cleanup: the softc is allocated in pgo_alloc, so
- * it must be freed here.
- *
- * Ordering: the softc is freed and swp_priv NULLed while the object is still
- * typed as MTS and still OBJ_SWAP; the chained swap_pager_dealloc() then frees
- * the swap metadata, sets type = OBJT_DEAD and clears OBJ_SWAP.  The caller
- * (vm_object_terminate -> vm_pager_deallocate) holds the object write lock and
- * has already set OBJ_DEAD, satisfying the KASSERT at swap_pager.c:869 -- the
- * same invariant tmpfs relies on for its FIX()-inherited dealloc.
- *
- * Phase 0 owns no charge, so freeing swp_priv is the whole of MTS teardown.
+ * Release every outstanding charge, drop the domain reference, destroy the
+ * lock, free the softc, then chain to the swap pager's own teardown through
+ * pagertab[OBJT_SWAP] (swap_pager_dealloc is static; this is the exact
+ * function FIX() would have inlined).  The caller holds the object write lock
+ * and has set OBJ_DEAD, satisfying swap_pager_dealloc's KASSERT
+ * (swap_pager.c:869).
  */
 static void
 six_mts_pager_dealloc(vm_object_t object)
@@ -146,7 +325,14 @@ six_mts_pager_dealloc(vm_object_t object)
 	if (sc != NULL) {
 		MPASS(sc->sm_magic == SIX_MTS_SOFTC_MAGIC);
 		MPASS(sc->sm_object == object);
+		six_mts_uncharge(sc, SIX_MTS_UNCHARGE_ALL);
+		KASSERT(sc->sm_charged == 0,
+		    ("six mts: object %p leaked %ju charged bytes", object,
+		    (uintmax_t)sc->sm_charged));
 		object->un_pager.swp.swp_priv = NULL;
+		if (sc->sm_domain != NULL)
+			six_domain_drop(sc->sm_domain);
+		mtx_destroy(&sc->sm_lock);
 		free(sc, M_SIX_MTS);
 	}
 
@@ -154,14 +340,33 @@ six_mts_pager_dealloc(vm_object_t object)
 }
 
 /*
- * six_mts_pager_register()
- *
- * Mirror of tmpfs_subr_init (fs/tmpfs/tmpfs_subr.c:368-372).  base_type
- * OBJT_SWAP drives the FIX() inheritance that fills every op left NULL in
- * six_mts_pager_ops (getpages, getpages_async, putpages, haspage,
- * pageunswapped, update_writecount, release_writecount, freespace, ...) from
- * swappagerops.  Returns EINVAL if no dynamic slot is free (all 6 remaining
- * OBJT_FIRST_DYN..15 slots taken), matching tmpfs.
+ * ------------------------------------------------------------------------
+ * Phase 5: sysctl reporting.
+ * ------------------------------------------------------------------------
+ */
+static SYSCTL_NODE(_vm, OID_AUTO, six_mts, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+    "SIX memory-tiering pager");
+
+SYSCTL_INT(_vm_six_mts, OID_AUTO, pager_type, CTLFLAG_RD,
+    &six_mts_pager_type, 0,
+    "Dynamic pager type claimed by MTS, or -1 if unregistered");
+
+static int
+six_mts_sysctl_charged(SYSCTL_HANDLER_ARGS)
+{
+	uint64_t value;
+
+	value = atomic_load_64(&six_mts_total_charged);
+	return (sysctl_handle_64(oidp, &value, 0, req));
+}
+
+SYSCTL_PROC(_vm_six_mts, OID_AUTO, charged,
+    CTLTYPE_U64 | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
+    six_mts_sysctl_charged, "QU",
+    "Bytes currently charged to MEMORY across all MTS objects");
+
+/*
+ * six_mts_pager_register()  <-  tmpfs_subr_init (fs/tmpfs/tmpfs_subr.c:368)
  */
 int
 six_mts_pager_register(void)
@@ -174,11 +379,7 @@ six_mts_pager_register(void)
 }
 
 /*
- * six_mts_pager_unregister()
- *
- * Mirror of tmpfs_subr_uninit (fs/tmpfs/tmpfs_subr.c:384-388).  Provided for
- * symmetry and for the host test harness; the compiled-in subsystem has no
- * unload path, so it is not wired to a SYSUNINIT.
+ * six_mts_pager_unregister()  <-  tmpfs_subr_uninit (fs/tmpfs/tmpfs_subr.c:384)
  */
 void
 six_mts_pager_unregister(void)
@@ -197,12 +398,11 @@ six_mts_pager_sysinit(void *arg __unused)
 }
 
 /*
- * Register strictly after vm_pager_init().  vm_pager_init() runs inside
- * vm_mem_init() at SI_SUB_VM / SI_ORDER_FIRST (vm_init.c:101, :160) and is what
- * initialises pagertab_lock (vm_pager.c:178).  SI_SUB_KMEM (0x1800000) is a
- * whole subsystem later than SI_SUB_VM (0x1000000), so the lock and the static
- * pagertab[OBJT_SWAP] = &swappagerops entry are both fully in place.  (An
- * equally valid choice would be SI_SUB_VM / SI_ORDER_ANY, which also sorts
- * strictly after SI_ORDER_FIRST.)
+ * Register strictly after vm_pager_init() (SI_SUB_VM/SI_ORDER_FIRST), which
+ * initialises pagertab_lock (vm_pager.c:178).  SI_SUB_KMEM sorts strictly
+ * later, so the lock and the static pagertab[OBJT_SWAP] entry are both in
+ * place.
  */
 SYSINIT(six_mts_pager, SI_SUB_KMEM, SI_ORDER_ANY, six_mts_pager_sysinit, NULL);
+
+#endif /* !SIX_MTS_HOST_HARNESS */

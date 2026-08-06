@@ -82,6 +82,13 @@ struct g_verity_softc {
 	uint64_t	 sc_failures;
 };
 
+/*
+ * Root-mount admission predicate (used by vfs_mountroot.c).  True only for a
+ * provider this class created in single-payload mode, i.e. one verified against
+ * the compiled-in anchor.
+ */
+bool	g_verity_is_anchored_root(const char *devname);
+
 #endif	/* _KERNEL */
 
 /*

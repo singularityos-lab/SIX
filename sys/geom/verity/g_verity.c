@@ -1012,6 +1012,40 @@ g_verity_taste(struct g_class *mp, struct g_provider *pp, int flags)
 	return (gp);
 }
 
+/*
+ * Root-mount admission predicate for vfs_mountroot.c (K2).  A provider counts
+ * as an anchor-verified root only if this class created it in single-payload
+ * mode, so its whole tree was proven against the compiled-in anchor.  The
+ * two-provider gctl mode does NOT qualify: its root hash comes from userland,
+ * not from the signed kernel, so trusting it as the pivot target would defeat
+ * the point.
+ */
+bool
+g_verity_is_anchored_root(const char *devname)
+{
+	static const char devpfx[] = "/dev/";
+	struct g_provider *pp;
+	struct g_verity_softc *sc;
+	bool ok;
+
+	if (devname == NULL || devname[0] == '\0')
+		return (false);
+	if (strncmp(devname, devpfx, sizeof(devpfx) - 1) == 0)
+		devname += sizeof(devpfx) - 1;
+
+	g_topology_lock();
+	pp = g_provider_by_name(devname);
+	ok = false;
+	if (pp != NULL && pp->geom != NULL && pp->geom->class != NULL &&
+	    strcmp(pp->geom->class->name, G_VERITY_CLASS_NAME) == 0) {
+		sc = pp->geom->softc;
+		if (sc != NULL && sc->sc_single)
+			ok = true;
+	}
+	g_topology_unlock();
+	return (ok);
+}
+
 static void
 g_verity_config(struct gctl_req *req, struct g_class *mp, const char *verb)
 {

@@ -99,6 +99,14 @@ void	six_mts_page_removed(vm_object_t object, vm_page_t m);
 void	six_mts_freespace(vm_object_t object, vm_pindex_t start, vm_size_t size);
 boolean_t six_mts_can_alloc_page(vm_object_t object, vm_pindex_t pindex);
 
+/*
+ * Phase 3: tier placement.  six_mts_tier_for() is the pure tier-selection core
+ * (compiled host side too); six_mts_tier_place() applies the NUMA policy and is
+ * kernel only.
+ */
+int	six_mts_tier_for(struct six_domain *domain, int ndomains);
+void	six_mts_tier_place(vm_object_t object, int tier);
+
 /* Running total of bytes charged across every MTS object; drives the sysctl. */
 extern volatile uint64_t six_mts_total_charged;
 

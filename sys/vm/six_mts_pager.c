@@ -337,13 +337,17 @@ six_mts_pager_alloc(void *handle, vm_ooffset_t size, vm_prot_t prot,
 	sc->sm_magic = SIX_MTS_SOFTC_MAGIC;
 	sc->sm_object = object;
 	sc->sm_size = object->size;
-	sc->sm_tier = -1;
 	sc->sm_domain = domain;
 	sc->sm_generation = generation;
+	sc->sm_tier = domain != NULL ? six_mts_tier_for(domain, vm_ndomains) : -1;
 	mtx_init(&sc->sm_lock, "six mts", NULL, MTX_DEF);
 	SLIST_INIT(&sc->sm_charges);
 	object->un_pager.swp.swp_priv = sc;
 	vm_object_set_flag(object, OBJ_SIX_MTS);
+
+	/* Phase 3: bias the object's pages toward its tier's NUMA domain. */
+	if (sc->sm_tier >= 0)
+		six_mts_tier_place(object, sc->sm_tier);
 
 	return (object);
 }
@@ -388,7 +392,7 @@ six_mts_pager_dealloc(vm_object_t object)
  * Phase 5: sysctl reporting.
  * ------------------------------------------------------------------------
  */
-static SYSCTL_NODE(_vm, OID_AUTO, six_mts, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+SYSCTL_NODE(_vm, OID_AUTO, six_mts, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
     "SIX memory-tiering pager");
 
 SYSCTL_INT(_vm_six_mts, OID_AUTO, pager_type, CTLFLAG_RD,

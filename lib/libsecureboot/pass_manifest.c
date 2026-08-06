@@ -92,6 +92,19 @@ pass_manifest(const char *path, const char *prefix)
 	md->update(&ctx.vtable, content, st.st_size);
 	md->out(&ctx.vtable, digest);
 
+#ifdef VE_PCR_SUPPORT
+	/*
+	 * Measured boot: extend PCR 9 with the veriexec manifest.  This is
+	 * the exact hash just computed above; feeding the manifest content
+	 * makes the firmware compute the same H(manifest) and extend
+	 * PCR 9 := H(PCR9 || H(manifest)).  PCR 9 therefore transitively
+	 * covers every fingerprint in the manifest: a different manifest
+	 * yields a different PCR 9 (Phase 2.1, Control 1).
+	 */
+	(void)ve_pcr_extend(9, (const unsigned char *)content, st.st_size,
+	    "veriexec-manifest");
+#endif
+
 	if (prefix == NULL)
 		manifest_prefix[0] = '\0';
 	else

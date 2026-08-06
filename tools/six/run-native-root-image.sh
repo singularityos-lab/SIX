@@ -53,6 +53,27 @@ case "$allow_tcg" in
 		;;
 esac
 
+provenance=${SIX_PROVENANCE_MODE:-main}
+
+case "$provenance" in
+	main)
+		;;
+	candidate)
+		case "$run_id" in
+			candidate-*)
+				;;
+			*)
+				echo "candidate provenance requires a run ID that begins with candidate-" >&2
+				exit 2
+				;;
+		esac
+		;;
+	*)
+		echo "SIX_PROVENANCE_MODE must be main or candidate" >&2
+		exit 2
+		;;
+esac
+
 for command_name in awk chmod cloud-localds cmp cp df du find genisoimage git \
     grep mkdir openssl prlimit qemu-img qemu-system-x86_64 readelf \
     realpath rm sbsign sbverify sed sha256sum sort stat tail tee timeout tr wc; do
@@ -142,11 +163,23 @@ test -z "$source_status" || {
 }
 source_commit=$(git -C "$root" rev-parse HEAD)
 source_tree=$(git -C "$root" rev-parse 'HEAD^{tree}')
+source_branch=$(git -C "$root" rev-parse --abbrev-ref HEAD)
+if [ "$source_branch" = HEAD ]; then
+	source_branch=detached
+fi
 origin_commit=$(git -C "$root" rev-parse origin/main)
-test "$source_commit" = "$origin_commit" || {
-	echo "local main does not match origin/main" >&2
-	exit 1
-}
+if [ "$provenance" = main ]; then
+	test "$source_commit" = "$origin_commit" || {
+		echo "local main does not match origin/main" >&2
+		exit 1
+	}
+else
+	test "$source_commit" != "$origin_commit" || {
+		echo "candidate provenance requires a commit that is not origin/main" >&2
+		exit 1
+	}
+	echo "SIX provenance is CANDIDATE: branch $source_branch commit $source_commit is not origin/main; this run is NOT a main-line certification" >&2
+fi
 
 manifest_value()
 {
@@ -845,6 +878,17 @@ evidence_files=$run_dir/evidence-files.sha256
 ) > "$evidence_files"
 evidence=$run_dir/evidence.manifest
 {
+	printf 'provenance_mode=%s\n' "$provenance"
+	printf 'provenance_branch=%s\n' "$source_branch"
+	if [ "$provenance" = main ]; then
+		printf '%s\n' 'certification=main-line'
+		printf '%s\n' \
+		    'certification_note=provenance is origin/main; this run is a main-line certification'
+	else
+		printf '%s\n' 'certification=candidate-only'
+		printf '%s\n' \
+		    'certification_note=provenance is a candidate branch and NOT origin/main; this run is NOT a main-line certification and must never be quoted as one'
+	fi
 	printf 'source_commit=%s\n' "$source_commit"
 	printf 'source_tree=%s\n' "$source_tree"
 	printf '%s\n' 'source_status=clean'
@@ -911,4 +955,9 @@ evidence=$run_dir/evidence.manifest
 } > "$evidence"
 
 require_free_floor
-printf 'SIX native launch-root image gate passed: %s\n' "$run_dir"
+if [ "$provenance" = main ]; then
+	printf 'SIX native launch-root image gate passed: %s\n' "$run_dir"
+else
+	printf 'SIX native launch-root image gate passed in CANDIDATE mode (branch %s, commit %s), NOT a main-line certification: %s\n' \
+	    "$source_branch" "$source_commit" "$run_dir"
+fi

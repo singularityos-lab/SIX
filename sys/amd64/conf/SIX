@@ -12,6 +12,7 @@ options		SIX_DEVELOPMENT_NATIVE
 options		MAC_SIX
 options		MAC_VERIEXEC
 options		MAC_VERIEXEC_SHA256
+options		GEOM_VERITY
 device		mac_veriexec_parser
 
 makeoptions	NEWVERS_ARGS+="TYPE=SIX REVISION=0.1 BRANCH=DEVELOPMENT"

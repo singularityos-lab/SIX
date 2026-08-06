@@ -2,6 +2,7 @@ SYSDIR?=${SRCTOP}/sys
 .include "${SYSDIR}/conf/kern.opts.mk"
 
 SUBDIR=	geom_cache \
+	geom_verity \
 	geom_concat \
 	geom_eli \
 	geom_flashmap \

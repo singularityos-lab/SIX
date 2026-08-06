@@ -58,8 +58,8 @@ openssl x509 -in "$signer_certs" -noout >/dev/null 2>&1 || {
 	exit 1
 }
 openssl x509 -in "$signer_certs" -text -noout |
-    grep -q 'Public Key Algorithm: rsaEncryption' || {
-	echo "the SIX boot manifest signer must use RSA" >&2
+    grep -q 'Public Key Algorithm: ED25519' || {
+	echo "the SIX boot manifest signer must use Ed25519" >&2
 	exit 1
 }
 
@@ -68,6 +68,10 @@ cert_public=$scratch/cert-public.der
 cert_public_pem=$scratch/cert-public.pem
 openssl pkey -in "$signing_key" -pubout -outform DER \
     -out "$key_public"
+if [ "$(wc -c < "$key_public")" -ne 44 ]; then
+	echo "the SIX signing key is not Ed25519" >&2
+	exit 1
+fi
 openssl x509 -in "$signer_certs" -pubkey -noout |
     openssl pkey -pubin -outform DER -out "$cert_public"
 cmp -s "$key_public" "$cert_public" || {
@@ -106,16 +110,16 @@ signature=$staging/manifest.sig
 certificates=$staging/manifest.certs
 inputs=$staging/six-boot-manifest.inputs
 raw_signature=$scratch/manifest.sig.raw
-openssl dgst -sha256 -sign "$signing_key" -out "$raw_signature" \
-    "$manifest"
+openssl pkeyutl -sign -rawin -inkey "$signing_key" \
+    -in "$manifest" -out "$raw_signature"
 {
 	printf '%s\n' '-----BEGIN SIGNATURE-----'
 	openssl base64 -in "$raw_signature"
 	printf '%s\n' '-----END SIGNATURE-----'
 } > "$signature"
 cp "$signer_certs" "$certificates"
-openssl dgst -sha256 -verify "$cert_public_pem" \
-    -signature "$raw_signature" "$manifest" >/dev/null
+openssl pkeyutl -verify -pubin -inkey "$cert_public_pem" \
+    -rawin -in "$manifest" -sigfile "$raw_signature" >/dev/null
 
 {
 	printf 'boot_file_count=%s\n' "$(wc -l < "$paths" | awk '{ print $1 }')"

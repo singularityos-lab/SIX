@@ -130,6 +130,9 @@ extern int six_mts_pager_type;
 int	six_mts_pager_register(void);
 void	six_mts_pager_unregister(void);
 
+/* Phase 5 integration seam: allocate an MTS object, or NULL if unregistered. */
+vm_object_t six_mts_object_alloc(vm_ooffset_t size, struct ucred *cred);
+
 #endif /* _KERNEL */
 #endif /* !SIX_MTS_HOST_HARNESS */
 

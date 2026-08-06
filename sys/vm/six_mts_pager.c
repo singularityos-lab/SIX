@@ -414,6 +414,27 @@ SYSCTL_PROC(_vm_six_mts, OID_AUTO, charged,
     "Bytes currently charged to MEMORY across all MTS objects");
 
 /*
+ * six_mts_object_alloc()
+ *
+ * Integration seam: create a swap-backed vm_object of the MTS type through the
+ * generic vm_pager_allocate() path (which dispatches to six_mts_pager_alloc).
+ * If the pager never registered -- no free dynamic slot, or the kernel was
+ * built without options SIX_MTS -- six_mts_pager_type is -1 and this returns
+ * NULL, so the caller falls back to a plain OBJT_SWAP object.  That fallback is
+ * exactly what the P5-N1 negative control observes: with MTS deliberately
+ * unregistered the mapping is ordinary swap and vm.six_mts.charged stays 0.
+ */
+vm_object_t
+six_mts_object_alloc(vm_ooffset_t size, struct ucred *cred)
+{
+
+	if (six_mts_pager_type == -1)
+		return (NULL);
+	return (vm_pager_allocate(six_mts_pager_type, NULL, size,
+	    VM_PROT_DEFAULT, 0, cred));
+}
+
+/*
  * six_mts_pager_register()  <-  tmpfs_subr_init (fs/tmpfs/tmpfs_subr.c:368)
  */
 int

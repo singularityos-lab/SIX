@@ -107,6 +107,10 @@ boolean_t six_mts_can_alloc_page(vm_object_t object, vm_pindex_t pindex);
 int	six_mts_tier_for(struct six_domain *domain, int ndomains);
 void	six_mts_tier_place(vm_object_t object, int tier);
 
+/* Phase 4: page migration between NUMA tiers (kernel only). */
+int	six_mts_migrate_page(vm_object_t object, vm_page_t m, int tier);
+int	six_mts_migrate_object(vm_object_t object, int tier);
+
 /* Running total of bytes charged across every MTS object; drives the sysctl. */
 extern volatile uint64_t six_mts_total_charged;
 

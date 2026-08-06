@@ -41,6 +41,79 @@
 
 MALLOC_DEFINE(M_TPM20, "tpm_buffer", "buffer for tpm 2.0 driver");
 
+/*
+ * The cdev read path (tpm20_read) rejects any thread other than the one
+ * that issued the write, which makes /dev/tpm0 unusable from in-kernel
+ * consumers.  For SIX measured boot the kernel itself must issue TPM 2.0
+ * commands (PCR_Extend, PolicyPCR, Unseal, ...), so we register the
+ * softc here and expose a self-contained transmit-and-collect path that
+ * bypasses the cdev owner-thread check entirely.  There is one TPM.
+ */
+static struct tpm_sc *tpm20_kern_sc;
+
+struct tpm_sc *
+tpm20_kernel_softc(void)
+{
+
+	return (tpm20_kern_sc);
+}
+
+/*
+ * Issue one command and collect its response, all under dev_lock.
+ * cmd/cmdlen is a fully marshalled TPM 2.0 command; the response is
+ * copied into rsp (up to rspcap) and its length returned via *rsplen.
+ * Mirrors the buffer discipline of tpm20_write()/tpm20_harvest(): fill
+ * sc->buf, TPM_TRANSMIT, then read back total_length bytes.
+ */
+int
+tpm20_transmit_cmd(struct tpm_sc *sc, const void *cmd, size_t cmdlen,
+    void *rsp, size_t rspcap, size_t *rsplen)
+{
+	int result;
+
+	if (sc == NULL)
+		return (ENXIO);
+	if (cmdlen < TPM_HEADER_SIZE || cmdlen > TPM_BUFSIZE)
+		return (EINVAL);
+
+	sx_xlock(&sc->dev_lock);
+
+	/* Wait for any previous response to be drained. */
+	while (sc->pending_data_length != 0)
+		cv_wait(&sc->buf_cv, &sc->dev_lock);
+
+	memcpy(sc->buf, cmd, cmdlen);
+	result = TPM_TRANSMIT(sc->dev, cmdlen);
+	if (result != 0) {
+		sc->pending_data_length = 0;
+		sc->total_length = 0;
+		sx_xunlock(&sc->dev_lock);
+		return (result);
+	}
+
+	/*
+	 * The transport left the full response in sc->buf and set
+	 * total_length/pending_data_length to its size.
+	 */
+	if (rsplen != NULL)
+		*rsplen = sc->total_length;
+	if (rsp != NULL && rspcap > 0) {
+		size_t n = MIN(rspcap, sc->total_length);
+
+		memcpy(rsp, sc->buf, n);
+		if (rsplen != NULL)
+			*rsplen = n;
+	}
+
+	/* This consumer drains the buffer itself; no cdev read follows. */
+	sc->pending_data_length = 0;
+	sc->total_length = 0;
+	cv_signal(&sc->buf_cv);
+
+	sx_xunlock(&sc->dev_lock);
+	return (0);
+}
+
 static void tpm20_discard_buffer(void *arg);
 #ifdef TPM_HARVEST
 static void tpm20_harvest(void *arg, int unused);
@@ -203,6 +276,9 @@ tpm20_init(struct tpm_sc *sc)
 	sc->pending_data_length = 0;
 	sc->total_length = 0;
 
+	/* Publish this softc for in-kernel consumers (SIX measured boot). */
+	tpm20_kern_sc = sc;
+
 	make_dev_args_init(&args);
 	args.mda_devsw = &tpm20_cdevsw;
 	args.mda_uid = UID_ROOT;
@@ -227,6 +303,9 @@ tpm20_init(struct tpm_sc *sc)
 void
 tpm20_release(struct tpm_sc *sc)
 {
+
+	if (tpm20_kern_sc == sc)
+		tpm20_kern_sc = NULL;
 
 #ifdef TPM_HARVEST
 	if (device_is_attached(sc->dev))

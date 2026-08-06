@@ -54,6 +54,16 @@ struct g_verity_softc {
 	uint8_t		 sc_root[G_VERITY_DIGEST_LEN];
 
 	/*
+	 * Single-payload (taste) mode.  When set, one provider carries
+	 * [ data ][ hash tree ][ anchor footer ] and sc_data == sc_hash.
+	 * sc_hash_base is the byte offset of the hash region within that one
+	 * provider; it is 0 in the two-provider gctl mode, so that path is
+	 * unaffected.
+	 */
+	bool		 sc_single;
+	off_t		 sc_hash_base;
+
+	/*
 	 * The leaf level, verified against sc_root at attach and immutable
 	 * afterwards.  Because it never changes, the read path reads it
 	 * without any lock at all.
@@ -94,5 +104,24 @@ struct g_verity_sb {
 
 #define	G_VERITY_SB_MAGIC	"verity\0"	/* 7 bytes plus the NUL */
 #define	G_VERITY_HASH_TYPE_PREPEND	1
+
+/*
+ * On-disk SIX anchor footer, little endian, occupying the last sector of a
+ * single-payload image.  It is untrusted metadata: taste checks it against the
+ * compiled-in const anchor (six/six_root_anchor.h) field-for-field, and the
+ * values actually used come from the anchor, not from here.  It exists so a
+ * payload can announce its own shape (magic + geometry) at a fixed place, and
+ * so a mismatch is a clean refusal rather than a misread tree.
+ */
+struct six_anchor_footer {
+	uint8_t		saf_magic[8];		/* "SIXROOT\0" */
+	uint32_t	saf_version;
+	uint32_t	saf_data_block_size;
+	uint32_t	saf_hash_block_size;
+	uint32_t	saf_salt_len;
+	uint64_t	saf_data_blocks;
+	uint8_t		saf_salt[32];
+	uint8_t		saf_root_hash[32];
+} __packed;
 
 #endif	/* _G_VERITY_H_ */

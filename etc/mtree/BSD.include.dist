@@ -249,6 +249,8 @@
         ..
         union
         ..
+        verity
+        ..
         virstor
         ..
     ..

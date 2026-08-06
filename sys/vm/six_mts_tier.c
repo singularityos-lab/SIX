@@ -15,11 +15,11 @@
  * and a pager setting object->domain.dr_policy is precedented by the vnode
  * pager (vnode_pager.c:280).
  *
- * The tier-selection core (six_mts_tier_for) carries no VM state and is
- * compiled into the host harness so P3a / P3-N2 can exercise it against a
- * modelled multi-domain host; the domainset placement (six_mts_tier_place) is
- * modelled host side by a fake domainset that records only ds_policy and
- * ds_prefer, which is all P3a asserts.
+ * The tier-selection core (six_mts_tier_for) and the placement
+ * (six_mts_tier_place) are compiled into the host harness too, against a
+ * modelled multi-domain host and a fake domainset that records ds_policy and
+ * ds_prefer, so P3a / P3-N1 / P3-N2 exercise the real code.  Only the sysctl
+ * override plumbing is kernel only.
  */
 
 #ifdef SIX_MTS_HOST_HARNESS
@@ -77,6 +77,24 @@ SYSCTL_PROC(_vm_six_mts, OID_AUTO, tier_domainset,
     CTLTYPE_STRING | CTLFLAG_MPSAFE | CTLFLAG_RW, &six_mts_tier_domainset, 0,
     sysctl_handle_domainset, "A", "Default MTS tier NUMA policy");
 
+static struct domainset *
+six_mts_tier_override(void)
+{
+
+	return (six_mts_tier_domainset);
+}
+
+#else /* SIX_MTS_HOST_HARNESS */
+
+static struct domainset *
+six_mts_tier_override(void)
+{
+
+	return (NULL);
+}
+
+#endif /* !SIX_MTS_HOST_HARNESS */
+
 /*
  * six_mts_tier_place()
  *
@@ -85,23 +103,26 @@ SYSCTL_PROC(_vm_six_mts, OID_AUTO, tier_domainset,
  * so the assignment is unlocked, exactly as vnode_pager_alloc sets
  * object->domain.dr_policy at vnode_pager.c:280.
  *
- * An operator override (six_mts_tier_domainset) wins when set.  Otherwise a
- * PREFER set is built for the tier; domainset_create() canonicalises it and,
- * on a host where the tier's domain is empty, drops ds_prefer to -1
- * (kern_cpuset.c:554), which is the single-NUMA degradation the design flags.
+ * An operator override wins when set.  Otherwise a PREFER set is built for the
+ * tier; domainset_create() canonicalises it and, on a host where the tier's
+ * domain is empty, drops ds_prefer to -1 (kern_cpuset.c:554), which is the
+ * single-NUMA degradation the design flags.  Failing to set dr_policy at all
+ * is the P3-N1 negative control.
  */
 void
 six_mts_tier_place(vm_object_t object, int tier)
 {
 	struct domainset key;
-	struct domainset *ds;
+	struct domainset *ds, *override;
 
-	if (six_mts_tier_domainset != NULL) {
-		object->domain.dr_policy = six_mts_tier_domainset;
+	override = six_mts_tier_override();
+	if (override != NULL) {
+		object->domain.dr_policy = override;
 		return;
 	}
 	if (tier < 0 || tier >= vm_ndomains)
 		return;
+	memset(&key, 0, sizeof(key));
 	DOMAINSET_ZERO(&key.ds_mask);
 	DOMAINSET_SET(tier, &key.ds_mask);
 	key.ds_policy = DOMAINSET_POLICY_PREFER;
@@ -110,5 +131,3 @@ six_mts_tier_place(vm_object_t object, int tier)
 	if (ds != NULL)
 		object->domain.dr_policy = ds;
 }
-
-#endif /* !SIX_MTS_HOST_HARNESS */

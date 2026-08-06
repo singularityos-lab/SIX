@@ -108,6 +108,7 @@ six_mts_charge(struct six_mts_softc *sc, u_int npages)
 		node->scn_charge = charge;
 
 		mtx_lock(&sc->sm_lock);
+		mtx_assert(&sc->sm_lock, MA_OWNED);
 		SLIST_INSERT_HEAD(&sc->sm_charges, node, scn_link);
 		sc->sm_charged += PAGE_SIZE;
 		mtx_unlock(&sc->sm_lock);
@@ -132,6 +133,7 @@ six_mts_uncharge(struct six_mts_softc *sc, u_int npages)
 
 	for (i = 0; i < npages; i++) {
 		mtx_lock(&sc->sm_lock);
+		mtx_assert(&sc->sm_lock, MA_OWNED);
 		node = SLIST_FIRST(&sc->sm_charges);
 		if (node == NULL) {
 			mtx_unlock(&sc->sm_lock);
@@ -159,6 +161,7 @@ six_mts_charged(struct six_mts_softc *sc)
 	uint64_t bytes;
 
 	mtx_lock(&sc->sm_lock);
+	mtx_assert(&sc->sm_lock, MA_OWNED);
 	bytes = sc->sm_charged;
 	mtx_unlock(&sc->sm_lock);
 	return (bytes);

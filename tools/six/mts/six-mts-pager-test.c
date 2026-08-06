@@ -1,0 +1,621 @@
+/*-
+ * SPDX-License-Identifier: MPL-2.0
+ *
+ * Proving tests and negative controls for the SIX MTS pager accounting core.
+ *
+ * These tests compile and run the REAL sys/vm/six_mts_pager.c and
+ * sys/vm/six_mts_tier.c against the harness, so a mutation of that source is
+ * observed here.  They honour the six anti-blind-spot rules:
+ *
+ *   R1 every sm_lock holder has a named racer (>= 8 threads x >= 2000 ops,
+ *      threads live for the whole window);
+ *   R2 the races are bidirectional -- increments and decrements run
+ *      concurrently on the same counter with an exact-total assertion;
+ *   R3 each lock has a lock-removal mutation gate that must build under
+ *      SIX_MTS_SANITIZE=2 (thread) and fail;
+ *   R4 the gate asserts the REASON (the SIX_MTS_CHECK_FAIL token);
+ *   R5 check-mts-lock-coverage.py fails the build if any mtx_lock() holder in
+ *      six_mts_pager.c has no racer declared below;
+ *   R6 mtx_assert(MA_OWNED) is a real owner check in the harness, so a removed
+ *      lock is caught deterministically, not only under TSAN.
+ */
+
+#include "six-mts-pager-harness.h"
+
+#include <vm/six_mts_pager.h>
+
+/*
+ * Lock-coverage declarations (R5).  Every function in six_mts_pager.c that
+ * takes sm_lock must be reachable from one of these raced entry points; the
+ * checker refuses to build otherwise.  six_mts_charge/uncharge are reached
+ * through page_inserted/page_removed; six_mts_charged is raced directly.
+ */
+#define	SIX_MTS_RACED(fn, why)		extern int six_mts_race_##fn
+#define	SIX_MTS_RACE_WAIVED(fn, why)	extern int six_mts_waive_##fn
+
+SIX_MTS_RACED(six_mts_page_inserted, "P1b insert phase and mixed phase");
+SIX_MTS_RACED(six_mts_page_removed, "P1b remove phase and mixed phase");
+SIX_MTS_RACED(six_mts_charged, "P1b mixed phase concurrent reader");
+
+#define	N_THREADS	8
+#define	N_OPS		2000
+#define	MEMORY_LIMIT	(1024ULL * 1024 * 1024)
+
+static int six_mts_checks;
+static int six_mts_failures;
+
+#define	CHECK(cond, what)	do {					\
+	six_mts_checks++;						\
+	if (!(cond)) {							\
+		six_mts_failures++;					\
+		(void)fprintf(stderr, "SIX_MTS_CHECK_FAIL %s (%s:%d)\n",	\
+		    (what), __FILE__, __LINE__);			\
+	}								\
+} while (0)
+
+/* ------------------------------------------------------------------ */
+/* P1a -- single-threaded charge accounting.                           */
+/* ------------------------------------------------------------------ */
+static void
+test_p1a(void)
+{
+	struct six_domain *domain;
+	vm_object_t object;
+	struct six_mts_softc *sc;
+	vm_page_t m;
+	uint64_t k;
+	const uint64_t pages = 32;
+
+	domain = six_mts_domain_create(1, 1, MEMORY_LIMIT);
+	object = six_mts_object_create(pages, domain, 1);
+	sc = object->un_pager.swp.swp_priv;
+
+	for (k = 0; k < pages; k++) {
+		m = six_mts_page_create(k);
+		six_mts_page_inserted(object, m);
+		six_mts_page_destroy(m);
+	}
+	CHECK(six_mts_charged(sc) == pages * PAGE_SIZE,
+	    "P1a: pager charged K*PAGE_SIZE after K inserts");
+	CHECK(six_mts_domain_used_memory(domain) == pages * PAGE_SIZE,
+	    "P1a: domain used[MEMORY] == K*PAGE_SIZE after K inserts");
+
+	for (k = 0; k < pages; k++) {
+		m = six_mts_page_create(k);
+		six_mts_page_removed(object, m);
+		six_mts_page_destroy(m);
+	}
+	CHECK(six_mts_charged(sc) == 0,
+	    "P1a: pager charged back to 0 after removing all");
+	CHECK(six_mts_domain_used_memory(domain) == 0,
+	    "P1a: domain used[MEMORY] back to 0 after removing all");
+
+	six_mts_object_destroy(object);
+	six_mts_domain_destroy(domain);
+}
+
+/* ------------------------------------------------------------------ */
+/* P1b -- concurrent accumulate (R1 + R2).                             */
+/* ------------------------------------------------------------------ */
+struct race_ctx {
+	vm_object_t		object;
+	pthread_barrier_t	barrier;
+	int			ops;
+};
+
+static void *
+p1b_insert_worker(void *arg)
+{
+	struct race_ctx *ctx;
+	struct six_mts_vm_page page;
+	int i;
+
+	ctx = arg;
+	page.pindex = 0;
+	(void)pthread_barrier_wait(&ctx->barrier);
+	for (i = 0; i < ctx->ops; i++)
+		six_mts_page_inserted(ctx->object, &page);
+	return (NULL);
+}
+
+static void *
+p1b_remove_worker(void *arg)
+{
+	struct race_ctx *ctx;
+	struct six_mts_vm_page page;
+	int i;
+
+	ctx = arg;
+	page.pindex = 0;
+	(void)pthread_barrier_wait(&ctx->barrier);
+	for (i = 0; i < ctx->ops; i++)
+		six_mts_page_removed(ctx->object, &page);
+	return (NULL);
+}
+
+static void *
+p1b_mixed_worker(void *arg)
+{
+	struct race_ctx *ctx;
+	struct six_mts_softc *sc;
+	struct six_mts_vm_page page;
+	int i;
+
+	ctx = arg;
+	sc = ctx->object->un_pager.swp.swp_priv;
+	page.pindex = 0;
+	(void)pthread_barrier_wait(&ctx->barrier);
+	for (i = 0; i < ctx->ops; i++) {
+		six_mts_page_inserted(ctx->object, &page);
+		(void)six_mts_charged(sc);
+		six_mts_page_removed(ctx->object, &page);
+	}
+	return (NULL);
+}
+
+/*
+ * Each phase spawns its workers with the worker named literally at the
+ * pthread_create() call, so check-mts-lock-coverage.py can resolve which
+ * six_mts_pager.c functions actually run under a race (a function pointer
+ * passed through a helper would hide that from the checker).
+ */
+static void
+join_workers(pthread_t *thread)
+{
+	int index;
+
+	for (index = 0; index < N_THREADS; index++)
+		(void)pthread_join(thread[index], NULL);
+}
+
+static void
+test_p1b(void)
+{
+	struct six_domain *domain;
+	struct race_ctx ctx;
+	struct six_mts_softc *sc;
+	pthread_t thread[N_THREADS];
+	int index;
+
+	domain = six_mts_domain_create(2, 1, MEMORY_LIMIT);
+	/* Unbacked object: every insert charges, every remove uncharges. */
+	ctx.object = six_mts_object_create(1, domain, 1);
+	ctx.ops = N_OPS;
+	sc = ctx.object->un_pager.swp.swp_priv;
+
+	/* Concurrent increments: exact total after the join (R2). */
+	(void)pthread_barrier_init(&ctx.barrier, NULL, N_THREADS);
+	for (index = 0; index < N_THREADS; index++)
+		CHECK(pthread_create(&thread[index], NULL, p1b_insert_worker,
+		    &ctx) == 0, "P1b: insert worker spawned");
+	join_workers(thread);
+	(void)pthread_barrier_destroy(&ctx.barrier);
+	CHECK(six_mts_charged(sc) == (uint64_t)N_THREADS * N_OPS * PAGE_SIZE,
+	    "P1b: charged == N*M*PAGE_SIZE after concurrent inserts");
+	CHECK(six_mts_domain_used_memory(domain) ==
+	    (uint64_t)N_THREADS * N_OPS * PAGE_SIZE,
+	    "P1b: domain used == N*M*PAGE_SIZE after concurrent inserts");
+
+	/* Concurrent decrements: exact total back to zero (R2). */
+	(void)pthread_barrier_init(&ctx.barrier, NULL, N_THREADS);
+	for (index = 0; index < N_THREADS; index++)
+		CHECK(pthread_create(&thread[index], NULL, p1b_remove_worker,
+		    &ctx) == 0, "P1b: remove worker spawned");
+	join_workers(thread);
+	(void)pthread_barrier_destroy(&ctx.barrier);
+	CHECK(six_mts_charged(sc) == 0,
+	    "P1b: charged == 0 after concurrent removes");
+	CHECK(six_mts_domain_used_memory(domain) == 0,
+	    "P1b: domain used == 0 after concurrent removes");
+
+	/* Increments and decrements concurrent on one counter (R1 + R2). */
+	(void)pthread_barrier_init(&ctx.barrier, NULL, N_THREADS);
+	for (index = 0; index < N_THREADS; index++)
+		CHECK(pthread_create(&thread[index], NULL, p1b_mixed_worker,
+		    &ctx) == 0, "P1b: mixed worker spawned");
+	join_workers(thread);
+	(void)pthread_barrier_destroy(&ctx.barrier);
+	CHECK(six_mts_charged(sc) == 0,
+	    "P1b: charged balanced to 0 after concurrent mixed insert/remove");
+	CHECK(six_mts_domain_used_memory(domain) == 0,
+	    "P1b: domain used balanced to 0 after mixed insert/remove");
+
+	six_mts_object_destroy(ctx.object);
+	six_mts_domain_destroy(domain);
+}
+
+/* ------------------------------------------------------------------ */
+/* P1c -- freespace uncharges the exact swap-freed count (P1-N5).      */
+/* ------------------------------------------------------------------ */
+static void
+test_p1c(void)
+{
+	struct six_domain *domain;
+	vm_object_t object;
+	struct six_mts_softc *sc;
+	vm_pindex_t i;
+	const uint64_t charged = 5;
+	const uint64_t backed = 3;
+
+	domain = six_mts_domain_create(3, 1, MEMORY_LIMIT);
+	object = six_mts_object_create(8, domain, 1);
+	sc = object->un_pager.swp.swp_priv;
+
+	/* Five outstanding page charges. */
+	six_mts_charge(sc, (u_int)charged);
+	/* Three of the range [0,4) carry swap backing to be freed. */
+	for (i = 0; i < backed; i++)
+		six_mts_object_set_backed(object, i, 1);
+
+	six_mts_freespace(object, 0, 4);
+	CHECK(six_mts_charged(sc) == (charged - backed) * PAGE_SIZE,
+	    "P1c: freespace uncharged exactly the swap-freed page count");
+
+	six_mts_object_destroy(object);
+	six_mts_domain_destroy(domain);
+}
+
+/* ------------------------------------------------------------------ */
+/* P2a -- admission boundary (P2-N1 / P2-N2).                          */
+/* ------------------------------------------------------------------ */
+static void
+test_p2a(void)
+{
+	struct six_domain *domain;
+	vm_object_t object;
+	vm_page_t m;
+	uint64_t k;
+	const uint64_t limit_pages = 16;
+	int admitted;
+
+	domain = six_mts_domain_create(4, 1, limit_pages * PAGE_SIZE);
+	object = six_mts_object_create(limit_pages + 2, domain, 1);
+
+	admitted = 1;
+	for (k = 0; k < limit_pages; k++) {
+		if (!six_mts_can_alloc_page(object, k))
+			admitted = 0;
+		m = six_mts_page_create(k);
+		six_mts_page_inserted(object, m);
+		six_mts_page_destroy(m);
+	}
+	/* The exact-K page must be admitted: the > vs >= boundary (P2-N2). */
+	CHECK(admitted == 1,
+	    "P2a: every one of exactly K pages was admitted");
+	/* The K+1th must be vetoed: unconditional true would pass (P2-N1). */
+	CHECK(six_mts_can_alloc_page(object, limit_pages) == FALSE,
+	    "P2a: the K+1th page is vetoed at the MEMORY limit");
+
+	six_mts_object_destroy(object);
+	six_mts_domain_destroy(domain);
+}
+
+/* ------------------------------------------------------------------ */
+/* P2b -- the one callback, three caller semantics.                    */
+/*                                                                     */
+/* A false return from pgo_can_alloc_page is FAULT_FAILURE (a kill) at */
+/* vm_fault.c:1359 but NULL -> FAULT_RESTART at vm_page.c:2117.  The   */
+/* test models both callers and asserts the SAME veto yields different */
+/* outcomes, documenting the kill-not-throttle semantics.              */
+/* ------------------------------------------------------------------ */
+enum fault_outcome { OUTCOME_CONTINUE, OUTCOME_FAILURE, OUTCOME_RESTART };
+
+static enum fault_outcome
+caller_vm_fault(vm_object_t object, vm_pindex_t pindex)
+{
+
+	if (!six_mts_can_alloc_page(object, pindex))
+		return (OUTCOME_FAILURE);	/* vm_fault.c:1359 */
+	return (OUTCOME_CONTINUE);
+}
+
+static enum fault_outcome
+caller_vm_page_alloc(vm_object_t object, vm_pindex_t pindex)
+{
+
+	if (!six_mts_can_alloc_page(object, pindex))
+		return (OUTCOME_RESTART);	/* vm_page.c:2117 -> NULL */
+	return (OUTCOME_CONTINUE);
+}
+
+static void
+test_p2b(void)
+{
+	struct six_domain *domain;
+	vm_object_t object;
+	vm_page_t m;
+	uint64_t k;
+	const uint64_t limit_pages = 4;
+
+	domain = six_mts_domain_create(5, 1, limit_pages * PAGE_SIZE);
+	object = six_mts_object_create(limit_pages + 1, domain, 1);
+	for (k = 0; k < limit_pages; k++) {
+		m = six_mts_page_create(k);
+		six_mts_page_inserted(object, m);
+		six_mts_page_destroy(m);
+	}
+	/* Over quota, the two callers disagree on the meaning of the veto. */
+	CHECK(caller_vm_fault(object, limit_pages) == OUTCOME_FAILURE,
+	    "P2b: fault-path veto is FAULT_FAILURE (a kill)");
+	CHECK(caller_vm_page_alloc(object, limit_pages) == OUTCOME_RESTART,
+	    "P2b: page-alloc-path veto is a restart");
+	CHECK(caller_vm_fault(object, limit_pages) !=
+	    caller_vm_page_alloc(object, limit_pages),
+	    "P2b: one veto, two different caller outcomes");
+
+	six_mts_object_destroy(object);
+	six_mts_domain_destroy(domain);
+}
+
+/* ------------------------------------------------------------------ */
+/* P2c -- the double-count guard in page_inserted (P2-N3).             */
+/* ------------------------------------------------------------------ */
+static void
+test_p2c(void)
+{
+	struct six_domain *domain;
+	vm_object_t object;
+	struct six_mts_softc *sc;
+	struct six_mts_vm_page page;
+	uint64_t before;
+
+	domain = six_mts_domain_create(6, 1, MEMORY_LIMIT);
+	object = six_mts_object_create(4, domain, 1);
+	sc = object->un_pager.swp.swp_priv;
+
+	/* pindex 0 already carries swap backing. */
+	six_mts_object_set_backed(object, 0, 1);
+	before = six_mts_charged(sc);
+	page.pindex = 0;
+	six_mts_page_inserted(object, &page);
+	CHECK(six_mts_charged(sc) == before,
+	    "P2c: inserting an already-backed page is not charged again");
+
+	six_mts_object_destroy(object);
+	six_mts_domain_destroy(domain);
+}
+
+/* ------------------------------------------------------------------ */
+/* P3a / P3-N1 / P3-N2 -- tier selection and placement.                */
+/* ------------------------------------------------------------------ */
+static void
+test_p3a(void)
+{
+	struct six_domain *domain_a;
+	struct six_domain *domain_b;
+	vm_object_t object;
+	int tier_a, tier_b;
+	int saved_ndomains;
+
+	saved_ndomains = vm_ndomains;
+	vm_ndomains = 4;
+
+	/* Domain ids 5 and 4 land on tiers 1 and 0 on a 4-domain host. */
+	domain_a = six_mts_domain_create(5, 1, MEMORY_LIMIT);
+	domain_b = six_mts_domain_create(4, 1, MEMORY_LIMIT);
+	tier_a = six_mts_tier_for(domain_a, vm_ndomains);
+	tier_b = six_mts_tier_for(domain_b, vm_ndomains);
+	CHECK(tier_a == 1, "P3a: domain id 5 selects tier 1 on 4 domains");
+	CHECK(tier_b == 0, "P3a: domain id 4 selects tier 0 on 4 domains");
+
+	object = six_mts_object_create(1, domain_a, 1);
+	six_mts_tier_place(object, tier_a);
+	/* P3-N1: a placement that never sets dr_policy leaves this NULL. */
+	CHECK(object->domain.dr_policy != NULL,
+	    "P3a: tier placement set object->domain.dr_policy");
+	if (object->domain.dr_policy != NULL) {
+		CHECK(object->domain.dr_policy->ds_policy ==
+		    DOMAINSET_POLICY_PREFER,
+		    "P3a: placement policy is DOMAINSET_POLICY_PREFER");
+		/* P3-N2: tier lookup pinned to 0 makes ds_prefer 0, not 1. */
+		CHECK(object->domain.dr_policy->ds_prefer == tier_a,
+		    "P3a: placement prefers the selected tier");
+	}
+
+	six_mts_object_destroy(object);
+	six_mts_domain_destroy(domain_a);
+	six_mts_domain_destroy(domain_b);
+	vm_ndomains = saved_ndomains;
+}
+
+/* ------------------------------------------------------------------ */
+/* P3b -- object policy takes precedence over thread policy.           */
+/* Models vm_domainset.c:262-271.                                      */
+/* ------------------------------------------------------------------ */
+static struct domainset *
+select_policy(vm_object_t object, struct domainset *thread_policy)
+{
+
+	if (object != NULL && object->domain.dr_policy != NULL)
+		return (object->domain.dr_policy);
+	return (thread_policy);
+}
+
+static void
+test_p3b(void)
+{
+	struct six_domain *domain;
+	vm_object_t object;
+	struct domainset thread_policy;
+	struct domainset *chosen;
+	int saved_ndomains;
+
+	saved_ndomains = vm_ndomains;
+	vm_ndomains = 4;
+	memset(&thread_policy, 0, sizeof(thread_policy));
+	thread_policy.ds_policy = DOMAINSET_POLICY_PREFER;
+	thread_policy.ds_prefer = 2;
+
+	domain = six_mts_domain_create(5, 1, MEMORY_LIMIT);
+	object = six_mts_object_create(1, domain, 1);
+	six_mts_tier_place(object, 1);
+
+	chosen = select_policy(object, &thread_policy);
+	CHECK(chosen == object->domain.dr_policy,
+	    "P3b: object NUMA policy wins over the thread policy");
+	CHECK(chosen->ds_prefer == 1,
+	    "P3b: the winning policy prefers the object's tier, not the thread's");
+
+	six_mts_object_destroy(object);
+	six_mts_domain_destroy(domain);
+	vm_ndomains = saved_ndomains;
+}
+
+/* ------------------------------------------------------------------ */
+/* P4 -- migration model (host models the race; kernel code is only    */
+/* syntax-checked, per the phase-4 honesty note).                      */
+/*                                                                     */
+/* A frame is a physical page with content and a NUMA tier.  A         */
+/* migration copies content into a new-tier frame and republishes the  */
+/* (object, pindex) slot to point at it.  The invariant the readers    */
+/* enforce is that the slot always resolves to a frame whose content   */
+/* is the sentinel: publishing the new frame BEFORE the copy (the      */
+/* copy-after-replace hazard, P4-N3) would expose a zeroed frame.      */
+/* ------------------------------------------------------------------ */
+#define	FRAME_MAGIC	0x5158u
+
+struct mts_frame {
+	_Atomic(unsigned)	content;
+	int			tier;
+};
+
+struct mts_slot {
+	_Atomic(struct mts_frame *) mapping;	/* the (object,pindex) slot */
+	pthread_barrier_t	barrier;
+	_Atomic(int)		stop;
+	_Atomic(unsigned long)	violations;	/* readers that saw bad content */
+	_Atomic(unsigned long)	reads;		/* total reads performed */
+};
+
+static struct mts_frame *
+frame_alloc(int tier, unsigned content)
+{
+	struct mts_frame *frame;
+
+	frame = six_mts_malloc(sizeof(*frame), M_ZERO);
+	frame->tier = tier;
+	atomic_store(&frame->content, content);
+	return (frame);
+}
+
+static void
+test_p4a(void)
+{
+	struct mts_frame *old_frame;
+	struct mts_frame *new_frame;
+	struct mts_slot slot;
+
+	old_frame = frame_alloc(0, FRAME_MAGIC);
+	atomic_store(&slot.mapping, old_frame);
+
+	/* Migrate to tier 1: copy content, THEN publish (order is the point). */
+	new_frame = frame_alloc(1, 0);
+	atomic_store(&new_frame->content, atomic_load(&old_frame->content));
+	atomic_store(&slot.mapping, new_frame);
+
+	CHECK(atomic_load(&new_frame->content) == FRAME_MAGIC,
+	    "P4a: migration preserved page content");
+	CHECK(atomic_load(&slot.mapping) == new_frame,
+	    "P4a: (object,pindex) slot now maps the new frame");
+	CHECK(new_frame->tier == 1,
+	    "P4a: the new frame lives on the target tier");
+
+	six_mts_free(old_frame);
+	six_mts_free(new_frame);
+}
+
+static void *
+p4b_reader(void *arg)
+{
+	struct mts_slot *slot;
+	struct mts_frame *frame;
+	unsigned content;
+
+	slot = arg;
+	(void)pthread_barrier_wait(&slot->barrier);
+	while (atomic_load(&slot->stop) == 0) {
+		frame = atomic_load(&slot->mapping);
+		content = atomic_load(&frame->content);
+		/*
+		 * A deterministic CHECK count matters for the driver, so the
+		 * per-read verdict is folded into an atomic counter here and
+		 * asserted exactly once after the join, not per iteration.
+		 */
+		atomic_fetch_add(&slot->reads, 1UL);
+		if (content != FRAME_MAGIC)
+			atomic_fetch_add(&slot->violations, 1UL);
+	}
+	return (NULL);
+}
+
+static void
+test_p4b(void)
+{
+	struct mts_slot slot;
+	struct mts_frame *frames[N_OPS + 1];
+	pthread_t reader[N_THREADS];
+	int index, i;
+
+	frames[0] = frame_alloc(0, FRAME_MAGIC);
+	atomic_store(&slot.mapping, frames[0]);
+	atomic_store(&slot.stop, 0);
+	atomic_store(&slot.violations, 0UL);
+	atomic_store(&slot.reads, 0UL);
+	(void)pthread_barrier_init(&slot.barrier, NULL, N_THREADS + 1);
+
+	for (index = 0; index < N_THREADS; index++)
+		(void)pthread_create(&reader[index], NULL, p4b_reader, &slot);
+
+	(void)pthread_barrier_wait(&slot.barrier);
+	for (i = 1; i <= N_OPS; i++) {
+		/* Copy content BEFORE publishing, mirroring the kernel order. */
+		frames[i] = frame_alloc(i & 1, 0);
+		atomic_store(&frames[i]->content,
+		    atomic_load(&frames[i - 1]->content));
+		atomic_store(&slot.mapping, frames[i]);
+	}
+	atomic_store(&slot.stop, 1);
+
+	for (index = 0; index < N_THREADS; index++)
+		(void)pthread_join(reader[index], NULL);
+	(void)pthread_barrier_destroy(&slot.barrier);
+
+	CHECK(atomic_load(&slot.mapping) == frames[N_OPS],
+	    "P4b: slot resolves to the last migrated frame");
+	CHECK(atomic_load(&slot.violations) == 0UL,
+	    "P4b: no reader ever observed uninitialised content mid-migration");
+	for (i = 0; i <= N_OPS; i++)
+		six_mts_free(frames[i]);
+}
+
+/* ------------------------------------------------------------------ */
+int
+main(void)
+{
+
+	test_p1a();
+	test_p1b();
+	test_p1c();
+	test_p2a();
+	test_p2b();
+	test_p2c();
+	test_p3a();
+	test_p3b();
+	test_p4a();
+	test_p4b();
+
+	if (six_mts_failures != 0) {
+		(void)fprintf(stderr, "SIX_MTS_PAGER_FAIL checks=%d failures=%d\n",
+		    six_mts_checks, six_mts_failures);
+		return (1);
+	}
+	if (six_mts_outstanding() != 0) {
+		(void)fprintf(stderr,
+		    "SIX_MTS_PAGER_FAIL leaked=%zu allocations\n",
+		    six_mts_outstanding());
+		return (1);
+	}
+	(void)printf("SIX_MTS_PAGER_OK checks=%d p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 "
+	    "p2c=1 p3a=1 p3b=1 p4a=1 p4b=1 leaked=0\n", six_mts_checks);
+	return (0);
+}

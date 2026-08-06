@@ -132,6 +132,8 @@ for artifact in "$kernel_stage/kernel" "$kernel_build" \
 	"$world_stage/boot/loader.efi" "$world_build" \
 	"$native_artifacts/native-root" \
 	"$native_artifacts/native-atom" \
+	"$native_artifacts/native-compat-launch" \
+	"$native_artifacts/compat-freebsd-target" \
 	"$native_artifacts/native-context-fault" \
 	"$native_artifacts/native-root-power-restricted" \
 	"$native_artifacts/native-root-power-revoked" \
@@ -236,6 +238,17 @@ if readelf -l "$native_artifacts/native-atom" | grep -q ' INTERP '; then
 	exit 1
 fi
 readelf -n "$native_artifacts/native-atom" | grep -q 'SIX'
+if readelf -l "$native_artifacts/native-compat-launch" | \
+    grep -q ' INTERP '; then
+	echo "the compatibility launch root contains an ELF interpreter" >&2
+	exit 1
+fi
+readelf -n "$native_artifacts/native-compat-launch" | grep -q 'SIX'
+if readelf -l "$native_artifacts/compat-freebsd-target" | \
+    grep -q ' INTERP '; then
+	echo "the compatibility target contains an ELF interpreter" >&2
+	exit 1
+fi
 if readelf -l "$native_artifacts/native-context-fault" | \
     grep -q ' INTERP '; then
 	echo "the context-fault launch root contains an ELF interpreter" >&2
@@ -306,6 +319,10 @@ cp "$kernel_build" "$inputs/six-kernel-build.manifest"
 cp "$world_build" "$inputs/six-world-build.manifest"
 cp "$native_artifacts/native-root" "$inputs/native-root"
 cp "$native_artifacts/native-atom" "$inputs/native-atom"
+cp "$native_artifacts/native-compat-launch" \
+    "$inputs/native-compat-launch"
+cp "$native_artifacts/compat-freebsd-target" \
+    "$inputs/compat-freebsd-target"
 cp "$native_artifacts/native-context-fault" "$inputs/native-context-fault"
 cp "$native_artifacts/native-root-power-restricted" \
     "$inputs/native-root-power-restricted"
@@ -383,6 +400,10 @@ signed_loader_sha256=$(sha256sum "$inputs/boot/loader.efi" | \
     awk '{ print $1 }')
 native_root_sha256=$(sha256sum "$inputs/native-root" | awk '{ print $1 }')
 native_atom_sha256=$(sha256sum "$inputs/native-atom" | awk '{ print $1 }')
+native_compat_launch_sha256=$(sha256sum \
+    "$inputs/native-compat-launch" | awk '{ print $1 }')
+compat_freebsd_target_sha256=$(sha256sum \
+    "$inputs/compat-freebsd-target" | awk '{ print $1 }')
 native_context_fault_sha256=$(sha256sum "$inputs/native-context-fault" | \
     awk '{ print $1 }')
 restricted_root_sha256=$(sha256sum \
@@ -420,6 +441,10 @@ test "$(manifest_value "$native_artifacts/build.manifest" \
 test "$(manifest_value "$native_artifacts/build.manifest" \
     native_atom_sha256)" = "$native_atom_sha256"
 test "$(manifest_value "$native_artifacts/build.manifest" \
+    native_compat_launch_sha256)" = "$native_compat_launch_sha256"
+test "$(manifest_value "$native_artifacts/build.manifest" \
+    compat_freebsd_target_sha256)" = "$compat_freebsd_target_sha256"
+test "$(manifest_value "$native_artifacts/build.manifest" \
     native_context_fault_sha256)" = "$native_context_fault_sha256"
 test "$(manifest_value "$native_artifacts/build.manifest" \
     native_root_power_restricted_sha256)" = "$restricted_root_sha256"
@@ -435,6 +460,10 @@ test "$(manifest_value "$native_artifacts/build.manifest" \
 
 readelf -h -l -n "$inputs/native-root" > "$run_dir/native-root.readelf"
 readelf -h -l -n "$inputs/native-atom" > "$run_dir/native-atom.readelf"
+readelf -h -l -n "$inputs/native-compat-launch" > \
+    "$run_dir/native-compat-launch.readelf"
+readelf -h -l "$inputs/compat-freebsd-target" > \
+    "$run_dir/compat-freebsd-target.readelf"
 readelf -h -l -n "$inputs/native-context-fault" > \
     "$run_dir/native-context-fault.readelf"
 readelf -h -l "$inputs/compat-root" > "$run_dir/compat-root.readelf"
@@ -454,6 +483,7 @@ qemu-img check "$prepared_base" > "$run_dir/prepared-base-check.log"
 
 positive_signed=$run_dir/signed-launch-root
 atom_signed=$run_dir/signed-atom
+compat_launch_signed=$run_dir/signed-compat-launch
 context_fault_signed=$run_dir/signed-context-fault
 lookalike_signed=$run_dir/signed-lookalike
 compat_signed=$run_dir/signed-compatibility
@@ -466,6 +496,12 @@ closed_signed=$run_dir/signed-power-closed
 "$root/tools/six/sign-launch-manifest.sh" "$inputs/native-atom" \
     /usr/local/libexec/six-native-root "$signing_key" \
     "$inputs/signer.certs" "$atom_signed" launch-root
+"$root/tools/six/sign-launch-manifest.sh" \
+    "$inputs/native-compat-launch" \
+    /usr/local/libexec/six-native-root "$signing_key" \
+    "$inputs/signer.certs" "$compat_launch_signed" compat-launch \
+    "$inputs/compat-freebsd-target" \
+    /usr/local/libexec/six-compat-target
 "$root/tools/six/sign-launch-manifest.sh" "$inputs/native-context-fault" \
     /usr/local/libexec/six-native-root "$signing_key" \
     "$inputs/signer.certs" "$context_fault_signed" launch-root
@@ -491,6 +527,10 @@ grep -Fx "/usr/local/libexec/six-native-root sha256=$native_root_sha256 six_laun
     "$positive_signed/six.manifest" >/dev/null
 grep -Fx "/usr/local/libexec/six-native-root sha256=$native_atom_sha256 six_launch_root" \
     "$atom_signed/six.manifest" >/dev/null
+grep -Fx "/usr/local/libexec/six-native-root sha256=$native_compat_launch_sha256 six_launch_root" \
+    "$compat_launch_signed/six.manifest" >/dev/null
+grep -Fx "/usr/local/libexec/six-compat-target sha256=$compat_freebsd_target_sha256 six_compat_image" \
+    "$compat_launch_signed/six.manifest" >/dev/null
 grep -Fx "/usr/local/libexec/six-native-root sha256=$native_context_fault_sha256 six_launch_root" \
     "$context_fault_signed/six.manifest" >/dev/null
 grep -Fx "/usr/local/libexec/six-native-root sha256=$native_root_sha256 six_launch_root_suffix" \
@@ -562,6 +602,10 @@ write_mode_inputs()
 		printf 'boot_tree_links_sha256=%s\n' \
 		    "$(sha256sum "$boot_links" | awk '{ print $1 }')"
 		printf 'root_image_sha256=%s\n' "$root_image_sha256"
+		if [ "$mode" = compat-launch ]; then
+			printf 'compat_image_sha256=%s\n' \
+			    "$compat_freebsd_target_sha256"
+		fi
 		printf 'manifest_sha256=%s\n' \
 		    "$(sha256sum "$signed/six.manifest" | awk '{ print $1 }')"
 		printf 'manifest_signature_sha256=%s\n' \
@@ -580,6 +624,10 @@ build_payload()
 	root_image=$3
 	mode_dir=$run_dir/$mode
 	mode_inputs=$mode_dir/image-inputs
+	compat_graft=
+	if [ "$mode" = compat-launch ]; then
+		compat_graft="compat-image=$inputs/compat-freebsd-target"
+	fi
 	mkdir "$mode_dir"
 	write_mode_inputs "$mode" "$signed" "$root_image" "$mode_inputs"
 	genisoimage -quiet -R -J -uid 0 -gid 0 -graft-points \
@@ -590,6 +638,7 @@ build_payload()
 	    "boot-tree.sha256=$boot_files" \
 	    "boot-tree.links=$boot_links" \
 	    "root-image=$root_image" \
+	    $compat_graft \
 	    "unsigned-loader.efi=$world_stage/boot/loader.efi" \
 	    "six.manifest=$signed/six.manifest" \
 	    "six.manifest.sig=$signed/six.manifest.sig" \
@@ -602,6 +651,8 @@ build_payload()
 
 build_payload launch-root "$positive_signed" "$inputs/native-root"
 build_payload atom "$atom_signed" "$inputs/native-atom"
+build_payload compat-launch "$compat_launch_signed" \
+    "$inputs/native-compat-launch"
 build_payload context-fault "$context_fault_signed" \
     "$inputs/native-context-fault"
 build_payload lookalike "$lookalike_signed" "$inputs/native-root"
@@ -711,6 +762,7 @@ run_mode()
 
 run_mode launch-root
 run_mode atom
+run_mode compat-launch
 run_mode context-fault
 run_mode lookalike
 run_mode compatibility
@@ -721,6 +773,7 @@ run_mode firmware-reject
 
 positive_log=$run_dir/launch-root/boot.normalized.log
 atom_log=$run_dir/atom/boot.normalized.log
+compat_launch_log=$run_dir/compat-launch/boot.normalized.log
 context_fault_log=$run_dir/context-fault/boot.normalized.log
 lookalike_log=$run_dir/lookalike/boot.normalized.log
 compat_log=$run_dir/compatibility/boot.normalized.log
@@ -743,8 +796,8 @@ require_secure_chain()
 }
 
 for chain_log in "$positive_log" "$atom_log" "$context_fault_log" \
-    "$lookalike_log" "$compat_log" "$restricted_log" "$revoked_log" \
-    "$closed_log"; do
+    "$compat_launch_log" "$lookalike_log" "$compat_log" \
+    "$restricted_log" "$revoked_log" "$closed_log"; do
 	require_secure_chain "$chain_log"
 done
 test "$(grep -Fc 'SIX_NATIVE_ROOT_OK generation=2 authority=handles identity=preserved power=capability personality=six_sysent' \
@@ -756,6 +809,19 @@ if grep -Eiq 'panic:|Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
 	exit 1
 fi
 grep -F 'Verified /boot/six.manifest signed by ' "$positive_log" >/dev/null
+
+compat_marker='SIX_S3_COMPAT_LAUNCH_OK personality=2 ticket=consumed '
+compat_marker="${compat_marker}principal=preserved domain=preserved "
+compat_marker="${compat_marker}credentials=locked"
+test "$(grep -Fc "$compat_marker" "$compat_launch_log")" = 1
+grep -Fx 'init died (signal 0, exit 0)' "$compat_launch_log" >/dev/null
+grep -F 'panic: Going nowhere without my init!' \
+    "$compat_launch_log" >/dev/null
+if grep -Eiq 'Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
+    "$compat_launch_log"; then
+	echo "unexpected compatibility launch failure marker" >&2
+	exit 1
+fi
 
 test "$(grep -Fc 'SIX_NATIVE_ATOM_OK generation=2 clones=2 waits=2 failures=1 power=capability personality=six_sysent' \
     "$atom_log")" = 1

@@ -106,6 +106,7 @@ Recorded build evidence:
 - [arm64 kernel reproducibility](evidence/arm64-kernel-reproducibility.md)
 - [amd64 world portability](evidence/amd64-world-portability.md)
 - [amd64 world reproducibility](evidence/amd64-world-reproducibility.md)
+- [compatibility launch binding](evidence/compatibility-launch-binding.md)
 
 This is an M1 engineering spike. It cannot satisfy the replacement contract
 until M0 is frozen and signed.
@@ -124,6 +125,12 @@ selects the SIX syscall personality from the authenticated image format, ABI
 note, policy, and content identity. Renaming a BSD, Linux, or malformed ELF file
 cannot turn it into a native image. The M3 runtime uses a raw extensionless SXI;
 bundle loading remains a later application-model milestone.
+
+Native freestanding C programs link the static SDK in
+`tools/six/native-sdk`. Its [v1 contract](../../six/specs/NATIVE-SDK.md)
+defines the supported architectures, syscall wrappers, versioning, and status
+handling. `build-native-abi-tests.sh` builds and checks the archive before it
+links the migrated native utilities.
 
 The Atom Loops file-slot checkpoint models signed two-slot update selection,
 activation, commit, rollback, and interrupted-write recovery without a kernel

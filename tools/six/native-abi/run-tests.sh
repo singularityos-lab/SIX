@@ -36,6 +36,15 @@ while [ "$mac_status" = 0 ] && [ "$mac_attempt" -lt 30 ]; do
 done
 test "$mac_status" = 1
 
+compat_attempt=0
+compat_status=$(/sbin/sysctl -n debug.six.compat_launch_status)
+while [ "$compat_status" = 0 ] && [ "$compat_attempt" -lt 30 ]; do
+	/bin/sleep 1
+	compat_attempt=$((compat_attempt + 1))
+	compat_status=$(/sbin/sysctl -n debug.six.compat_launch_status)
+done
+test "$compat_status" = 1
+
 test "$(/sbin/sha256 -q /etc/six/native-abi-artifacts.sha256)" = \
     "$native_artifacts_manifest_sha256"
 test "$(/sbin/sha256 -q /etc/six/native-abi-build.manifest)" = \

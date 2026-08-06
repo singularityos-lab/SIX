@@ -1292,7 +1292,7 @@ __CONCAT(exec_, __elfN(imgact))(struct image_params *imgp)
 	sv = brand_info->sysvec;
 
 #ifdef SIX
-	error = six_handle_exec_check(imgp, sv);
+	error = six_handle_exec_activate(imgp, sv, interp != NULL);
 	if (error != 0)
 		goto ret;
 #endif
@@ -1316,6 +1316,13 @@ __CONCAT(exec_, __elfN(imgact))(struct image_params *imgp)
 			goto ret;
 		}
 	}
+#ifdef SIX
+	error = six_handle_compat_onexec_pre(imgp->proc, imgp);
+	if (error != 0) {
+		vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
+		goto ret;
+	}
+#endif
 
 	/*
 	 * Decide whether to enable randomization of user mappings.  First,

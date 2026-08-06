@@ -27,9 +27,9 @@ six_call4(uint64_t number, uint64_t arg0, uint64_t arg1, uint64_t arg2,
 	unsigned char carry;
 
 	__asm volatile("syscall\n\tsetc %1"
-	    : "+a" (rax), "=qm" (carry)
-	    : "D" (arg0), "S" (arg1), "d" (arg2), "r" (r10)
-	    : "rcx", "r11", "memory", "cc");
+	    : "+a" (rax), "=qm" (carry), "+r" (r10)
+	    : "D" (arg0), "S" (arg1), "d" (arg2)
+	    : "rcx", "r8", "r9", "r11", "memory", "cc");
 	return (carry != 0 ? (uint32_t)rax : 0);
 }
 #elif defined(__aarch64__)

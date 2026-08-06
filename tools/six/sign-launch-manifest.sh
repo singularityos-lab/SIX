@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MPL-2.0
 set -eu
 
-if [ "$#" -ne 6 ]; then
-	echo "usage: $0 native-root image-path signing-key signer-certs output-dir mode" >&2
+if [ "$#" -ne 6 ] && [ "$#" -ne 8 ]; then
+	echo "usage: $0 native-root image-path signing-key signer-certs output-dir mode [compat-image compat-path]" >&2
 	exit 2
 fi
 
@@ -13,10 +13,26 @@ signing_key=$3
 signer_certs=$4
 output_dir=$5
 mode=$6
+compat_image=
+compat_path=
+if [ "$#" -eq 8 ]; then
+	compat_image=$7
+	compat_path=$8
+fi
 
 case "$mode" in
 	launch-root)
 		manifest_flags=' six_launch_root'
+		;;
+	compat-launch)
+		manifest_flags=' six_launch_root'
+		[ -n "$compat_image" ] && [ -n "$compat_path" ] || {
+			echo "compat-launch mode requires a compatibility image and path" >&2
+			exit 2
+		}
+		;;
+	compat-image)
+		manifest_flags=' six_compat_image'
 		;;
 	fingerprint-only)
 		manifest_flags=
@@ -25,10 +41,14 @@ case "$mode" in
 		manifest_flags=' six_launch_root_suffix'
 		;;
 	*)
-		echo "SIX manifest mode must be launch-root, fingerprint-only, or lookalike" >&2
+		echo "invalid SIX manifest mode" >&2
 		exit 2
 		;;
 esac
+if [ "$mode" != compat-launch ] && [ "$#" -ne 6 ]; then
+	echo "extra compatibility image arguments require compat-launch mode" >&2
+	exit 2
+fi
 
 case "$image_path" in
 	/*)
@@ -44,6 +64,22 @@ case "$image_path" in
 		exit 2
 		;;
 esac
+if [ -n "$compat_path" ]; then
+	case "$compat_path" in
+	/*)
+		;;
+	*)
+		echo "the SIX compatibility image path must be absolute" >&2
+		exit 2
+		;;
+	esac
+	case "$compat_path" in
+	*[!A-Za-z0-9_./-]*)
+		echo "the SIX compatibility image path contains unsupported characters" >&2
+		exit 2
+		;;
+	esac
+fi
 
 for input in "$native_root" "$signing_key" "$signer_certs"; do
 	if [ ! -f "$input" ]; then
@@ -51,6 +87,10 @@ for input in "$native_root" "$signing_key" "$signer_certs"; do
 		exit 1
 	fi
 done
+if [ -n "$compat_image" ] && [ ! -f "$compat_image" ]; then
+	echo "missing SIX compatibility image: $compat_image" >&2
+	exit 1
+fi
 for command_name in awk basename chmod cmp cp dirname grep mkdir mktemp mv \
     openssl rm sha256sum; do
 	command -v "$command_name" >/dev/null 2>&1 || {
@@ -106,6 +146,10 @@ cmp -s "$key_public" "$cert_public" || {
 openssl x509 -in "$signer_certs" -pubkey -noout > "$cert_public_pem"
 
 native_sha256=$(sha256sum "$native_root" | awk '{ print $1 }')
+compat_sha256=
+if [ -n "$compat_image" ]; then
+	compat_sha256=$(sha256sum "$compat_image" | awk '{ print $1 }')
+fi
 manifest=$staging/six.manifest
 signature=$staging/six.manifest.sig
 certificates=$staging/six.manifest.certs
@@ -114,6 +158,10 @@ raw_signature=$scratch/six.manifest.sig.raw
 
 printf '%s sha256=%s%s\n' "$image_path" "$native_sha256" \
     "$manifest_flags" > "$manifest"
+if [ -n "$compat_image" ]; then
+	printf '%s sha256=%s six_compat_image\n' "$compat_path" \
+	    "$compat_sha256" >> "$manifest"
+fi
 openssl dgst -sha256 -sign "$signing_key" -out "$raw_signature" \
     "$manifest"
 {
@@ -130,6 +178,10 @@ openssl dgst -sha256 -verify "$cert_public_pem" \
 	printf 'native_root_sha256=%s\n' "$native_sha256"
 	printf 'image_path=%s\n' "$image_path"
 	printf 'mode=%s\n' "$mode"
+	if [ -n "$compat_image" ]; then
+		printf 'compat_image_sha256=%s\n' "$compat_sha256"
+		printf 'compat_image_path=%s\n' "$compat_path"
+	fi
 	printf 'manifest_sha256=%s\n' \
 	    "$(sha256sum "$manifest" | awk '{ print $1 }')"
 	printf 'signature_sha256=%s\n' \

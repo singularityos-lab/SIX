@@ -15,7 +15,6 @@
 
 #define	SXI_V1_DEPTH_MAX		8
 #define	SXI_V1_ENTRY_POINTS_MAX		16
-#define	SXI_V1_INVENTORY_MAX		4096
 #define	SXI_V1_RESOURCES_MAX		256
 #define	SXI_V1_ICONS_MAX		64
 #define	SXI_V1_GRANTS_MAX		128
@@ -1346,6 +1345,7 @@ sxi_finish_result(struct sxi_parser *parser,
 	uint8_t application_record[2 + SXI_V1_APPLICATION_ID_MAX];
 	uint8_t length_record[4];
 	uint8_t calculated_payload[SXI_V1_DIGEST_SIZE];
+	size_t index;
 
 	if (!sxi_payload_digest(parser, manifest, calculated_payload))
 		return (false);
@@ -1358,6 +1358,25 @@ sxi_finish_result(struct sxi_parser *parser,
 	result->release_sequence = manifest->release_sequence;
 	result->entry_point_count = (uint32_t)manifest->entry_point_count;
 	result->inventory_count = (uint32_t)manifest->inventory_count;
+	result->inventory = calloc(manifest->inventory_count,
+	    sizeof(*result->inventory));
+	if (result->inventory == NULL)
+		return (sxi_fail(parser, SXI_V1_FAIL_INTERNAL));
+	for (index = 0; index < manifest->inventory_count; index++) {
+		memcpy(result->inventory[index].path,
+		    manifest->inventory[index].path.data,
+		    manifest->inventory[index].path.length);
+		result->inventory[index].path_length =
+		    (uint16_t)manifest->inventory[index].path.length;
+		result->inventory[index].kind =
+		    (uint8_t)manifest->inventory[index].kind;
+		result->inventory[index].mode =
+		    (uint16_t)manifest->inventory[index].mode;
+		result->inventory[index].size = manifest->inventory[index].size;
+		memcpy(result->inventory[index].digest,
+		    manifest->inventory[index].digest,
+		    sizeof(result->inventory[index].digest));
+	}
 	memcpy(result->payload_digest, manifest->payload_digest,
 	    sizeof(result->payload_digest));
 	if (!sxi_identity_digest(parser, publisher_domain,
@@ -1553,8 +1572,20 @@ done:
 	free(manifest.icons.items);
 	free(manifest.grants.items);
 	free(manifest.portals.items);
+	if (!accepted)
+		sxi_v1_manifest_free(result);
 	*failure = parser.failure;
 	return (accepted ? 0 : -1);
+}
+
+void
+sxi_v1_manifest_free(struct sxi_v1_untrusted_manifest *manifest)
+{
+
+	if (manifest == NULL)
+		return;
+	free(manifest->inventory);
+	memset(manifest, 0, sizeof(*manifest));
 }
 
 const char *

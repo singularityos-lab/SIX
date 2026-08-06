@@ -4,11 +4,18 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 obj_root=${SIX_OBJROOT:-$root/../six-obj}
+object_source_root=${SIX_OBJECT_SOURCE_ROOT:-$root}
 machine=${1:-all}
 run_id=${2:-}
 world_run=${SIX_WORLD_RUN:-repro1}
 cc=${SIX_HOST_CC:-/usr/bin/clang}
 readelf=${SIX_READELF:-/usr/bin/readelf}
+llvm_bindir=$(dirname "$(readlink -f "$cc")")
+ar=${SIX_AR:-$llvm_bindir/llvm-ar}
+nm=${SIX_NM:-$llvm_bindir/llvm-nm}
+objdump=${SIX_OBJDUMP:-$llvm_bindir/llvm-objdump}
+allow_dirty=${SIX_ALLOW_DIRTY:-0}
+mac_six_source_gate=$root/tools/six/test-mac-six-enforcement.py
 mutator_source=$root/tools/six/native-abi/elf-note-mutate.c
 mutator=$(mktemp "${TMPDIR:-/tmp}/six-elf-note-mutate.XXXXXX")
 trap 'rm -f "$mutator"' EXIT HUP INT TERM
@@ -29,17 +36,58 @@ case "$run_id" in
 		fi
 		;;
 esac
+case "$allow_dirty" in
+	0|1)
+		;;
+	*)
+		echo "SIX_ALLOW_DIRTY must be 0 or 1" >&2
+		exit 2
+		;;
+esac
+case "$object_source_root" in
+/*)
+	;;
+*)
+	echo "SIX_OBJECT_SOURCE_ROOT must be an absolute path" >&2
+	exit 2
+	;;
+esac
 
 source_commit=$(git -C "$root" rev-parse HEAD)
 source_tree=$(git -C "$root" rev-parse HEAD^{tree})
+source_dirty=0
+if [ -n "$(git -C "$root" status --porcelain --untracked-files=normal)" ]; then
+	source_dirty=1
+	if [ "$allow_dirty" -eq 0 ]; then
+		echo "the SIX source tree is not clean" >&2
+		echo "commit the source or set SIX_ALLOW_DIRTY=1 for a diagnostic run" >&2
+		exit 1
+	fi
+fi
+
+source_state()
+{
+	(
+		git -C "$root" diff --binary HEAD
+		git -C "$root" ls-files --others --exclude-standard |
+		LC_ALL=C sort |
+		while IFS= read -r path; do
+			printf '%s\0' "$path"
+			git -C "$root" hash-object -- "$path"
+		done
+	) | sha256sum | awk '{ print $1 }'
+}
+
+source_diff_sha256=$(source_state)
 
 verify_source()
 {
-	if ! git -C "$root" diff --quiet ||
-	    ! git -C "$root" diff --cached --quiet ||
-	    [ -n "$(git -C "$root" ls-files --others --exclude-standard)" ] ||
-	    [ "$(git -C "$root" rev-parse HEAD)" != "$source_commit" ] ||
+	if [ "$(git -C "$root" rev-parse HEAD)" != "$source_commit" ] ||
 	    [ "$(git -C "$root" rev-parse HEAD^{tree})" != "$source_tree" ]; then
+		echo "native ABI source changed during the build" >&2
+		exit 1
+	fi
+	if [ "$(source_state)" != "$source_diff_sha256" ]; then
 		echo "native ABI source changed during the build" >&2
 		exit 1
 	fi
@@ -47,12 +95,14 @@ verify_source()
 
 verify_source
 
-for artifact in "$cc" "$readelf" "$mutator_source"; do
+for artifact in "$cc" "$readelf" "$ar" "$nm" "$objdump" \
+    "$mac_six_source_gate" "$mutator_source"; do
 	if [ ! -e "$artifact" ]; then
 		echo "missing native ABI input: $artifact" >&2
 		exit 1
 	fi
 done
+PYTHONDONTWRITEBYTECODE=1 python3 "$mac_six_source_gate"
 "$cc" -O2 -Wall -Wextra -Werror "$mutator_source" -o "$mutator"
 
 build_machine()
@@ -62,12 +112,14 @@ build_machine()
 		amd64)
 			target=x86_64-unknown-freebsd15.1
 			target_arch=amd64
+			elf_machine='Advanced Micro Devices X86-64'
 			kernel_run=${SIX_AMD64_KERNEL_RUN:-nativeabi1}
 			source=$root/tools/six/native-abi/amd64.S
 			;;
 		arm64)
 			target=aarch64-unknown-freebsd15.1
 			target_arch=aarch64
+			elf_machine=AArch64
 			kernel_run=${SIX_ARM64_KERNEL_RUN:-repro1}
 			source=$root/tools/six/native-abi/arm64.S
 			;;
@@ -76,17 +128,26 @@ build_machine()
 	if [ -n "$run_id" ]; then
 		out=$out/$run_id
 	fi
-	toolbin=$obj_root/$arch/$kernel_run$root/$arch.$target_arch/tmp/usr/bin
+	object_run_root=$obj_root/$arch/$kernel_run$object_source_root
+	toolbin=$object_run_root/$arch.$target_arch/tmp/usr/bin
 	toolsysroot=${toolbin%/usr/bin}
-	kernel_obj=$obj_root/$arch/$kernel_run$root/$arch.$target_arch/sys/SIX
+	kernel_obj=$object_run_root/$arch.$target_arch/sys/SIX
 	authority_source=$root/tools/six/native-abi/authority.c
 	context_fault_source=$root/tools/six/native-abi/context-fault.c
 	task_source=$root/tools/six/native-abi/task-replace.c
 	atom_source=$root/tools/six/native-abi/native-atom.c
+	sdk_dir=$root/tools/six/native-sdk
+	sdk_include=$sdk_dir/include
+	sdk_source=$sdk_dir/libsix.c
+	sdk_internal=$sdk_dir/libsix_internal.h
+	sdk_syscall_source=$sdk_dir/syscall.S
+	compat_launch_source=$root/tools/six/native-abi/compat-launch.c
+	compat_target_source=$root/tools/six/native-abi/compat-freebsd.S
 
 	for artifact in "$source" "$authority_source" "$context_fault_source" \
-	    "$task_source" \
-	    "$atom_source" \
+	    "$task_source" "$atom_source" "$compat_launch_source" \
+	    "$compat_target_source" "$sdk_source" "$sdk_internal" \
+	    "$sdk_syscall_source" "$sdk_include/six/six.h" \
 	    "$toolbin/ld"; do
 		if [ ! -e "$artifact" ]; then
 			echo "missing $arch native ABI input: $artifact" >&2
@@ -99,14 +160,80 @@ build_machine()
 		exit 1
 	fi
 
+	sdk_object=$out/libsix.o
+	sdk_syscall_object=$out/libsix-syscall.o
+	sdk_archive=$out/libsix.a
+	"$cc" --target="$target" --sysroot="$toolsysroot" -B"$toolbin" \
+	    -I"$root/sys" -I"$kernel_obj" -I"$sdk_include" \
+	    -std=c11 -ffreestanding -fno-stack-protector -Wall -Wextra \
+	    -Werror -c "$sdk_source" -o "$sdk_object"
+	"$cc" --target="$target" --sysroot="$toolsysroot" -B"$toolbin" \
+	    -I"$root/sys" -I"$kernel_obj" -I"$sdk_include" \
+	    -ffreestanding -Wall -Wextra -Werror -c "$sdk_syscall_source" \
+	    -o "$sdk_syscall_object"
+	"$ar" crsD "$sdk_archive" "$sdk_object" "$sdk_syscall_object"
+	if [ "$arch" = amd64 ]; then
+		sdk_syscall_text=$("$objdump" --x86-asm-syntax=att \
+		    --no-show-raw-insn --disassemble-symbols=__six_syscall4 \
+		    "$sdk_syscall_object")
+		sdk_syscall_return=$(printf '%s\n' "$sdk_syscall_text" |
+		    sed -n '/[[:space:]]syscall$/,$p')
+		for instruction in 'testq[[:space:]]+%r12, %r12' \
+		    'movq[[:space:]]+%rax, \(%r12\)' \
+		    'popq[[:space:]]+%r12'; do
+			printf '%s\n' "$sdk_syscall_return" |
+			    grep -E "$instruction" >/dev/null || {
+				echo "amd64 libsix loses the syscall result" \
+				    "pointer" >&2
+				exit 1
+			}
+		done
+		if printf '%s\n' "$sdk_syscall_return" |
+		    grep -F '%r9' >/dev/null
+		then
+			echo "amd64 libsix reuses a volatile syscall" \
+			    "register" >&2
+			exit 1
+		fi
+	fi
+
+	sdk_symbol_expression='s/^[[:space:]]*(int|void)'
+	sdk_symbol_expression=$sdk_symbol_expression'[[:space:]]+(six_'
+	sdk_symbol_expression=$sdk_symbol_expression'[A-Za-z0-9_]+)\(.*/\2/p'
+	sdk_expected_symbols=$(
+		{
+			printf '%s\n' __six_syscall4
+			sed -n -E "$sdk_symbol_expression" \
+			    "$root/sys/six/syscalls.master"
+		} | LC_ALL=C sort
+	)
+	sdk_symbols=$("$nm" -g --defined-only "$sdk_archive" |
+	    awk 'NF == 3 { print $3 }' | LC_ALL=C sort)
+	if [ "$sdk_symbols" != "$sdk_expected_symbols" ]; then
+		echo "$arch libsix symbol set mismatch" >&2
+		exit 1
+	fi
+	"$readelf" -h "$sdk_object" | grep -Fq "Machine:                           $elf_machine"
+	if printf '%s\n' '#include <six/six.h>' |
+	    "$cc" --target=i386-unknown-freebsd15.1 -I"$sdk_include" \
+	    -ffreestanding -Werror -fsyntax-only -x c - \
+	    >"$out/libsix-unsupported.log" 2>&1; then
+		echo "unsupported libsix architecture compiled" >&2
+		exit 1
+	fi
+	grep -q 'unsupported SIX native SDK architecture' \
+	    "$out/libsix-unsupported.log"
+	rm -f "$out/libsix-unsupported.log"
+
 	build_native()
 	{
 		name=$1
 		shift
 		"$cc" --target="$target" --sysroot="$toolsysroot" \
 		    -B"$toolbin" -I"$root/sys" -I"$kernel_obj" \
+		    -I"$sdk_include" \
 		    -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
-		    "$@" "$source" -o "$out/$name"
+		    "$@" "$source" "$sdk_archive" -o "$out/$name"
 	}
 
 	build_native native-valid
@@ -116,6 +243,12 @@ build_machine()
 	    -fno-stack-protector -Wall -Wextra -Werror "$task_source"
 	build_native native-atom -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$atom_source"
+	build_native native-compat-launch -DSIX_AUTHORITY_START -ffreestanding \
+	    -fno-stack-protector -Wall -Wextra -Werror \
+	    "$compat_launch_source"
+	"$cc" --target="$target" --sysroot="$toolsysroot" -B"$toolbin" \
+	    -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
+	    "$compat_target_source" -o "$out/compat-freebsd-target"
 	build_native native-context-fault -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror \
 	    "$context_fault_source"
@@ -144,8 +277,10 @@ build_machine()
 	build_native native-bad-epoch -DSIX_NOTE_EPOCH=0
 	build_native native-bad-struct-size -DSIX_NOTE_STRUCT_SIZE=39
 	build_native native-bad-desc-size -DSIX_NOTE_HEADER_DESCSZ=32
-	build_native native-unsupported-feature -DSIX_NOTE_FEATURES=32
-	build_native native-newer-kernel -DSIX_NOTE_MIN_BUILD_ID=7
+	build_native native-unsupported-feature \
+	    -DSIX_NOTE_FEATURES=0x8000000000000000
+	build_native native-newer-kernel \
+	    -DSIX_NOTE_MIN_BUILD_ID=0xffffffffffffffff
 	build_native native-reserved-set -DSIX_NOTE_RESERVED0=1
 	build_native native-duplicate-note -DSIX_NOTE_DUPLICATE
 	build_native native-malformed-note -DSIX_NOTE_HEADER_DESCSZ=4294967295
@@ -180,11 +315,18 @@ build_machine()
 	fi
 
 	chmod 0755 "$out"/native-*
+	chmod 0755 "$out/compat-freebsd-target"
 	[ ! -e "$out/exec-check" ] || chmod 0755 "$out/exec-check"
 	"$readelf" -l "$out/native-valid" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-root" | grep -q ' NOTE '
+	"$readelf" -l "$out/native-authority" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-atom" | grep -q ' NOTE '
+	"$readelf" -l "$out/native-compat-launch" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-context-fault" | grep -q ' NOTE '
+	if "$readelf" -l "$out/native-authority" | grep -q ' INTERP '; then
+		echo "$arch native authority test contains an ELF interpreter" >&2
+		exit 1
+	fi
 	if "$readelf" -l "$out/native-root" | grep -q ' INTERP '; then
 		echo "$arch native launch root contains an ELF interpreter" >&2
 		exit 1
@@ -193,12 +335,36 @@ build_machine()
 		echo "$arch native Atom contains an ELF interpreter" >&2
 		exit 1
 	fi
+	if "$readelf" -l "$out/native-compat-launch" | grep -q ' INTERP '; then
+		echo "$arch compatibility launch root contains an ELF interpreter" >&2
+		exit 1
+	fi
+	if "$readelf" -l "$out/compat-freebsd-target" | grep -q ' INTERP '; then
+		echo "$arch compatibility target contains an ELF interpreter" >&2
+		exit 1
+	fi
 	if "$readelf" -l "$out/native-context-fault" | grep -q ' INTERP '; then
 		echo "$arch context-fault launch root contains an ELF interpreter" >&2
 		exit 1
 	fi
+	for sdk_binary in native-authority native-context-fault; do
+		if "$readelf" -d "$out/$sdk_binary" | grep -q '(NEEDED)'; then
+			echo "$arch $sdk_binary has a dynamic dependency" >&2
+			exit 1
+		fi
+		undefined_symbols=$("$nm" -u "$out/$sdk_binary")
+		if [ -n "$undefined_symbols" ]; then
+			echo "$arch $sdk_binary has an undefined symbol" >&2
+			exit 1
+		fi
+	done
+	"$readelf" -Ws "$out/native-authority" |
+	    grep -q ' six_event_signal$'
+	"$readelf" -Ws "$out/native-context-fault" |
+	    grep -q ' six_task_clone$'
 	"$readelf" -l "$out/native-with-interp" | grep -q ' INTERP '
 	"$readelf" -h "$out/native-valid" | grep -q 'FreeBSD'
+	"$readelf" -h "$out/compat-freebsd-target" | grep -q 'FreeBSD'
 	"$readelf" -h "$out/native-valid-osabi-six" | grep -q '<unknown: 53>'
 	"$readelf" -h "$out/native-osabi-only" | grep -q '<unknown: 53>'
 	verify_source
@@ -206,21 +372,30 @@ build_machine()
 	(
 		cd "$out"
 		sha256sum native-* > artifacts.sha256
+		sha256sum compat-freebsd-target >> artifacts.sha256
 		[ ! -e exec-check ] || sha256sum exec-check >> artifacts.sha256
 	)
 	artifact_count=$(wc -l < "$out/artifacts.sha256" | tr -d ' ')
 	{
 		printf 'source_commit=%s\n' "$source_commit"
 		printf 'source_tree=%s\n' "$source_tree"
+		printf 'source_dirty=%s\n' "$source_dirty"
+		printf 'source_diff_sha256=%s\n' "$source_diff_sha256"
 		printf 'machine=%s\n' "$arch"
 		printf 'run_id=%s\n' "$run_id"
 		printf 'kernel_run=%s\n' "$kernel_run"
 		printf 'world_run=%s\n' "$world_run"
 		printf 'artifact_count=%s\n' "$artifact_count"
+		printf 'libsix_sha256=%s\n' \
+		    "$(sha256sum "$sdk_archive" | awk '{ print $1 }')"
 		printf 'native_root_sha256=%s\n' \
 		    "$(sha256sum "$out/native-root" | awk '{ print $1 }')"
 		printf 'native_atom_sha256=%s\n' \
 		    "$(sha256sum "$out/native-atom" | awk '{ print $1 }')"
+		printf 'native_compat_launch_sha256=%s\n' \
+		    "$(sha256sum "$out/native-compat-launch" | awk '{ print $1 }')"
+		printf 'compat_freebsd_target_sha256=%s\n' \
+		    "$(sha256sum "$out/compat-freebsd-target" | awk '{ print $1 }')"
 		printf 'native_context_fault_sha256=%s\n' \
 		    "$(sha256sum "$out/native-context-fault" | awk '{ print $1 }')"
 		printf 'native_root_power_restricted_sha256=%s\n' \
@@ -235,6 +410,7 @@ build_machine()
 		fi
 		printf 'compiler=%s\n' "$($cc --version | sed -n '1p')"
 		printf 'linker=%s\n' "$($toolbin/ld --version | sed -n '1p')"
+		printf 'archiver=%s\n' "$($ar --version | sed -n '1p')"
 	} > "$out/build.manifest"
 
 	printf 'SIX native ABI tests built: %s\n' "$out"

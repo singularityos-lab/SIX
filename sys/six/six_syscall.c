@@ -44,6 +44,7 @@ six_set_syscall_retval(struct thread *td, int error)
 		error = SIX_STATUS_STALE_HANDLE;
 		break;
 	case EACCES:
+	case EAUTH:
 	case EPERM:
 	case ENOTCAPABLE:
 		error = SIX_STATUS_RIGHTS_DENIED;
@@ -68,6 +69,9 @@ six_set_syscall_retval(struct thread *td, int error)
 		break;
 	case ELOOP:
 		error = SIX_STATUS_LIMIT;
+		break;
+	case EALREADY:
+		error = SIX_STATUS_TICKET_USED;
 		break;
 	default:
 		error = SIX_STATUS_INTERNAL;

@@ -943,6 +943,9 @@ interpret:
 		execve_nosetid(imgp);
 	if (imgp->sysent->sv_onexec_cred != NULL)
 		imgp->sysent->sv_onexec_cred(p, imgp);
+#ifdef SIX
+	six_handle_compat_onexec_cred(p, imgp);
+#endif
 	if (imgp->credential_transition)
 		credential_changing = true;
 
@@ -1002,6 +1005,9 @@ interpret:
 	}
 	if (imgp->sysent->sv_onexec_commit != NULL)
 		imgp->sysent->sv_onexec_commit(p, imgp);
+#ifdef SIX
+	six_handle_compat_onexec_commit(p, imgp);
+#endif
 
 	/*
 	 * Store the vp for use in kern.proc.pathname.  This vnode was
@@ -1335,7 +1341,12 @@ exec_new_vmspace(struct image_params *imgp, struct sysentvec *sv)
 	}
 	map->flags |= imgp->map_flags;
 
-	return (sv->sv_onexec != NULL ? sv->sv_onexec(p, imgp) : 0);
+	error = sv->sv_onexec != NULL ? sv->sv_onexec(p, imgp) : 0;
+#ifdef SIX
+	if (error == 0)
+		error = six_handle_compat_onexec(p, imgp);
+#endif
+	return (error);
 }
 
 /*

@@ -28,6 +28,7 @@
  */
 
 #include "opt_ktrace.h"
+#include "opt_six.h"
 
 #include <sys/param.h>
 #include <sys/_unrhdr.h>
@@ -50,6 +51,21 @@
 #include <vm/pmap.h>
 #include <vm/vm_map.h>
 #include <vm/vm_extern.h>
+
+#ifdef SIX
+#include <security/mac_six/mac_six.h>
+#endif
+
+#ifdef SIX
+static bool
+reap_six_observable(struct proc *p)
+{
+
+	PROC_LOCK_ASSERT(p, MA_OWNED);
+	return ((p->p_flag & P_SIX_TRANSITION) == 0 &&
+	    !mac_six_cred_is_managed(p->p_ucred));
+}
+#endif
 
 static int
 protect_setchild(struct thread *td, struct proc *p, int flags)
@@ -168,8 +184,11 @@ reap_release(struct thread *td, struct proc *p, void *data __unused)
 static int
 reap_status(struct thread *td, struct proc *p, void *data)
 {
-	struct proc *reap, *p2, *first_p;
+	struct proc *reap, *p2;
 	struct procctl_reaper_status *rs;
+#ifdef SIX
+	bool visible;
+#endif
 
 	rs = data;
 	sx_assert(&proctree_lock, SX_LOCKED);
@@ -184,11 +203,40 @@ reap_status(struct thread *td, struct proc *p, void *data)
 	rs->rs_reaper = reap->p_pid;
 	rs->rs_descendants = 0;
 	rs->rs_children = 0;
+#ifdef SIX
+	rs->rs_pid = -1;
 	if (!LIST_EMPTY(&reap->p_reaplist)) {
-		first_p = LIST_FIRST(&reap->p_children);
-		if (first_p == NULL)
-			first_p = LIST_FIRST(&reap->p_reaplist);
-		rs->rs_pid = first_p->p_pid;
+		PROC_UNLOCK(p);
+		LIST_FOREACH(p2, &reap->p_children, p_sibling) {
+			PROC_LOCK(p2);
+			visible = p2->p_reaper == reap &&
+			    reap_six_observable(p2);
+			if (visible)
+				rs->rs_pid = p2->p_pid;
+			PROC_UNLOCK(p2);
+			if (visible)
+				break;
+		}
+		LIST_FOREACH(p2, &reap->p_reaplist, p_reapsibling) {
+			PROC_LOCK(p2);
+			visible = reap_six_observable(p2);
+			if (visible && rs->rs_pid == -1)
+				rs->rs_pid = p2->p_pid;
+			PROC_UNLOCK(p2);
+			if (!visible)
+				continue;
+			if (proc_realparent(p2) == reap)
+				rs->rs_children++;
+			rs->rs_descendants++;
+		}
+		PROC_LOCK(p);
+	}
+#else
+	if (!LIST_EMPTY(&reap->p_reaplist)) {
+		p2 = LIST_FIRST(&reap->p_children);
+		if (p2 == NULL)
+			p2 = LIST_FIRST(&reap->p_reaplist);
+		rs->rs_pid = p2->p_pid;
 		LIST_FOREACH(p2, &reap->p_reaplist, p_reapsibling) {
 			if (proc_realparent(p2) == reap)
 				rs->rs_children++;
@@ -197,6 +245,7 @@ reap_status(struct thread *td, struct proc *p, void *data)
 	} else {
 		rs->rs_pid = -1;
 	}
+#endif
 	return (0);
 }
 
@@ -215,8 +264,16 @@ reap_getpids(struct thread *td, struct proc *p, void *data)
 	reap = (p->p_treeflag & P_TREE_REAPER) == 0 ? p->p_reaper : p;
 	n = i = 0;
 	error = 0;
-	LIST_FOREACH(p2, &reap->p_reaplist, p_reapsibling)
+	LIST_FOREACH(p2, &reap->p_reaplist, p_reapsibling) {
+#ifdef SIX
+		PROC_LOCK(p2);
+		if (reap_six_observable(p2))
+			n++;
+		PROC_UNLOCK(p2);
+#else
 		n++;
+#endif
+	}
 	sx_unlock(&proctree_lock);
 	if (rp->rp_count < n)
 		n = rp->rp_count;
@@ -225,6 +282,13 @@ reap_getpids(struct thread *td, struct proc *p, void *data)
 	LIST_FOREACH(p2, &reap->p_reaplist, p_reapsibling) {
 		if (i == n)
 			break;
+#ifdef SIX
+		PROC_LOCK(p2);
+		if (!reap_six_observable(p2)) {
+			PROC_UNLOCK(p2);
+			continue;
+		}
+#endif
 		pip = &pi[i];
 		bzero(pip, sizeof(*pip));
 		pip->pi_pid = p2->p_pid;
@@ -240,6 +304,9 @@ reap_getpids(struct thread *td, struct proc *p, void *data)
 			pip->pi_flags |= REAPER_PIDINFO_ZOMBIE;
 		else if ((p2->p_flag & P_WEXIT) != 0)
 			pip->pi_flags |= REAPER_PIDINFO_EXITING;
+#ifdef SIX
+		PROC_UNLOCK(p2);
+#endif
 		i++;
 	}
 	sx_sunlock(&proctree_lock);

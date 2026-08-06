@@ -10,9 +10,16 @@
 #define	MAC_SIX_CONTEXT_MANAGED		0x00000001
 #define	MAC_SIX_CONTEXT_NATIVE		0x00000002
 #define	MAC_SIX_CONTEXT_LAUNCH_ROOT	0x00000004
+#define	MAC_SIX_CONTEXT_COMPAT		0x00000008
 #define	MAC_SIX_CONTEXT_FLAGS_ALL	(MAC_SIX_CONTEXT_MANAGED | \
 					 MAC_SIX_CONTEXT_NATIVE | \
-					 MAC_SIX_CONTEXT_LAUNCH_ROOT)
+					 MAC_SIX_CONTEXT_LAUNCH_ROOT | \
+					 MAC_SIX_CONTEXT_COMPAT)
+
+#define	MAC_SIX_PROCDESC_OBSERVE	0x00000001
+#define	MAC_SIX_PROCDESC_CONTROL	0x00000002
+#define	MAC_SIX_PROCDESC_RIGHTS_ALL	(MAC_SIX_PROCDESC_OBSERVE | \
+					 MAC_SIX_PROCDESC_CONTROL)
 
 enum mac_six_grant_set_state {
 	MAC_SIX_GRANT_SET_ACTIVE = 1,
@@ -21,6 +28,9 @@ enum mac_six_grant_set_state {
 };
 
 struct six_grant_set;
+struct mac_six_procdesc_grant;
+struct mac_six_procdesc_tag;
+struct thread;
 struct ucred;
 
 struct mac_six_subject_token {
@@ -37,16 +47,32 @@ struct mac_six_effect_guard {
 	bool		meg_active;
 };
 
+struct mac_six_procdesc_guard {
+	struct mac_six_procdesc_grant *mpg_grant;
+	struct mac_six_procdesc_tag *mpg_tag;
+	struct mac_six_effect_guard mpg_domain_guard;
+	bool		mpg_active;
+	bool		mpg_close;
+};
+
+uint64_t mac_six_random_cookie(void);
+
 struct six_grant_set *mac_six_grant_set_alloc(uint64_t, uint64_t);
 void	mac_six_grant_set_hold(struct six_grant_set *);
 void	mac_six_grant_set_drop(struct six_grant_set *);
 uint64_t mac_six_grant_set_domain_generation(struct six_grant_set *);
 uint64_t mac_six_grant_set_policy_epoch(struct six_grant_set *);
+int	mac_six_grant_set_epoch_check(struct six_grant_set *, uint64_t);
 int	mac_six_grant_set_advance_epoch(struct six_grant_set *, uint64_t);
 int	mac_six_grant_set_revoke(struct six_grant_set *);
 void	mac_six_grant_set_snapshot(struct six_grant_set *,
 	    enum mac_six_grant_set_state *, u_int *);
 
+/*
+ * mac_six_cred_bind() holds a guard until context publication completes.
+ * mac_six_cred_bind_guarded() requires a caller-owned guard that remains
+ * active until the function returns.
+ */
 int	mac_six_cred_bind(struct ucred *, struct six_grant_set *, uint64_t,
 	    uint64_t, uint64_t, uint64_t, uint32_t, uint32_t);
 int	mac_six_cred_bind_guarded(struct ucred *, struct six_grant_set *,
@@ -56,12 +82,48 @@ int	mac_six_cred_match(const struct ucred *, struct six_grant_set *,
 	    uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t);
 int	mac_six_cred_verify(const struct ucred *, struct six_grant_set *,
 	    uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t);
+bool	mac_six_cred_is_managed(const struct ucred *);
 int	mac_six_subject_token(const struct ucred *,
 	    struct mac_six_subject_token *);
+bool	mac_six_cred_managed(const struct ucred *);
+int	mac_six_process_check(const struct ucred *, const struct ucred *);
 
 int	mac_six_effect_guard_enter(struct six_grant_set *, uint64_t,
 	    uint64_t, struct mac_six_effect_guard *);
 void	mac_six_effect_guard_exit(struct mac_six_effect_guard *);
+
+int	mac_six_procdesc_tag_alloc(const struct ucred *,
+	    struct mac_six_procdesc_tag **);
+void	mac_six_procdesc_tag_hold(struct mac_six_procdesc_tag *);
+void	mac_six_procdesc_tag_drop(struct mac_six_procdesc_tag *);
+int	mac_six_procdesc_grant_alloc(struct mac_six_procdesc_tag *,
+	    struct mac_six_procdesc_grant *, uint32_t,
+	    struct mac_six_procdesc_grant **);
+void	mac_six_procdesc_grant_drop(struct mac_six_procdesc_grant *);
+int	mac_six_procdesc_grant_update_begin(
+	    struct mac_six_procdesc_grant *, uint32_t);
+void	mac_six_procdesc_grant_unregister_begin(
+	    struct mac_six_procdesc_grant *, bool);
+void	mac_six_procdesc_grant_revoke_begin(
+	    struct mac_six_procdesc_grant *);
+void	mac_six_procdesc_grant_drain(struct mac_six_procdesc_grant *);
+void	mac_six_procdesc_tag_revoke_begin(struct mac_six_procdesc_tag *);
+void	mac_six_procdesc_tag_revoke_drain(struct mac_six_procdesc_tag *);
+int	mac_six_procdesc_close_arm(struct mac_six_procdesc_tag *,
+	    struct thread *);
+void	mac_six_procdesc_close_disarm(struct mac_six_procdesc_tag *,
+	    struct thread *);
+int	mac_six_procdesc_guard_enter(struct mac_six_procdesc_tag *,
+	    struct mac_six_procdesc_grant *, const struct ucred *, uint32_t,
+	    struct mac_six_procdesc_guard *);
+int	mac_six_procdesc_close_guard_enter(struct mac_six_procdesc_tag *,
+	    struct thread *, const struct ucred *,
+	    struct mac_six_procdesc_guard *);
+int	mac_six_procdesc_close_guard_enter_mode(
+	    struct mac_six_procdesc_tag *, struct thread *,
+	    const struct ucred *, bool *, struct mac_six_procdesc_guard *);
+int	mac_six_procdesc_tag_live(struct mac_six_procdesc_tag *);
+void	mac_six_procdesc_guard_exit(struct mac_six_procdesc_guard *);
 
 #ifdef SIX_DEVELOPMENT_NATIVE
 int	mac_six_cred_clear_private(struct ucred *);

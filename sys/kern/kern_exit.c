@@ -36,6 +36,7 @@
 
 #include "opt_ddb.h"
 #include "opt_ktrace.h"
+#include "opt_six.h"
 
 #define EXTERR_CATEGORY	EXTERR_CAT_PROCEXIT
 #include <sys/systm.h>
@@ -79,6 +80,13 @@
 
 #include <security/audit/audit.h>
 #include <security/mac/mac_framework.h>
+#ifdef SIX
+#include <security/mac_six/mac_six.h>
+#endif
+
+#ifdef SIX
+#include <six/six_handle.h>
+#endif
 
 #include <vm/vm.h>
 #include <vm/vm_extern.h>
@@ -388,6 +396,9 @@ exit1(struct thread *td, int rval, int signo)
 
 	if (p->p_sysent->sv_onexit != NULL)
 		p->p_sysent->sv_onexit(p);
+#ifdef SIX
+	six_handle_compat_onexit(p);
+#endif
 	seltdfini(td);
 
 	/*
@@ -1199,6 +1210,21 @@ proc_to_reap(struct thread *td, struct proc *p, idtype_t idtype, id_t id,
 		return (0);
 	}
 
+#ifdef SIX
+	/*
+	 * Managed procdesc tasks are observed through their task handle.  Keep
+	 * the existing direct-parent exception for P_ALL and P_PID so a
+	 * permitted debugger can still observe stop and trap transitions.
+	 */
+	if (p->p_procdesc != NULL && p->p_procdesc->pd_six_managed &&
+	    !((idtype == P_ALL || idtype == P_PID) &&
+	    p->p_pptr == td->td_proc &&
+	    (p->p_flag & P_TRACED) != 0)) {
+		PROC_UNLOCK(p);
+		return (0);
+	}
+#endif
+
 	if (p_canwait(td, p)) {
 		PROC_UNLOCK(p);
 		return (0);
@@ -1520,15 +1546,21 @@ kern_pdwait(struct thread *td, int fd, int *status,
 	error = fget(td, fd, &cap_pdwait_rights, &fp);
 	if (error != 0)
 		return (error);
-	error = kern_pdwait_file(td, fp, status, options, wrusage, siginfo);
+	error = kern_pdwait_file(td, fp, status, options, wrusage, siginfo,
+	    NULL);
 	fdrop(fp, td);
 	return (error);
 }
 
 int
 kern_pdwait_file(struct thread *td, struct file *fp, int *status,
-    int options, struct __wrusage *wrusage, siginfo_t *siginfo)
+    int options, struct __wrusage *wrusage, siginfo_t *siginfo,
+    struct mac_six_procdesc_grant *six_grant)
 {
+#ifdef SIX
+	struct mac_six_procdesc_guard guard;
+	bool guard_active;
+#endif
 	struct proc *p;
 	struct procdesc *pd;
 	int error;
@@ -1540,6 +1572,9 @@ kern_pdwait_file(struct thread *td, struct file *fp, int *status,
 		return (EINVAL);
 	}
 	pd = fp->f_data;
+#ifdef SIX
+	guard_active = false;
+#endif
 
 	for (;;) {
 		/* We own a reference on the procdesc file. */
@@ -1555,6 +1590,14 @@ kern_pdwait_file(struct thread *td, struct file *fp, int *status,
 		}
 		PROC_LOCK(p);
 
+#ifdef SIX
+		error = procdesc_six_guard_enter(pd, td->td_ucred,
+		    six_grant, MAC_SIX_PROCDESC_OBSERVE, &guard);
+		if (error != 0)
+			break;
+		guard_active = true;
+#endif
+
 		error = p_canwait(td, p);
 		if (error != 0)
 			break;
@@ -1568,11 +1611,18 @@ kern_pdwait_file(struct thread *td, struct file *fp, int *status,
 
 		if (p->p_state == PRS_ZOMBIE) {
 			proc_reap(td, p, status, options);
+#ifdef SIX
+			mac_six_procdesc_guard_exit(&guard);
+#endif
 			return (0);
 		}
 
-		if (wait6_check_alive(td, options, p, status, siginfo))
+		if (wait6_check_alive(td, options, p, status, siginfo)) {
+#ifdef SIX
+			mac_six_procdesc_guard_exit(&guard);
+#endif
 			return (0);
+		}
 
 		if ((options & WNOHANG) != 0) {
 			error = EWOULDBLOCK;
@@ -1580,12 +1630,20 @@ kern_pdwait_file(struct thread *td, struct file *fp, int *status,
 		}
 
 		PROC_UNLOCK(p);
+#ifdef SIX
+		mac_six_procdesc_guard_exit(&guard);
+		guard_active = false;
+#endif
 		error = sx_sleep(&p->p_procdesc, &proctree_lock,
 		    PWAIT | PCATCH | PDROP, "pdwait", 0);
 		if (error != 0)
 			return (error);
 	}
 
+#ifdef SIX
+	if (guard_active)
+		mac_six_procdesc_guard_exit(&guard);
+#endif
 	PROC_UNLOCK(p);
 out_tree_locked:
 	sx_xunlock(&proctree_lock);

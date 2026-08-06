@@ -17,6 +17,11 @@ done
 
 . "$media/image-inputs"
 
+if [ "$gate_mode" = compat-launch ]; then
+	test -f "$media/compat-image"
+	test -n "$compat_image_sha256"
+fi
+
 verify_kernel_stage()
 {
 	local prefix expected relative
@@ -105,6 +110,11 @@ test "$(/usr/sbin/diskinfo "/dev/$target" | \
 /bin/cp -p "$media/root-image" \
     "$root/usr/local/libexec/six-native-root"
 /bin/chmod 0555 "$root/usr/local/libexec/six-native-root"
+if [ "$gate_mode" = compat-launch ]; then
+	/bin/cp -p "$media/compat-image" \
+	    "$root/usr/local/libexec/six-compat-target"
+	/bin/chmod 0555 "$root/usr/local/libexec/six-compat-target"
+fi
 /bin/cp -p "$media/six.manifest" "$media/six.manifest.sig" \
     "$media/six.manifest.certs" "$root/boot/"
 /bin/chmod 0444 "$root/boot/six.manifest" \
@@ -129,6 +139,11 @@ test "$(/sbin/sha256 -q "$efi/EFI/BOOT/BOOTX64.EFI")" = \
     "$efi_loader_sha256"
 test "$(/sbin/sha256 -q \
     "$root/usr/local/libexec/six-native-root")" = "$root_image_sha256"
+if [ "$gate_mode" = compat-launch ]; then
+	test "$(/sbin/sha256 -q \
+	    "$root/usr/local/libexec/six-compat-target")" = \
+	    "$compat_image_sha256"
+fi
 test "$(/sbin/sha256 -q "$root/boot/six.manifest")" = \
     "$manifest_sha256"
 module_count=$(/usr/bin/find "$root/boot/SIX" -type f -name '*.ko' | \

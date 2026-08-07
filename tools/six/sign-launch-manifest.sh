@@ -51,8 +51,8 @@ for input in "$native_root" "$signing_key" "$signer_certs"; do
 		exit 1
 	fi
 done
-for command_name in awk basename chmod cmp cp dirname grep mkdir mktemp mv \
-    openssl rm sha256sum; do
+for command_name in awk basename chmod cmp cp dirname grep head mkdir mktemp \
+    mv openssl rm sed sha256sum tail; do
 	command -v "$command_name" >/dev/null 2>&1 || {
 		echo "missing command: $command_name" >&2
 		exit 1
@@ -105,6 +105,32 @@ cmp -s "$key_public" "$cert_public" || {
 }
 openssl x509 -in "$signer_certs" -pubkey -noout > "$cert_public_pem"
 
+# Refuse an already-expired signer at signing time.  With enforce_validity
+# now on the boot path (Phase 1.0) such a manifest would fail to verify
+# anyway; refusing here turns a silent future boot failure into an immediate,
+# legible signing error.
+if ! openssl x509 -in "$signer_certs" -checkend 0 -noout >/dev/null 2>&1; then
+	echo "the SIX launch-root signer certificate has expired" >&2
+	exit 1
+fi
+
+# Record the signer's identity and retirement window.  signer_tbs_sha256 is
+# the exact value revoke-signer.sh would place in dbx to revoke this signer.
+signer_serial=$(openssl x509 -in "$signer_certs" -serial -noout | sed 's/^serial=//')
+signer_not_before=$(openssl x509 -in "$signer_certs" -startdate -noout | \
+    sed 's/^notBefore=//')
+signer_not_after=$(openssl x509 -in "$signer_certs" -enddate -noout | \
+    sed 's/^notAfter=//')
+signer_issuer_hash=$(openssl x509 -in "$signer_certs" -issuer_hash -noout)
+signer_der=$scratch/signer.der
+openssl x509 -in "$signer_certs" -outform DER -out "$signer_der"
+tbs_line=$(openssl asn1parse -inform DER -in "$signer_der" | sed -n '2p')
+tbs_off=$(printf '%s' "$tbs_line" | sed -n 's/^ *\([0-9][0-9]*\):.*/\1/p')
+tbs_hl=$(printf '%s' "$tbs_line" | sed -n 's/.*hl=\([0-9][0-9]*\).*/\1/p')
+tbs_l=$(printf '%s' "$tbs_line" | sed -n 's/.*l=[ ]*\([0-9][0-9]*\).*/\1/p')
+signer_tbs_sha256=$(tail -c "+$((tbs_off + 1))" "$signer_der" | \
+    head -c "$((tbs_hl + tbs_l))" | sha256sum | awk '{ print $1 }')
+
 native_sha256=$(sha256sum "$native_root" | awk '{ print $1 }')
 manifest=$staging/six.manifest
 signature=$staging/six.manifest.sig
@@ -138,6 +164,11 @@ openssl dgst -sha256 -verify "$cert_public_pem" \
 	    "$(sha256sum "$certificates" | awk '{ print $1 }')"
 	printf 'signer_spki_sha256=%s\n' \
 	    "$(sha256sum "$cert_public" | awk '{ print $1 }')"
+	printf 'signer_tbs_sha256=%s\n' "$signer_tbs_sha256"
+	printf 'signer_serial=%s\n' "$signer_serial"
+	printf 'signer_not_before=%s\n' "$signer_not_before"
+	printf 'signer_not_after=%s\n' "$signer_not_after"
+	printf 'signer_issuer_hash=%s\n' "$signer_issuer_hash"
 } > "$inputs"
 
 chmod 0444 "$manifest" "$signature" "$certificates" "$inputs"

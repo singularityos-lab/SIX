@@ -309,6 +309,13 @@ verify_tweak(int fd, off_t off, struct stat *stp,
 		/* anything caller wants verified must be */
 		*accept_no_fp = VE_WANT;
 		Verbose = VE_VERBOSE_ALL;
+		/*
+		 * An expired signer must stop verifying.  Without this the
+		 * only caller of ve_enforce_validity_set() is veriexec(8),
+		 * which never runs on the boot path, so certificate validity
+		 * is never checked before the root filesystem exists.
+		 */
+		ve_enforce_validity_set(1);
 		/* treat self test failure as fatal */
 		if (!ve_self_tests()) {
 			panic("verify self tests failed");

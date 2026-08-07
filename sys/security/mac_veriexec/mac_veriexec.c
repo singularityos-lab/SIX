@@ -383,16 +383,17 @@ mac_veriexec_kld_check_load(struct ucred *cred, struct vnode *vp,
 	 */
 	status = mac_veriexec_get_fingerprint_status(vp);
 	switch (status) {
-	case FINGERPRINT_FILE:
 	case FINGERPRINT_VALID:
-	case FINGERPRINT_INDIRECT:
 		if (error)
 			return (error);
 		break;
 	default:
 		/*
 		 * kldload should fail unless there is a valid fingerprint
-		 * registered.
+		 * registered.  FINGERPRINT_FILE and FINGERPRINT_INDIRECT are
+		 * the data and interpreter classes that exec also refuses;
+		 * accepting them here let any manifest-listed data file that
+		 * happens to be a loadable ELF module be kldloaded.
 		 */
 		MAC_VERIEXEC_DBG(2, "fingerprint status is %d for dev %ju, "
 		    "file %ju.%ju\n", status, (uintmax_t)va.va_fsid,

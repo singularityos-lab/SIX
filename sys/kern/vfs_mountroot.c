@@ -37,6 +37,7 @@
  * SUCH DAMAGE.
  */
 
+#include "opt_geom.h"
 #include "opt_rootdevname.h"
 
 #include <sys/param.h>
@@ -65,6 +66,16 @@
 #include <sys/vnode.h>
 
 #include <geom/geom.h>
+
+#ifdef GEOM_VERITY
+#include <six/six_root_anchor.h>
+#include <six/six_antirollback.h>
+/*
+ * Declared locally rather than via <geom/verity/g_verity.h>, whose softc
+ * embeds a bio_queue_head and would drag <sys/bio.h> in here for no reason.
+ */
+bool	g_verity_is_anchored_root(const char *devname);
+#endif
 
 /*
  * The root filesystem is detailed in the kernel environment variable
@@ -1086,6 +1097,51 @@ vfs_mountroot(void)
 	}
 
 	sbuf_delete(sb);
+
+#ifdef GEOM_VERITY
+	/*
+	 * Root-mount admission control (K2).  Once a root anchor is compiled
+	 * into this kernel, refuse to run on any root that is not the provider
+	 * verified against it.
+	 *
+	 * This closes a live downgrade, not a hypothetical one.  On the second
+	 * pass /.mount.conf is read from the first-pass root (readconf opens it
+	 * at :957), which after the shuffle (:357-390) is the unauthenticated,
+	 * attacker-writable data partition.  root_mount_onfail is reset to
+	 * A_CONTINUE at the top of every parse (:845), and conf0's ".onfail
+	 * panic" (:907) does not survive into pass 2 because the file's contents
+	 * replace conf0 wholesale.  So if the verified mount fails, parse_skipto
+	 * returns PE_EOF, the while (!error) loop above simply exits, the shuffle
+	 * never runs, and rootvnode is left pointing at the writable data
+	 * partition: without this check the machine boots normally on an
+	 * unverified root.  Ordering or adding fallback lines in the untrusted
+	 * /.mount.conf cannot get past this, because it inspects the root that
+	 * actually mounted, not the conf that asked for it.
+	 *
+	 * Fail closed with a panic, mirroring the design's "power off rather
+	 * than fall back to an unverified root".
+	 */
+	if (six_root_anchor_configured()) {
+		const char *rootdev = "";
+
+		if (rootvnode != NULL && rootvnode->v_mount != NULL)
+			rootdev = rootvnode->v_mount->mnt_stat.f_mntfromname;
+		if (!g_verity_is_anchored_root(rootdev))
+			panic("mountroot: root \"%s\" is not the anchor-verified "
+			    "provider; refusing to continue", rootdev);
+		printf("mountroot: root %s verified against the compiled "
+		    "anchor\n", rootdev);
+
+		/*
+		 * Anti-rollback (K/R9).  The root is authentic, but a signed-
+		 * but-old release is still authentic; refuse it here if its
+		 * compiled-in sequence is below the EFI-variable floor a newer
+		 * release raised.  Enforced only once the anchor is trusted, so
+		 * a development kernel (no anchor) is unaffected.
+		 */
+		six_antirollback_enforce(six_root_anchor.sra_sequence);
+	}
+#endif
 
 	/*
 	 * Iterate over all currently mounted file systems and use

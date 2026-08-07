@@ -9,6 +9,7 @@ import os
 import pathlib
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,33 @@ HERE = pathlib.Path(__file__).resolve().parent
 TOOL = HERE / "slot-state.py"
 SYSTEM_ID = "sinty-os"
 CRASH_EXIT = 97
+BOOT_BUDGET = 3
+
+# The kernel-source tree that carries the two headers under test. It is added to
+# the compiler search path with -idirafter (never -I) so <six/...> resolves
+# there while the host's own <sys/...>, <stdio.h>, etc. keep winning.
+KERNEL_ROOT = HERE.parent.parent.parent
+# The real host compiler. cc/clang default to zig-cc in this environment, which
+# is not wanted here, so default to the genuine clang.
+HOST_CC = os.environ.get("SIX_HOST_CC", "/usr/bin/clang")
+
+# The 512-byte SIX anchor footer that make-root-anchor.sh appends to a real
+# payload; slot-state reads merkle_root and geometry from it.  The test payloads
+# are not real verity images, so a synthetic-but-well-formed footer is enough to
+# exercise the schema-2 fields end to end.
+ANCHOR_MAGIC = b"SIXROOT\x00"
+ANCHOR_FOOTER_FMT = "<8sIIIIQ32s32s"
+FOOTER_SECTOR = 512
+
+
+def anchor_footer(data_blocks, salt, root_hash):
+    body = struct.pack(
+        ANCHOR_FOOTER_FMT, ANCHOR_MAGIC, 1, 4096, 4096, 32,
+        data_blocks, salt, root_hash,
+    )
+    return body + b"\x00" * (FOOTER_SECTOR - len(body))
+
+
 MODULE_SPEC = importlib.util.spec_from_file_location("six_slot_state", TOOL)
 SLOT_STATE = importlib.util.module_from_spec(MODULE_SPEC)
 MODULE_SPEC.loader.exec_module(SLOT_STATE)
@@ -172,7 +200,10 @@ class AtomLoopsTests(unittest.TestCase):
         directory = self.root / f"release-{name}-{sequence}"
         directory.mkdir()
         payload = directory / "payload"
-        payload.write_bytes(content or f"SIX release {name}\n".encode("ascii"))
+        data = content or f"SIX release {name}\n".encode("ascii")
+        root_hash = hashlib.sha256(f"{name}:{sequence}:root".encode("ascii")).digest()
+        salt = hashlib.sha256(f"{name}:{sequence}:salt".encode("ascii")).digest()
+        payload.write_bytes(data + anchor_footer(1, salt, root_hash))
         manifest = directory / "manifest.json"
         signature = directory / "signature.bin"
         self.run_tool(
@@ -538,6 +569,136 @@ class AtomLoopsTests(unittest.TestCase):
         slot_b.symlink_to(outside, target_is_directory=True)
         self.assert_failure("recover", store)
         self.assertEqual(sentinel.read_text(encoding="ascii"), "keep\n")
+
+    def test_boot_budget_drains_and_merkle_root_is_bound(self):
+        store = self.initialize()
+        first = self.release("r1", 1)
+        second = self.release("r2", 2)
+        self.commit_first(store, first)
+        steady = self.status(store)
+        self.assertEqual(steady["phase"], "steady")
+        self.assertEqual(steady["boot_attempts"], 0)
+        self.assertEqual(len(steady["active"]["merkle_root"]), 64)
+
+        # boot-attempt is only meaningful during a trial.
+        self.assert_failure("boot-attempt", store)
+
+        self.stage(store, second)
+        ready = self.status(store)
+        self.assertEqual(ready["phase"], "ready")
+        self.assertEqual(ready["boot_attempts"], 0)
+        self.assertEqual(len(ready["candidate"]["merkle_root"]), 64)
+        self.assertNotEqual(
+            ready["candidate"]["merkle_root"], steady["active"]["merkle_root"]
+        )
+
+        # activate refills the budget (R7); the pre-userspace agent drains it.
+        self.run_tool("activate", store)
+        trial = self.status(store)
+        self.assertEqual(trial["phase"], "trial")
+        self.assertEqual(trial["boot_attempts"], BOOT_BUDGET)
+        candidate_root = trial["active"]["merkle_root"]
+
+        for expected in range(BOOT_BUDGET - 1, -1, -1):
+            self.run_tool("boot-attempt", store)
+            self.assertEqual(self.status(store)["boot_attempts"], expected)
+
+        # Budget exhausted: further attempts refuse and never mutate state
+        # (the caller must roll back), proving the drain is bounded.
+        state_before = (store / "state.json").read_bytes()
+        self.assert_failure("boot-attempt", store)
+        self.assertEqual((store / "state.json").read_bytes(), state_before)
+
+        # A confirmed boot commits: the budget clears and the merkle_root the
+        # kernel will enforce survives into steady, bound to the same slot.
+        self.run_tool("commit", store)
+        done = self.status(store)
+        self.assertEqual(done["phase"], "steady")
+        self.assertEqual(done["boot_attempts"], 0)
+        self.assertEqual(done["active"]["merkle_root"], candidate_root)
+
+    # ---- kernel-side tail: the sysctl source and the anti-rollback setter ----
+    #
+    # These two build and run the real kernel inline functions as host C. The
+    # kernel's own boot-time behaviour still needs a boot to prove and is marked
+    # NOT VERIFIED in the report; what is proven here is the logic those two
+    # pieces stand on: the root_hash sysctl reflects the compiled anchor and not
+    # state.json, and the anti-rollback floor setter never lowers the floor.
+
+    def compile_kernel_test(self, source, output, defines=()):
+        command = [
+            HOST_CC,
+            "-std=gnu11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        ]
+        command += [f"-D{name}" for name in defines]
+        command += [
+            "-idirafter",
+            str(KERNEL_ROOT / "sys"),
+            str(HERE / source),
+            "-o",
+            str(output),
+        ]
+        return subprocess.run(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+
+    def run_kernel_test(self, source, marker, mutant_define):
+        """Build+run the real test (must pass) and a mutant (must fail).
+
+        The mutant is the discrimination control: it breaks exactly the property
+        under test, so a green mutant would mean the test proves nothing.
+        """
+        with tempfile.TemporaryDirectory(prefix="six-ktest-") as directory:
+            work = pathlib.Path(directory)
+            binary = work / "real"
+            build = self.compile_kernel_test(source, binary)
+            self.assertEqual(build.returncode, 0, build.stderr.decode())
+            run = subprocess.run(
+                [str(binary)],
+                cwd=work,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(
+                run.returncode, 0, run.stdout + b"\n" + run.stderr
+            )
+            self.assertIn(marker.encode("ascii"), run.stdout)
+
+            mutant = work / "mutant"
+            mutant_build = self.compile_kernel_test(
+                source, mutant, defines=[mutant_define]
+            )
+            self.assertEqual(
+                mutant_build.returncode, 0, mutant_build.stderr.decode()
+            )
+            mutant_run = subprocess.run(
+                [str(mutant)],
+                cwd=work,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertNotEqual(
+                mutant_run.returncode,
+                0,
+                f"mutant ({mutant_define}) was not caught: {mutant_run.stdout}",
+            )
+
+    def test_root_hash_sysctl_reflects_anchor_not_state_json(self):
+        self.run_kernel_test(
+            "six_root_hash_test.c",
+            "SIX_ROOT_HASH_SOURCE_OK",
+            "MUTANT_IGNORE_ANCHOR",
+        )
+
+    def test_antirollback_floor_setter_is_monotone(self):
+        self.run_kernel_test(
+            "six_antirollback_test.c",
+            "SIX_ANTIROLLBACK_MONOTONE_OK",
+            "MUTANT_ALLOW_LOWER",
+        )
 
     def test_descriptor_lease_survives_slot_reuse(self):
         store = self.initialize("lease-store")

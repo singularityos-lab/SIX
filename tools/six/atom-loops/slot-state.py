@@ -9,6 +9,7 @@ import os
 import pathlib
 import re
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -16,16 +17,22 @@ import tempfile
 
 MANIFEST_KEYS = {
     "algorithm",
+    "data_block_size",
+    "data_blocks",
+    "hash_block_size",
+    "merkle_root",
     "minimum_sequence",
     "payload_sha256",
     "payload_size",
     "release_id",
+    "salt",
     "sequence",
     "system_id",
     "version",
 }
 RECORD_KEYS = {
     "active",
+    "boot_attempts",
     "candidate",
     "generation",
     "highest_sequence",
@@ -38,6 +45,7 @@ RECORD_KEYS = {
 }
 REF_KEYS = {
     "manifest_sha256",
+    "merkle_root",
     "payload_sha256",
     "release_id",
     "sequence",
@@ -66,6 +74,34 @@ MAX_JSON_BYTES = 4096
 MAX_KEY_BYTES = 16384
 MAX_SEQUENCE = (1 << 63) - 1
 CRASH_EXIT = 97
+
+# Schema v2 (Atom Loops on the SIX authenticated root): the manifest now carries
+# the verity merkle_root and the anchor geometry, and the state record carries a
+# boot budget.  Bumping both versions makes an old-schema store or manifest fail
+# closed rather than be silently misread.
+MANIFEST_VERSION = 2
+STATE_SCHEMA = 2
+
+# The boot budget refilled at activate and drained once per boot, BEFORE Atom
+# runs, by the pre-userspace agent (R7): a candidate that hangs early still
+# drains it, so rollback is reached without a userspace decision.
+BOOT_BUDGET = 3
+
+# The 512-byte anchor footer that make-root-anchor.sh appends to a payload
+# ([UFS][merkle tree][footer]).  It is the same structure the kernel provider
+# (g_verity) and the independent verifier parse; the merkle_root and geometry
+# recorded in a manifest are read from here so an operator cannot desync the
+# signed metadata from the image it describes.  Little-endian:
+#   magic[8] version:u32 data_block_size:u32 hash_block_size:u32 salt_len:u32
+#   data_blocks:u64 salt[32] root_hash[32]
+ANCHOR_MAGIC = b"SIXROOT\x00"
+ANCHOR_VERSION = 1
+ANCHOR_SALT_LEN = 32
+ANCHOR_FOOTER_FMT = "<8sIIIIQ32s32s"
+ANCHOR_FOOTER_LEN = struct.calcsize(ANCHOR_FOOTER_FMT)
+ANCHOR_FOOTER_SECTOR = 512
+ANCHOR_BLOCK_MIN = 512
+ANCHOR_BLOCK_MAX = 1 << 20
 
 
 class SlotError(Exception):
@@ -135,6 +171,17 @@ def require_identifier(value, pattern, label):
 
 def require_integer(value, label, minimum=0):
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise SlotError(f"invalid {label}")
+
+
+def require_block_size(value, label):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise SlotError(f"invalid {label}")
+    if (
+        value < ANCHOR_BLOCK_MIN
+        or value > ANCHOR_BLOCK_MAX
+        or (value & (value - 1)) != 0
+    ):
         raise SlotError(f"invalid {label}")
 
 
@@ -219,6 +266,70 @@ def hash_stored_payload(path):
         return size, digest.hexdigest()
     finally:
         os.close(descriptor)
+
+
+def read_anchor_footer(path):
+    """Read the 512-byte SIX anchor footer from the end of a payload.
+
+    The manifest's merkle_root and geometry come from here, not from operator
+    flags, so the signed metadata always matches the image it describes.  This
+    is verify-before-install: the footer is untrusted (the kernel re-checks it
+    field-for-field against the compiled anchor), but recording exactly what the
+    payload claims lets Atom write a correct /.mount.conf and lets the record
+    bind a candidate to its verity root.
+    """
+    flags = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise SlotError(f"cannot open payload {path}: {error.strerror}") from error
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise SlotError(f"not a regular payload: {path}")
+        if info.st_size <= ANCHOR_FOOTER_SECTOR:
+            raise SlotError("payload is too small to carry an anchor footer")
+        os.lseek(descriptor, info.st_size - ANCHOR_FOOTER_SECTOR, os.SEEK_SET)
+        sector = b""
+        while len(sector) < ANCHOR_FOOTER_SECTOR:
+            chunk = os.read(descriptor, ANCHOR_FOOTER_SECTOR - len(sector))
+            if not chunk:
+                raise SlotError("short read on the anchor footer")
+            sector += chunk
+    finally:
+        os.close(descriptor)
+    (
+        magic,
+        version,
+        data_block_size,
+        hash_block_size,
+        salt_len,
+        data_blocks,
+        salt,
+        root_hash,
+    ) = struct.unpack(ANCHOR_FOOTER_FMT, sector[:ANCHOR_FOOTER_LEN])
+    if magic != ANCHOR_MAGIC:
+        raise SlotError("payload is not a SIX root image (bad anchor magic)")
+    if version != ANCHOR_VERSION:
+        raise SlotError("unsupported anchor footer version")
+    if salt_len != ANCHOR_SALT_LEN:
+        raise SlotError("unsupported anchor salt length")
+    if data_blocks <= 0 or data_blocks > MAX_SEQUENCE:
+        raise SlotError("invalid anchor data block count")
+    for size in (data_block_size, hash_block_size):
+        if (
+            size < ANCHOR_BLOCK_MIN
+            or size > ANCHOR_BLOCK_MAX
+            or (size & (size - 1)) != 0
+        ):
+            raise SlotError("unsupported anchor block geometry")
+    return {
+        "data_block_size": data_block_size,
+        "data_blocks": data_blocks,
+        "hash_block_size": hash_block_size,
+        "merkle_root": root_hash.hex(),
+        "salt": salt.hex(),
+    }
 
 
 def hash_descriptor(descriptor):
@@ -460,7 +571,7 @@ def verify_signature(root, manifest, signature):
 def parse_manifest(data, system_id=None):
     value = decode_canonical(data, "release manifest")
     require_keys(value, MANIFEST_KEYS, "release manifest")
-    if type(value["version"]) is not int or value["version"] != 1:
+    if type(value["version"]) is not int or value["version"] != MANIFEST_VERSION:
         raise SlotError("unsupported release manifest")
     if value["algorithm"] != "ed25519":
         raise SlotError("unsupported release manifest")
@@ -472,6 +583,11 @@ def parse_manifest(data, system_id=None):
         raise SlotError("minimum sequence exceeds release sequence")
     require_sequence(value["payload_size"], "payload size", allow_zero=True)
     require_sha256(value["payload_sha256"], "payload digest")
+    require_sha256(value["merkle_root"], "merkle root")
+    require_sha256(value["salt"], "anchor salt")
+    require_sequence(value["data_blocks"], "data block count")
+    require_block_size(value["data_block_size"], "data block size")
+    require_block_size(value["hash_block_size"], "hash block size")
     if system_id is not None and value["system_id"] != system_id:
         raise SlotError("release targets a different system")
     return value
@@ -480,6 +596,7 @@ def parse_manifest(data, system_id=None):
 def make_ref(slot, manifest, manifest_data):
     return {
         "manifest_sha256": hashlib.sha256(manifest_data).hexdigest(),
+        "merkle_root": manifest["merkle_root"],
         "payload_sha256": manifest["payload_sha256"],
         "release_id": manifest["release_id"],
         "sequence": manifest["sequence"],
@@ -512,6 +629,7 @@ def validate_slot(root, reference, system_id):
     require_sequence(reference["sequence"], "release sequence")
     require_sha256(reference["manifest_sha256"], "manifest digest")
     require_sha256(reference["payload_sha256"], "payload digest")
+    require_sha256(reference["merkle_root"], "merkle root")
     directory = slot_path(root, reference["slot"])
     require_directory(directory)
     names = {entry.name for entry in directory.iterdir()}
@@ -532,6 +650,8 @@ def validate_slot(root, reference, system_id):
         raise SlotError("slot release ID mismatch")
     if manifest["sequence"] != reference["sequence"]:
         raise SlotError("slot release sequence mismatch")
+    if manifest["merkle_root"] != reference["merkle_root"]:
+        raise SlotError("slot merkle root mismatch")
     if payload_size != manifest["payload_size"]:
         raise SlotError("slot payload size mismatch")
     if payload_digest != manifest["payload_sha256"]:
@@ -543,7 +663,7 @@ def validate_slot(root, reference, system_id):
 
 def validate_state(root, record, signer_digest):
     require_keys(record, RECORD_KEYS, "state record")
-    if type(record["schema"]) is not int or record["schema"] != 1:
+    if type(record["schema"]) is not int or record["schema"] != STATE_SCHEMA:
         raise SlotError("unsupported state schema")
     require_identifier(record["system_id"], SYSTEM_RE, "system ID")
     require_sha256(record["signer_sha256"], "signer digest")
@@ -560,6 +680,11 @@ def validate_state(root, record, signer_digest):
         raise SlotError("minimum sequence exceeds accepted sequence")
     if record["phase"] not in ("empty", "ready", "trial", "steady"):
         raise SlotError("invalid state phase")
+    require_sequence(record["boot_attempts"], "boot attempts", allow_zero=True)
+    if record["boot_attempts"] > BOOT_BUDGET:
+        raise SlotError("boot budget exceeds the maximum")
+    if record["phase"] != "trial" and record["boot_attempts"] != 0:
+        raise SlotError("boot budget set outside a trial")
 
     references = {}
     manifests = {}
@@ -713,15 +838,21 @@ def command_manifest(arguments):
         raise SlotError("minimum sequence exceeds release sequence")
     descriptor, size, digest = hash_payload(arguments.payload)
     os.close(descriptor)
+    anchor = read_anchor_footer(arguments.payload)
     value = {
         "algorithm": "ed25519",
+        "data_block_size": anchor["data_block_size"],
+        "data_blocks": anchor["data_blocks"],
+        "hash_block_size": anchor["hash_block_size"],
+        "merkle_root": anchor["merkle_root"],
         "minimum_sequence": minimum,
         "payload_sha256": digest,
         "payload_size": size,
         "release_id": arguments.release_id,
+        "salt": anchor["salt"],
         "sequence": arguments.sequence,
         "system_id": arguments.system_id,
-        "version": 1,
+        "version": MANIFEST_VERSION,
     }
     atomic_write(pathlib.Path(arguments.output), canonical(value), 0o444)
 
@@ -748,13 +879,14 @@ def command_init(arguments):
         atomic_write(root / "trust.pem", trust_data, 0o444)
         record = {
             "active": None,
+            "boot_attempts": 0,
             "candidate": None,
             "generation": 0,
             "highest_sequence": 0,
             "minimum_sequence": 0,
             "phase": "empty",
             "previous": None,
-            "schema": 1,
+            "schema": STATE_SCHEMA,
             "signer_sha256": signer_digest,
             "system_id": arguments.system_id,
         }
@@ -838,6 +970,7 @@ def command_activate(arguments):
         record["active"] = record["candidate"]
         record["candidate"] = None
         record["phase"] = "trial"
+        record["boot_attempts"] = BOOT_BUDGET
         record["generation"] += 1
         write_state(root, record, "activate-state")
 
@@ -853,6 +986,7 @@ def command_commit(arguments):
             record["minimum_sequence"], active_manifest["minimum_sequence"]
         )
         record["phase"] = "steady"
+        record["boot_attempts"] = 0
         record["generation"] += 1
         write_state(root, record, "commit-state")
 
@@ -872,8 +1006,22 @@ def command_rollback(arguments):
         record["candidate"] = None
         record["previous"] = None
         record["phase"] = "steady"
+        record["boot_attempts"] = 0
         record["generation"] += 1
         write_state(root, record, "rollback-state")
+
+
+def command_boot_attempt(arguments):
+    with StoreLock(arguments.root) as root:
+        record, _ = load_state(root)
+        if record["phase"] != "trial":
+            raise SlotError("boot attempt requires a trial activation")
+        if record["boot_attempts"] <= 0:
+            raise SlotError("boot budget exhausted")
+        record = dict(record)
+        record["boot_attempts"] -= 1
+        record["generation"] += 1
+        write_state(root, record, "boot-attempt-state")
 
 
 def command_recover(arguments):
@@ -1021,6 +1169,7 @@ def parser():
         ("activate", command_activate),
         ("commit", command_commit),
         ("rollback", command_rollback),
+        ("boot-attempt", command_boot_attempt),
         ("recover", command_recover),
         ("status", command_status),
     ):

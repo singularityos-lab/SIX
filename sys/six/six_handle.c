@@ -51,6 +51,14 @@
 #include <six/six_handle.h>
 #include <six/six_sysproto.h>
 
+#ifdef COMPAT_LINUX
+#include <machine/../linux/linux.h>
+#include <machine/../linux/linux_syscall.h>
+#include <compat/linux/linux_fork.h>
+#include <compat/linux/linux_misc.h>
+#include <six/six_linux_policy.h>
+#endif
+
 /*
  * Domain control rights are kernel private and must never be confusable with
  * a right that an application handle can carry.
@@ -4012,6 +4020,156 @@ static struct kproc_desc six_compat_launch_test_kp = {
 };
 SYSINIT(six_compat_launch, SI_SUB_KTHREAD_INIT, SI_ORDER_ANY, kproc_start,
     &six_compat_launch_test_kp);
+#endif
+
+#if defined(SIX_DEVELOPMENT_NATIVE) && defined(COMPAT_LINUX)
+static volatile u_int six_linux_policy_status;
+
+static int
+six_linux_policy_status_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	int status;
+
+	status = atomic_load_acq_int(&six_linux_policy_status);
+	return (sysctl_handle_int(oidp, &status, 0, req));
+}
+SYSCTL_PROC(_debug_six, OID_AUTO, linux_policy_status,
+    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0,
+    six_linux_policy_status_sysctl, "I",
+    "Linux personality syscall deny-set test status");
+
+/*
+ * Table-driven check of the Linux personality deny-set.  Each row is a Linux
+ * system-call number with representative register arguments and the decision
+ * six_linux_policy_arg_decision() must return for a confined process.  The
+ * allowed rows are the positive control: they prove the policy does not
+ * over-deny the ordinary calls (read/write/futex/thread-clone/...) that a
+ * confined Linux workload still relies on, while the EPERM rows prove every
+ * escape-hatch call is refused.  The paired unconfined control -- the same
+ * probes run under a Linux personality with no shadow credential, where the
+ * calls instead reach the Linuxulator -- lives in tools/six/linux-abi.
+ *
+ * Raw ioctl request numbers are used for the ioctl rows to avoid pulling the
+ * Linuxulator ioctl header into this file: 0x5401 is LINUX_TCGETS (on the
+ * allowlist) and 0x8912 is SIOCGIFCONF (network configuration, denied).
+ */
+struct six_linux_policy_case {
+	u_int		slc_code;
+	uint64_t	slc_arg0;
+	uint64_t	slc_arg1;
+	int		slc_expected;
+	const char	*slc_name;
+};
+
+static const struct six_linux_policy_case six_linux_policy_cases[] = {
+	/* Positive control: ordinary calls remain allowed. */
+	{ LINUX_SYS_read,			0, 0, 0, "read" },
+	{ LINUX_SYS_linux_write,		0, 0, 0, "write" },
+	{ LINUX_SYS_linux_getpid,		0, 0, 0, "getpid" },
+	{ LINUX_SYS_linux_openat,		0, 0, 0, "openat" },
+	{ LINUX_SYS_linux_sys_futex,		0, 0, 0, "futex" },
+	{ LINUX_SYS_linux_epoll_create1,	0, 0, 0, "epoll_create1" },
+	{ LINUX_SYS_linux_clone,
+	    LINUX_CLONE_VM | LINUX_CLONE_FS | LINUX_CLONE_FILES |
+	    LINUX_CLONE_SIGHAND | LINUX_CLONE_THREAD, 0, 0, "clone-thread" },
+	{ LINUX_SYS_linux_prctl,		LINUX_PR_SET_NAME, 0, 0,
+	    "prctl-name" },
+	{ LINUX_SYS_linux_ioctl,		0, 0x5401 /* TCGETS */, 0,
+	    "ioctl-tcgets" },
+
+	/* Deny-set: namespaces and confinement escape. */
+	{ LINUX_SYS_linux_unshare,		0, 0, EPERM, "unshare" },
+	{ LINUX_SYS_linux_setns,		0, 0, EPERM, "setns" },
+	{ LINUX_SYS_linux_clone,	LINUX_CLONE_NEWNET, 0, EPERM,
+	    "clone-newnet" },
+	{ LINUX_SYS_linux_clone,	LINUX_CLONE_NEWUSER, 0, EPERM,
+	    "clone-newuser" },
+	{ LINUX_SYS_linux_clone,	LINUX_CLONE_NEWNS, 0, EPERM,
+	    "clone-newns" },
+	/* Deny-set: syscall filtering and eBPF. */
+	{ LINUX_SYS_linux_seccomp,		0, 0, EPERM, "seccomp" },
+	{ LINUX_SYS_linux_prctl,	LINUX_PR_SET_SECCOMP, 0, EPERM,
+	    "prctl-seccomp" },
+	{ LINUX_SYS_linux_bpf,			0, 0, EPERM, "bpf" },
+	/* Deny-set: filesystem topology. */
+	{ LINUX_SYS_linux_mount,		0, 0, EPERM, "mount" },
+	{ LINUX_SYS_linux_umount,		0, 0, EPERM, "umount2" },
+	{ LINUX_SYS_linux_pivot_root,		0, 0, EPERM, "pivot_root" },
+	{ LINUX_SYS_chroot,			0, 0, EPERM, "chroot" },
+	/* Deny-set: kernel image and module control. */
+	{ LINUX_SYS_linux_kexec_load,		0, 0, EPERM, "kexec_load" },
+	{ LINUX_SYS_linux_kexec_file_load,	0, 0, EPERM,
+	    "kexec_file_load" },
+	{ LINUX_SYS_linux_init_module,		0, 0, EPERM, "init_module" },
+	{ LINUX_SYS_linux_finit_module,		0, 0, EPERM, "finit_module" },
+	{ LINUX_SYS_linux_delete_module,	0, 0, EPERM, "delete_module" },
+	/* Deny-set: cross-process inspection and handoff. */
+	{ LINUX_SYS_linux_ptrace,		0, 0, EPERM, "ptrace" },
+	{ LINUX_SYS_linux_process_vm_readv,	0, 0, EPERM,
+	    "process_vm_readv" },
+	{ LINUX_SYS_linux_process_vm_writev,	0, 0, EPERM,
+	    "process_vm_writev" },
+	{ LINUX_SYS_linux_userfaultfd,		0, 0, EPERM, "userfaultfd" },
+	{ LINUX_SYS_linux_io_uring_setup,	0, 0, EPERM, "io_uring_setup" },
+	/* Deny-set: ioctl off the allowlist. */
+	{ LINUX_SYS_linux_ioctl,	0, 0x8912 /* SIOCGIFCONF */, EPERM,
+	    "ioctl-siocgifconf" },
+};
+
+static int
+six_linux_policy_tests(u_int *allowed, u_int *denied)
+{
+	const struct six_linux_policy_case *c;
+	u_int nallow, ndeny;
+	size_t i;
+	int decision;
+
+	nallow = ndeny = 0;
+	for (i = 0; i < nitems(six_linux_policy_cases); i++) {
+		c = &six_linux_policy_cases[i];
+		decision = six_linux_policy_arg_decision(c->slc_code,
+		    c->slc_arg0, c->slc_arg1);
+		if (decision != c->slc_expected) {
+			printf("SIX_L2_LINUX_POLICY_FAIL case=%s code=%u "
+			    "expected=%d got=%d\n", c->slc_name, c->slc_code,
+			    c->slc_expected, decision);
+			return (EIO);
+		}
+		if (c->slc_expected == 0)
+			nallow++;
+		else
+			ndeny++;
+	}
+	*allowed = nallow;
+	*denied = ndeny;
+	return (0);
+}
+
+static void
+six_linux_policy_test_main(void)
+{
+	u_int allowed, denied;
+	int error;
+
+	allowed = denied = 0;
+	error = six_linux_policy_tests(&allowed, &denied);
+	if (error == 0) {
+		printf("SIX_L2_LINUX_POLICY_OK allowed=%u denied=%u\n",
+		    allowed, denied);
+		atomic_store_rel_int(&six_linux_policy_status, 1);
+	} else {
+		printf("SIX_L2_LINUX_POLICY_FAIL error=%d\n", error);
+		atomic_store_rel_int(&six_linux_policy_status, 2);
+	}
+	kproc_exit(0);
+}
+
+static struct kproc_desc six_linux_policy_test_kp = {
+	.arg0 = "six_linux_policy",
+	.func = six_linux_policy_test_main,
+};
+SYSINIT(six_linux_policy, SI_SUB_KTHREAD_INIT, SI_ORDER_ANY, kproc_start,
+    &six_linux_policy_test_kp);
 #endif
 
 int

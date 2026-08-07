@@ -1,0 +1,227 @@
+/*-
+ * SPDX-License-Identifier: MPL-2.0
+ *
+ * SIX Linux personality: per-system-call confinement.
+ *
+ * The 64-bit Linuxulator publishes the entire Linux system-call table to any
+ * process that carries the Linux personality.  Most of that table is harmless
+ * under SIX -- futex, epoll, the file and socket calls and so on run inside
+ * the SIX domain that already contains the process.  A confined process must
+ * however never be able to reach the handful of Linux calls that would let it
+ * manufacture its own kernel-visible isolation, load code into the kernel, or
+ * step outside the domain that holds it:
+ *
+ *   - namespaces:   unshare, setns, clone/clone3 with any CLONE_NEW* flag
+ *   - filtering:    seccomp, prctl(PR_SET_SECCOMP), bpf
+ *   - fs topology:  mount, umount2, pivot_root, chroot
+ *   - kernel image: kexec_load, kexec_file_load,
+ *                   init_module, finit_module, delete_module
+ *   - inspection:   ptrace, process_vm_readv, process_vm_writev
+ *   - handoff:      userfaultfd, io_uring_setup
+ *   - devices:      ioctl requests outside a small terminal/descriptor allowlist
+ *
+ * Per the SIX charter a workload that genuinely needs Linux cgroups,
+ * namespaces, seccomp or an unsupported ioctl must run in a signed guest, not
+ * on the host.  This file is the deny-set that enforces that boundary.  It is
+ * evaluated for every Linux system call issued by a process whose credential
+ * carries CRED_FLAG_SIX_SHADOW; unconfined Linux processes are untouched and
+ * fall through to the ordinary Linuxulator entry points.
+ *
+ * The discriminator is deliberately *not* privilege.  A confined native SIX
+ * task is also stripped of privilege (priv_check_cred_pre denies every
+ * privilege to a shadow credential), yet it is still allowed to attempt the
+ * FreeBSD equivalents of these operations.  What a confined *Linux* task must
+ * additionally lose is the Linux syscall table's own escape hatches, and that
+ * is a property of the table, not of the credential's privilege set.  Denial
+ * is therefore reported as EPERM at the syscall gate, before the Linuxulator
+ * handler ever runs, which is observably distinct from the ENOSYS that the
+ * Linuxulator returns for the same call when it is left unimplemented on the
+ * host.
+ */
+
+#include "opt_six.h"
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/proc.h>
+#include <sys/sysent.h>
+#include <sys/syslog.h>
+#include <sys/ucred.h>
+#include <sys/six_abi.h>
+
+#include <machine/../linux/linux.h>
+#include <machine/../linux/linux_syscall.h>
+
+#include <compat/linux/linux_fork.h>
+#include <compat/linux/linux_ioctl.h>
+#include <compat/linux/linux_misc.h>
+
+#include <six/six_linux_policy.h>
+
+/*
+ * Every CLONE_NEW* flag -- the namespace-creating bits of clone(2)/clone3(2).
+ * Presence of any of these turns an otherwise ordinary thread/process
+ * creation into a request for a new namespace, which is denied.
+ */
+#define	SIX_LINUX_CLONE_NS_MASK						\
+	((uint64_t)(LINUX_CLONE_NEWTIME | LINUX_CLONE_NEWNS |		\
+	    LINUX_CLONE_NEWCGROUP | LINUX_CLONE_NEWUTS |		\
+	    LINUX_CLONE_NEWIPC | LINUX_CLONE_NEWUSER |			\
+	    LINUX_CLONE_NEWPID | LINUX_CLONE_NEWNET))
+
+/*
+ * ioctl(2) requests a confined Linux process may still issue.  The set is
+ * intentionally minimal and fail-closed: ordinary terminal sizing/attribute
+ * and per-descriptor control calls that unprivileged programs rely on.  Any
+ * request outside this set -- device configuration, networking, KVM, /dev/mem
+ * and friends -- is denied and must be performed inside a signed guest.
+ */
+static bool
+six_linux_ioctl_allowed(uint64_t request)
+{
+
+	switch (request) {
+	case LINUX_TCGETS:
+	case LINUX_TCSETS:
+	case LINUX_TIOCGWINSZ:
+	case LINUX_TIOCSWINSZ:
+	case LINUX_TIOCGPGRP:
+	case LINUX_TIOCSPGRP:
+	case LINUX_TIOCGPTN:
+	case LINUX_FIONREAD:
+	case LINUX_FIONBIO:
+	case LINUX_FIOCLEX:
+	case LINUX_FIONCLEX:
+		return (true);
+	default:
+		return (false);
+	}
+}
+
+/*
+ * Pure deny-set decision on a syscall number and the first two register
+ * arguments.  No process state or user memory is touched, which lets the
+ * kernel selftest drive it with a static table.  Returns 0 to allow or EPERM
+ * to deny.  clone3(2) is handled separately because its flags live behind a
+ * user pointer (see six_linux_clone3_decision()).
+ */
+int
+six_linux_policy_arg_decision(u_int code, uint64_t arg0, uint64_t arg1)
+{
+
+	switch (code) {
+	/* Namespaces and confinement escape. */
+	case LINUX_SYS_linux_unshare:
+	case LINUX_SYS_linux_setns:
+	/* System-call filtering and eBPF. */
+	case LINUX_SYS_linux_seccomp:
+	case LINUX_SYS_linux_bpf:
+	/* Filesystem topology. */
+	case LINUX_SYS_linux_mount:
+	case LINUX_SYS_linux_umount:
+	case LINUX_SYS_linux_pivot_root:
+	case LINUX_SYS_chroot:
+	/* Kernel image and module control. */
+	case LINUX_SYS_linux_kexec_load:
+	case LINUX_SYS_linux_kexec_file_load:
+	case LINUX_SYS_linux_init_module:
+	case LINUX_SYS_linux_finit_module:
+	case LINUX_SYS_linux_delete_module:
+	/* Cross-process inspection. */
+	case LINUX_SYS_linux_ptrace:
+	case LINUX_SYS_linux_process_vm_readv:
+	case LINUX_SYS_linux_process_vm_writev:
+	/* Page-fault handoff and asynchronous I/O rings. */
+	case LINUX_SYS_linux_userfaultfd:
+	case LINUX_SYS_linux_io_uring_setup:
+		return (EPERM);
+	case LINUX_SYS_linux_clone:
+		/* Legacy clone: flags are the first register argument. */
+		if ((arg0 & SIX_LINUX_CLONE_NS_MASK) != 0)
+			return (EPERM);
+		return (0);
+	case LINUX_SYS_linux_prctl:
+		/* Only the seccomp installer is denied; other prctls pass. */
+		if (arg0 == LINUX_PR_SET_SECCOMP)
+			return (EPERM);
+		return (0);
+	case LINUX_SYS_linux_ioctl:
+		/* arg1 is the request; deny anything off the allowlist. */
+		if (!six_linux_ioctl_allowed(arg1))
+			return (EPERM);
+		return (0);
+	default:
+		return (0);
+	}
+}
+
+/*
+ * clone3(2) takes a pointer to struct clone_args and its size.  The flags are
+ * the first 64-bit field of that structure, so read them from user space and
+ * apply the same namespace test as legacy clone(2).  A confined process that
+ * is merely creating a thread (CLONE_VM|CLONE_THREAD|... without CLONE_NEW*)
+ * is allowed, so threaded Linux programs keep working.  If the argument cannot
+ * be read the decision defers to the real handler, which will report the
+ * fault or size error itself.
+ */
+static int
+six_linux_clone3_decision(const register_t *args)
+{
+	uint64_t flags;
+	int error;
+
+	if ((uint64_t)args[1] < sizeof(flags))
+		return (0);
+	error = copyin((const void *)(uintptr_t)args[0], &flags, sizeof(flags));
+	if (error != 0)
+		return (0);
+	if ((flags & SIX_LINUX_CLONE_NS_MASK) != 0)
+		return (EPERM);
+	return (0);
+}
+
+/*
+ * Emit a rate-limited notice when a confined process is denied so the denial
+ * is diagnosable without letting a hostile workload flood the log.
+ */
+static void
+six_linux_policy_report(struct thread *td, u_int code)
+{
+	static struct timeval lasttime;
+	static int curpps;
+
+	if (ppsratecheck(&lasttime, &curpps, 1))
+		log(LOG_NOTICE,
+		    "six: confined Linux pid %d (%s) denied syscall %u "
+		    "(status 0x%x)\n", td->td_proc->p_pid, td->td_proc->p_comm,
+		    code, SIX_STATUS_LINUX_DENIED);
+}
+
+/*
+ * Syscall-entry gate.  Called from the Linux sysvec sv_fetch_syscall_args
+ * wrapper after the arguments have been fetched.  Unconfined Linux processes
+ * (no shadow credential) are always allowed here; only a SIX-confined process
+ * is measured against the deny-set.  A nonzero return aborts the system call
+ * in syscallenter() before the handler runs and is delivered to user space as
+ * the corresponding Linux errno.
+ */
+int
+six_linux_policy_check(struct thread *td)
+{
+	struct syscall_args *sa;
+	int error;
+
+	if ((td->td_ucred->cr_flags & CRED_FLAG_SIX_SHADOW) == 0)
+		return (0);
+
+	sa = &td->td_sa;
+	if (sa->code == LINUX_SYS_linux_clone3)
+		error = six_linux_clone3_decision(sa->args);
+	else
+		error = six_linux_policy_arg_decision(sa->code,
+		    (uint64_t)sa->args[0], (uint64_t)sa->args[1]);
+
+	if (error != 0)
+		six_linux_policy_report(td, sa->code);
+	return (error);
+}

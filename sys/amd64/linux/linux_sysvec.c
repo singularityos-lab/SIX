@@ -33,6 +33,8 @@
 
 #define	__ELF_WORD_SIZE	64
 
+#include "opt_six.h"
+
 #include <sys/param.h>
 #include <sys/exec.h>
 #include <sys/imgact.h>
@@ -70,6 +72,10 @@
 
 #include <x86/linux/linux_x86_sigframe.h>
 
+#ifdef SIX
+#include <six/six_linux_policy.h>
+#endif
+
 _Static_assert(sizeof(struct l_fpstate) ==
     sizeof(__typeof(((mcontext_t *)0)->mc_fpstate)),
     "fxsave area size incorrect");
@@ -105,6 +111,9 @@ static void	linux_vdso_deinstall(const void *param);
 static void	linux_vdso_reloc(char *mapping, Elf_Addr offset);
 static void	linux_set_syscall_retval(struct thread *td, int error);
 static int	linux_fetch_syscall_args(struct thread *td);
+#ifdef SIX
+static int	linux_six_fetch_syscall_args(struct thread *td);
+#endif
 static void	linux_exec_setregs(struct thread *td, struct image_params *imgp,
 		    uintptr_t stack);
 static void	linux_exec_sysvec_init(void *param);
@@ -170,6 +179,26 @@ linux_fetch_syscall_args(struct thread *td)
 	td->td_retval[0] = 0;
 	return (0);
 }
+
+#ifdef SIX
+/*
+ * SIX confinement wrapper around linux_fetch_syscall_args().  Once the Linux
+ * arguments are decoded, consult the SIX Linux deny-set.  A confined process
+ * (shadow credential) attempting a denied call is failed here so syscallenter()
+ * never invokes the handler; the returned errno is delivered to user space as
+ * the matching Linux errno.  Unconfined Linux processes are unaffected.
+ */
+static int
+linux_six_fetch_syscall_args(struct thread *td)
+{
+	int error;
+
+	error = linux_fetch_syscall_args(td);
+	if (error != 0)
+		return (error);
+	return (six_linux_policy_check(td));
+}
+#endif
 
 static void
 linux_set_syscall_retval(struct thread *td, int error)
@@ -702,7 +731,11 @@ struct sysentvec elf_linux_sysvec = {
 	.sv_flags	= SV_ABI_LINUX | SV_LP64 | SV_SHP | SV_SIG_DISCIGN |
 	    SV_SIG_WAITNDQ | SV_TIMEKEEP,
 	.sv_set_syscall_retval = linux_set_syscall_retval,
+#ifdef SIX
+	.sv_fetch_syscall_args = linux_six_fetch_syscall_args,
+#else
 	.sv_fetch_syscall_args = linux_fetch_syscall_args,
+#endif
 	.sv_syscallnames = linux_syscallnames,
 	.sv_shared_page_base = LINUX_SHAREDPAGE_LA48,
 	.sv_shared_page_len = PAGE_SIZE,
@@ -956,6 +989,31 @@ linux64_elf_modevent(module_t mod, int type, void *data)
 	return (error);
 }
 
+#ifdef COMPAT_LINUX
+/*
+ * Statically-linked kernel (options COMPAT_LINUX): there is no module load
+ * event to drive brand registration, so install and remove the Linux ELF
+ * brands from SYSINITs at the same SI_SUB_EXEC point the tied module used.
+ * These mirror the MOD_LOAD / MOD_UNLOAD paths of linux64_elf_modevent().
+ */
+static void
+linux64_elf_sysinit(void *arg __unused)
+{
+
+	(void)linux64_elf_modevent(NULL, MOD_LOAD, NULL);
+}
+SYSINIT(elf_linux64_brand, SI_SUB_EXEC, SI_ORDER_ANY, linux64_elf_sysinit,
+    NULL);
+
+static void
+linux64_elf_sysuninit(void *arg __unused)
+{
+
+	(void)linux64_elf_modevent(NULL, MOD_UNLOAD, NULL);
+}
+SYSUNINIT(elf_linux64_brand, SI_SUB_EXEC, SI_ORDER_ANY, linux64_elf_sysuninit,
+    NULL);
+#else
 static moduledata_t linux64_elf_mod = {
 	"linux64elf",
 	linux64_elf_modevent,
@@ -964,4 +1022,5 @@ static moduledata_t linux64_elf_mod = {
 
 DECLARE_MODULE_TIED(linux64elf, linux64_elf_mod, SI_SUB_EXEC, SI_ORDER_ANY);
 MODULE_DEPEND(linux64elf, linux_common, 1, 1, 1);
+#endif
 FEATURE(linux64, "Linux 64bit support");

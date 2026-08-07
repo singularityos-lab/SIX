@@ -451,3 +451,47 @@ subr_clockcalib.o		standard				\
 	compile-with	"${CC} -c ${CFLAGS:C/^-O2$/-O3/:N-nostdinc} ${WERROR} -mmmx -msse -msse2 ${.IMPSRC}" \
 	no-implicit-rule						\
 	clean		"subr_clockcalib.o"
+#
+# Linuxulator (SIX Linux personality).  Statically compiled when the kernel
+# is configured with "options COMPAT_LINUX".  The source set mirrors the
+# linux_common and linux64 module SRCS; 32-bit-only sources (linux_elf32.c,
+# linux_uid16.c), the DTrace systrace glue included by linux_sysent.c
+# (linux_systrace_args.c), and the assym/vDSO build helpers are intentionally
+# excluded here.
+#
+compat/linux/linux.c			optional	compat_linux
+compat/linux/linux_common.c		optional	compat_linux
+compat/linux/linux_dummy.c		optional	compat_linux
+compat/linux/linux_elf64.c		optional	compat_linux
+compat/linux/linux_emul.c		optional	compat_linux
+compat/linux/linux_errno.c		optional	compat_linux
+compat/linux/linux_event.c		optional	compat_linux
+compat/linux/linux_file.c		optional	compat_linux
+compat/linux/linux_fork.c		optional	compat_linux
+compat/linux/linux_futex.c		optional	compat_linux
+compat/linux/linux_getcwd.c		optional	compat_linux
+compat/linux/linux_ioctl.c		optional	compat_linux
+compat/linux/linux_ipc.c		optional	compat_linux
+compat/linux/linux_mib.c		optional	compat_linux
+compat/linux/linux_misc.c		optional	compat_linux
+compat/linux/linux_mmap.c		optional	compat_linux
+compat/linux/linux_netlink.c		optional	compat_linux
+compat/linux/linux_ptrace.c		optional	compat_linux
+compat/linux/linux_rseq.c		optional	compat_linux
+compat/linux/linux_signal.c		optional	compat_linux
+compat/linux/linux_socket.c		optional	compat_linux
+compat/linux/linux_stats.c		optional	compat_linux
+compat/linux/linux_sysctl.c		optional	compat_linux
+compat/linux/linux_time.c		optional	compat_linux
+compat/linux/linux_timer.c		optional	compat_linux
+compat/linux/linux_util.c		optional	compat_linux
+compat/linux/linux_vdso.c		optional	compat_linux
+compat/linux/linux_xattr.c		optional	compat_linux
+amd64/linux/linux_dummy_machdep.c	optional	compat_linux
+amd64/linux/linux_machdep.c		optional	compat_linux
+amd64/linux/linux_syscalls.c		optional	compat_linux
+amd64/linux/linux_sysent.c		optional	compat_linux
+amd64/linux/linux_sysvec.c		optional	compat_linux
+x86/linux/linux_dummy_x86.c		optional	compat_linux
+x86/linux/linux_vdso_selector_x86.c	optional	compat_linux
+x86/linux/linux_x86.c			optional	compat_linux

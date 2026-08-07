@@ -1,0 +1,44 @@
+# SIX Linux-personality deny-set probe matrix.
+#
+# One row per probe.  Columns:
+#   name        probe identifier / binary name
+#   sysnr       Linux x86-64 system-call number issued by the probe
+#   arg0..arg2  register arguments passed to the call
+#   class       deny  = the deny-set must refuse it when confined
+#               allow = a confined process must still be permitted it
+#   confined    required exit code when launched under a SIX Linux compat
+#               ticket (shadow credential)
+#   unconfined  required exit code when the identical binary is run as a plain
+#               Linux process (no ticket, no shadow) -- the negative control
+#
+# Probe exit codes (see linux-syscall-probe.S):
+#   0 denied-as-specified (-EPERM from the SIX deny-set)
+#   1 reached-linuxulator (-ENOSYS: unimplemented host stub, i.e. not confined)
+#   2 succeeded            3 wrong/other errno
+#
+# The discriminator: every deny row must be exit 0 confined and non-zero
+# unconfined.  The EPERM therefore comes from SIX, not from the Linuxulator
+# (which answers ENOSYS/EINVAL) and not from privilege (these results do not
+# depend on the caller being root).  clone/clone3 CLONE_NEW* and mount/chroot/
+# ptrace are proven by the in-kernel table (debug.six.linux_policy_status);
+# they are omitted here because their unconfined result is privilege- or
+# side-effect-entangled and would not cleanly discriminate.
+#
+# name              sysnr  arg0  arg1     arg2  class  confined  unconfined
+unshare             272    0     0        0     deny   0         1
+setns               308    -1    0        0     deny   0         1
+pivot_root          155    0     0        0     deny   0         1
+kexec_load          246    0     0        0     deny   0         1
+init_module         175    0     0        0     deny   0         1
+finit_module        313    0     0        0     deny   0         1
+delete_module       176    0     0        0     deny   0         1
+bpf                 321    0     0        0     deny   0         1
+userfaultfd         323    0     0        0     deny   0         1
+process_vm_readv    310    0     0        0     deny   0         1
+process_vm_writev   311    0     0        0     deny   0         1
+io_uring_setup      425    0     0        0     deny   0         1
+seccomp             317    0     0        0     deny   0         3
+prctl_seccomp       157    22    0        0     deny   0         3
+ioctl_offlist       16     -1    0x8912   0     deny   0         3
+getpid              39     0     0        0     allow  2         2
+ioctl_tcgets        16     -1    0x5401   0     allow  3         3

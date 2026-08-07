@@ -260,6 +260,7 @@ _KPOSIX_PRIORITY_SCHEDULING	opt_posix.h
 SIX				opt_six.h
 SIX_DEVELOPMENT_NATIVE		opt_six.h
 SIX_MTS				opt_six.h
+SIX_TPM				opt_six.h
 
 # Do we want the config file compiled into the kernel?
 INCLUDE_CONFIG_FILE	opt_config.h

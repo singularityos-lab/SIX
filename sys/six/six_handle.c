@@ -50,6 +50,7 @@
 
 #include <six/six_handle.h>
 #include <six/six_sysproto.h>
+#include <six/six_tpm.h>
 
 #ifdef COMPAT_LINUX
 #include <machine/../linux/linux.h>
@@ -1666,6 +1667,18 @@ six_kernel_launch_policy_check(struct image_params *imgp)
 		return (error);
 	if ((flags & VERIEXEC_SIX_LAUNCH_ROOT) == 0)
 		return (EAUTH);
+#ifdef SIX_TPM
+	/*
+	 * Measured-boot verifier: the kernel must extend PCR 11 with the
+	 * achieved launch state and then unseal the SIX secret under a
+	 * policy bound to PCR 7, 8, 9, 11.  If the TPM refuses to release
+	 * the secret the launch root is not authorised, however valid the
+	 * veriexec state looks.
+	 */
+	error = six_tpm_launch_gate(imgp);
+	if (error != 0)
+		return (error);
+#endif
 	return (0);
 }
 

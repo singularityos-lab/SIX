@@ -30,12 +30,16 @@
 #include "../libsecureboot-priv.h"
 #include <brssl.h>
 
+/* stand/efi/libefi/efi_tcg2.c */
+extern int efi_tcg2_init(void);
+
 void
 ve_efi_init(void)
 {
 	br_x509_certificate *xcs;
 	hash_data *digests;
 	size_t num;
+	size_t i;
 	int result;
 	static int once = 0;
 
@@ -44,12 +48,28 @@ ve_efi_init(void)
 
 	once = 1;
 
+	/*
+	 * Arm TPM measured boot before anything is verified.  This runs
+	 * independently of Secure Boot: a TPM can measure even where Secure
+	 * Boot is off.  If no TPM is present it is a no-op.
+	 */
+	(void)efi_tcg2_init();
+
 	result = efi_secure_boot_enabled();
 	if (result <= 0)
 		return;
 
 	xcs = efi_get_trusted_certs(&num);
 	if (num > 0 && xcs != NULL) {
+		/*
+		 * Measured boot: extend PCR 8 with the active anchor set.
+		 * Feeding each anchor's DER makes PCR 8 depend on exactly
+		 * which trust anchors are in force, so an anchor-set
+		 * downgrade is detected at unseal time.
+		 */
+		for (i = 0; i < num; i++)
+			(void)ve_pcr_extend(8, xcs[i].data, xcs[i].data_len,
+			    "six-anchor-set");
 		num = ve_trust_anchors_add(xcs, num);
 		free_certificates(xcs, num);
 	}

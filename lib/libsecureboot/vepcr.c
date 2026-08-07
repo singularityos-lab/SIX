@@ -52,6 +52,111 @@ struct hashed_info {
 
 static STAILQ_HEAD(, hashed_info) hi_list;
 
+/*
+ * A proper set of software PCRs, maintained alongside the legacy running
+ * accumulator above.  The legacy value is SHA256(H(f1)||H(f2)||...), which
+ * is NOT what a TPM computes; these banks use the real TPM construction
+ *
+ *	PCR := SHA256(PCR || H(data))
+ *
+ * so that the value the loader predicts matches what TPM2_PCR_Read returns
+ * for the SHA-256 bank after the same sequence of extends.  loader.ve.pcr
+ * is still exported for backward compatibility.
+ */
+#define	VE_PCR_MAX	24
+static unsigned char six_pcr[VE_PCR_MAX][br_sha256_SIZE];
+
+/*
+ * Optional hooks installed by the loader.  The EFI loader registers a
+ * hardware hook (efi_tcg2_pcr_hook) so each ve_pcr_extend() also extends
+ * the real TPM, and a finalize hook (six_evlog_export) run once just
+ * before the kernel is executed.  When unset (host tools, tests) the
+ * software banks are still maintained but nothing external is touched.
+ */
+static int  (*pcr_hwextend)(int, const unsigned char *, size_t, const char *);
+static void (*pcr_finalize)(void);
+
+/**
+ * @brief register a hardware PCR-extend hook
+ */
+void
+ve_pcr_hwextend_set(int (*fn)(int, const unsigned char *, size_t,
+    const char *))
+{
+	pcr_hwextend = fn;
+}
+
+/**
+ * @brief register a measured-boot finalize hook
+ */
+void
+ve_pcr_finalize_set(void (*fn)(void))
+{
+	pcr_finalize = fn;
+}
+
+/**
+ * @brief extend a software PCR with data, and the hardware PCR if armed
+ *
+ * Computes H(data), folds it into six_pcr[pcr] using the TPM
+ * construction, then, if a hardware hook is installed, extends the real
+ * TPM with the same data (the firmware hashes it identically).
+ *
+ * @return 0 on success, -1 on bad pcr, or the hook's status.
+ */
+int
+ve_pcr_extend(int pcr, const unsigned char *data, size_t dlen,
+    const char *desc)
+{
+	br_hash_compat_context ctx;
+	const br_hash_class *md;
+	unsigned char dg[br_sha256_SIZE];
+
+	if (pcr < 0 || pcr >= VE_PCR_MAX)
+		return (-1);
+
+	md = &br_sha256_vtable;
+
+	/* dg = H(data) */
+	md->init(&ctx.vtable);
+	md->update(&ctx.vtable, data, dlen);
+	md->out(&ctx.vtable, dg);
+
+	/* six_pcr[pcr] = SHA256(six_pcr[pcr] || dg) */
+	md->init(&ctx.vtable);
+	md->update(&ctx.vtable, six_pcr[pcr], br_sha256_SIZE);
+	md->update(&ctx.vtable, dg, sizeof(dg));
+	md->out(&ctx.vtable, six_pcr[pcr]);
+
+	if (pcr_hwextend != NULL)
+		return (pcr_hwextend(pcr, data, dlen, desc));
+	return (0);
+}
+
+/**
+ * @brief read back a software PCR value
+ *
+ * @return number of bytes copied, or -1.
+ */
+ssize_t
+ve_pcr_bank_get(int pcr, unsigned char *buf, size_t sz)
+{
+	if (pcr < 0 || pcr >= VE_PCR_MAX || sz < br_sha256_SIZE)
+		return (-1);
+	memcpy(buf, six_pcr[pcr], br_sha256_SIZE);
+	return (br_sha256_SIZE);
+}
+
+/**
+ * @brief run the measured-boot finalize hook, if installed
+ */
+void
+ve_pcr_finalize(void)
+{
+	if (pcr_finalize != NULL)
+		pcr_finalize();
+}
+
 
 /**
  * @brief initialize pcr context

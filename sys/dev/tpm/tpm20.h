@@ -142,6 +142,15 @@ int32_t tpm20_get_timeout(uint32_t command);
 int tpm20_init(struct tpm_sc *sc);
 void tpm20_release(struct tpm_sc *sc);
 
+/*
+ * In-kernel command path, used by SIX measured boot (sys/dev/tpm/tpm_pcr.c)
+ * to drive PCR_Extend/PCR_Read/PolicyPCR/Unseal/NV_Read without going
+ * through the owner-thread-gated cdev.
+ */
+struct tpm_sc *tpm20_kernel_softc(void);
+int tpm20_transmit_cmd(struct tpm_sc *sc, const void *cmd, size_t cmdlen,
+    void *rsp, size_t rspcap, size_t *rsplen);
+
 /* Mode driver types */
 DECLARE_CLASS(tpmtis_driver);
 int tpmtis_attach(device_t dev);

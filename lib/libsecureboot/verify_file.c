@@ -651,7 +651,40 @@ verify_pcr_export(void)
 				free(hinfo);
 			}
 		}
+
+		/*
+		 * Measured boot: extend PCR 10 with the accumulated VE_MUST
+		 * digest chain (kernel plus every kld).  hbuf already depends
+		 * on every measured file, so a changed kernel or module moves
+		 * PCR 10.  This is the "extended properly" companion to the
+		 * legacy loader.ve.pcr export above.
+		 */
+		(void)ve_pcr_extend(10, hbuf, hlen, "ve-must-chain");
 	}
+
+	/*
+	 * Export the software PCR bank so a mismatch is debuggable even
+	 * without reading the hardware TPM, then finalize (publish the SIX
+	 * event log) just before the kernel is executed.
+	 */
+	{
+		unsigned char pbuf[br_sha256_SIZE];
+		char phex[br_sha256_SIZE * 2 + 2];
+		char pname[32];
+		int p;
+
+		for (p = 8; p <= 12; p++) {
+			if (ve_pcr_bank_get(p, pbuf, sizeof(pbuf)) < 0)
+				continue;
+			if (hexdigest(phex, sizeof(phex), pbuf,
+			    sizeof(pbuf)) == NULL)
+				continue;
+			phex[br_sha256_SIZE * 2] = '\0';
+			snprintf(pname, sizeof(pname), "loader.six.pcr%d", p);
+			setenv(pname, phex, 1);
+		}
+	}
+	ve_pcr_finalize();
 #endif
 }
 

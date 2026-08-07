@@ -3237,6 +3237,7 @@ dev/tcp_log/tcp_log_dev.c	optional tcp_blackbox inet | tcp_blackbox inet6
 dev/tdfx/tdfx_pci.c		optional tdfx pci
 dev/ti/if_ti.c			optional ti pci
 dev/tpm/tpm20.c			optional	tpm
+dev/tpm/tpm_pcr.c		optional tpm six_tpm
 dev/tpm/tpm_bus.c		optional tpm acpi
 dev/tpm/tpm_if.m		optional tpm
 dev/tpm/tpm_spibus.c		optional tpm spibus fdt
@@ -3895,6 +3896,7 @@ kern/kern_syscalls.c		standard
 six/six_exec.c			optional six
 six/six_handle.c		optional six
 six/six_linux_policy.c		optional six compat_linux
+six/six_tpm.c			optional six_tpm
 six/six_syscall.c		optional six
 six/six_syscalls.c		optional six
 six/six_sysent.c		optional six

@@ -1068,8 +1068,13 @@ six_handle_context_verify(struct six_handle_table *table,
 	 * sht_policy_epoch records the epoch this task was bound under and is
 	 * never rewritten in place: doing so would silently promote a grant
 	 * taken under an older policy into the current one.  A controller
-	 * epoch advance therefore makes every already bound task stale here
-	 * until a new exec transition rebinds its context.
+	 * epoch advance therefore fences every already bound task out here,
+	 * and nothing lifts that fence: a replacement inherits the epoch of
+	 * the table it replaces, so no transition carries a bound context
+	 * forward.  Rebinding a context is not copying the epoch forward; it
+	 * is re-deriving the grant set under the new policy and dropping what
+	 * that policy no longer allows.  No production path does that yet, so
+	 * an advanced epoch fences the old context out instead of promoting it.
 	 */
 	if (table->sht_domain_control != NULL &&
 	    six_domain_policy_epoch(table->sht_domain_control) !=
@@ -2008,6 +2013,14 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 		table->sht_grant_set =
 		    transition->stt_previous->sht_grant_set;
 		mac_six_grant_set_hold(table->sht_grant_set);
+		/*
+		 * The epoch comes from the table being replaced and not from
+		 * the live domain record: a replacement carries the context it
+		 * was granted rather than re-deriving one under the current
+		 * policy.  Reading the controller epoch here would silently
+		 * promote a task bound under an older policy.  See the epoch
+		 * note in six_handle_context_verify.
+		 */
 		table->sht_policy_epoch =
 		    transition->stt_previous->sht_policy_epoch;
 		table->sht_domain_generation =

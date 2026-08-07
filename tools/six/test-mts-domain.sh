@@ -129,3 +129,74 @@ if [ "$mutant_status" -eq 0 ] || ! grep -Fq 'SIX_S2_CHECK_FAIL' \
 fi
 printf 'SIX_S2_MUTATION_OK epoch_precheck_purity=1 status=%s\n' \
     "$mutant_status"
+
+# The host suite above races the six_domain.c primitives.  These checks cover
+# the six_handle.c side of the MTS domain-control integration -- the exec-commit
+# charge and controller transfer, and the policy-epoch carry-forward -- which no
+# booted-kernel run exercises here.  A regression there fails this gate instead
+# of waiting for a KVM run.
+handle_source=$root/sys/six/six_handle.c
+integration_checker=$root/tools/six/check-handle-domain-integration.py
+
+python3 -B "$integration_checker" "$handle_source"
+
+# Prove the integration checker discriminates: each mutation reintroduces one of
+# the defects the findings are about and must be rejected.  The anchor must
+# occur exactly once, so a mutation that no longer applies fails loudly instead
+# of silently proving nothing.
+prove_integration_mutation()
+{
+	name=$1
+	mutant=$work/six_handle.$name.c
+	python3 -B - "$handle_source" "$mutant" "$name" <<'PY'
+import pathlib
+import sys
+
+source = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+mutations = {
+    "epoch_promote": (
+        "\t\ttable->sht_policy_epoch =\n"
+        "\t\t    transition->stt_previous->sht_policy_epoch;",
+        "\t\ttable->sht_policy_epoch =\n"
+        "\t\t    six_domain_policy_epoch(table->sht_domain_control);",
+    ),
+    "fence_drop": (
+        "\t    six_domain_policy_epoch(table->sht_domain_control) !=\n"
+        "\t    table->sht_policy_epoch)\n"
+        "\t\treturn (ESTALE);",
+        "\t    six_domain_policy_epoch(table->sht_domain_control) !=\n"
+        "\t    table->sht_policy_epoch)\n"
+        "\t\t(void)0;",
+    ),
+    "charge_copy": (
+        "\tnext->sht_domain_charge = previous->sht_domain_charge;\n"
+        "\tprevious->sht_domain_charge = NULL;",
+        "\tnext->sht_domain_charge = previous->sht_domain_charge;",
+    ),
+    "controller_copy": (
+        "\t\tprevious->sht_domain_controller_held = false;\n",
+        "",
+    ),
+}
+old, new = mutations[sys.argv[3]]
+if source.count(old) != 1:
+    raise SystemExit("integration mutation anchor mismatch: " + sys.argv[3])
+pathlib.Path(sys.argv[2]).write_text(source.replace(old, new), encoding="ascii")
+PY
+	if python3 -B "$integration_checker" "$mutant" >/dev/null 2>&1; then
+		echo "integration checker accepted the $name mutant" >&2
+		exit 1
+	fi
+	printf 'SIX_S2_INTEGRATION_MUTATION_OK %s=rejected\n' "$name"
+}
+
+for name in epoch_promote fence_drop charge_copy controller_copy; do
+	prove_integration_mutation "$name"
+done
+
+# Bring the six_handle.c integration under the object gate for both targets, so
+# the integration is compile-covered by the S2 gate itself rather than only
+# out-of-band.
+for machine in amd64 arm64; do
+	"$root/tools/six/build-kernel-objects.sh" "$machine" "$handle_source"
+done

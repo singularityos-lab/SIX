@@ -55,26 +55,80 @@ done
 
 trust_anchor=
 trust_anchor_sha256=
+anchor_members=
+anchor_count=0
+anchor_generation=
 if [ "$veriexec" -eq 1 ]; then
-	trust_anchor=${SIX_LOADER_TRUST_ANCHOR:-}
-	if [ -z "$trust_anchor" ] || [ ! -f "$trust_anchor" ]; then
-		echo "SIX_LOADER_TRUST_ANCHOR must name a PEM certificate" >&2
-		exit 1
-	fi
-	trust_anchor=$(realpath "$trust_anchor")
-	if [ "$(basename "$trust_anchor")" != ta_sig.pem ]; then
-		echo "the SIX loader trust anchor must be named ta_sig.pem" >&2
-		exit 1
-	fi
 	command -v openssl >/dev/null 2>&1 || {
 		echo "missing command: openssl" >&2
 		exit 1
 	}
-	openssl x509 -in "$trust_anchor" -noout >/dev/null 2>&1 || {
-		echo "the SIX loader trust anchor is not an X.509 certificate" >&2
+	anchor_set=${SIX_LOADER_TRUST_ANCHOR_SET:-}
+	if [ -n "$anchor_set" ]; then
+		# An ordered anchor set produced by tools/six/anchor-set.sh.
+		# The set embeds several roots at once so a new anchor can be
+		# introduced (and an old one later retired) without invalidating
+		# any artifact already signed under a still-present root.
+		anchor_set=$(realpath "$anchor_set")
+		[ -d "$anchor_set" ] || {
+			echo "SIX_LOADER_TRUST_ANCHOR_SET must be an anchor-set directory" >&2
+			exit 1
+		}
+		"$root/tools/six/anchor-set.sh" verify "$anchor_set" >/dev/null || {
+			echo "the SIX loader trust-anchor set failed verification" >&2
+			exit 1
+		}
+		anchor_generation=$("$root/tools/six/anchor-set.sh" generation "$anchor_set")
+		anchor_count=$(awk -F= '$1 == "anchor_count" { print $2 }' \
+		    "$anchor_set/anchor-set.descriptor")
+		idx=0
+		while [ "$idx" -lt "$anchor_count" ]; do
+			name=$(awk -F= -v k="anchor_${idx}_name" \
+			    '$1 == k { print $2 }' "$anchor_set/anchor-set.descriptor")
+			anchor_members="$anchor_members $anchor_set/$name"
+			idx=$((idx + 1))
+		done
+	else
+		# Backward-compatible single anchor.
+		trust_anchor=${SIX_LOADER_TRUST_ANCHOR:-}
+		if [ -z "$trust_anchor" ] || [ ! -f "$trust_anchor" ]; then
+			echo "SIX_LOADER_TRUST_ANCHOR must name a PEM certificate" >&2
+			exit 1
+		fi
+		trust_anchor=$(realpath "$trust_anchor")
+		if [ "$(basename "$trust_anchor")" != ta_sig.pem ]; then
+			echo "the SIX loader trust anchor must be named ta_sig.pem" >&2
+			exit 1
+		fi
+		anchor_members=$trust_anchor
+		anchor_count=1
+		anchor_generation=${SIX_ANCHOR_SET_GENERATION:-1}
+	fi
+	case "$anchor_generation" in
+		''|*[!0-9]*)
+			echo "anchor-set generation must be a non-negative integer" >&2
+			exit 1
+			;;
+	esac
+	# Validate every member; the primary is always staged as ta_sig.pem.
+	for member in $anchor_members; do
+		[ -f "$member" ] || {
+			echo "missing loader trust anchor: $member" >&2
+			exit 1
+		}
+		openssl x509 -in "$member" -noout >/dev/null 2>&1 || {
+			echo "loader trust anchor is not an X.509 certificate: $member" >&2
+			exit 1
+		}
+		if [ "$(basename "$member")" = ta_sig.pem ]; then
+			trust_anchor=$member
+			trust_anchor_sha256=$(sha256sum "$member" | awk '{ print $1 }')
+		fi
+	done
+	if [ -z "$trust_anchor" ]; then
+		echo "the loader trust-anchor set has no primary ta_sig.pem" >&2
 		exit 1
-	}
-	trust_anchor_sha256=$(sha256sum "$trust_anchor" | awk '{ print $1 }')
+	fi
 fi
 
 source_dirty=0
@@ -101,20 +155,27 @@ if [ "$stage" -eq 1 ] && [ -d "$stage_dir" ] &&
 	exit 1
 fi
 
+staged_members=
 if [ "$veriexec" -eq 1 ]; then
 	input_dir=$obj_dir/inputs
 	staged_trust_anchor=$input_dir/ta_sig.pem
 	mkdir -p "$input_dir"
-	if [ -e "$staged_trust_anchor" ]; then
-		if [ "$(sha256sum "$staged_trust_anchor" | awk '{ print $1 }')" != \
-		    "$trust_anchor_sha256" ]; then
-			echo "the staged SIX loader trust anchor does not match" >&2
-			exit 1
+	for member in $anchor_members; do
+		staged=$input_dir/$(basename "$member")
+		member_sha=$(sha256sum "$member" | awk '{ print $1 }')
+		if [ -e "$staged" ]; then
+			if [ "$(sha256sum "$staged" | awk '{ print $1 }')" != \
+			    "$member_sha" ]; then
+				echo "the staged SIX loader trust anchor does not match: $staged" >&2
+				exit 1
+			fi
+		else
+			cp "$member" "$staged"
+			chmod 0444 "$staged"
 		fi
-	else
-		cp "$trust_anchor" "$staged_trust_anchor"
-		chmod 0444 "$staged_trust_anchor"
-	fi
+		staged_members="$staged_members $staged"
+	done
+	staged_members=${staged_members# }
 fi
 
 minimum_kb=$((20 * 1024 * 1024))
@@ -216,6 +277,15 @@ manifest=$obj_dir/six-world-build.manifest
 		    "$(basename "$staged_trust_anchor")"
 		printf 'loader_trust_anchor_sha256=%s\n' \
 		    "$trust_anchor_sha256"
+		printf 'loader_trust_anchor_count=%s\n' "$anchor_count"
+		printf 'loader_anchor_set_generation=%s\n' "$anchor_generation"
+		member_index=0
+		for member in $staged_members; do
+			printf 'loader_trust_anchor_sha256_%s=%s\n' \
+			    "$member_index" \
+			    "$(sha256sum "$member" | awk '{ print $1 }')"
+			member_index=$((member_index + 1))
+		done
 		printf '%s\n' 'loader_efi_secureboot=1'
 		printf '%s\n' 'loader_veriexec_vectx=1'
 		printf '%s\n' 'loader_veriexec_pass_manifest=1'
@@ -255,9 +325,9 @@ run_world_make()
 		    -DWITH_LOADER_EFI_SECUREBOOT \
 		    -DWITH_LOADER_VERIEXEC_VECTX \
 		    -DWITHOUT_LOADER_ZFS \
-		    TRUST_ANCHORS="$staged_trust_anchor" \
-		    TA_PEM_LIST="$staged_trust_anchor" \
-		    VC_PEM_LIST="$staged_trust_anchor" VE_SELF_TESTS=yes
+		    TRUST_ANCHORS="$staged_members" \
+		    TA_PEM_LIST="$staged_members" \
+		    VC_PEM_LIST="$staged_members" VE_SELF_TESTS=yes
 	else
 		"$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
 		    -j"$jobs" "$@" TARGET="$target" TARGET_ARCH="$target_arch" \
@@ -282,12 +352,16 @@ if [ "$veriexec" -eq 1 ]; then
 	done
 	expected_ta=$obj_dir/expected-ta.h
 	actual_ta=$obj_dir/actual-ta.h
-	"$file2c" -sx 'static const char ta_PEM[] = {' '};' \
-	    < "$staged_trust_anchor" > "$expected_ta"
+	# The loader embeds cat ${TA_PEM_LIST:O:u}: the sorted-unique
+	# concatenation of every anchor.  Reproduce that ordering exactly so
+	# the comparison holds for a multi-anchor set, not just one anchor.
+	sorted_members=$(printf '%s\n' $staged_members | LC_ALL=C sort -u)
+	cat $sorted_members /dev/null | \
+	    "$file2c" -sx 'static const char ta_PEM[] = {' '};' > "$expected_ta"
 	awk '/^static const char ta_PEM\[\] = \{$/ { copy = 1 } \
 	    copy { print } copy && /^};$/ { exit }' "$ta_header" > "$actual_ta"
 	if ! cmp -s "$expected_ta" "$actual_ta"; then
-		echo "the SIX loader trust anchor was not embedded exactly" >&2
+		echo "the SIX loader trust anchors were not embedded exactly" >&2
 		exit 1
 	fi
 	printf 'loader_generated_trust_anchor_sha256=%s\n' \
@@ -308,18 +382,23 @@ if [ "$stage" -eq 1 ]; then
 		exit 1
 	fi
 	if [ "$veriexec" -eq 1 ]; then
-		trust_anchor_hex=$(od -An -tx1 -v "$staged_trust_anchor" | \
-		    tr -d ' \n')
 		loader_hex=$(od -An -tx1 -v "$stage_dir/boot/loader.efi" | \
 		    tr -d ' \n')
-		case "$loader_hex" in
-		*"$trust_anchor_hex"*)
-			;;
-		*)
-			echo "the staged EFI loader does not contain the trust anchor" >&2
-			exit 1
-			;;
-		esac
+		# Every anchor's raw bytes must be physically present in the
+		# linked loader.  For a retirement build (an anchor dropped from
+		# the set) this same loop, run against the dropped anchor, is the
+		# inverse check that proves the old root is gone.
+		for member in $staged_members; do
+			member_hex=$(od -An -tx1 -v "$member" | tr -d ' \n')
+			case "$loader_hex" in
+			*"$member_hex"*)
+				;;
+			*)
+				echo "the staged EFI loader does not contain anchor $(basename "$member")" >&2
+				exit 1
+				;;
+			esac
+		done
 		printf 'loader_embedded_trust_anchor_sha256=%s\n' \
 		    "$trust_anchor_sha256" >> "$manifest.tmp"
 	fi

@@ -295,7 +295,15 @@ try_binary_file(const char *imagename, uint32_t flags)
 		printf("Trying to load binary firmware from %s\n", fn);
 
 	NDINIT(&nd, LOOKUP, FOLLOW, UIO_SYSSPACE, fn);
-	oflags = FREAD;
+	/*
+	 * O_VERIFY, not a bare FREAD.  This path is reached from loadimage()
+	 * when linker_reference_module() fails, and one of the failures it
+	 * catches is the EAUTH that veriexec returns for an unverified module.
+	 * Opening without O_VERIFY therefore turns a rejection into an
+	 * unauthenticated ingest: the stricter the module gate, the more often
+	 * this fallback runs.
+	 */
+	oflags = FREAD | O_VERIFY;
 	error = vn_open(&nd, &oflags, 0, NULL);
 	if (error)
 		goto err;

@@ -156,6 +156,8 @@ int	six_domain_controller_check(const struct six_domain_controller *,
 
 int	six_domain_advance_epoch(const struct six_domain_controller *,
 	    uint64_t);
+int	six_domain_epoch_precheck(const struct six_domain_controller *,
+	    uint64_t);
 int	six_domain_set_limit(const struct six_domain_controller *,
 	    enum six_domain_charge_class, uint64_t);
 int	six_domain_teardown(const struct six_domain_controller *);

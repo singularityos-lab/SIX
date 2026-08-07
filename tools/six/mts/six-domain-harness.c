@@ -86,6 +86,25 @@ mac_six_grant_set_drop(struct six_grant_set *grant_set)
 }
 
 int
+mac_six_grant_set_epoch_check(struct six_grant_set *grant_set,
+    uint64_t policy_epoch)
+{
+	int error;
+
+	mtx_lock(&grant_set->mgs_lock);
+	if (grant_set->mgs_state != SIX_HARNESS_GRANT_SET_ACTIVE)
+		error = ECANCELED;
+	else if (grant_set->mgs_active_effects != 0)
+		error = EBUSY;
+	else if (policy_epoch <= grant_set->mgs_policy_epoch)
+		error = ESTALE;
+	else
+		error = 0;
+	mtx_unlock(&grant_set->mgs_lock);
+	return (error);
+}
+
+int
 mac_six_grant_set_advance_epoch(struct six_grant_set *grant_set,
     uint64_t policy_epoch)
 {

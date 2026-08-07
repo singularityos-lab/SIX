@@ -137,6 +137,7 @@ GEOM_SHSEC	opt_geom.h
 GEOM_STRIPE	opt_geom.h
 GEOM_UZIP	opt_geom.h
 GEOM_UZIP_DEBUG	opt_geom.h
+GEOM_VERITY	opt_geom.h
 GEOM_VINUM	opt_geom.h
 GEOM_VIRSTOR	opt_geom.h
 GEOM_ZERO	opt_geom.h
@@ -258,6 +259,7 @@ _KPOSIX_PRIORITY_SCHEDULING	opt_posix.h
 # SIX native ABI
 SIX				opt_six.h
 SIX_DEVELOPMENT_NATIVE		opt_six.h
+SIX_MTS				opt_six.h
 
 # Do we want the config file compiled into the kernel?
 INCLUDE_CONFIG_FILE	opt_config.h

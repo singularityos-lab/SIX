@@ -196,6 +196,49 @@ six_test_stale_generation(void)
  * a request opened under the old epoch cannot complete afterwards.
  */
 static void
+six_test_epoch_precheck(void)
+{
+	struct six_domain_controller controller, forged, narrow;
+	struct six_domain_config config;
+	struct six_domain_effect effect;
+	struct six_domain *domain;
+
+	domain = six_test_domain(&config, 4, &controller);
+	if (domain == NULL)
+		return;
+
+	CHECK(six_domain_epoch_precheck(&controller, 1) == ESTALE);
+	CHECK(six_domain_epoch_precheck(&controller, 0) == EINVAL);
+	CHECK(six_domain_epoch_precheck(&controller, 2) == 0);
+	CHECK(six_domain_policy_epoch(domain) == 1);
+	CHECK(mac_six_grant_set_policy_epoch(
+	    six_domain_grant_set(domain)) == 1);
+
+	CHECK(six_domain_effect_enter(domain, 1, 1, &effect) == 0);
+	CHECK(six_domain_epoch_precheck(&controller, 2) == EBUSY);
+	CHECK(six_domain_policy_epoch(domain) == 1);
+	CHECK(mac_six_grant_set_policy_epoch(
+	    six_domain_grant_set(domain)) == 1);
+	six_domain_effect_exit(&effect);
+
+	memset(&forged, 0, sizeof(forged));
+	CHECK(six_domain_epoch_precheck(&forged, 2) == EPERM);
+	narrow = controller;
+	narrow.sdc_rights = SIX_DOMAIN_RIGHT_TEARDOWN;
+	CHECK(six_domain_epoch_precheck(&narrow, 2) == EPERM);
+
+	CHECK(six_domain_advance_epoch(&controller, 2) == 0);
+	CHECK(six_domain_epoch_precheck(&controller, 3) == 0);
+	CHECK(six_domain_policy_epoch(domain) == 2);
+	CHECK(mac_six_grant_set_policy_epoch(
+	    six_domain_grant_set(domain)) == 2);
+	CHECK(six_domain_teardown(&controller) == 0);
+	CHECK(six_domain_epoch_precheck(&controller, 3) == ECANCELED);
+	six_domain_controller_release(&controller);
+	six_domain_drop(domain);
+}
+
+static void
 six_test_policy_epoch(void)
 {
 	struct six_domain_controller controller;
@@ -1032,6 +1075,7 @@ main(void)
 
 	six_test_unauthorized_control();
 	six_test_stale_generation();
+	six_test_epoch_precheck();
 	six_test_policy_epoch();
 	six_test_request_race();
 	six_test_budget();
@@ -1052,7 +1096,8 @@ main(void)
 		    six_test_checks, six_test_failures);
 		return (1);
 	}
-	(void)printf("SIX_S2_DOMAIN_OK checks=%u control=1 stale=1 epoch=1 "
+	(void)printf("SIX_S2_DOMAIN_OK checks=%u control=1 stale=1 "
+	    "epoch_precheck=1 epoch=1 "
 	    "request_race=1 budget=1 release_races=1 teardown=1 rollback=1 "
 	    "reuse=1 "
 	    "successor_single_use=1 "

@@ -8,8 +8,11 @@
 struct image_params;
 struct image_args;
 struct proc;
+struct six_domain;
 struct sysentvec;
 struct thread;
+
+struct six_domain *six_handle_domain_borrow(struct proc *, uint64_t *);
 
 int	six_handle_bootstrap_args(struct thread *, struct image_args *);
 int	six_handle_exec_activate(struct image_params *,

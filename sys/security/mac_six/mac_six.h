@@ -62,6 +62,7 @@ void	mac_six_grant_set_hold(struct six_grant_set *);
 void	mac_six_grant_set_drop(struct six_grant_set *);
 uint64_t mac_six_grant_set_domain_generation(struct six_grant_set *);
 uint64_t mac_six_grant_set_policy_epoch(struct six_grant_set *);
+int	mac_six_grant_set_epoch_check(struct six_grant_set *, uint64_t);
 int	mac_six_grant_set_advance_epoch(struct six_grant_set *, uint64_t);
 int	mac_six_grant_set_revoke(struct six_grant_set *);
 void	mac_six_grant_set_snapshot(struct six_grant_set *,

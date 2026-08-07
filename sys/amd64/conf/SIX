@@ -9,6 +9,7 @@ ident		SIX
 
 options		SIX
 options		SIX_DEVELOPMENT_NATIVE
+options		SIX_MTS
 options		COMPAT_LINUX
 options		MAC_SIX
 options		MAC_VERIEXEC

@@ -56,6 +56,8 @@
 #include <geom/geom_dbg.h>
 #include <geom/verity/g_verity.h>
 
+#include <six/six_root_anchor.h>
+
 FEATURE(geom_verity, "GEOM Merkle-tree authenticated read-only provider");
 
 static MALLOC_DEFINE(M_VERITY, "verity_data", "GEOM_VERITY Data");
@@ -248,7 +250,7 @@ g_verity_load_tree(struct g_verity_softc *sc)
 	 * level.  A truncated tree is rejected here rather than by a short read
 	 * later, so the failure names its own cause.
 	 */
-	need = (1 + sc->sc_level_blocks[0] + upper_blocks) *
+	need = sc->sc_hash_base + (1 + sc->sc_level_blocks[0] + upper_blocks) *
 	    G_VERITY_BLOCK_SIZE;
 	if (sc->sc_hash->provider->mediasize < need) {
 		G_VERITY_DEBUG(0, "hash provider too small: %jd < %jd",
@@ -261,7 +263,7 @@ g_verity_load_tree(struct g_verity_softc *sc)
 	upper = malloc(upper_len, M_VERITY, M_WAITOK);
 
 	error = g_verity_read_chunked(sc->sc_hash,
-	    sc->sc_level_start[0] * G_VERITY_BLOCK_SIZE,
+	    sc->sc_hash_base + sc->sc_level_start[0] * G_VERITY_BLOCK_SIZE,
 	    sc->sc_leaves_len, sc->sc_leaves);
 	if (error != 0)
 		goto fail;
@@ -272,7 +274,7 @@ g_verity_load_tree(struct g_verity_softc *sc)
 	 */
 	if (upper_blocks > 0) {
 		error = g_verity_read_chunked(sc->sc_hash,
-		    sc->sc_level_start[sc->sc_levels - 1] *
+		    sc->sc_hash_base + sc->sc_level_start[sc->sc_levels - 1] *
 		    G_VERITY_BLOCK_SIZE, upper_len, upper);
 		if (error != 0)
 			goto fail;
@@ -510,6 +512,13 @@ g_verity_access(struct g_provider *pp, int dr, int dw, int de)
 	error = g_access(sc->sc_data, dr, 0, de);
 	if (error != 0)
 		return (error);
+	/*
+	 * In single-payload mode sc_hash and sc_data are the same consumer, so
+	 * the access above already covers the hash region; counting it twice
+	 * would corrupt the reference counts.
+	 */
+	if (sc->sc_single)
+		return (0);
 	error = g_access(sc->sc_hash, dr, 0, de);
 	if (error != 0)
 		g_access(sc->sc_data, -dr, 0, -de);
@@ -782,6 +791,261 @@ g_verity_ctl_detach(struct gctl_req *req, struct g_class *mp)
 		    gp->name, error);
 }
 
+/*
+ * Single-payload mode.  A payload is [ data ][ Merkle tree ][ anchor footer ]
+ * in one provider, and the trust anchor is a const compiled into the kernel
+ * rather than a value passed in from userland.  This is the mode the root pivot
+ * uses: the footer names the shape at a fixed place, the compiled anchor is the
+ * only thing trusted, and the two must agree field-for-field.
+ */
+
+/*
+ * Validate the on-disk footer against the compiled-in anchor.  Every field must
+ * match: a valid root hash laid over a rewritten geometry is exactly the
+ * forgery that carrying the shape is meant to defeat.  On success the trusted
+ * values are taken from the anchor, never from the footer.
+ */
+static int
+g_verity_single_setup(struct g_verity_softc *sc,
+    const struct six_anchor_footer *foot)
+{
+	const struct six_root_anchor *a = &six_root_anchor;
+	uint32_t version, dbs, hbs, salt_len;
+	uint64_t data_blocks;
+	u_int i;
+
+	for (i = 0; i < SIX_ANCHOR_MAGIC_LEN; i++)
+		if (foot->saf_magic[i] != ((const uint8_t *)SIX_ANCHOR_MAGIC)[i])
+			return (EINVAL);	/* not a SIX payload */
+
+	version = le32toh(foot->saf_version);
+	dbs = le32toh(foot->saf_data_block_size);
+	hbs = le32toh(foot->saf_hash_block_size);
+	salt_len = le32toh(foot->saf_salt_len);
+	data_blocks = le64toh(foot->saf_data_blocks);
+
+	if (version != a->sra_version ||
+	    dbs != a->sra_data_block_size ||
+	    hbs != a->sra_hash_block_size ||
+	    salt_len != a->sra_salt_len ||
+	    data_blocks != a->sra_data_blocks ||
+	    memcmp(foot->saf_salt, a->sra_salt, SIX_ANCHOR_SALT_LEN) != 0 ||
+	    memcmp(foot->saf_root_hash, a->sra_root_hash,
+	    SIX_ANCHOR_DIGEST_LEN) != 0) {
+		G_VERITY_DEBUG(0, "footer does not match the compiled anchor");
+		return (EINTEGRITY);
+	}
+
+	if (dbs != G_VERITY_BLOCK_SIZE || hbs != G_VERITY_BLOCK_SIZE)
+		return (EOPNOTSUPP);
+	if (salt_len > G_VERITY_MAX_SALT)
+		return (EINVAL);
+
+	/* Trusted values come from the anchor, not from the untrusted footer. */
+	sc->sc_salt_len = a->sra_salt_len;
+	memcpy(sc->sc_salt, a->sra_salt, a->sra_salt_len);
+	memcpy(sc->sc_root, a->sra_root_hash, G_VERITY_DIGEST_LEN);
+	sc->sc_data_blocks = a->sra_data_blocks;
+	return (0);
+}
+
+static void
+g_verity_single_teardown(struct g_geom *gp, struct g_consumer *cp,
+    struct g_verity_softc *sc)
+{
+
+	g_topology_assert();
+	if (sc != NULL) {
+		free(sc->sc_leaves, M_VERITY);
+		free(sc, M_VERITY);
+	}
+	if (cp != NULL) {
+		if (cp->acr != 0 || cp->ace != 0)
+			g_access(cp, -cp->acr, -cp->acw, -cp->ace);
+		if (cp->provider != NULL)
+			g_detach(cp);
+		g_destroy_consumer(cp);
+	}
+	gp->softc = NULL;
+	g_destroy_geom(gp);
+}
+
+/*
+ * Taste path.  A provider is offered; if a root anchor is compiled in and the
+ * provider's last-sector footer matches it, the whole tree is verified and a
+ * <name>.six provider is created.  Nothing here trusts the loader, a tunable,
+ * or the footer's own claims.
+ */
+static struct g_geom *
+g_verity_taste(struct g_class *mp, struct g_provider *pp, int flags)
+{
+	struct g_verity_softc *sc;
+	struct g_geom *gp;
+	struct g_consumer *cp;
+	struct g_provider *newpp;
+	const struct six_anchor_footer *foot;
+	void *buf;
+	off_t hash_blocks, need;
+	u_int i;
+	int error;
+
+	g_trace(G_T_TOPOLOGY, "%s(%s,%s)", __func__, mp->name, pp->name);
+	g_topology_assert();
+
+	/*
+	 * With no anchor burned into the kernel there is nothing to trust and
+	 * nothing to be tricked into trusting, so taste does nothing at all.
+	 * This is what keeps a development kernel (all-zero anchor) from ever
+	 * attaching, and it also leaves the two-provider gctl gate untouched.
+	 */
+	if (!six_root_anchor_configured())
+		return (NULL);
+
+	/* Never taste our own providers, nor anything open for writing. */
+	if (strcmp(pp->geom->class->name, G_VERITY_CLASS_NAME) == 0)
+		return (NULL);
+	if (pp->acw > 0)
+		return (NULL);
+	if (pp->sectorsize == 0 ||
+	    pp->sectorsize < sizeof(struct six_anchor_footer) ||
+	    pp->mediasize < (off_t)pp->sectorsize)
+		return (NULL);
+
+	gp = g_new_geomf(mp, "%s.six", pp->name);
+	gp->start = g_verity_start;
+	gp->orphan = g_verity_orphan;
+	gp->access = g_verity_access;
+	cp = g_new_consumer(gp);
+	if (g_attach(cp, pp) != 0) {
+		g_destroy_consumer(cp);
+		g_destroy_geom(gp);
+		return (NULL);
+	}
+	/*
+	 * Exclusive read.  While this is held nothing else in the system can
+	 * open the backing image, so there is no raw path around the check.
+	 */
+	if (g_access(cp, 1, 0, 1) != 0) {
+		g_detach(cp);
+		g_destroy_consumer(cp);
+		g_destroy_geom(gp);
+		return (NULL);
+	}
+
+	g_topology_unlock();
+	buf = g_read_data(cp, pp->mediasize - pp->sectorsize, pp->sectorsize,
+	    &error);
+	g_topology_lock();
+	if (buf == NULL) {
+		g_verity_single_teardown(gp, cp, NULL);
+		return (NULL);
+	}
+
+	sc = malloc(sizeof(*sc), M_VERITY, M_WAITOK | M_ZERO);
+	foot = (const struct six_anchor_footer *)buf;
+	error = g_verity_single_setup(sc, foot);
+	g_free(buf);
+	if (error != 0) {
+		g_verity_single_teardown(gp, cp, sc);
+		return (NULL);
+	}
+
+	gp->softc = sc;
+	sc->sc_geom = gp;
+	sc->sc_data = cp;
+	sc->sc_hash = cp;		/* one physical provider for both */
+	sc->sc_single = true;
+
+	g_topology_unlock();
+	error = g_verity_geometry(sc, sc->sc_data_blocks);
+	if (error == 0) {
+		/* The hash region begins immediately after the data region. */
+		sc->sc_hash_base = sc->sc_data_blocks *
+		    (off_t)G_VERITY_BLOCK_SIZE;
+		hash_blocks = 1;	/* the verity superblock at hash block 0 */
+		for (i = 0; i < sc->sc_levels; i++)
+			hash_blocks += sc->sc_level_blocks[i];
+		need = sc->sc_hash_base +
+		    hash_blocks * (off_t)G_VERITY_BLOCK_SIZE +
+		    (off_t)pp->sectorsize;
+		/*
+		 * The payload size is pinned by the anchor geometry.  A short
+		 * or padded image is refused here rather than misread later.
+		 */
+		if (pp->mediasize != need)
+			error = EINVAL;
+	}
+	if (error == 0)
+		error = g_verity_load_tree(sc);
+	g_topology_lock();
+	if (error != 0) {
+		G_VERITY_DEBUG(0, "single-payload %s did not verify (error %d)",
+		    pp->name, error);
+		g_verity_single_teardown(gp, cp, sc);
+		return (NULL);
+	}
+
+	mtx_init(&sc->sc_queue_mtx, "gverity:queue", NULL, MTX_DEF);
+	bioq_init(&sc->sc_queue);
+	error = kproc_create(g_verity_worker, sc, &sc->sc_worker, 0, 0,
+	    "g_verity %s.six", pp->name);
+	if (error != 0) {
+		mtx_destroy(&sc->sc_queue_mtx);
+		g_verity_single_teardown(gp, cp, sc);
+		return (NULL);
+	}
+
+	/*
+	 * Only now, with the whole tree proven against the compiled anchor,
+	 * does a device node exist.
+	 */
+	newpp = g_new_providerf(gp, "%s.six", pp->name);
+	newpp->flags |= G_PF_DIRECT_SEND | G_PF_DIRECT_RECEIVE;
+	newpp->flags &= ~G_PF_ACCEPT_UNMAPPED;
+	newpp->sectorsize = G_VERITY_BLOCK_SIZE;
+	newpp->mediasize = sc->sc_data_blocks * (off_t)G_VERITY_BLOCK_SIZE;
+	sc->sc_provider = newpp;
+	g_error_provider(newpp, 0);
+
+	G_VERITY_DEBUG(0, "device %s.six created, %jd blocks verified against "
+	    "the anchor", pp->name, (intmax_t)sc->sc_data_blocks);
+	return (gp);
+}
+
+/*
+ * Root-mount admission predicate for vfs_mountroot.c (K2).  A provider counts
+ * as an anchor-verified root only if this class created it in single-payload
+ * mode, so its whole tree was proven against the compiled-in anchor.  The
+ * two-provider gctl mode does NOT qualify: its root hash comes from userland,
+ * not from the signed kernel, so trusting it as the pivot target would defeat
+ * the point.
+ */
+bool
+g_verity_is_anchored_root(const char *devname)
+{
+	static const char devpfx[] = "/dev/";
+	struct g_provider *pp;
+	struct g_verity_softc *sc;
+	bool ok;
+
+	if (devname == NULL || devname[0] == '\0')
+		return (false);
+	if (strncmp(devname, devpfx, sizeof(devpfx) - 1) == 0)
+		devname += sizeof(devpfx) - 1;
+
+	g_topology_lock();
+	pp = g_provider_by_name(devname);
+	ok = false;
+	if (pp != NULL && pp->geom != NULL && pp->geom->class != NULL &&
+	    strcmp(pp->geom->class->name, G_VERITY_CLASS_NAME) == 0) {
+		sc = pp->geom->softc;
+		if (sc != NULL && sc->sc_single)
+			ok = true;
+	}
+	g_topology_unlock();
+	return (ok);
+}
+
 static void
 g_verity_config(struct gctl_req *req, struct g_class *mp, const char *verb)
 {
@@ -818,6 +1082,7 @@ g_verity_destroy_geom(struct gctl_req *req __unused,
 static struct g_class g_verity_class = {
 	.name = G_VERITY_CLASS_NAME,
 	.version = G_VERSION,
+	.taste = g_verity_taste,
 	.ctlreq = g_verity_config,
 	.destroy_geom = g_verity_destroy_geom,
 };

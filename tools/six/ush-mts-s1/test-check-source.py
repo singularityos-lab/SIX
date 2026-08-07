@@ -18,6 +18,7 @@ FILES = (
     "sys/six/six_handle.c",
     "sys/kern/kern_fork.c",
     "sys/sys/six_abi.h",
+    "sys/kern/kern_prot.c",
 )
 
 MUTATIONS = (
@@ -67,6 +68,21 @@ MUTATIONS = (
         "sys/security/mac_six/mac_six.c",
         "p->p_procdesc == NULL && p->p_state == PRS_ZOMBIE",
         "p->p_procdesc == NULL || p->p_state == PRS_ZOMBIE",
+    ),
+    (
+        "sys/kern/kern_procctl.c",
+        "error = cr_cansignal(w->cr, w->target, w->rk->rk_sig);",
+        "error = 0;",
+    ),
+    (
+        "sys/kern/kern_procctl.c",
+        "error1 = p_cansignal(td, p2, rk->rk_sig);",
+        "error1 = 0;",
+    ),
+    (
+        "sys/kern/kern_prot.c",
+        "(proc->p_flag & P_SIX_TRANSITION) != 0 ||",
+        "(proc->p_flag & P_SIX_TRANSITION) == 0 ||",
     ),
 )
 

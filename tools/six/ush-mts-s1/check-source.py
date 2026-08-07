@@ -164,6 +164,47 @@ require_normalized(
     "reap_getpids copy filter",
 )
 
+prot = read("sys/kern/kern_prot.c")
+
+# Reaper-directed kill (procctl(2) REAPER_KILL) must authorize every target
+# through the signal path that carries the SIX domain check.  The
+# REAPER_KILL_CHILDREN case goes through p_cansignal(); the REAPER_KILL_SUBTREE
+# case reaches reap_kill_proc_locked(), which authorizes through cr_cansignal().
+# Both funnel into cr_cansignal(), which denies signals to shadowed or
+# transitioning tasks and consults mac_six_proc_check_signal() through
+# mac_proc_check_signal().  Neither reaper path may signal before authorizing.
+reap_locked = function(procctl, "reap_kill_proc_locked")
+require(reap_locked, "cr_cansignal(w->cr, w->target, w->rk->rk_sig)",
+        "reaper subtree kill authorization")
+if (reap_locked.find("cr_cansignal(w->cr, w->target") >
+        reap_locked.find("pksignal(w->target")):
+    raise SystemExit("reaper subtree kill signals before authorization")
+reap_kids = function(procctl, "reap_kill_children")
+require(reap_kids, "p_cansignal(td, p2, rk->rk_sig)",
+        "reaper children kill authorization")
+if reap_kids.find("p_cansignal(td, p2") > reap_kids.find("pksignal(p2"):
+    raise SystemExit("reaper children kill signals before authorization")
+cansignal = function(prot, "cr_cansignal")
+require(cansignal, "mac_proc_check_signal(cred, proc, signum)",
+        "cr_cansignal MAC signal dispatch")
+require_normalized(
+    cansignal,
+    "if ((proc->p_flag & P_SIX_TRANSITION) != 0 || "
+    "(proc->p_ucred->cr_flags & CRED_FLAG_SIX_SHADOW) != 0) "
+    "return (EPERM);",
+    "cr_cansignal SIX shadow and transition denial",
+)
+pcansignal = function(prot, "p_cansignal")
+require(pcansignal, "return (cr_cansignal(td->td_ucred, p, signum));",
+        "p_cansignal shared authorization core")
+require_normalized(
+    pcansignal,
+    "if ((p->p_flag & P_SIX_TRANSITION) != 0 || "
+    "(p->p_ucred->cr_flags & CRED_FLAG_SIX_SHADOW) != 0) "
+    "return (EPERM);",
+    "p_cansignal SIX shadow and transition denial",
+)
+
 checks = (
     (procdesc, "kern_pdgetpid", "MAC_SIX_PROCDESC_OBSERVE"),
     (procdesc, "procdesc_poll", "MAC_SIX_PROCDESC_OBSERVE"),
@@ -390,5 +431,5 @@ for forbidden in (
     if forbidden in abi:
         raise SystemExit(f"unexpected public process-control ABI: {forbidden}")
 
-print("SIX_S1_PROCESS_SOURCE_OK hooks=5 effects=8 rights=2 exact_grant=1 close_arm=1 close_modes=2 terminal_close=1 zombie_drain=1 reaper_handoff=1 reaper_wait=1 ptrace_wait=1 reaper_visibility=1 pid_lifetime=1 noinstall=1 bind_before_publish=1 local_ref=1")
+print("SIX_S1_PROCESS_SOURCE_OK hooks=5 effects=8 rights=2 exact_grant=1 close_arm=1 close_modes=2 terminal_close=1 zombie_drain=1 reaper_handoff=1 reaper_wait=1 ptrace_wait=1 reaper_visibility=1 pid_lifetime=1 noinstall=1 bind_before_publish=1 local_ref=1 reaper_kill=1")
 print("SIX_S1_PROCESS_SOURCE_NEGATIVE_OK generic_denials=8 null_subject=1 close_lifecycle=2 denied_cleanup=1 ordinary_close=1 managed_untagged=1 callerless_control=0 arm_grant_race=2 bind_revoke_race=0 close_drain=1 raw_fd=0 drain_lock=1 sleeping_alloc=0")

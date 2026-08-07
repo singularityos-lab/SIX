@@ -73,11 +73,20 @@ fi
 
 # config(8) writes one header per declared option.  The gate declares them all
 # as empty so that every option defaults to off, then turns on exactly the
-# options the SIX kernel configuration selects for these sources.
-"$awk_command" '{
+# options the SIX kernel configuration selects for these sources.  An option
+# line names its header explicitly (opt_foo.h) or, when it omits one, config(8)
+# writes it to opt_<lowercased-option>.h; the gate synthesizes both forms.
+"$awk_command" '
+/^[[:space:]]*#/ { next }
+NF == 0 { next }
+{
+	header = ""
 	for (i = 1; i <= NF; i++)
 		if ($i ~ /^opt_[a-z0-9_]+\.h$/)
-			print $i
+			header = $i
+	if (header == "")
+		header = "opt_" tolower($1) ".h"
+	print header
 }' "$root/sys/conf/options" "$root/sys/conf/options.$cpuarch" |
     sort -u |
     while IFS= read -r header; do

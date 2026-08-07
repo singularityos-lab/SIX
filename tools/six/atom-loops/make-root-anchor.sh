@@ -44,6 +44,10 @@ SIZE="8m"
 DATA_IS_IMAGE=0
 EMIT_C=""
 EMIT_JSON=""
+# The release sequence baked into the compiled anchor (sra_sequence).  It is the
+# anti-rollback value the kernel refuses to boot below (six_antirollback.c); it
+# must equal the manifest's `sequence` for this release.
+SEQUENCE=0
 
 die() { echo "make-root-anchor: $*" >&2; exit 1; }
 
@@ -51,6 +55,7 @@ while [ $# -gt 0 ]; do
 	case "$1" in
 	--data-image) DATA_IS_IMAGE=1; shift;;
 	--salt) SALT_HEX="$2"; shift 2;;
+	--sequence) SEQUENCE="$2"; shift 2;;
 	--size) SIZE="$2"; shift 2;;
 	--makefs) MAKEFS="$2"; shift 2;;
 	--emit-anchor-c) EMIT_C="$2"; shift 2;;
@@ -67,6 +72,7 @@ OUT="$2"
 
 [ ${#SALT_HEX} -eq 64 ] || die "salt must be 64 hex chars (32 bytes), got ${#SALT_HEX}"
 case "$SALT_HEX" in *[!0-9a-fA-F]*) die "salt is not hex";; esac
+case "$SEQUENCE" in ''|*[!0-9]*) die "sequence must be a non-negative integer";; esac
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mkanchor.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
@@ -183,7 +189,8 @@ if [ -n "$EMIT_JSON" ]; then
 		printf '  "salt_len": %d,\n' 32
 		printf '  "data_blocks": %d,\n' "$DATA_BLOCKS"
 		printf '  "salt": "%s",\n' "$SALT_HEX"
-		printf '  "root_hash": "%s"\n' "$ROOT_HEX"
+		printf '  "root_hash": "%s",\n' "$ROOT_HEX"
+		printf '  "sequence": %d\n' "$SEQUENCE"
 		printf '}\n'
 	} > "$EMIT_JSON"
 	echo "  wrote anchor JSON -> $EMIT_JSON"
@@ -209,6 +216,7 @@ if [ -n "$EMIT_C" ]; then
 		echo "	.sra_data_blocks = $DATA_BLOCKS,"
 		echo "	.sra_salt = { $(c_hex_array "$SALT_HEX") },"
 		echo "	.sra_root_hash = { $(c_hex_array "$ROOT_HEX") },"
+		echo "	.sra_sequence = $SEQUENCE,"
 		echo "};"
 	} > "$EMIT_C"
 	echo "  wrote anchor C   -> $EMIT_C"

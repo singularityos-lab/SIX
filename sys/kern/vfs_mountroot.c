@@ -69,6 +69,7 @@
 
 #ifdef GEOM_VERITY
 #include <six/six_root_anchor.h>
+#include <six/six_antirollback.h>
 /*
  * Declared locally rather than via <geom/verity/g_verity.h>, whose softc
  * embeds a bio_queue_head and would drag <sys/bio.h> in here for no reason.
@@ -1130,6 +1131,15 @@ vfs_mountroot(void)
 			    "provider; refusing to continue", rootdev);
 		printf("mountroot: root %s verified against the compiled "
 		    "anchor\n", rootdev);
+
+		/*
+		 * Anti-rollback (K/R9).  The root is authentic, but a signed-
+		 * but-old release is still authentic; refuse it here if its
+		 * compiled-in sequence is below the EFI-variable floor a newer
+		 * release raised.  Enforced only once the anchor is trusted, so
+		 * a development kernel (no anchor) is unaffected.
+		 */
+		six_antirollback_enforce(six_root_anchor.sra_sequence);
 	}
 #endif
 

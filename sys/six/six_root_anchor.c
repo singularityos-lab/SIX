@@ -32,4 +32,5 @@ const struct six_root_anchor six_root_anchor = {
 	.sra_data_blocks = 0,
 	.sra_salt = { 0 },
 	.sra_root_hash = { 0 },
+	.sra_sequence = 0,
 };

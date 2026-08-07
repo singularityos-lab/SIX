@@ -41,6 +41,16 @@ struct six_root_anchor {
 	uint64_t	sra_data_blocks;
 	uint8_t		sra_salt[SIX_ANCHOR_SALT_LEN];
 	uint8_t		sra_root_hash[SIX_ANCHOR_DIGEST_LEN];
+	/*
+	 * The release sequence, co-versioned with the kernel image and covered by
+	 * the same Secure Boot signature.  It lives in the anchor, NOT in the
+	 * on-disk footer, precisely because anti-rollback must compare a value an
+	 * attacker cannot rewrite: restoring an old signed kernel restores its old
+	 * sra_sequence, which the EFI-variable floor (six_antirollback.c) then
+	 * refuses.  It is deliberately outside g_verity's footer field-for-field
+	 * check, which only pins the tree geometry.
+	 */
+	uint64_t	sra_sequence;
 };
 
 #ifdef _KERNEL

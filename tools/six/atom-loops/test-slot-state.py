@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,23 @@ HERE = pathlib.Path(__file__).resolve().parent
 TOOL = HERE / "slot-state.py"
 SYSTEM_ID = "sinty-os"
 CRASH_EXIT = 97
+BOOT_BUDGET = 3
+
+# The 512-byte SIX anchor footer that make-root-anchor.sh appends to a real
+# payload; slot-state reads merkle_root and geometry from it.  The test payloads
+# are not real verity images, so a synthetic-but-well-formed footer is enough to
+# exercise the schema-2 fields end to end.
+ANCHOR_MAGIC = b"SIXROOT\x00"
+ANCHOR_FOOTER_FMT = "<8sIIIIQ32s32s"
+FOOTER_SECTOR = 512
+
+
+def anchor_footer(data_blocks, salt, root_hash):
+    body = struct.pack(
+        ANCHOR_FOOTER_FMT, ANCHOR_MAGIC, 1, 4096, 4096, 32,
+        data_blocks, salt, root_hash,
+    )
+    return body + b"\x00" * (FOOTER_SECTOR - len(body))
 
 
 class AtomLoopsTests(unittest.TestCase):
@@ -68,7 +86,10 @@ class AtomLoopsTests(unittest.TestCase):
         directory = self.root / f"release-{name}-{sequence}"
         directory.mkdir()
         payload = directory / "payload"
-        payload.write_bytes(content or f"SIX release {name}\n".encode("ascii"))
+        data = content or f"SIX release {name}\n".encode("ascii")
+        root_hash = hashlib.sha256(f"{name}:{sequence}:root".encode("ascii")).digest()
+        salt = hashlib.sha256(f"{name}:{sequence}:salt".encode("ascii")).digest()
+        payload.write_bytes(data + anchor_footer(1, salt, root_hash))
         manifest = directory / "manifest.json"
         signature = directory / "signature.bin"
         self.run_tool(
@@ -415,6 +436,53 @@ class AtomLoopsTests(unittest.TestCase):
         slot_b.symlink_to(outside, target_is_directory=True)
         self.assert_failure("recover", store)
         self.assertEqual(sentinel.read_text(encoding="ascii"), "keep\n")
+
+    def test_boot_budget_drains_and_merkle_root_is_bound(self):
+        store = self.initialize()
+        first = self.release("r1", 1)
+        second = self.release("r2", 2)
+        self.commit_first(store, first)
+        steady = self.status(store)
+        self.assertEqual(steady["phase"], "steady")
+        self.assertEqual(steady["boot_attempts"], 0)
+        self.assertEqual(len(steady["active"]["merkle_root"]), 64)
+
+        # boot-attempt is only meaningful during a trial.
+        self.assert_failure("boot-attempt", store)
+
+        self.stage(store, second)
+        ready = self.status(store)
+        self.assertEqual(ready["phase"], "ready")
+        self.assertEqual(ready["boot_attempts"], 0)
+        self.assertEqual(len(ready["candidate"]["merkle_root"]), 64)
+        self.assertNotEqual(
+            ready["candidate"]["merkle_root"], steady["active"]["merkle_root"]
+        )
+
+        # activate refills the budget (R7); the pre-userspace agent drains it.
+        self.run_tool("activate", store)
+        trial = self.status(store)
+        self.assertEqual(trial["phase"], "trial")
+        self.assertEqual(trial["boot_attempts"], BOOT_BUDGET)
+        candidate_root = trial["active"]["merkle_root"]
+
+        for expected in range(BOOT_BUDGET - 1, -1, -1):
+            self.run_tool("boot-attempt", store)
+            self.assertEqual(self.status(store)["boot_attempts"], expected)
+
+        # Budget exhausted: further attempts refuse and never mutate state
+        # (the caller must roll back), proving the drain is bounded.
+        state_before = (store / "state.json").read_bytes()
+        self.assert_failure("boot-attempt", store)
+        self.assertEqual((store / "state.json").read_bytes(), state_before)
+
+        # A confirmed boot commits: the budget clears and the merkle_root the
+        # kernel will enforce survives into steady, bound to the same slot.
+        self.run_tool("commit", store)
+        done = self.status(store)
+        self.assertEqual(done["phase"], "steady")
+        self.assertEqual(done["boot_attempts"], 0)
+        self.assertEqual(done["active"]["merkle_root"], candidate_root)
 
 
 def main():

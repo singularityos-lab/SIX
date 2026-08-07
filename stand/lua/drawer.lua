@@ -464,6 +464,14 @@ fbsd_brand = {
 " | |   | | |    |    ||     |      |      |",
 " |_|   |_|  \\___|\\___||____/|_____/|_____/ "
 }
+local six_brand = {
+"   ____  ___ __  __  ",
+"  / ___||_ _|\\ \\/ /  ",
+"  \\___ \\ | |  \\  /   ",
+"   ___) || |  /  \\   ",
+"  |____/|___|/_/\\_\\  "
+}
+
 none = {""}
 
 menu_name_handlers = {
@@ -496,6 +504,11 @@ menu_name_handlers = {
 }
 
 branddefs = {
+	["six"] = {
+		ascii = {
+			image = six_brand,
+		},
+	},
 	-- Indexed by valid values for loader_brand in loader.conf(5). Valid
 	-- keys are: graphic (table depicting graphic)
 	["fbsd"] = {

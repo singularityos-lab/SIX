@@ -3767,6 +3767,7 @@ geom/uzip/g_uzip_lzma.c		optional geom_uzip
 geom/uzip/g_uzip_wrkthr.c	optional geom_uzip
 geom/verity/g_verity.c		optional geom_verity
 six/six_root_anchor.c		optional geom_verity
+six/six_root_sysctl.c		optional geom_verity
 six/six_antirollback.c		optional geom_verity
 geom/uzip/g_uzip_zlib.c		optional geom_uzip
 geom/uzip/g_uzip_zstd.c		optional geom_uzip zstdio \

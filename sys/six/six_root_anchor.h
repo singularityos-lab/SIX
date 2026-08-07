@@ -7,6 +7,17 @@
 #ifndef _SIX_ROOT_ANCHOR_H_
 #define	_SIX_ROOT_ANCHOR_H_
 
+#ifndef _KERNEL
+/*
+ * Outside the kernel (a host unit test) the fixed-width and boolean types the
+ * struct and the pure formatter below use are not otherwise in scope.  In the
+ * kernel they come from <sys/param.h>, which every includer pulls in first.
+ */
+#include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#endif
+
 /*
  * The compiled-in trust anchor for the single-payload authenticated root.
  *
@@ -52,6 +63,41 @@ struct six_root_anchor {
 	 */
 	uint64_t	sra_sequence;
 };
+
+/*
+ * Format a verified root-hash digest as the string the security.six.root_hash
+ * sysctl advertises: lowercase hex of the `digestlen` bytes at `digest` when the
+ * anchor is `configured`, or the empty string otherwise (a kernel with no
+ * burned-in anchor has no running identity and must advertise none, never a
+ * zero hash that could be mistaken for one).
+ *
+ * It is pure: its output depends ONLY on its arguments and it touches no file,
+ * global, or disk.  That is the whole point -- the sysctl reflects the compiled,
+ * Secure-Boot-signed anchor the caller hands in and nothing else, so no value
+ * from the attacker-writable data partition (e.g. Atom's state.json) can ever
+ * appear here.  Defined outside _KERNEL so a host test can prove that property
+ * without a boot.  `out` must hold 2 * digestlen + 1 bytes; returns strlen(out).
+ */
+static __inline size_t
+six_root_hash_string(const uint8_t *digest, size_t digestlen, bool configured,
+    char *out, size_t outlen)
+{
+	static const char _hexdigits[] = "0123456789abcdef";
+	size_t i;
+
+	if (out == NULL || outlen == 0)
+		return (0);
+	if (!configured || digest == NULL || outlen < 2 * digestlen + 1) {
+		out[0] = '\0';
+		return (0);
+	}
+	for (i = 0; i < digestlen; i++) {
+		out[2 * i] = _hexdigits[(digest[i] >> 4) & 0x0f];
+		out[2 * i + 1] = _hexdigits[digest[i] & 0x0f];
+	}
+	out[2 * digestlen] = '\0';
+	return (2 * digestlen);
+}
 
 #ifdef _KERNEL
 

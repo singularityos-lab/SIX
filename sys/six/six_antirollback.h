@@ -24,6 +24,46 @@
  * signatures are.
  */
 
+#ifndef _KERNEL
+/* Host unit test: the types the pure predicate below uses. */
+#include <stdint.h>
+#include <stdbool.h>
+#endif
+
+/*
+ * The result of reading the persisted floor, classified for the pure decision
+ * below so it needs no errno.  six_antirollback_raise() maps efi_var_get's errno
+ * onto these (0 -> OK, ENOENT -> UNSET, anything else -> ERROR).
+ */
+enum six_antirollback_read_state {
+	SIX_AR_READ_OK = 0,	/* floor is known */
+	SIX_AR_READ_UNSET = 1,	/* never written: a fresh system */
+	SIX_AR_READ_ERROR = 2,	/* unreadable: must fail closed */
+};
+
+/*
+ * The monotonic raise decision, factored out as a pure predicate so the "never
+ * lower the floor" guarantee is a single point of truth a host unit test can
+ * prove without an EFI runtime (tools/six/atom-loops/six_antirollback_test.c).
+ * It authorises a write ONLY to strictly advance a known floor, or to establish
+ * the first floor on a fresh system; it refuses when the floor is already at or
+ * above seq (a no-op) and when the floor is unreadable (fail closed).  It can
+ * therefore never authorise writing a value below an existing floor.
+ */
+static __inline bool
+six_antirollback_should_raise(enum six_antirollback_read_state state,
+    uint64_t floor, uint64_t seq)
+{
+	switch (state) {
+	case SIX_AR_READ_OK:
+		return (seq > floor);
+	case SIX_AR_READ_UNSET:
+		return (true);
+	default:
+		return (false);
+	}
+}
+
 #ifdef _KERNEL
 
 #include <sys/types.h>

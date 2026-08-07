@@ -142,17 +142,33 @@ six_antirollback_raise(uint64_t seq)
 	uint8_t buf[sizeof(uint64_t)];
 	uint64_t floor;
 	efi_guid_t vendor;
+	enum six_antirollback_read_state state;
 	int error;
 
 	/*
-	 * Only ever advance.  Reading first also means a spurious call cannot
-	 * lower the floor.
+	 * Only ever advance.  Read the current floor first, then let the pure,
+	 * host-tested predicate six_antirollback_should_raise() decide: routing
+	 * every raise through it makes the monotonic "never lower the floor"
+	 * guarantee a single point of truth, and means a spurious call can never
+	 * write a value below the persisted floor.
 	 */
 	error = six_antirollback_read(&floor);
-	if (error == 0 && floor >= seq)
-		return (0);
-	if (error != 0 && error != ENOENT)
-		return (error);
+	if (error == 0)
+		state = SIX_AR_READ_OK;
+	else if (error == ENOENT)
+		state = SIX_AR_READ_UNSET;
+	else
+		state = SIX_AR_READ_ERROR;
+
+	if (!six_antirollback_should_raise(state, floor, seq)) {
+		/*
+		 * Refused without writing: either the floor is already at or
+		 * above seq (a monotonic no-op, report success) or it is
+		 * unreadable (fail closed, propagate the error).  Neither path
+		 * ever lowers the floor.
+		 */
+		return (state == SIX_AR_READ_ERROR ? error : 0);
+	}
 
 	if (efi_rt_ok() != 0)
 		return (ENXIO);

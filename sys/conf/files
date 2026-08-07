@@ -3897,6 +3897,7 @@ six/six_exec.c			optional six
 six/six_handle.c		optional six
 six/six_linux_policy.c		optional six compat_linux
 six/six_tpm.c			optional six_tpm
+six/six_sxi_launch.c		optional six
 six/six_syscall.c		optional six
 six/six_syscalls.c		optional six
 six/six_sysent.c		optional six

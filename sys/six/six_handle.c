@@ -49,6 +49,7 @@
 #include <security/mac_six/six_domain.h>
 
 #include <six/six_handle.h>
+#include <six/six_sxi_launch.h>
 #include <six/six_sysproto.h>
 #include <six/six_tpm.h>
 
@@ -182,6 +183,7 @@ struct six_handle_table {
 	uint64_t	sht_context[SIX_TASK_CONTEXT_WORDS];
 	bool		sht_domain_controller_held;
 	bool		sht_kernel_launch_root;
+	bool		sht_sxi_launch;
 	bool		sht_supervised_task;
 	struct six_handle_entry sht_entries[SIX_HANDLE_SLOT_COUNT];
 };
@@ -207,6 +209,7 @@ struct six_task_transition {
 	uint32_t	stt_confinement_flags;
 	bool		stt_kernel_launch_root;
 	bool		stt_activated;
+	bool		stt_sxi_launch;
 };
 
 struct six_consumed_handle {
@@ -1785,6 +1788,7 @@ six_handle_onexec_pre(struct proc *p, struct image_params *imgp)
 		return (EACCES);
 	if (transition->stt_kind == SIX_TASK_TRANSITION_BOOTSTRAP) {
 		if (!transition->stt_kernel_launch_root ||
+		    transition->stt_sxi_launch ||
 		    transition->stt_generation != 1 ||
 		    transition->stt_previous != NULL ||
 		    transition->stt_next != NULL ||
@@ -1819,6 +1823,13 @@ six_handle_onexec_pre(struct proc *p, struct image_params *imgp)
 		    (transition->stt_kind == SIX_TASK_TRANSITION_COMPAT &&
 		    transition->stt_kernel_launch_root))
 			return (ESTALE);
+		if (transition->stt_sxi_launch) {
+			if (transition->stt_kernel_launch_root)
+				return (EACCES);
+			error = six_sxi_launch_policy_check(imgp);
+			if (error != 0)
+				return (error);
+		}
 	}
 
 	PROC_ITIMLOCK(p);
@@ -1987,6 +1998,7 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 	table->sht_task_generation = transition->stt_generation;
 	table->sht_flags = transition->stt_flags;
 	table->sht_kernel_launch_root = transition->stt_kernel_launch_root;
+	table->sht_sxi_launch = transition->stt_sxi_launch;
 	if (compatibility) {
 		table->sht_personality = transition->stt_personality;
 		table->sht_confinement_flags = MAC_SIX_CONTEXT_MANAGED |
@@ -2083,6 +2095,8 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 			    transition->stt_previous->sht_confinement_flags;
 		}
 	}
+	if (table->sht_sxi_launch)
+		table->sht_confinement_flags |= MAC_SIX_CONTEXT_LAUNCH_SXI;
 	image_rights = compatibility ? SIX_RIGHT_QUERY :
 	    SIX_RIGHTS_IMAGE_ALL;
 	error = six_handle_install_object(table, table->sht_image_object,
@@ -3399,7 +3413,8 @@ sys_six_task_replace(struct thread *td, struct six_task_replace_args *uap)
 	error = copyin(uap->desc, &desc, sizeof(desc));
 	if (error != 0)
 		return (error);
-	if (desc.str_size != sizeof(desc) || desc.str_flags != 0 ||
+	if (desc.str_size != sizeof(desc) ||
+	    (desc.str_flags & ~SIX_TASK_REPLACE_FLAG_SXI_LAUNCH) != 0 ||
 	    desc.str_expected_generation == 0 || desc.str_reserved[0] != 0 ||
 	    desc.str_reserved[1] != 0)
 		return (EINVAL);
@@ -3442,6 +3457,8 @@ sys_six_task_replace(struct thread *td, struct six_task_replace_args *uap)
 	transition->stt_kind = SIX_TASK_TRANSITION_REPLACE;
 	transition->stt_kernel_launch_root =
 	    table->sht_kernel_launch_root;
+	transition->stt_sxi_launch =
+	    (desc.str_flags & SIX_TASK_REPLACE_FLAG_SXI_LAUNCH) != 0;
 	transition->stt_generation = generation + 1;
 	transition->stt_previous = table;
 	transition->stt_effect_grant = consumed.sch_grant;

@@ -68,6 +68,7 @@
 #define VERIEXEC_LABEL		(1<<5)	/**< We have a label */
 #define VERIEXEC_SIX_LAUNCH_ROOT (1<<6) /**< SIX native launch root */
 #define VERIEXEC_SIX_COMPAT_IMAGE (1<<7) /**< SIX compatibility image */
+#define VERIEXEC_SIX_LAUNCH_SXI	(1<<8)	/**< Admitted SIX .sxi bundle */
 
 #define VERIEXEC_STATE_INACTIVE	0	/**< Ignore */
 #define VERIEXEC_STATE_LOADED	(1<<0)	/**< Sigs have been loaded */

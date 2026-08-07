@@ -438,6 +438,57 @@ six_mts_object_alloc(vm_ooffset_t size, struct ucred *cred)
 }
 
 /*
+ * six_mts_object_migrate()
+ *
+ * In-kernel tier-migration seam and the counterpart of six_mts_object_alloc():
+ * a real, lock-correct, pager-coherent path that a migration policy (a future
+ * MTS balancer, or an madvise-style hint) calls to move an MTS object between
+ * tiers.  The target tier chooses the direction, so this single entry serves
+ * both promote (toward a faster tier) and demote (toward a slower one).
+ *
+ * The object write lock is taken here, matching the lock six_mts_migrate_page()
+ * asserts it holds, so the walk and every per-page relocation run against a
+ * stable object.  Migration preserves each (object, pindex) mapping and its
+ * contents, so the object's MEMORY charge is invariant across it: the KASSERT
+ * turns that documented invariant into a checked one under INVARIANTS.  On a
+ * successful move sc->sm_tier and the object's NUMA policy are updated so pages
+ * faulted in after the migration prefer the new tier too.  Returns the number
+ * of pages migrated, or -1 if the object is not an MTS object.
+ */
+int
+six_mts_object_migrate(vm_object_t object, int tier)
+{
+	struct six_mts_softc *sc;
+	uint64_t charged_before __diagused;
+	int migrated;
+
+	VM_OBJECT_WLOCK(object);
+	if ((object->flags & OBJ_SIX_MTS) == 0) {
+		VM_OBJECT_WUNLOCK(object);
+		return (-1);
+	}
+	sc = object->un_pager.swp.swp_priv;
+	if (sc == NULL || tier < 0 || tier >= vm_ndomains) {
+		VM_OBJECT_WUNLOCK(object);
+		return (0);
+	}
+
+	charged_before = sc->sm_domain != NULL ? six_mts_charged(sc) : 0;
+	migrated = six_mts_migrate_object(object, tier);
+	if (sc->sm_domain != NULL)
+		KASSERT(six_mts_charged(sc) == charged_before,
+		    ("six mts: migration changed charge on object %p from %ju",
+		    object, (uintmax_t)charged_before));
+
+	if (migrated > 0) {
+		sc->sm_tier = tier;
+		six_mts_tier_place(object, tier);
+	}
+	VM_OBJECT_WUNLOCK(object);
+	return (migrated);
+}
+
+/*
  * six_mts_pager_register()  <-  tmpfs_subr_init (fs/tmpfs/tmpfs_subr.c:368)
  */
 int

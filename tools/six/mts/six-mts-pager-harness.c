@@ -262,6 +262,13 @@ six_mts_object_destroy(vm_object_t object)
 		mtx_destroy(&sc->sm_lock);
 		six_mts_free(sc);
 	}
+	if (object->radix != NULL) {
+		vm_pindex_t i;
+
+		for (i = 0; i < object->size; i++)
+			six_mts_free(object->radix[i]);
+		six_mts_free(object->radix);
+	}
 	six_mts_free(object->backed);
 	six_mts_free(object);
 }
@@ -289,4 +296,205 @@ six_mts_page_destroy(vm_page_t m)
 {
 
 	six_mts_free(m);
+}
+
+/* ------------------------------------------------------------------ */
+/* Phase 4 migration model.  The modelled vm_page primitives below are */
+/* what six_mts_migrate.c (compiled under SIX_MTS_HOST_HARNESS) calls;  */
+/* each enforces the ordering the real migration relies on and aborts  */
+/* with SIX_MTS_CHECK_FAIL if a mutation broke it.                     */
+/* ------------------------------------------------------------------ */
+void
+six_mts_obj_assert_wlocked(vm_object_t object, const char *file, int line)
+{
+	unsigned long owner, self;
+
+	owner = atomic_load_explicit(&object->wowner, memory_order_relaxed);
+	self = six_mts_self();
+	if (owner != self) {
+		(void)fprintf(stderr,
+		    "SIX_MTS_CHECK_FAIL VM_OBJECT_ASSERT_WLOCKED at %s:%d: "
+		    "held by %lu, caller %lu\n", file, line, owner, self);
+		abort();
+	}
+}
+
+void
+six_mts_obj_wlock(vm_object_t object)
+{
+
+	atomic_store_explicit(&object->wowner, six_mts_self(),
+	    memory_order_relaxed);
+}
+
+void
+six_mts_obj_wunlock(vm_object_t object)
+{
+
+	atomic_store_explicit(&object->wowner, 0UL, memory_order_relaxed);
+}
+
+int
+vm_page_tryxbusy(vm_page_t m)
+{
+	int expected = 0;
+
+	return (atomic_compare_exchange_strong(&m->busy, &expected, 1) ? 1 : 0);
+}
+
+void
+vm_page_xunbusy(vm_page_t m)
+{
+
+	atomic_store(&m->busy, 0);
+}
+
+int
+vm_page_domain(vm_page_t m)
+{
+
+	return (m->domain);
+}
+
+vm_page_t
+vm_page_alloc_noobj_domain(int domain, int req)
+{
+	vm_page_t m;
+
+	(void)req;
+	m = six_mts_malloc(sizeof(*m), M_ZERO);
+	m->domain = domain;
+	atomic_store(&m->busy, 1);	/* noobj pages come back exclusively busy */
+	m->copied = 0;			/* contents undefined until pmap_copy_page */
+	atomic_store(&m->content, 0u);
+	return (m);
+}
+
+int
+vm_page_try_remove_all(vm_page_t m)
+{
+
+	if (m->wired != 0)
+		return (0);
+	m->mappings = 0;
+	return (1);
+}
+
+void
+pmap_copy_page(vm_page_t src, vm_page_t dst)
+{
+
+	/* P4-N1: the source must be exclusively busied before it is read. */
+	if (atomic_load(&src->busy) == 0) {
+		(void)fprintf(stderr, "SIX_MTS_CHECK_FAIL pmap_copy_page: "
+		    "source page not exclusively busied\n");
+		abort();
+	}
+	/* P4-N2: every mapping must be dropped before the copy. */
+	if (src->mappings != 0) {
+		(void)fprintf(stderr, "SIX_MTS_CHECK_FAIL pmap_copy_page: "
+		    "source page still has %d live mapping(s)\n", src->mappings);
+		abort();
+	}
+	atomic_store(&dst->content, atomic_load(&src->content));
+	dst->copied = 1;
+}
+
+void
+vm_page_replace(vm_page_t mnew, vm_object_t object, vm_pindex_t pindex,
+    vm_page_t mold)
+{
+
+	six_mts_obj_assert_wlocked(object, __FILE__, __LINE__);
+	/* P4-N3: the destination must be copied before it is published. */
+	if (mnew->copied == 0) {
+		(void)fprintf(stderr, "SIX_MTS_CHECK_FAIL vm_page_replace: "
+		    "new page published before its contents were copied\n");
+		abort();
+	}
+	if (object->radix != NULL && pindex < object->size) {
+		object->radix[pindex] = mnew;
+		mnew->object = object;
+		mnew->pindex = pindex;
+	}
+	if (mold != NULL)
+		vm_page_free(mold);
+}
+
+void
+vm_page_dequeue(vm_page_t m)
+{
+
+	(void)m;
+}
+
+void
+vm_page_deactivate(vm_page_t m)
+{
+
+	(void)m;
+}
+
+void
+vm_page_free(vm_page_t m)
+{
+
+	six_mts_free(m);
+}
+
+vm_page_t
+vm_page_lookup(vm_object_t object, vm_pindex_t pindex)
+{
+
+	if (object->radix == NULL || pindex >= object->size)
+		return (NULL);
+	return (object->radix[pindex]);
+}
+
+vm_object_t
+six_mts_migrate_object_create(vm_pindex_t size, struct six_domain *domain,
+    uint64_t generation, u_int ref_count)
+{
+	vm_object_t object;
+	struct six_mts_softc *sc;
+
+	object = six_mts_malloc(sizeof(*object), M_ZERO);
+	object->size = size;
+	object->ref_count = ref_count;
+	object->radix = size > 0 ?
+	    six_mts_malloc((size_t)size * sizeof(*object->radix), M_ZERO) :
+	    NULL;
+
+	sc = six_mts_malloc(sizeof(*sc), M_ZERO);
+	sc->sm_magic = SIX_MTS_SOFTC_MAGIC;
+	sc->sm_object = object;
+	sc->sm_size = size;
+	sc->sm_domain = domain;
+	sc->sm_generation = generation;
+	sc->sm_tier = -1;
+	mtx_init(&sc->sm_lock, "six mts", NULL, MTX_DEF);
+	SLIST_INIT(&sc->sm_charges);
+	object->un_pager.swp.swp_priv = sc;
+	object->flags |= OBJ_SIX_MTS;
+	return (object);
+}
+
+vm_page_t
+six_mts_radix_insert(vm_object_t object, vm_pindex_t pindex, int domain,
+    unsigned content, int mappings)
+{
+	vm_page_t m;
+
+	m = six_mts_malloc(sizeof(*m), M_ZERO);
+	m->pindex = pindex;
+	m->object = object;
+	m->domain = domain;
+	atomic_store(&m->content, content);
+	m->valid = 1;
+	m->mappings = mappings;
+	atomic_store(&m->busy, 0);
+	m->copied = 1;		/* an existing resident frame holds valid data */
+	if (object->radix != NULL && pindex < object->size)
+		object->radix[pindex] = m;
+	return (m);
 }

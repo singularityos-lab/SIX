@@ -107,7 +107,12 @@ boolean_t six_mts_can_alloc_page(vm_object_t object, vm_pindex_t pindex);
 int	six_mts_tier_for(struct six_domain *domain, int ndomains);
 void	six_mts_tier_place(vm_object_t object, int tier);
 
-/* Phase 4: page migration between NUMA tiers (kernel only). */
+/*
+ * Phase 4: page migration between NUMA tiers.  The ordering core is compiled
+ * host side too (six_mts_migrate.c under SIX_MTS_HOST_HARNESS) so the proving
+ * suite executes and mutates the real source; only the vm_page primitives it
+ * calls are modelled there.
+ */
 int	six_mts_migrate_page(vm_object_t object, vm_page_t m, int tier);
 int	six_mts_migrate_object(vm_object_t object, int tier);
 
@@ -132,6 +137,14 @@ void	six_mts_pager_unregister(void);
 
 /* Phase 5 integration seam: allocate an MTS object, or NULL if unregistered. */
 vm_object_t six_mts_object_alloc(vm_ooffset_t size, struct ucred *cred);
+
+/*
+ * Phase 4 integration seam: migrate every resident page of an MTS object to a
+ * NUMA tier and re-home the object there (promote or demote, per the target
+ * tier).  Takes the object write lock; returns the pages migrated, or -1 for a
+ * non-MTS object.
+ */
+int	six_mts_object_migrate(vm_object_t object, int tier);
 
 #endif /* _KERNEL */
 #endif /* !SIX_MTS_HOST_HARNESS */

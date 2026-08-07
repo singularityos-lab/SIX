@@ -462,15 +462,20 @@ test_p3b(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* P4 -- migration model (host models the race; kernel code is only    */
-/* syntax-checked, per the phase-4 honesty note).                      */
+/* P4 -- tier migration.                                               */
 /*                                                                     */
-/* A frame is a physical page with content and a NUMA tier.  A         */
-/* migration copies content into a new-tier frame and republishes the  */
-/* (object, pindex) slot to point at it.  The invariant the readers    */
-/* enforce is that the slot always resolves to a frame whose content   */
-/* is the sentinel: publishing the new frame BEFORE the copy (the      */
-/* copy-after-replace hazard, P4-N3) would expose a zeroed frame.      */
+/* P4a and P4c drive the REAL sys/vm/six_mts_migrate.c: they build an  */
+/* MTS object with resident frames and call six_mts_migrate_page() /   */
+/* six_mts_migrate_object() under the object write lock.  The harness  */
+/* models the vm_page primitives, and each modelled primitive enforces */
+/* the ordering the migration relies on (exclusive busy before read,   */
+/* every mapping dropped before the copy, copy before publish), so the */
+/* P4-N1/N2/N3 mutations of the real source are caught deterministically*/
+/* -- the R6 discipline extended to the migration path.                */
+/*                                                                     */
+/* P4b keeps a concurrent-reader model of the same slot: it is the     */
+/* design-sanctioned race MODEL and does NOT reproduce the kernel's     */
+/* real busy/pmap/replace race, which stays a boot obligation.         */
 /* ------------------------------------------------------------------ */
 #define	FRAME_MAGIC	0x5158u
 
@@ -501,27 +506,64 @@ frame_alloc(int tier, unsigned content)
 static void
 test_p4a(void)
 {
-	struct mts_frame *old_frame;
-	struct mts_frame *new_frame;
-	struct mts_slot slot;
+	struct six_domain *domain;
+	vm_object_t object;
+	struct six_mts_softc *sc;
+	vm_page_t m;
+	uint64_t k;
+	uint64_t charged_before;
+	const uint64_t pages = 8;
+	int saved_ndomains;
+	int rc_ok, content_ok, tier_ok, mapping_ok;
 
-	old_frame = frame_alloc(0, FRAME_MAGIC);
-	atomic_store(&slot.mapping, old_frame);
+	saved_ndomains = vm_ndomains;
+	vm_ndomains = 2;	/* two tiers so a 0 -> 1 migration is real. */
 
-	/* Migrate to tier 1: copy content, THEN publish (order is the point). */
-	new_frame = frame_alloc(1, 0);
-	atomic_store(&new_frame->content, atomic_load(&old_frame->content));
-	atomic_store(&slot.mapping, new_frame);
+	domain = six_mts_domain_create(7, 1, MEMORY_LIMIT);
+	object = six_mts_migrate_object_create(pages, domain, 1, 1);
+	sc = object->un_pager.swp.swp_priv;
 
-	CHECK(atomic_load(&new_frame->content) == FRAME_MAGIC,
-	    "P4a: migration preserved page content");
-	CHECK(atomic_load(&slot.mapping) == new_frame,
-	    "P4a: (object,pindex) slot now maps the new frame");
-	CHECK(new_frame->tier == 1,
-	    "P4a: the new frame lives on the target tier");
+	/* Resident frames on tier 0, each with a distinct content sentinel. */
+	for (k = 0; k < pages; k++)
+		(void)six_mts_radix_insert(object, k, 0,
+		    (unsigned)(FRAME_MAGIC + k), 1);
 
-	six_mts_free(old_frame);
-	six_mts_free(new_frame);
+	/* Charge those pages so the migration's charge-invariance is testable. */
+	six_mts_charge(sc, (u_int)pages);
+	charged_before = six_mts_charged(sc);
+
+	rc_ok = content_ok = tier_ok = mapping_ok = 1;
+
+	six_mts_obj_wlock(object);
+	for (k = 0; k < pages; k++) {
+		m = vm_page_lookup(object, k);
+		if (six_mts_migrate_page(object, m, 1) != 0)
+			rc_ok = 0;
+	}
+	six_mts_obj_wunlock(object);
+
+	for (k = 0; k < pages; k++) {
+		m = vm_page_lookup(object, k);
+		if (m == NULL ||
+		    atomic_load(&m->content) != (unsigned)(FRAME_MAGIC + k))
+			content_ok = 0;
+		if (m == NULL || vm_page_domain(m) != 1)
+			tier_ok = 0;
+		if (m == NULL || m->pindex != k)
+			mapping_ok = 0;
+	}
+
+	CHECK(rc_ok == 1, "P4a: every resident page migrated (returned 0)");
+	CHECK(content_ok == 1, "P4a: migration preserved each page's content");
+	CHECK(tier_ok == 1,
+	    "P4a: every migrated page now lives on the target tier");
+	CHECK(mapping_ok == 1, "P4a: each (object,pindex) mapping is intact");
+	CHECK(six_mts_charged(sc) == charged_before,
+	    "P4a: the MEMORY charge is invariant across migration");
+
+	six_mts_object_destroy(object);
+	six_mts_domain_destroy(domain);
+	vm_ndomains = saved_ndomains;
 }
 
 static void *
@@ -589,6 +631,53 @@ test_p4b(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* P4c -- object-wide migration through the real six_mts_migrate_object.*/
+/* Sparse residency proves the walk skips empty slots and counts only   */
+/* the pages it actually relocated.                                     */
+/* ------------------------------------------------------------------ */
+static void
+test_p4c(void)
+{
+	struct six_domain *domain;
+	vm_object_t object;
+	vm_page_t m;
+	uint64_t k;
+	const uint64_t pages = 6;
+	int saved_ndomains, migrated, all_tier1;
+
+	saved_ndomains = vm_ndomains;
+	vm_ndomains = 2;
+
+	domain = six_mts_domain_create(8, 1, MEMORY_LIMIT);
+	object = six_mts_migrate_object_create(pages, domain, 1, 1);
+
+	/* Three resident frames on tier 0; slots 1, 3, 4 stay empty. */
+	(void)six_mts_radix_insert(object, 0, 0, FRAME_MAGIC + 0, 1);
+	(void)six_mts_radix_insert(object, 2, 0, FRAME_MAGIC + 2, 1);
+	(void)six_mts_radix_insert(object, 5, 0, FRAME_MAGIC + 5, 1);
+
+	six_mts_obj_wlock(object);
+	migrated = six_mts_migrate_object(object, 1);
+	six_mts_obj_wunlock(object);
+
+	CHECK(migrated == 3,
+	    "P4c: migrate_object relocated exactly the resident pages");
+
+	all_tier1 = 1;
+	for (k = 0; k < pages; k++) {
+		m = vm_page_lookup(object, k);
+		if (m != NULL && vm_page_domain(m) != 1)
+			all_tier1 = 0;
+	}
+	CHECK(all_tier1 == 1,
+	    "P4c: every resident page ended on the target tier");
+
+	six_mts_object_destroy(object);
+	six_mts_domain_destroy(domain);
+	vm_ndomains = saved_ndomains;
+}
+
+/* ------------------------------------------------------------------ */
 int
 main(void)
 {
@@ -603,6 +692,7 @@ main(void)
 	test_p3b();
 	test_p4a();
 	test_p4b();
+	test_p4c();
 
 	if (six_mts_failures != 0) {
 		(void)fprintf(stderr, "SIX_MTS_PAGER_FAIL checks=%d failures=%d\n",
@@ -616,6 +706,6 @@ main(void)
 		return (1);
 	}
 	(void)printf("SIX_MTS_PAGER_OK checks=%d p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 "
-	    "p2c=1 p3a=1 p3b=1 p4a=1 p4b=1 leaked=0\n", six_mts_checks);
+	    "p2c=1 p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0\n", six_mts_checks);
 	return (0);
 }

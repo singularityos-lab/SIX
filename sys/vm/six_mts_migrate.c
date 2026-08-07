@@ -20,6 +20,17 @@
  * six_mts_charge()/six_mts_uncharge().
  */
 
+#ifdef SIX_MTS_HOST_HARNESS
+/*
+ * Host harness build.  The harness models the vm_page primitives this file
+ * calls -- the exclusive busy, the domain allocator, the unmap, the copy and
+ * the radix replace -- and each modelled primitive enforces the ordering
+ * contract this file depends on, so the SAME source is executed and mutated by
+ * the P4 proving controls.  The harness does NOT reproduce the kernel's real
+ * concurrent busy/pmap/replace race; that stays a boot-time obligation.
+ */
+#include "six-mts-pager-harness.h"
+#else /* !SIX_MTS_HOST_HARNESS */
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/lock.h>
@@ -34,6 +45,8 @@
 #include <vm/pmap.h>
 
 #include <security/mac_six/six_domain.h>
+#endif /* SIX_MTS_HOST_HARNESS */
+
 #include <vm/six_mts_pager.h>
 
 /*

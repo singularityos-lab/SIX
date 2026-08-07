@@ -31,12 +31,13 @@ case "$repeats" in
 esac
 
 pager=$root/sys/vm/six_mts_pager.c
+migrate=$root/sys/vm/six_mts_migrate.c
 test_src=$root/tools/six/mts/six-mts-pager-test.c
 build=$root/tools/six/build-mts-pager-tests.sh
 coverage=$root/tools/six/check-mts-lock-coverage.py
 
-expected='SIX_MTS_PAGER_OK checks=53 p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 p2c=1 '
-expected="${expected}p3a=1 p3b=1 p4a=1 p4b=1 leaked=0"
+expected='SIX_MTS_PAGER_OK checks=57 p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 p2c=1 '
+expected="${expected}p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0"
 
 run_env()
 {
@@ -103,6 +104,38 @@ gate_mutant()
 	token=$4
 	binary=$work/mutant-$label-$sanitize
 	SIX_MTS_SANITIZE=$sanitize SIX_MTS_PAGER_SOURCE=$mutant \
+	    "$build" "$binary" >/dev/null
+	set +e
+	run_env "$sanitize" "$binary" >"$binary.out" 2>"$binary.err"
+	status=$?
+	set -e
+	if [ "$status" -eq 0 ]; then
+		echo "MUTANT $label (sanitize=$sanitize) did not fail" >&2
+		exit 1
+	fi
+	if ! grep -Fq "$token" "$binary.out" "$binary.err"; then
+		echo "MUTANT $label (sanitize=$sanitize) failed without token" \
+		    "$token" >&2
+		exit 1
+	fi
+	printf 'SIX_MTS_MUTATION_OK %s sanitize=%s status=%s\n' \
+	    "$label" "$sanitize" "$status"
+}
+
+#
+# gate_migrate_mutant LABEL MUTANT_SRC SANITIZE TOKEN
+#   as gate_mutant, but mutates the Phase 4 migration source (six_mts_migrate.c)
+#   rather than the pager source.  The modelled vm_page primitives enforce the
+#   migration's ordering contract, so an ordering mutation aborts with TOKEN.
+#
+gate_migrate_mutant()
+{
+	label=$1
+	mutant=$2
+	sanitize=$3
+	token=$4
+	binary=$work/mutant-$label-$sanitize
+	SIX_MTS_SANITIZE=$sanitize SIX_MTS_MIGRATE_SOURCE=$mutant \
 	    "$build" "$binary" >/dev/null
 	set +e
 	run_env "$sanitize" "$binary" >"$binary.out" 2>"$binary.err"
@@ -259,5 +292,50 @@ if src.count(old) != 1:
 pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")
 PY
 gate_mutant p2-n3 "$mutant" 0 SIX_MTS_CHECK_FAIL
+
+# P4-N1: drop the exclusive-busy acquire before the page is read.  The modelled
+# pmap_copy_page() refuses to read a page that is not exclusively busied.
+mutant=$work/p4-n1.c
+python3 -B - "$migrate" "$mutant" <<'PY'
+import pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+old = "\tif (vm_page_tryxbusy(m) == 0)\n\t\treturn (EBUSY);\n"
+new = "\t(void)m;\n"
+if src.count(old) != 1:
+    raise SystemExit("P4-N1 anchor count != 1")
+pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")
+PY
+gate_migrate_mutant p4-n1 "$mutant" 0 "source page not exclusively busied"
+
+# P4-N2: skip pmap_remove_all, leaving a stale mapping the copy must not see.
+mutant=$work/p4-n2.c
+python3 -B - "$migrate" "$mutant" <<'PY'
+import pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+old = """\tif (object->ref_count != 0 && !vm_page_try_remove_all(m)) {
+\t\tvm_page_xunbusy(m);
+\t\tvm_page_free(m_new);
+\t\treturn (EBUSY);
+\t}
+"""
+new = "\t/* P4-N2 mutation: pmap_remove_all skipped */\n"
+if src.count(old) != 1:
+    raise SystemExit("P4-N2 anchor count != 1")
+pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")
+PY
+gate_migrate_mutant p4-n2 "$mutant" 0 "source page still has"
+
+# P4-N3: publish the destination before its contents are copied.
+mutant=$work/p4-n3.c
+python3 -B - "$migrate" "$mutant" <<'PY'
+import pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+old = "\tpmap_copy_page(m, m_new);\n"
+new = "\t/* P4-N3 mutation: copy elided before publish */\n"
+if src.count(old) != 1:
+    raise SystemExit("P4-N3 anchor count != 1")
+pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")
+PY
+gate_migrate_mutant p4-n3 "$mutant" 0 "published before its contents were copied"
 
 printf 'SIX_MTS_PAGER_SUITE_OK repeats=%s\n' "$repeats"

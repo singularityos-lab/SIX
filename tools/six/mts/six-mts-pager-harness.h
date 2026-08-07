@@ -155,6 +155,7 @@ struct domainset *domainset_create(const struct domainset *);
 
 struct six_mts_vm_object {
 	u_int		flags;
+	volatile u_int	ref_count;	/* Phase 4: nonzero -> pages are mapped */
 	vm_pindex_t	size;
 	int		type;
 	struct {
@@ -166,11 +167,27 @@ struct six_mts_vm_object {
 		struct domainset *dr_policy;
 	} domain;
 	unsigned char	*backed;	/* [size]: 1 if pindex has swap backing */
+	struct six_mts_vm_page **radix;	/* Phase 4: [size] pindex -> page/NULL */
+	_Atomic(unsigned long) wowner;	/* Phase 4: write-lock owner tid, 0 idle */
 };
 typedef struct six_mts_vm_object *vm_object_t;
 
 struct six_mts_vm_page {
 	vm_pindex_t	pindex;
+	vm_object_t	object;		/* Phase 4: owning object back pointer */
+	int		domain;		/* Phase 4: NUMA tier the frame lives on */
+	_Atomic(unsigned) content;	/* Phase 4: page-contents sentinel */
+	unsigned	valid;
+	unsigned	dirty;
+	unsigned	flags;		/* PG_* */
+	struct {
+		unsigned flags;		/* PGA_* */
+	} a;
+	unsigned	oflags;
+	_Atomic(int)	busy;		/* Phase 4: exclusive busy held */
+	int		mappings;	/* Phase 4: live pmap mappings */
+	int		wired;		/* Phase 4: nonzero -> cannot relocate */
+	int		copied;		/* Phase 4: contents valid before publish */
 };
 typedef struct six_mts_vm_page *vm_page_t;
 
@@ -202,6 +219,53 @@ swap_pager_freespace(vm_object_t object, vm_pindex_t start, vm_size_t size,
 	if (freed != NULL)
 		*freed = count;
 }
+
+/* ------------------------------------------------------------------ */
+/* Phase 4 migration model: modelled vm_page primitives.               */
+/*                                                                     */
+/* Each primitive enforces the ordering contract six_mts_migrate.c     */
+/* depends on and aborts with SIX_MTS_CHECK_FAIL when it is violated,   */
+/* so the P4-N1/N2/N3 mutations of the REAL source are caught           */
+/* deterministically -- the same discipline R6 applies to the lock.    */
+/* This models the primitives; it does not reproduce the kernel's true */
+/* concurrent busy/pmap/replace race, which stays a boot obligation.   */
+/* ------------------------------------------------------------------ */
+#define	VM_ALLOC_NORMAL		1
+#define	VM_ALLOC_NODUMP		0x2000
+#define	PG_ZERO			0x0008
+#define	PG_NODUMP		0x0080
+#define	PGA_QUEUE_STATE_MASK	0x1f
+
+void	six_mts_obj_assert_wlocked(vm_object_t, const char *, int);
+#define	VM_OBJECT_ASSERT_WLOCKED(object)				\
+	six_mts_obj_assert_wlocked((object), __FILE__, __LINE__)
+
+int	vm_page_tryxbusy(vm_page_t m);
+void	vm_page_xunbusy(vm_page_t m);
+int	vm_page_domain(vm_page_t m);
+vm_page_t vm_page_alloc_noobj_domain(int domain, int req);
+int	vm_page_try_remove_all(vm_page_t m);
+void	pmap_copy_page(vm_page_t src, vm_page_t dst);
+void	vm_page_replace(vm_page_t mnew, vm_object_t object, vm_pindex_t pindex,
+	    vm_page_t mold);
+void	vm_page_dequeue(vm_page_t m);
+void	vm_page_deactivate(vm_page_t m);
+void	vm_page_free(vm_page_t m);
+vm_page_t vm_page_lookup(vm_object_t object, vm_pindex_t pindex);
+
+/*
+ * Phase 4 test-side factory.  six_mts_migrate_object_create() plays the role
+ * pgo_alloc plays for a migratable object: it installs the softc, marks
+ * OBJ_SIX_MTS, and gives the object a pindex radix.  six_mts_radix_insert()
+ * populates one slot with a mapped, valid frame on a tier.
+ */
+struct six_domain;	/* modelled below, after <security/mac_six/six_domain.h> */
+void	six_mts_obj_wlock(vm_object_t object);
+void	six_mts_obj_wunlock(vm_object_t object);
+vm_object_t six_mts_migrate_object_create(vm_pindex_t size,
+	    struct six_domain *domain, uint64_t generation, u_int ref_count);
+vm_page_t six_mts_radix_insert(vm_object_t object, vm_pindex_t pindex,
+	    int domain, unsigned content, int mappings);
 
 /* ------------------------------------------------------------------ */
 /* Modelled six_domain charge record (see six-mts-pager-harness.c).    */

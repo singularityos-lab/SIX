@@ -14,11 +14,12 @@ cc=${SIX_HOST_CC:-cc}
 harness=$root/tools/six/mts
 pager=${SIX_MTS_PAGER_SOURCE:-$root/sys/vm/six_mts_pager.c}
 tier=${SIX_MTS_TIER_SOURCE:-$root/sys/vm/six_mts_tier.c}
+migrate=${SIX_MTS_MIGRATE_SOURCE:-$root/sys/vm/six_mts_migrate.c}
 staging=
 
 for input in "$harness/six-mts-pager-harness.c" \
     "$harness/six-mts-pager-harness.h" "$harness/six-mts-pager-test.c" \
-    "$pager" "$tier" "$root/sys/vm/six_mts_pager.h" \
+    "$pager" "$tier" "$migrate" "$root/sys/vm/six_mts_pager.h" \
     "$root/sys/security/mac_six/six_domain.h"; do
 	if [ ! -f "$input" ]; then
 		echo "missing MTS pager test input: $input" >&2
@@ -65,7 +66,7 @@ fi
 # shellcheck disable=SC2086
 "$cc" -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
     -D_GNU_SOURCE -DSIX_MTS_HOST_HARNESS=1 -I"$harness" -I"$include" $sanitize \
-    "$pager" "$tier" \
+    "$pager" "$tier" "$migrate" \
     "$harness/six-mts-pager-harness.c" "$harness/six-mts-pager-test.c" \
     -lpthread -o "$staging"
 chmod 0555 "$staging"

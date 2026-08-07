@@ -9,6 +9,7 @@ ident		SIX
 
 options		SIX
 options		SIX_DEVELOPMENT_NATIVE
+options		COMPAT_LINUX
 options		MAC_SIX
 options		MAC_VERIEXEC
 options		MAC_VERIEXEC_SHA256

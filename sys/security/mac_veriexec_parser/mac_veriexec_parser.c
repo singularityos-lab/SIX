@@ -71,6 +71,7 @@ static const struct fp_flag flags_table[] = {
 	{"trusted",   VERIEXEC_TRUSTED},
 	{"no_fips",   VERIEXEC_NOFIPS},
 	{"six_launch_root", VERIEXEC_SIX_LAUNCH_ROOT},
+	{"six_launch_sxi", VERIEXEC_SIX_LAUNCH_SXI},
 	{NULL, 0}
 };
 

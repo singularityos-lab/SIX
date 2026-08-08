@@ -2444,7 +2444,7 @@ six_image_seal_value(struct thread *td, struct six_handle_table *table,
 		error = VOP_GETATTR(vp, &va, td->td_ucred);
 	}
 	if (error == 0 && (vp->v_type != VREG || va.va_type != VREG ||
-	    vp->v_writecount != 0))
+	    vp->v_writecount > 0))
 		error = ESTALE;
 	if (error == 0)
 		error = six_seal_veriexec_info(vp, &va, &file_info);
@@ -2531,7 +2531,7 @@ six_seal_consume_value(struct thread *td, struct six_handle_table *table,
 		goto out;
 	error = VOP_GETATTR(vp, &va, td->td_ucred);
 	if (error == 0 && (vp->v_type != VREG || va.va_type != VREG ||
-	    vp->v_writecount != 0 ||
+	    vp->v_writecount > 0 ||
 	    (uint64_t)va.va_fsid != object->so_seal_file_system ||
 	    (uint64_t)va.va_fileid != object->so_seal_file_id ||
 	    (uint64_t)va.va_gen != object->so_seal_file_generation ||
@@ -2562,6 +2562,21 @@ six_seal_consume_value(struct thread *td, struct six_handle_table *table,
 	info->si_digest_size = object->so_seal_digest_size;
 	strlcpy(info->si_digest_type, object->so_seal_digest_type,
 	    sizeof(info->si_digest_type));
+	/*
+	 * The seal ABI exposes the digest algorithm as a canonical
+	 * lowercase name; the mac_veriexec fingerprint module registers it
+	 * uppercase (for example "SHA256").  Normalise only the exported
+	 * copy so the internal re-validation against the live fingerprint
+	 * type keeps comparing the verbatim veriexec name.
+	 */
+	{
+		char *p;
+
+		for (p = info->si_digest_type; *p != '\0'; p++) {
+			if (*p >= 'A' && *p <= 'Z')
+				*p += 'a' - 'A';
+		}
+	}
 	memcpy(info->si_digest, object->so_seal_digest,
 	    object->so_seal_digest_size);
 out:

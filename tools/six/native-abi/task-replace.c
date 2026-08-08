@@ -223,7 +223,8 @@ six_replace_first_generation(void)
 	    SIX_TASK_REPLACE_DESC_SIZE) != SIX_STATUS_INVALID_ARGUMENT)
 		six_exit(65);
 	replace_desc.str_size++;
-	replace_desc.str_flags = 1;
+	/* bit 0 is now the valid SXI_LAUNCH flag; an unknown bit must be rejected */
+	replace_desc.str_flags = 2;
 	if (six_task_replace(&image, &replace_desc,
 	    SIX_TASK_REPLACE_DESC_SIZE) != SIX_STATUS_INVALID_ARGUMENT)
 		six_exit(66);

@@ -17,6 +17,7 @@ struct six_domain;
 struct six_channel_message {
 	const void *scm_data;
 	size_t scm_size;
+	uint64_t scm_tag;
 	void *scm_attachment;
 };
 
@@ -26,6 +27,7 @@ int six_channel_create(struct six_domain *, uint64_t, struct six_domain *,
 void six_channel_hold(struct six_channel *);
 void six_channel_drop(struct six_channel *);
 void six_channel_close(struct six_channel *);
+void six_channel_shutdown_send(struct six_channel *);
 /* Epoch zero retires the domain; otherwise retire only older bindings. */
 void six_channel_retire(struct six_domain *, uint64_t);
 /*
@@ -33,7 +35,7 @@ void six_channel_retire(struct six_domain *, uint64_t);
  * Attachment ownership moves only when send succeeds. Data is kernel memory.
  */
 int six_channel_send(struct six_channel *, struct six_domain *, uint64_t,
-    const void *, size_t, void *, void (*)(void *));
+    const void *, size_t, uint64_t, void *, void (*)(void *));
 /*
  * Take reserves the head and retains both domain guards until drop or requeue.
  * Finish the reservation before waiting or requesting domain retirement.

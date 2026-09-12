@@ -74,6 +74,12 @@ six_set_syscall_retval(struct thread *td, int error)
 	case EALREADY:
 		error = SIX_STATUS_TICKET_USED;
 		break;
+	case EMSGSIZE:
+		error = SIX_STATUS_BUFFER_TOO_SMALL;
+		break;
+	case EPIPE:
+		error = SIX_STATUS_PEER_CLOSED;
+		break;
 	default:
 		error = SIX_STATUS_INTERNAL;
 		break;

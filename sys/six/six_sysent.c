@@ -62,4 +62,7 @@ struct sysent six_sysent[] = {
 	{ .sy_narg = AS(six_timer_arm_args), .sy_call = (sy_call_t *)sys_six_timer_arm, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 46 = six_timer_arm */
 	{ .sy_narg = AS(six_timer_take_args), .sy_call = (sy_call_t *)sys_six_timer_take, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 47 = six_timer_take */
 	{ .sy_narg = AS(six_wait_many_args), .sy_call = (sy_call_t *)sys_six_wait_many, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 48 = six_wait_many */
+	{ .sy_narg = AS(six_channel_create_args), .sy_call = (sy_call_t *)sys_six_channel_create, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 49 = six_channel_create */
+	{ .sy_narg = AS(six_channel_send_args), .sy_call = (sy_call_t *)sys_six_channel_send, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 50 = six_channel_send */
+	{ .sy_narg = AS(six_channel_receive_args), .sy_call = (sy_call_t *)sys_six_channel_receive, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 51 = six_channel_receive */
 };

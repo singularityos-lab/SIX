@@ -266,6 +266,23 @@ struct six_wait_many_args {
 	char cancel_l_[PADL_(const struct six_handle *)]; const struct six_handle * cancel; char cancel_r_[PADR_(const struct six_handle *)];
 	char result_l_[PADL_(struct six_wait_result *)]; struct six_wait_result * result; char result_r_[PADR_(struct six_wait_result *)];
 };
+struct six_channel_create_args {
+	char desc_l_[PADL_(const struct six_channel_desc *)]; const struct six_channel_desc * desc; char desc_r_[PADR_(const struct six_channel_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+	char pair_l_[PADL_(struct six_channel_pair *)]; struct six_channel_pair * pair; char pair_r_[PADR_(struct six_channel_pair *)];
+};
+struct six_channel_send_args {
+	char endpoint_l_[PADL_(const struct six_handle *)]; const struct six_handle * endpoint; char endpoint_r_[PADR_(const struct six_handle *)];
+	char buffer_l_[PADL_(const void *)]; const void * buffer; char buffer_r_[PADR_(const void *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+	char tag_l_[PADL_(uint64_t)]; uint64_t tag; char tag_r_[PADR_(uint64_t)];
+};
+struct six_channel_receive_args {
+	char endpoint_l_[PADL_(const struct six_handle *)]; const struct six_handle * endpoint; char endpoint_r_[PADR_(const struct six_handle *)];
+	char buffer_l_[PADL_(void *)]; void * buffer; char buffer_r_[PADR_(void *)];
+	char capacity_l_[PADL_(uint32_t)]; uint32_t capacity; char capacity_r_[PADR_(uint32_t)];
+	char info_l_[PADL_(struct six_channel_info *)]; struct six_channel_info * info; char info_r_[PADR_(struct six_channel_info *)];
+};
 int	sys_six_abi_query(struct thread *, struct six_abi_query_args *);
 int	sys_six_task_exit(struct thread *, struct six_task_exit_args *);
 int	sys_six_event_create(struct thread *, struct six_event_create_args *);
@@ -314,6 +331,9 @@ int	sys_six_timer_create(struct thread *, struct six_timer_create_args *);
 int	sys_six_timer_arm(struct thread *, struct six_timer_arm_args *);
 int	sys_six_timer_take(struct thread *, struct six_timer_take_args *);
 int	sys_six_wait_many(struct thread *, struct six_wait_many_args *);
+int	sys_six_channel_create(struct thread *, struct six_channel_create_args *);
+int	sys_six_channel_send(struct thread *, struct six_channel_send_args *);
+int	sys_six_channel_receive(struct thread *, struct six_channel_receive_args *);
 #define	SIX_SYS_AUE_six_abi_query	AUE_NULL
 #define	SIX_SYS_AUE_six_task_exit	AUE_EXIT
 #define	SIX_SYS_AUE_six_event_create	AUE_NULL
@@ -362,6 +382,9 @@ int	sys_six_wait_many(struct thread *, struct six_wait_many_args *);
 #define	SIX_SYS_AUE_six_timer_arm	AUE_NULL
 #define	SIX_SYS_AUE_six_timer_take	AUE_NULL
 #define	SIX_SYS_AUE_six_wait_many	AUE_NULL
+#define	SIX_SYS_AUE_six_channel_create	AUE_NULL
+#define	SIX_SYS_AUE_six_channel_send	AUE_NULL
+#define	SIX_SYS_AUE_six_channel_receive	AUE_NULL
 
 #undef PAD_
 #undef PADL_

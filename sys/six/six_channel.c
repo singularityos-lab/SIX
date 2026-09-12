@@ -48,6 +48,7 @@ struct six_channel {
 	u_int sc_count;
 	u_int sc_count_limit;
 	bool sc_closed;
+	bool sc_send_closed;
 	bool sc_retired;
 };
 
@@ -240,6 +241,16 @@ six_channel_close(struct six_channel *channel)
 }
 
 void
+six_channel_shutdown_send(struct six_channel *channel)
+{
+
+	mtx_lock(&channel->sc_lock);
+	channel->sc_send_closed = true;
+	six_wait_notify(channel);
+	mtx_unlock(&channel->sc_lock);
+}
+
+void
 six_channel_drop(struct six_channel *channel)
 {
 	struct six_domain_charge *memory;
@@ -292,8 +303,8 @@ six_channel_retire(struct six_domain *domain, uint64_t epoch)
 
 int
 six_channel_send(struct six_channel *channel, struct six_domain *subject,
-    uint64_t generation, const void *data, size_t size, void *attachment,
-    void (*dispose)(void *))
+    uint64_t generation, const void *data, size_t size, uint64_t tag,
+    void *attachment, void (*dispose)(void *))
 {
 	struct six_channel_packet *packet;
 	struct six_domain_charge *memory, *ipc;
@@ -328,11 +339,14 @@ six_channel_send(struct six_channel *channel, struct six_domain *subject,
 	packet->scp_ipc = ipc;
 	packet->scp_message.scm_data = packet + 1;
 	packet->scp_message.scm_size = size;
+	packet->scp_message.scm_tag = tag;
 	if (size != 0)
 		memcpy(packet + 1, data, size);
 	mtx_lock(&channel->sc_lock);
 	if (channel->sc_closed)
 		error = ECANCELED;
+	else if (channel->sc_send_closed)
+		error = EPIPE;
 	else if (channel->sc_count == channel->sc_count_limit ||
 	    size > channel->sc_byte_limit - channel->sc_bytes)
 		error = EAGAIN;
@@ -373,6 +387,9 @@ six_channel_take(struct six_channel *channel, struct six_domain *subject,
 	packet = TAILQ_FIRST(&channel->sc_packets);
 	if (channel->sc_closed)
 		error = ECANCELED;
+	else if (packet == NULL && channel->sc_receiving == NULL &&
+	    channel->sc_send_closed)
+		error = EPIPE;
 	else if (packet == NULL || channel->sc_receiving != NULL)
 		error = EAGAIN;
 	else {
@@ -416,6 +433,8 @@ six_channel_pending(struct six_channel *channel, struct six_domain *subject,
 		*bytes = channel->sc_bytes;
 	}
 	error = channel->sc_closed ? ECANCELED : 0;
+	if (error == 0 && channel->sc_send_closed && channel->sc_count == 0)
+		error = EPIPE;
 	mtx_unlock(&channel->sc_lock);
 	six_channel_exit(effects);
 	return (error);

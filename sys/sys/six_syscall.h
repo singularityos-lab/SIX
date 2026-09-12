@@ -52,4 +52,7 @@
 #define	SIX_SYS_six_timer_arm	46
 #define	SIX_SYS_six_timer_take	47
 #define	SIX_SYS_six_wait_many	48
-#define	SIX_SYS_MAXSYSCALL	49
+#define	SIX_SYS_six_channel_create	49
+#define	SIX_SYS_six_channel_send	50
+#define	SIX_SYS_six_channel_receive	51
+#define	SIX_SYS_MAXSYSCALL	52

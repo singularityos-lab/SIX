@@ -54,4 +54,7 @@ const char *six_syscallnames[] = {
 	"six_timer_arm",			/* 46 = six_timer_arm */
 	"six_timer_take",			/* 47 = six_timer_take */
 	"six_wait_many",			/* 48 = six_wait_many */
+	"six_channel_create",			/* 49 = six_channel_create */
+	"six_channel_send",			/* 50 = six_channel_send */
+	"six_channel_receive",			/* 51 = six_channel_receive */
 };

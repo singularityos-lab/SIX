@@ -710,3 +710,33 @@ six_wait_many(const struct six_wait_entry *entries, uint32_t count,
 	    (uint64_t)(uintptr_t)entries, count, (uint64_t)(uintptr_t)cancel,
 	    (uint64_t)(uintptr_t)result, 0));
 }
+
+six_status_t
+six_channel_create(const struct six_channel_desc *desc,
+    struct six_channel_pair *pair)
+{
+
+	return (__six_syscall4(SIX_SYS_six_channel_create,
+	    (uint64_t)(uintptr_t)desc, SIX_CHANNEL_DESC_SIZE,
+	    (uint64_t)(uintptr_t)pair, 0, 0));
+}
+
+six_status_t
+six_channel_send(const struct six_handle *endpoint, const void *buffer,
+    uint32_t size, uint64_t tag)
+{
+
+	return (__six_syscall4(SIX_SYS_six_channel_send,
+	    (uint64_t)(uintptr_t)endpoint, (uint64_t)(uintptr_t)buffer,
+	    size, tag, 0));
+}
+
+six_status_t
+six_channel_receive(const struct six_handle *endpoint, void *buffer,
+    uint32_t capacity, struct six_channel_info *info)
+{
+
+	return (__six_syscall4(SIX_SYS_six_channel_receive,
+	    (uint64_t)(uintptr_t)endpoint, (uint64_t)(uintptr_t)buffer,
+	    capacity, (uint64_t)(uintptr_t)info, 0));
+}

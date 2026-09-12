@@ -77,6 +77,7 @@ struct mac_six_procdesc_tag {
 	bool		mpt_close_active;
 	bool		mpt_close_control;
 	bool		mpt_close_pending;
+	bool		mpt_close_native;
 };
 
 struct mac_six_procdesc_grant {
@@ -1797,7 +1798,8 @@ mac_six_procdesc_tag_drop(struct mac_six_procdesc_tag *tag)
 		return;
 	KASSERT(tag->mpt_active_effects == 0 && tag->mpt_grant_refs == 0 &&
 	    tag->mpt_close_thread == NULL && !tag->mpt_close_active &&
-	    !tag->mpt_close_control && !tag->mpt_close_pending,
+	    !tag->mpt_close_control && !tag->mpt_close_pending &&
+	    !tag->mpt_close_native,
 	    ("destroying live SIX procdesc tag"));
 	mac_six_grant_set_drop(tag->mpt_grant_set);
 	cv_destroy(&tag->mpt_drain);
@@ -1967,6 +1969,7 @@ mac_six_procdesc_tag_revoke_begin(struct mac_six_procdesc_tag *tag)
 	tag->mpt_close_pending = false;
 	tag->mpt_close_thread = NULL;
 	tag->mpt_close_control = false;
+	tag->mpt_close_native = false;
 	mtx_unlock(&tag->mpt_lock);
 }
 
@@ -1982,9 +1985,9 @@ mac_six_procdesc_tag_revoke_drain(struct mac_six_procdesc_tag *tag)
 	mtx_unlock(&tag->mpt_lock);
 }
 
-int
-mac_six_procdesc_close_arm(struct mac_six_procdesc_tag *tag,
-    struct thread *td)
+static int
+mac_six_procdesc_close_arm_impl(struct mac_six_procdesc_tag *tag,
+    struct thread *td, bool native)
 {
 	int error;
 
@@ -2000,10 +2003,28 @@ mac_six_procdesc_close_arm(struct mac_six_procdesc_tag *tag,
 		    !tag->mpt_revoked;
 		tag->mpt_close_pending = false;
 		tag->mpt_close_thread = td;
+		tag->mpt_close_native = native;
 		error = 0;
 	}
 	mtx_unlock(&tag->mpt_lock);
 	return (error);
+}
+
+int
+mac_six_procdesc_close_arm(struct mac_six_procdesc_tag *tag,
+    struct thread *td)
+{
+
+	return (mac_six_procdesc_close_arm_impl(tag, td, false));
+}
+
+/* Caller retains the deferred native close provenance guards through fdrop. */
+int
+mac_six_procdesc_close_arm_native(struct mac_six_procdesc_tag *tag,
+    struct thread *td)
+{
+
+	return (mac_six_procdesc_close_arm_impl(tag, td, true));
 }
 
 void
@@ -2018,6 +2039,7 @@ mac_six_procdesc_close_disarm(struct mac_six_procdesc_tag *tag,
 	if (tag->mpt_close_thread == td) {
 		tag->mpt_close_thread = NULL;
 		tag->mpt_close_control = false;
+		tag->mpt_close_native = false;
 	}
 	mtx_unlock(&tag->mpt_lock);
 }
@@ -2031,7 +2053,7 @@ mac_six_procdesc_guard_enter_impl(struct mac_six_procdesc_tag *tag,
 {
 	struct mac_six_procdesc_grant *cursor;
 	struct mac_six_subject_token subject_token;
-	bool allowed, grant_revoked;
+	bool allowed, grant_revoked, native_close;
 	int error;
 
 	if (guard == NULL)
@@ -2045,9 +2067,16 @@ mac_six_procdesc_guard_enter_impl(struct mac_six_procdesc_tag *tag,
 		return (EAUTH);
 	if (tag == NULL)
 		return (mac_six_cred_managed(subject) ? EAUTH : 0);
-	if (!internal && subject == NULL)
+	native_close = false;
+	if (close && !internal) {
+		mtx_lock(&tag->mpt_lock);
+		native_close = close_td != NULL &&
+		    tag->mpt_close_thread == close_td && tag->mpt_close_native;
+		mtx_unlock(&tag->mpt_lock);
+	}
+	if (!internal && !native_close && subject == NULL)
 		return (EAUTH);
-	if (!internal) {
+	if (!internal && !native_close) {
 		error = mac_six_subject_token(subject, &subject_token);
 		if (error != 0)
 			return (EAUTH);
@@ -2068,7 +2097,8 @@ mac_six_procdesc_guard_enter_impl(struct mac_six_procdesc_tag *tag,
 	mtx_lock(&tag->mpt_lock);
 	grant_revoked = false;
 	if (!internal && close)
-		allowed = close_td != NULL && tag->mpt_close_thread == close_td;
+		allowed = close_td != NULL && tag->mpt_close_thread == close_td &&
+		    tag->mpt_close_native == native_close;
 	else {
 		allowed = !tag->mpt_revoked;
 	}
@@ -2114,6 +2144,7 @@ mac_six_procdesc_guard_enter_impl(struct mac_six_procdesc_tag *tag,
 			tag->mpt_close_thread = NULL;
 			tag->mpt_close_active = true;
 			tag->mpt_close_control = false;
+			tag->mpt_close_native = false;
 			guard->mpg_close = true;
 		}
 		guard->mpg_grant = grant;

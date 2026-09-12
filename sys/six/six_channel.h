@@ -1,0 +1,36 @@
+/*-
+ * SPDX-License-Identifier: MPL-2.0
+ */
+
+#ifndef _SIX_CHANNEL_H_
+#define	_SIX_CHANNEL_H_
+
+#include <sys/types.h>
+
+#define	SIX_CHANNEL_MAX_MESSAGES	64
+#define	SIX_CHANNEL_MAX_BYTES	65536
+#define	SIX_CHANNEL_MAX_PAYLOAD	4096
+
+struct six_channel;
+struct six_domain;
+
+struct six_channel_message {
+	const void *scm_data;
+	size_t scm_size;
+	void *scm_attachment;
+};
+
+int six_channel_create(struct six_domain *, uint64_t, u_int, size_t,
+    struct six_channel **);
+void six_channel_hold(struct six_channel *);
+void six_channel_drop(struct six_channel *);
+void six_channel_close(struct six_channel *);
+/* Attachment ownership moves only when send succeeds. Data is kernel memory. */
+int six_channel_send(struct six_channel *, const void *, size_t, void *,
+    void (*)(void *));
+int six_channel_take(struct six_channel *, size_t,
+    struct six_channel_message **, size_t *);
+void six_channel_message_drop(struct six_channel_message *);
+int six_channel_pending(struct six_channel *, u_int *, size_t *);
+
+#endif

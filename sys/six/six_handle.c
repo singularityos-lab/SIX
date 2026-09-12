@@ -1585,9 +1585,12 @@ six_object_drop(struct six_object *object)
 	charge = object->so_task_charge;
 	object->so_task_charge = NULL;
 	if (task_file != NULL && procdesc_tag != NULL) {
-		if (!six_close_authority_enter(object->so_close_authority))
+		if (six_close_authority_enter(object->so_close_authority))
+			(void)mac_six_procdesc_close_arm_native(procdesc_tag, curthread);
+		else {
 			mac_six_procdesc_close_disarm(procdesc_tag, curthread);
-		(void)mac_six_procdesc_close_arm(procdesc_tag, curthread);
+			(void)mac_six_procdesc_close_arm(procdesc_tag, curthread);
+		}
 	}
 	if (task_file != NULL)
 		fdrop(task_file, curthread);

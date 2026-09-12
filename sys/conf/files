@@ -3900,6 +3900,7 @@ six/six_exec.c			optional six
 six/six_device.c		optional six
 six/six_handle.c		optional six
 six/six_portal.c		optional six
+six/six_channel.c		optional six
 six/six_wait.c			optional six
 six/six_linux_policy.c		optional six compat_linux
 six/six_tpm.c			optional six_tpm

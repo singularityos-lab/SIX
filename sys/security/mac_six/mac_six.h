@@ -150,6 +150,8 @@ void	mac_six_procdesc_tag_revoke_begin(struct mac_six_procdesc_tag *);
 void	mac_six_procdesc_tag_revoke_drain(struct mac_six_procdesc_tag *);
 int	mac_six_procdesc_close_arm(struct mac_six_procdesc_tag *,
 	    struct thread *);
+int	mac_six_procdesc_close_arm_native(struct mac_six_procdesc_tag *,
+	    struct thread *);
 void	mac_six_procdesc_close_disarm(struct mac_six_procdesc_tag *,
 	    struct thread *);
 int	mac_six_procdesc_guard_enter(struct mac_six_procdesc_tag *,

@@ -9,6 +9,7 @@
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mutex.h>
+#include <sys/proc.h>
 #include <sys/queue.h>
 #include <sys/refcount.h>
 #include <sys/systm.h>
@@ -32,6 +33,12 @@ struct six_channel_packet {
 };
 
 TAILQ_HEAD(six_channel_packets, six_channel_packet);
+
+struct six_channel_disposal {
+	LIST_ENTRY(six_channel_disposal) scd_link;
+	struct thread *scd_thread;
+	struct six_channel_packets scd_packets;
+};
 
 struct six_channel {
 	LIST_ENTRY(six_channel) sc_link;
@@ -63,6 +70,8 @@ struct six_channel {
 static struct mtx six_channels_lock;
 MTX_SYSINIT(six_channels_lock, &six_channels_lock, "six channels", MTX_DEF);
 static LIST_HEAD(, six_channel) six_channels = LIST_HEAD_INITIALIZER(six_channels);
+static LIST_HEAD(, six_channel_disposal) six_channel_disposals =
+    LIST_HEAD_INITIALIZER(six_channel_disposals);
 
 static void six_channel_collect(void *, int);
 static struct task six_channel_gc =
@@ -257,16 +266,37 @@ six_channel_hold(struct six_channel *channel)
 	refcount_acquire(&channel->sc_refs);
 }
 
-void
-six_channel_message_drop(struct six_channel_message *message)
+static void
+six_channel_packet_free(struct six_channel_packet *packet)
 {
-	struct six_channel_packet *packet;
 	struct six_domain_charge *memory, *ipc;
 	struct six_channel *channel, *target;
 
-	packet = __containerof(message, struct six_channel_packet, scp_message);
 	channel = packet->scp_channel;
 	target = packet->scp_target;
+	if (packet->scp_dispose != NULL &&
+	    packet->scp_message.scm_attachment != NULL)
+		packet->scp_dispose(packet->scp_message.scm_attachment);
+	memory = packet->scp_memory;
+	ipc = packet->scp_ipc;
+	free(packet, M_SIX_CHANNEL);
+	six_domain_charge_release(ipc);
+	six_domain_charge_release(memory);
+	if (target != NULL)
+		six_channel_drop(target);
+	if (channel != NULL)
+		six_channel_drop(channel);
+}
+
+void
+six_channel_message_drop(struct six_channel_message *message)
+{
+	struct six_channel_disposal local, *disposal;
+	struct six_channel_packet *packet;
+	struct six_channel *channel;
+
+	packet = __containerof(message, struct six_channel_packet, scp_message);
+	channel = packet->scp_channel;
 	if (channel != NULL) {
 		mtx_lock(&channel->sc_lock);
 		KASSERT(channel->sc_receiving == packet,
@@ -279,17 +309,28 @@ six_channel_message_drop(struct six_channel_message *message)
 		mtx_unlock(&channel->sc_lock);
 		six_channel_exit(packet->scp_effects);
 	}
-	if (packet->scp_dispose != NULL && message->scm_attachment != NULL)
-		packet->scp_dispose(message->scm_attachment);
-	memory = packet->scp_memory;
-	ipc = packet->scp_ipc;
-	free(packet, M_SIX_CHANNEL);
-	six_domain_charge_release(ipc);
-	six_domain_charge_release(memory);
-	if (target != NULL)
-		six_channel_drop(target);
-	if (channel != NULL)
-		six_channel_drop(channel);
+	mtx_lock(&six_channels_lock);
+	LIST_FOREACH(disposal, &six_channel_disposals, scd_link)
+		if (disposal->scd_thread == curthread)
+			break;
+	if (disposal != NULL) {
+		TAILQ_INSERT_TAIL(&disposal->scd_packets, packet, scp_link);
+		mtx_unlock(&six_channels_lock);
+		return;
+	}
+	/* Nested endpoint destruction appends work instead of growing the stack. */
+	local.scd_thread = curthread;
+	TAILQ_INIT(&local.scd_packets);
+	TAILQ_INSERT_TAIL(&local.scd_packets, packet, scp_link);
+	LIST_INSERT_HEAD(&six_channel_disposals, &local, scd_link);
+	while ((packet = TAILQ_FIRST(&local.scd_packets)) != NULL) {
+		TAILQ_REMOVE(&local.scd_packets, packet, scp_link);
+		mtx_unlock(&six_channels_lock);
+		six_channel_packet_free(packet);
+		mtx_lock(&six_channels_lock);
+	}
+	LIST_REMOVE(&local, scd_link);
+	mtx_unlock(&six_channels_lock);
 }
 
 int

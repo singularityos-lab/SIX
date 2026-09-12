@@ -34,8 +34,14 @@ void six_channel_retire(struct six_domain *, uint64_t);
  */
 int six_channel_send(struct six_channel *, struct six_domain *, uint64_t,
     const void *, size_t, void *, void (*)(void *));
+/*
+ * Take reserves the head and retains both domain guards until drop or requeue.
+ * Finish the reservation before waiting or requesting domain retirement.
+ */
 int six_channel_take(struct six_channel *, struct six_domain *, uint64_t, size_t,
     struct six_channel_message **, size_t *);
+/* Requeue consumes the reservation, including when the channel is closed. */
+int six_channel_message_requeue(struct six_channel_message *);
 void six_channel_message_drop(struct six_channel_message *);
 int six_channel_pending(struct six_channel *, struct six_domain *, uint64_t,
     u_int *, size_t *);

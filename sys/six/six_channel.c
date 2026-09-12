@@ -12,6 +12,7 @@
 #include <sys/queue.h>
 #include <sys/refcount.h>
 #include <sys/systm.h>
+#include <sys/taskqueue.h>
 
 #include <security/mac_six/six_domain.h>
 #include <six/six_channel.h>
@@ -25,6 +26,7 @@ struct six_channel_packet {
 	struct six_domain_charge *scp_memory;
 	struct six_domain_charge *scp_ipc;
 	struct six_channel *scp_channel;
+	struct six_channel *scp_target;
 	struct six_domain_effect scp_effects[2];
 	void (*scp_dispose)(void *);
 };
@@ -34,6 +36,7 @@ TAILQ_HEAD(six_channel_packets, six_channel_packet);
 struct six_channel {
 	LIST_ENTRY(six_channel) sc_link;
 	u_int sc_refs;
+	uint64_t sc_roots;
 	struct mtx sc_lock;
 	struct cv sc_drain;
 	struct six_domain *sc_domain;
@@ -52,11 +55,106 @@ struct six_channel {
 	bool sc_closed;
 	bool sc_send_closed;
 	bool sc_retired;
+	bool sc_constructing;
+	bool sc_marked;
+	bool sc_collecting;
 };
 
 static struct mtx six_channels_lock;
 MTX_SYSINIT(six_channels_lock, &six_channels_lock, "six channels", MTX_DEF);
 static LIST_HEAD(, six_channel) six_channels = LIST_HEAD_INITIALIZER(six_channels);
+
+static void six_channel_collect(void *, int);
+static struct task six_channel_gc =
+    TASK_INITIALIZER(0, six_channel_collect, NULL);
+
+static void
+six_channel_collect(void *arg __unused, int pending __unused)
+{
+	struct six_channel *channel, *target;
+	struct six_channel_packet *packet;
+	bool changed;
+
+	mtx_lock(&six_channels_lock);
+	LIST_FOREACH(channel, &six_channels, sc_link)
+		channel->sc_marked = channel->sc_roots != 0 ||
+		    channel->sc_constructing;
+	do {
+		changed = false;
+		LIST_FOREACH(channel, &six_channels, sc_link) {
+			if (!channel->sc_marked)
+				continue;
+			mtx_lock(&channel->sc_lock);
+			TAILQ_FOREACH(packet, &channel->sc_packets, scp_link) {
+				target = packet->scp_target;
+				if (target != NULL && !target->sc_marked) {
+					target->sc_marked = true;
+					changed = true;
+				}
+			}
+			packet = channel->sc_receiving;
+			if (packet != NULL && packet->scp_target != NULL &&
+			    !packet->scp_target->sc_marked) {
+				packet->scp_target->sc_marked = true;
+				changed = true;
+			}
+			mtx_unlock(&channel->sc_lock);
+		}
+	} while (changed);
+	LIST_FOREACH(channel, &six_channels, sc_link)
+		if (!channel->sc_marked)
+			channel->sc_collecting = true;
+	mtx_unlock(&six_channels_lock);
+
+	for (;;) {
+		mtx_lock(&six_channels_lock);
+		LIST_FOREACH(channel, &six_channels, sc_link)
+			if (channel->sc_collecting &&
+			    refcount_acquire_if_not_zero(&channel->sc_refs)) {
+				channel->sc_collecting = false;
+				break;
+			}
+		mtx_unlock(&six_channels_lock);
+		if (channel == NULL)
+			break;
+		six_channel_close(channel);
+		six_channel_drop(channel);
+	}
+}
+
+void
+six_channel_root_hold(struct six_channel *channel)
+{
+
+	mtx_lock(&six_channels_lock);
+	KASSERT(channel->sc_roots != UINT64_MAX,
+	    ("SIX channel root count overflow"));
+	channel->sc_roots++;
+	mtx_unlock(&six_channels_lock);
+}
+
+void
+six_channel_root_drop(struct six_channel *channel)
+{
+	bool collect;
+
+	mtx_lock(&six_channels_lock);
+	KASSERT(channel->sc_roots != 0, ("SIX channel root count underflow"));
+	collect = --channel->sc_roots == 0;
+	mtx_unlock(&six_channels_lock);
+	if (collect)
+		taskqueue_enqueue(taskqueue_thread, &six_channel_gc);
+}
+
+void
+six_channel_publish(struct six_channel *channel)
+{
+
+	mtx_lock(&six_channels_lock);
+	channel->sc_constructing = false;
+	mtx_unlock(&six_channels_lock);
+	taskqueue_enqueue(taskqueue_thread, &six_channel_gc);
+}
 
 static int
 six_channel_enter(struct six_channel *channel, struct six_domain *subject,
@@ -141,6 +239,7 @@ six_channel_create(struct six_domain *domain, uint64_t generation,
 	channel->sc_memory = memory;
 	channel->sc_count_limit = count;
 	channel->sc_byte_limit = bytes;
+	channel->sc_constructing = true;
 	mtx_lock(&six_channels_lock);
 	LIST_INSERT_HEAD(&six_channels, channel, sc_link);
 	mtx_unlock(&six_channels_lock);
@@ -163,10 +262,11 @@ six_channel_message_drop(struct six_channel_message *message)
 {
 	struct six_channel_packet *packet;
 	struct six_domain_charge *memory, *ipc;
-	struct six_channel *channel;
+	struct six_channel *channel, *target;
 
 	packet = __containerof(message, struct six_channel_packet, scp_message);
 	channel = packet->scp_channel;
+	target = packet->scp_target;
 	if (channel != NULL) {
 		mtx_lock(&channel->sc_lock);
 		KASSERT(channel->sc_receiving == packet,
@@ -186,6 +286,8 @@ six_channel_message_drop(struct six_channel_message *message)
 	free(packet, M_SIX_CHANNEL);
 	six_domain_charge_release(ipc);
 	six_domain_charge_release(memory);
+	if (target != NULL)
+		six_channel_drop(target);
 	if (channel != NULL)
 		six_channel_drop(channel);
 }
@@ -321,7 +423,7 @@ six_channel_retire(struct six_domain *domain, uint64_t epoch)
 int
 six_channel_send(struct six_channel *channel, struct six_domain *subject,
     uint64_t generation, const void *data, size_t size, uint64_t tag,
-    void *attachment, void (*dispose)(void *))
+    void *attachment, void (*dispose)(void *), struct six_channel *target)
 {
 	struct six_channel_packet *packet;
 	struct six_domain_charge *memory, *ipc;
@@ -329,7 +431,8 @@ six_channel_send(struct six_channel *channel, struct six_domain *subject,
 	int error;
 
 	if (size > SIX_CHANNEL_MAX_PAYLOAD || size > channel->sc_byte_limit ||
-	    (size != 0 && data == NULL) || (attachment != NULL && dispose == NULL))
+	    (size != 0 && data == NULL) || (attachment != NULL && dispose == NULL) ||
+	    (target != NULL && attachment == NULL))
 		return (EINVAL);
 	error = six_channel_enter(channel, subject, generation, true, effects);
 	if (error != 0)
@@ -370,6 +473,9 @@ six_channel_send(struct six_channel *channel, struct six_domain *subject,
 	else {
 		packet->scp_message.scm_attachment = attachment;
 		packet->scp_dispose = dispose;
+		packet->scp_target = target;
+		if (target != NULL)
+			six_channel_hold(target);
 		TAILQ_INSERT_TAIL(&channel->sc_packets, packet, scp_link);
 		channel->sc_count++;
 		channel->sc_bytes += size;

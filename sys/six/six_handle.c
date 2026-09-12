@@ -1677,6 +1677,8 @@ six_grant_alloc_root(struct six_object *object, uint64_t rights)
 	grant->sg_id = six_random_id();
 	grant->sg_rights = rights;
 	grant->sg_generation = 1;
+	if (object->so_type == SIX_OBJECT_CHANNEL_RECEIVE)
+		six_channel_root_hold(object->so_channel);
 	return (grant);
 }
 
@@ -1684,11 +1686,13 @@ static void
 six_grant_hold(struct six_grant *grant)
 {
 
+	if (grant->sg_authority->sa_object->so_type == SIX_OBJECT_CHANNEL_RECEIVE)
+		six_channel_root_hold(grant->sg_authority->sa_object->so_channel);
 	refcount_acquire(&grant->sg_refs);
 }
 
 static void
-six_grant_drop(struct six_grant *grant)
+six_grant_drop_ref(struct six_grant *grant, bool root)
 {
 	struct six_authority *authority;
 	struct six_grant_set *origin;
@@ -1697,6 +1701,9 @@ six_grant_drop(struct six_grant *grant)
 	struct mac_six_procdesc_tag *procdesc_tag;
 	struct six_grant *parent;
 
+	if (root && grant->sg_authority->sa_object->so_type ==
+	    SIX_OBJECT_CHANNEL_RECEIVE)
+		six_channel_root_drop(grant->sg_authority->sa_object->so_channel);
 	if (!refcount_release(&grant->sg_refs))
 		return;
 	KASSERT(!grant->sg_procdesc_registered,
@@ -1713,11 +1720,18 @@ six_grant_drop(struct six_grant *grant)
 	mac_six_procdesc_tag_drop(procdesc_tag);
 	six_authority_drop(authority);
 	if (parent != NULL)
-		six_grant_drop(parent);
+		six_grant_drop_ref(parent, false);
 	if (origin != NULL)
 		mac_six_grant_set_drop(origin);
 	six_domain_charge_release(handle_charge);
 	six_domain_charge_release(memory_charge);
+}
+
+static void
+six_grant_drop(struct six_grant *grant)
+{
+
+	six_grant_drop_ref(grant, true);
 }
 
 static struct six_grant *
@@ -1730,7 +1744,10 @@ six_grant_alloc_child(struct six_grant *parent, uint64_t rights)
 	grant->sg_authority = parent->sg_authority;
 	six_authority_hold(grant->sg_authority);
 	grant->sg_parent = parent;
-	six_grant_hold(parent);
+	/* Lineage retention does not make an endpoint reachable by a task. */
+	refcount_acquire(&parent->sg_refs);
+	if (grant->sg_authority->sa_object->so_type == SIX_OBJECT_CHANNEL_RECEIVE)
+		six_channel_root_hold(grant->sg_authority->sa_object->so_channel);
 	grant->sg_id = six_random_id();
 	grant->sg_rights = rights;
 	grant->sg_generation = 1;
@@ -7765,6 +7782,7 @@ sys_six_channel_create(struct thread *td, struct six_channel_create_args *uap)
 	else if (error != 0)
 		(void)six_handle_close_value(table, &pair.scp_receive);
 out_channel:
+	six_channel_publish(channel);
 	six_channel_drop(channel);
 out_receiver_effect:
 	mac_six_effect_guard_exit(&receiver_effect);
@@ -7822,7 +7840,7 @@ sys_six_channel_send(struct thread *td, struct six_channel_send_args *uap)
 	}
 	error = six_channel_send(consumed.sch_object->so_channel,
 	    table->sht_domain_control, table->sht_domain_generation,
-	    buffer, uap->size, uap->tag, NULL, NULL);
+	    buffer, uap->size, uap->tag, NULL, NULL, NULL);
 out_buffer:
 	free(buffer, M_SIX_HANDLE);
 	six_domain_charge_release(memory);

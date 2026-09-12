@@ -28,6 +28,10 @@ int six_channel_create(struct six_domain *, uint64_t, struct six_domain *,
     uint64_t, u_int, size_t, struct six_channel **);
 void six_channel_hold(struct six_channel *);
 void six_channel_drop(struct six_channel *);
+void six_channel_publish(struct six_channel *);
+/* Task-visible receive grants and active pins are roots; lineage links are not. */
+void six_channel_root_hold(struct six_channel *);
+void six_channel_root_drop(struct six_channel *);
 void six_channel_close(struct six_channel *);
 void six_channel_revoke(struct six_channel *);
 void six_channel_shutdown_send(struct six_channel *);
@@ -36,9 +40,12 @@ void six_channel_retire(struct six_domain *, uint64_t);
 /*
  * Subject and generation come from the caller's authenticated table.
  * Attachment ownership moves only when send succeeds. Data is kernel memory.
+ * A nonnull target names a receive endpoint in the attachment. The packet pins
+ * it on success. Keep its root until enqueue transfers ownership to the queue.
  */
 int six_channel_send(struct six_channel *, struct six_domain *, uint64_t,
-    const void *, size_t, uint64_t, void *, void (*)(void *));
+    const void *, size_t, uint64_t, void *, void (*)(void *),
+    struct six_channel *);
 /*
  * Take reserves the head and retains both domain guards until drop or requeue.
  * Finish the reservation before waiting or requesting domain retirement.

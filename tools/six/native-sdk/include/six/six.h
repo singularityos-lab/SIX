@@ -16,7 +16,7 @@
 #include <sys/six_abi.h>
 
 #define	SIX_SDK_VERSION_MAJOR	1
-#define	SIX_SDK_VERSION_MINOR	17
+#define	SIX_SDK_VERSION_MINOR	18
 #define	SIX_STATUS_OK		0
 
 typedef uint32_t six_status_t;
@@ -115,5 +115,9 @@ six_status_t	six_channel_send(const struct six_handle *, const void *,
 		    uint32_t, uint64_t);
 six_status_t	six_channel_receive(const struct six_handle *, void *, uint32_t,
 		    struct six_channel_info *);
+six_status_t	six_channel_send_handle(const struct six_handle *,
+		    const struct six_channel_handle_desc *, const void *, uint32_t);
+six_status_t	six_channel_receive_handle(const struct six_handle *, void *,
+		    uint32_t, struct six_channel_handle_info *);
 
 #endif /* !_SIX_SIX_H_ */

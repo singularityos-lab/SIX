@@ -11,7 +11,7 @@
 #define	NT_SIX_ABI			1
 
 #define	SIX_ABI_EPOCH			1
-#define	SIX_ABI_KERNEL_BUILD_ID		23
+#define	SIX_ABI_KERNEL_BUILD_ID		24
 #define	SIX_ABI_FEATURE_AUTHORITY	0x0000000000000001
 #define	SIX_ABI_FEATURE_TASK_REPLACE	0x0000000000000002
 #define	SIX_ABI_FEATURE_IDENTITY	0x0000000000000004
@@ -35,6 +35,7 @@
 #define	SIX_ABI_FEATURE_WAIT_TASK	0x0000000000100000
 #define	SIX_ABI_FEATURE_CHANNEL_DATA	0x0000000000200000
 #define	SIX_ABI_FEATURE_WAIT_CHANNEL	0x0000000000400000
+#define	SIX_ABI_FEATURE_CHANNEL_HANDLE	0x0000000000800000
 #define	SIX_ABI_SUPPORTED_FEATURES	(SIX_ABI_FEATURE_AUTHORITY | \
 					 SIX_ABI_FEATURE_TASK_REPLACE | \
 					 SIX_ABI_FEATURE_IDENTITY | \
@@ -57,7 +58,8 @@
 					 SIX_ABI_FEATURE_WAIT_PORTAL | \
 					 SIX_ABI_FEATURE_WAIT_TASK | \
 					 SIX_ABI_FEATURE_CHANNEL_DATA | \
-					 SIX_ABI_FEATURE_WAIT_CHANNEL)
+					 SIX_ABI_FEATURE_WAIT_CHANNEL | \
+					 SIX_ABI_FEATURE_CHANNEL_HANDLE)
 
 #define	SIX_ABI_NOTE_SIZE		40
 #define	SIX_ABI_INFO_SIZE		48
@@ -215,6 +217,9 @@
 #define	SIX_CHANNEL_BYTES_OFFSET	28
 #define	SIX_CHANNEL_PAIR_RECEIVE_OFFSET	16
 #define	SIX_CHANNEL_TAG_OFFSET		8
+#define	SIX_CHANNEL_HANDLE_DESC_SIZE	40
+#define	SIX_CHANNEL_HANDLE_INFO_SIZE	40
+#define	SIX_CHANNEL_INFO_HANDLE		0x00000001
 
 #define	SIX_TIMER_ARM_DESC_SIZE		32
 #define	SIX_TIMER_INFO_SIZE		32
@@ -498,6 +503,23 @@ struct six_channel_info {
 	uint32_t	sci_size;
 	uint32_t	sci_data_size;
 	uint64_t	sci_tag;
+};
+
+struct six_channel_handle_desc {
+	uint32_t	sch_size;
+	uint32_t	sch_flags;
+	struct six_handle sch_handle;
+	uint64_t	sch_rights;
+	uint64_t	sch_tag;
+};
+
+struct six_channel_handle_info {
+	uint32_t	sch_size;
+	uint32_t	sch_flags;
+	uint32_t	sch_data_size;
+	uint32_t	sch_reserved;
+	uint64_t	sch_tag;
+	struct six_handle sch_handle;
 };
 
 struct six_file_io_desc {

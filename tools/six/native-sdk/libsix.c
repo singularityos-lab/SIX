@@ -740,3 +740,23 @@ six_channel_receive(const struct six_handle *endpoint, void *buffer,
 	    (uint64_t)(uintptr_t)endpoint, (uint64_t)(uintptr_t)buffer,
 	    capacity, (uint64_t)(uintptr_t)info, 0));
 }
+
+six_status_t
+six_channel_send_handle(const struct six_handle *endpoint,
+    const struct six_channel_handle_desc *desc, const void *buffer, uint32_t size)
+{
+
+	return (__six_syscall4(SIX_SYS_six_channel_send_handle,
+	    (uint64_t)(uintptr_t)endpoint, (uint64_t)(uintptr_t)desc,
+	    (uint64_t)(uintptr_t)buffer, size, 0));
+}
+
+six_status_t
+six_channel_receive_handle(const struct six_handle *endpoint, void *buffer,
+    uint32_t capacity, struct six_channel_handle_info *info)
+{
+
+	return (__six_syscall4(SIX_SYS_six_channel_receive_handle,
+	    (uint64_t)(uintptr_t)endpoint, (uint64_t)(uintptr_t)buffer,
+	    capacity, (uint64_t)(uintptr_t)info, 0));
+}

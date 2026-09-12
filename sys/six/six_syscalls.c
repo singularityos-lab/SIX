@@ -57,4 +57,6 @@ const char *six_syscallnames[] = {
 	"six_channel_create",			/* 49 = six_channel_create */
 	"six_channel_send",			/* 50 = six_channel_send */
 	"six_channel_receive",			/* 51 = six_channel_receive */
+	"six_channel_send_handle",			/* 52 = six_channel_send_handle */
+	"six_channel_receive_handle",			/* 53 = six_channel_receive_handle */
 };

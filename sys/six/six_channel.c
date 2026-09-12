@@ -598,3 +598,23 @@ six_channel_wait_link(struct six_channel *channel, struct six_waiter *waiter,
 	six_wait_link(&links[1], waiter, channel->sc_sender);
 	six_wait_link(&links[2], waiter, channel->sc_domain);
 }
+
+int
+six_channel_charge(struct six_channel *channel, struct six_domain *subject,
+    uint64_t generation, u_int class, uint64_t amount,
+    struct six_domain_charge **chargep)
+{
+	struct six_domain_effect effects[2];
+	int error;
+
+	if (chargep == NULL || class >= SIX_DOMAIN_CHARGE_COUNT)
+		return (EINVAL);
+	*chargep = NULL;
+	error = six_channel_enter(channel, subject, generation, true, effects);
+	if (error != 0)
+		return (error);
+	error = six_domain_charge_try_acquire(channel->sc_domain, class, amount,
+	    channel->sc_generation, chargep);
+	six_channel_exit(effects);
+	return (error);
+}

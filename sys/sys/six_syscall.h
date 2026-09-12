@@ -55,4 +55,6 @@
 #define	SIX_SYS_six_channel_create	49
 #define	SIX_SYS_six_channel_send	50
 #define	SIX_SYS_six_channel_receive	51
-#define	SIX_SYS_MAXSYSCALL	52
+#define	SIX_SYS_six_channel_send_handle	52
+#define	SIX_SYS_six_channel_receive_handle	53
+#define	SIX_SYS_MAXSYSCALL	54

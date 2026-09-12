@@ -13,6 +13,7 @@
 
 struct six_channel;
 struct six_domain;
+struct six_domain_charge;
 struct six_waiter;
 struct six_wait_link;
 
@@ -62,5 +63,7 @@ int six_channel_space(struct six_channel *, struct six_domain *, uint64_t,
 /* The caller owns three links and retains the channel until unlinking them. */
 void six_channel_wait_link(struct six_channel *, struct six_waiter *,
     struct six_wait_link *);
+int six_channel_charge(struct six_channel *, struct six_domain *, uint64_t,
+    u_int, uint64_t, struct six_domain_charge **);
 
 #endif

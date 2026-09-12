@@ -99,6 +99,10 @@ _Static_assert(sizeof(struct six_channel_pair) == SIX_CHANNEL_PAIR_SIZE,
     "SIX channel pair size changed");
 _Static_assert(sizeof(struct six_channel_info) == SIX_CHANNEL_INFO_SIZE,
     "SIX channel info size changed");
+_Static_assert(sizeof(struct six_channel_handle_desc) ==
+    SIX_CHANNEL_HANDLE_DESC_SIZE, "SIX channel handle description size changed");
+_Static_assert(sizeof(struct six_channel_handle_info) ==
+    SIX_CHANNEL_HANDLE_INFO_SIZE, "SIX channel handle info size changed");
 _Static_assert(offsetof(struct six_channel_desc, scd_receiver) ==
     SIX_CHANNEL_RECEIVER_OFFSET, "SIX channel receiver offset changed");
 _Static_assert(offsetof(struct six_channel_desc, scd_messages) ==
@@ -408,6 +412,11 @@ struct six_task_target {
 	struct mac_six_procdesc_guard stt_guard;
 	struct proc	*stt_proc;
 	struct file	*stt_file;
+};
+
+struct six_channel_transfer {
+	struct six_grant *sct_grant;
+	struct six_domain_charge *sct_memory;
 };
 
 struct six_seal_consumption {
@@ -2225,9 +2234,10 @@ six_handle_pin(struct six_handle_table *table,
 }
 
 static int
-six_handle_consume(struct six_handle_table *table,
+six_handle_consume_flags(struct six_handle_table *table,
     const struct six_handle *handle,
-    uint64_t required, uint32_t type, struct six_consumed_handle *consumed)
+    uint64_t required, uint32_t type, struct six_consumed_handle *consumed,
+    bool wait)
 {
 	struct six_handle_entry *entry;
 	struct six_authority *authority;
@@ -2253,7 +2263,15 @@ six_handle_consume(struct six_handle_table *table,
 	}
 	SIX_HANDLE_TEST_PAUSE(table, SIX_HANDLE_TEST_CONSUME_PINNED);
 	authority = grant->sg_authority;
-	sx_slock(&authority->sa_lock);
+	if (wait)
+		sx_slock(&authority->sa_lock);
+	else if (!sx_try_slock(&authority->sa_lock)) {
+		six_grant_origins_exit(consumed->sch_origins);
+		consumed->sch_origins = NULL;
+		six_grant_drop(grant);
+		mac_six_effect_guard_exit(&consumed->sch_effect_guard);
+		return (EAGAIN);
+	}
 	mtx_lock(&table->sht_lock);
 	error = six_handle_validate_locked(table, handle, &entry);
 	if (error == 0 && entry->she_grant != grant)
@@ -2284,6 +2302,16 @@ six_handle_consume(struct six_handle_table *table,
 	consumed->sch_object = object;
 	consumed->sch_rights = rights;
 	return (0);
+}
+
+static int
+six_handle_consume(struct six_handle_table *table,
+    const struct six_handle *handle, uint64_t required, uint32_t type,
+    struct six_consumed_handle *consumed)
+{
+
+	return (six_handle_consume_flags(table, handle, required, type, consumed,
+	    true));
 }
 
 static void
@@ -7851,20 +7879,166 @@ out_table:
 	return (error);
 }
 
+static void
+six_channel_transfer_drop(void *arg)
+{
+	struct six_channel_transfer *transfer;
+	struct six_domain_charge *memory;
+
+	transfer = arg;
+	if (transfer->sct_grant != NULL)
+		six_grant_drop_ref(transfer->sct_grant, false);
+	memory = transfer->sct_memory;
+	free(transfer, M_SIX_HANDLE);
+	six_domain_charge_release(memory);
+}
+
 int
-sys_six_channel_receive(struct thread *td, struct six_channel_receive_args *uap)
+sys_six_channel_send_handle(struct thread *td,
+    struct six_channel_send_handle_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_consumed_handle endpoint, source;
+	struct six_channel_handle_desc desc;
+	struct six_channel_transfer *transfer;
+	struct six_domain_charge *handles, *memory, *record, *buffer_charge;
+	struct six_channel *channel, *target;
+	struct six_handle handle;
+	struct six_grant *grant;
+	void *buffer;
+	int error;
+
+	if (uap->size > SIX_CHANNEL_DATA_MAX)
+		return (EINVAL);
+	error = copyin(uap->desc, &desc, sizeof(desc));
+	if (error != 0)
+		return (error);
+	if (desc.sch_size != sizeof(desc) || desc.sch_flags != 0 ||
+	    desc.sch_rights == 0)
+		return (EINVAL);
+	error = six_handle_copyin(uap->endpoint, &handle);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_handle_consume(table, &handle, SIX_RIGHT_CHANNEL_SEND,
+	    SIX_OBJECT_CHANNEL_SEND, &endpoint);
+	if (error != 0)
+		goto out_table;
+	error = six_handle_consume_flags(table, &desc.sch_handle, SIX_RIGHT_DERIVE,
+	    0, &source, false);
+	if (error != 0)
+		goto out_endpoint;
+	if (!six_rights_subset(desc.sch_rights, source.sch_rights)) {
+		error = ENOTCAPABLE;
+		goto out_source;
+	}
+	if (source.sch_grant->sg_depth >= SIX_GRANT_MAX_DEPTH) {
+		error = ELOOP;
+		goto out_source;
+	}
+	channel = endpoint.sch_object->so_channel;
+	error = six_channel_charge(channel, table->sht_domain_control,
+	    table->sht_domain_generation, SIX_DOMAIN_CHARGE_HANDLE, 1, &handles);
+	if (error != 0)
+		goto out_source;
+	error = six_channel_charge(channel, table->sht_domain_control,
+	    table->sht_domain_generation, SIX_DOMAIN_CHARGE_MEMORY,
+	    sizeof(*grant), &memory);
+	if (error != 0) {
+		six_domain_charge_release(handles);
+		goto out_source;
+	}
+	error = six_channel_charge(channel, table->sht_domain_control,
+	    table->sht_domain_generation, SIX_DOMAIN_CHARGE_MEMORY,
+	    sizeof(*transfer), &record);
+	if (error != 0)
+		goto out_grant_charges;
+	transfer = malloc(sizeof(*transfer), M_SIX_HANDLE, M_NOWAIT | M_ZERO);
+	if (transfer == NULL) {
+		six_domain_charge_release(record);
+		error = ENOMEM;
+		goto out_grant_charges;
+	}
+	grant = six_grant_alloc_child(source.sch_grant, desc.sch_rights);
+	grant->sg_handle_charge = handles;
+	grant->sg_memory_charge = memory;
+	grant->sg_origin = table->sht_grant_set;
+	grant->sg_origin_generation = table->sht_domain_generation;
+	grant->sg_origin_epoch = table->sht_policy_epoch;
+	mac_six_grant_set_hold(grant->sg_origin);
+	transfer->sct_grant = grant;
+	transfer->sct_memory = record;
+	target = source.sch_object->so_type == SIX_OBJECT_CHANNEL_RECEIVE ?
+	    source.sch_object->so_channel : NULL;
+	/* The consumed source remains a root until the queue owns the child. */
+	if (target != NULL)
+		six_channel_root_drop(target);
+	buffer = NULL;
+	buffer_charge = NULL;
+	if (uap->size != 0) {
+		error = six_domain_charge_try_acquire(table->sht_domain_control,
+		    SIX_DOMAIN_CHARGE_MEMORY, uap->size,
+		    table->sht_domain_generation, &buffer_charge);
+		if (error != 0)
+			goto out_transfer;
+		buffer = malloc(uap->size, M_SIX_HANDLE, M_NOWAIT);
+		if (buffer == NULL) {
+			error = ENOMEM;
+			goto out_buffer;
+		}
+		error = copyin(uap->buffer, buffer, uap->size);
+		if (error != 0)
+			goto out_buffer;
+	}
+	error = six_channel_send(channel, table->sht_domain_control,
+	    table->sht_domain_generation, buffer, uap->size, desc.sch_tag,
+	    transfer, six_channel_transfer_drop, target);
+	if (error == 0)
+		transfer = NULL;
+out_buffer:
+	free(buffer, M_SIX_HANDLE);
+	six_domain_charge_release(buffer_charge);
+out_transfer:
+	if (transfer != NULL)
+		six_channel_transfer_drop(transfer);
+	goto out_source;
+out_grant_charges:
+	six_domain_charge_release(memory);
+	six_domain_charge_release(handles);
+out_source:
+	six_handle_release(&source);
+out_endpoint:
+	six_handle_release(&endpoint);
+out_table:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+static int
+six_channel_receive_value(struct thread *td,
+    const struct six_handle *user_endpoint, void *buffer, uint32_t capacity,
+    void *user_info, bool with_handle)
 {
 	struct six_handle_table *table;
 	struct six_consumed_handle consumed;
 	struct six_channel_message *message;
 	struct six_channel_info info;
+	struct six_channel_handle_info handle_info;
+	struct six_channel_transfer *transfer;
+	struct six_origin_guards *origins;
+	struct six_authority *authority;
+	struct six_grant *grant;
+	struct six_channel *target;
 	struct six_handle endpoint;
 	size_t needed;
+	bool installed, locked;
 	int error;
 
-	if (uap->capacity > SIX_CHANNEL_DATA_MAX)
+	if (capacity > SIX_CHANNEL_DATA_MAX)
 		return (EINVAL);
-	error = six_handle_copyin(uap->endpoint, &endpoint);
+	error = six_handle_copyin(user_endpoint, &endpoint);
 	if (error != 0)
 		return (error);
 	error = six_handle_table_get(td->td_proc, &table);
@@ -7876,30 +8050,107 @@ sys_six_channel_receive(struct thread *td, struct six_channel_receive_args *uap)
 		goto out_table;
 	memset(&info, 0, sizeof(info));
 	info.sci_size = sizeof(info);
+	memset(&handle_info, 0, sizeof(handle_info));
+	handle_info.sch_size = sizeof(handle_info);
+	installed = false;
+	origins = NULL;
+	authority = NULL;
+	locked = false;
 	error = six_channel_take(consumed.sch_object->so_channel,
 	    table->sht_domain_control, table->sht_domain_generation,
-	    uap->capacity, &message, &needed);
+	    capacity, &message, &needed);
 	if (error == EMSGSIZE) {
 		info.sci_data_size = needed;
-		if (copyout(&info, uap->info, sizeof(info)) != 0)
+		handle_info.sch_data_size = needed;
+		if (copyout(with_handle ? (void *)&handle_info : (void *)&info,
+		    user_info, with_handle ? sizeof(handle_info) : sizeof(info)) != 0)
 			error = EFAULT;
 	} else if (error == 0) {
+		transfer = message->scm_attachment;
+		if (transfer != NULL && !with_handle) {
+			(void)six_channel_message_requeue(message);
+			error = ENOTTY;
+			goto out_handle;
+		}
+		if (transfer != NULL) {
+			grant = transfer->sct_grant;
+			error = six_grant_origins_enter(table, grant, &origins);
+			if (error != 0)
+				goto finish_message;
+			authority = grant->sg_authority;
+			if (authority != consumed.sch_authority) {
+				locked = sx_try_slock(&authority->sa_lock);
+				if (!locked) {
+					error = EAGAIN;
+					goto finish_message;
+				}
+			}
+			if (!six_grant_lineage_live(grant)) {
+				error = ECANCELED;
+				goto finish_message;
+			}
+			target = authority->sa_object->so_type ==
+			    SIX_OBJECT_CHANNEL_RECEIVE ?
+			    authority->sa_object->so_channel : NULL;
+			if (target != NULL)
+				six_channel_root_hold(target);
+			mtx_lock(&table->sht_lock);
+			error = six_handle_install_locked(table, grant,
+			    grant->sg_rights, &handle_info.sch_handle);
+			mtx_unlock(&table->sht_lock);
+			if (error != 0) {
+				if (target != NULL)
+					six_channel_root_drop(target);
+				goto finish_message;
+			}
+			transfer->sct_grant = NULL;
+			installed = true;
+			handle_info.sch_flags = SIX_CHANNEL_INFO_HANDLE;
+		}
 		info.sci_data_size = message->scm_size;
 		info.sci_tag = message->scm_tag;
+		handle_info.sch_data_size = message->scm_size;
+		handle_info.sch_tag = message->scm_tag;
 		if (message->scm_size != 0)
-			error = copyout(message->scm_data, uap->buffer,
+			error = copyout(message->scm_data, buffer,
 			    message->scm_size);
 		if (error == 0)
-			error = copyout(&info, uap->info, sizeof(info));
-		if (error != 0)
+			error = copyout(with_handle ? (void *)&handle_info : (void *)&info,
+			    user_info, with_handle ? sizeof(handle_info) : sizeof(info));
+finish_message:
+		if (locked)
+			sx_sunlock(&authority->sa_lock);
+		six_grant_origins_exit(origins);
+		if (!installed && (error == EFAULT || error == EAGAIN ||
+		    error == EMFILE || error == ENOMEM || error == EDQUOT))
 			(void)six_channel_message_requeue(message);
 		else
 			six_channel_message_drop(message);
 	}
+out_handle:
 	six_handle_release(&consumed);
+	if (installed && error != 0)
+		(void)six_handle_close_value(table, &handle_info.sch_handle);
 out_table:
 	six_handle_table_drop(table);
 	return (error);
+}
+
+int
+sys_six_channel_receive(struct thread *td, struct six_channel_receive_args *uap)
+{
+
+	return (six_channel_receive_value(td, uap->endpoint, uap->buffer,
+	    uap->capacity, uap->info, false));
+}
+
+int
+sys_six_channel_receive_handle(struct thread *td,
+    struct six_channel_receive_handle_args *uap)
+{
+
+	return (six_channel_receive_value(td, uap->endpoint, uap->buffer,
+	    uap->capacity, uap->info, true));
 }
 
 int

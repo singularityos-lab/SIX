@@ -135,7 +135,7 @@ struct six_wait_slot {
 	struct six_wait_entry sws_entry;
 	struct six_grant *sws_grant;
 	struct file *sws_task_file;
-	struct six_wait_link sws_links[4];
+	struct six_wait_link sws_links[5];
 	u_int sws_link_count;
 	struct six_wait_link *sws_origins;
 	struct six_domain_charge *sws_origin_charge;
@@ -4441,7 +4441,7 @@ six_handle_revoke_value(struct six_handle_table *table,
 	struct six_grant *grant;
 	struct six_origin_guards *origins;
 	uint64_t rights;
-	bool device_revoke;
+	bool device_revoke, channel_revoke;
 	bool drain_procdesc_grant, drain_procdesc_tag;
 	int error;
 
@@ -4465,6 +4465,7 @@ six_handle_revoke_value(struct six_handle_table *table,
 	drain_procdesc_grant = false;
 	drain_procdesc_tag = false;
 	device_revoke = false;
+	channel_revoke = false;
 	SIX_HANDLE_TEST_XLOCK(table, &authority->sa_lock,
 	    SIX_HANDLE_TEST_REVOKE_XLOCK);
 	mtx_lock(&table->sht_lock);
@@ -4498,6 +4499,8 @@ six_handle_revoke_value(struct six_handle_table *table,
 		if (error == 0) {
 			grant->sg_revoked = true;
 			grant->sg_generation++;
+			channel_revoke = grant->sg_parent == NULL &&
+			    authority->sa_object->so_channel != NULL;
 			six_wait_notify(authority);
 			if (grant->sg_procdesc_registered) {
 				mac_six_procdesc_grant_revoke_begin(
@@ -4516,6 +4519,8 @@ six_handle_revoke_value(struct six_handle_table *table,
 	}
 	mtx_unlock(&table->sht_lock);
 	sx_xunlock(&authority->sa_lock);
+	if (channel_revoke)
+		six_channel_revoke(authority->sa_object->so_channel);
 	if (drain_procdesc_tag)
 		mac_six_procdesc_tag_revoke_drain(grant->sg_procdesc_tag);
 	else if (drain_procdesc_grant)
@@ -6830,6 +6835,8 @@ six_wait_probe(struct thread *td, struct six_handle_table *table,
 	struct procdesc *pd;
 	struct timespec ts;
 	uint64_t now, rights;
+	size_t bytes;
+	u_int count;
 	int error;
 
 	*value = 0;
@@ -6848,6 +6855,12 @@ six_wait_probe(struct thread *td, struct six_handle_table *table,
 	case SIX_OBJECT_TASK:
 		rights = SIX_RIGHT_TASK_WAIT;
 		break;
+	case SIX_OBJECT_CHANNEL_SEND:
+		rights = SIX_RIGHT_CHANNEL_SEND;
+		break;
+	case SIX_OBJECT_CHANNEL_RECEIVE:
+		rights = SIX_RIGHT_CHANNEL_RECEIVE;
+		break;
 	default:
 		return (ENOTTY);
 	}
@@ -6857,6 +6870,20 @@ six_wait_probe(struct thread *td, struct six_handle_table *table,
 		return (error);
 	if (consumed.sch_grant != slot->sws_grant) {
 		error = ESTALE;
+		goto out;
+	}
+	if (object->so_type == SIX_OBJECT_CHANNEL_SEND ||
+	    object->so_type == SIX_OBJECT_CHANNEL_RECEIVE) {
+		if (object->so_type == SIX_OBJECT_CHANNEL_SEND)
+			error = six_channel_space(object->so_channel,
+			    table->sht_domain_control, table->sht_domain_generation,
+			    slot->sws_entry.swe_value, &count);
+		else
+			error = six_channel_pending(object->so_channel,
+			    table->sht_domain_control, table->sht_domain_generation,
+			    &count, &bytes);
+		if (error == 0)
+			*value = count;
 		goto out;
 	}
 	if (object->so_type == SIX_OBJECT_EVENT) {
@@ -7075,7 +7102,9 @@ sys_six_wait_many(struct thread *td, struct six_wait_many_args *uap)
 		if ((object->so_type != SIX_OBJECT_EVENT &&
 		    object->so_type != SIX_OBJECT_TIMER &&
 		    object->so_type != SIX_OBJECT_PORTAL_REQUEST &&
-		    object->so_type != SIX_OBJECT_TASK) ||
+		    object->so_type != SIX_OBJECT_TASK &&
+		    object->so_type != SIX_OBJECT_CHANNEL_SEND &&
+		    object->so_type != SIX_OBJECT_CHANNEL_RECEIVE) ||
 		    (i == uap->count && object->so_type != SIX_OBJECT_EVENT)) {
 			error = ENOTTY;
 			goto out_links;
@@ -7083,7 +7112,10 @@ sys_six_wait_many(struct thread *td, struct six_wait_many_args *uap)
 		if ((object->so_type == SIX_OBJECT_EVENT &&
 		    slot->sws_entry.swe_value == 0) ||
 		    (object->so_type != SIX_OBJECT_EVENT &&
-		    slot->sws_entry.swe_value != 0)) {
+		    object->so_type != SIX_OBJECT_CHANNEL_SEND &&
+		    slot->sws_entry.swe_value != 0) ||
+		    (object->so_type == SIX_OBJECT_CHANNEL_SEND &&
+		    slot->sws_entry.swe_value > SIX_CHANNEL_DATA_MAX)) {
 			error = EINVAL;
 			goto out_links;
 		}
@@ -7091,6 +7123,11 @@ sys_six_wait_many(struct thread *td, struct six_wait_many_args *uap)
 		six_wait_link(&slot->sws_links[1], &request->swr_waiter,
 		    slot->sws_grant->sg_authority);
 		slot->sws_link_count = 2;
+		if (object->so_channel != NULL) {
+			six_channel_wait_link(object->so_channel,
+			    &request->swr_waiter, &slot->sws_links[2]);
+			slot->sws_link_count = 5;
+		}
 		error = six_wait_origins_link(table, &request->swr_waiter, slot);
 		if (error != 0)
 			goto out_links;

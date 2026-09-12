@@ -3,6 +3,7 @@
  */
 
 #include <sys/param.h>
+#include <sys/condvar.h>
 #include <sys/errno.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
@@ -34,6 +35,7 @@ struct six_channel {
 	LIST_ENTRY(six_channel) sc_link;
 	u_int sc_refs;
 	struct mtx sc_lock;
+	struct cv sc_drain;
 	struct six_domain *sc_domain;
 	struct six_domain *sc_sender;
 	struct six_domain_charge *sc_memory;
@@ -126,6 +128,7 @@ six_channel_create(struct six_domain *domain, uint64_t generation,
 	}
 	refcount_init(&channel->sc_refs, 1);
 	mtx_init(&channel->sc_lock, "six channel", NULL, MTX_DEF);
+	cv_init(&channel->sc_drain, "six receive");
 	TAILQ_INIT(&channel->sc_packets);
 	channel->sc_domain = domain;
 	six_domain_hold(domain);
@@ -169,6 +172,7 @@ six_channel_message_drop(struct six_channel_message *message)
 		KASSERT(channel->sc_receiving == packet,
 		    ("SIX channel receive ownership lost"));
 		channel->sc_receiving = NULL;
+		cv_broadcast(&channel->sc_drain);
 		channel->sc_count--;
 		channel->sc_bytes -= message->scm_size;
 		six_wait_notify(channel);
@@ -203,6 +207,7 @@ six_channel_message_requeue(struct six_channel_message *message)
 	error = channel->sc_closed ? ECANCELED : 0;
 	if (error == 0) {
 		channel->sc_receiving = NULL;
+		cv_broadcast(&channel->sc_drain);
 		packet->scp_channel = NULL;
 		effects[0] = packet->scp_effects[0];
 		effects[1] = packet->scp_effects[1];
@@ -241,6 +246,17 @@ six_channel_close(struct six_channel *channel)
 }
 
 void
+six_channel_revoke(struct six_channel *channel)
+{
+
+	six_channel_close(channel);
+	mtx_lock(&channel->sc_lock);
+	while (channel->sc_receiving != NULL)
+		cv_wait(&channel->sc_drain, &channel->sc_lock);
+	mtx_unlock(&channel->sc_lock);
+}
+
+void
 six_channel_shutdown_send(struct six_channel *channel)
 {
 
@@ -265,6 +281,7 @@ six_channel_drop(struct six_channel *channel)
 	domain = channel->sc_domain;
 	sender = channel->sc_sender;
 	memory = channel->sc_memory;
+	cv_destroy(&channel->sc_drain);
 	mtx_destroy(&channel->sc_lock);
 	free(channel, M_SIX_CHANNEL);
 	six_domain_charge_release(memory);
@@ -438,4 +455,40 @@ six_channel_pending(struct six_channel *channel, struct six_domain *subject,
 	mtx_unlock(&channel->sc_lock);
 	six_channel_exit(effects);
 	return (error);
+}
+
+int
+six_channel_space(struct six_channel *channel, struct six_domain *subject,
+    uint64_t generation, size_t size, u_int *count)
+{
+	struct six_domain_effect effects[2];
+	int error;
+
+	if (count == NULL || size > SIX_CHANNEL_MAX_PAYLOAD ||
+	    size > channel->sc_byte_limit)
+		return (EINVAL);
+	*count = 0;
+	error = six_channel_enter(channel, subject, generation, true, effects);
+	if (error != 0)
+		return (error);
+	mtx_lock(&channel->sc_lock);
+	if (channel->sc_closed)
+		error = ECANCELED;
+	else if (channel->sc_send_closed)
+		error = EPIPE;
+	else if (size <= channel->sc_byte_limit - channel->sc_bytes)
+		*count = channel->sc_count_limit - channel->sc_count;
+	mtx_unlock(&channel->sc_lock);
+	six_channel_exit(effects);
+	return (error);
+}
+
+void
+six_channel_wait_link(struct six_channel *channel, struct six_waiter *waiter,
+    struct six_wait_link *links)
+{
+
+	six_wait_link(&links[0], waiter, channel);
+	six_wait_link(&links[1], waiter, channel->sc_sender);
+	six_wait_link(&links[2], waiter, channel->sc_domain);
 }

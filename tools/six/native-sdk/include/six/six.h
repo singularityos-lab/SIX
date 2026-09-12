@@ -16,7 +16,7 @@
 #include <sys/six_abi.h>
 
 #define	SIX_SDK_VERSION_MAJOR	1
-#define	SIX_SDK_VERSION_MINOR	16
+#define	SIX_SDK_VERSION_MINOR	17
 #define	SIX_STATUS_OK		0
 
 typedef uint32_t six_status_t;

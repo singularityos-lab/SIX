@@ -36,6 +36,7 @@
 
 #include <security/mac_six/mac_six.h>
 #include <six/six_channel.h>
+#include <six/six_wait.h>
 #endif
 
 #include <security/mac_six/six_domain.h>
@@ -504,6 +505,9 @@ six_domain_quarantine(struct six_domain *domain)
 	mtx_lock(&domain->sdm_lock);
 	if (domain->sdm_state == SIX_DOMAIN_ACTIVE)
 		domain->sdm_state = SIX_DOMAIN_REVOKING;
+#ifndef SIX_DOMAIN_HOST_HARNESS
+	six_wait_notify(domain);
+#endif
 	cv_broadcast(&domain->sdm_drain);
 	mtx_unlock(&domain->sdm_lock);
 }

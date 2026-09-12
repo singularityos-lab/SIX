@@ -23,6 +23,17 @@
 #define	MAC_SIX_PROCDESC_RIGHTS_ALL	(MAC_SIX_PROCDESC_OBSERVE | \
 					 MAC_SIX_PROCDESC_CONTROL)
 
+#define	MAC_SIX_RESOURCE_READ		UINT64_C(0x0001)
+#define	MAC_SIX_RESOURCE_WRITE		UINT64_C(0x0002)
+#define	MAC_SIX_RESOURCE_POLL		UINT64_C(0x0004)
+#define	MAC_SIX_RESOURCE_STAT		UINT64_C(0x0008)
+#define	MAC_SIX_RESOURCE_CONTROL	UINT64_C(0x0010)
+#define	MAC_SIX_RESOURCE_ACCEPT	UINT64_C(0x0020)
+#define	MAC_SIX_RESOURCE_DELIVER	UINT64_C(0x0040)
+#define	MAC_SIX_RESOURCE_MAP		UINT64_C(0x0080)
+#define	MAC_SIX_RESOURCE_MUTATE	UINT64_C(0x0100)
+#define	MAC_SIX_RESOURCE_RIGHTS_ALL	UINT64_C(0x01ff)
+
 enum mac_six_grant_set_state {
 	MAC_SIX_GRANT_SET_ACTIVE = 1,
 	MAC_SIX_GRANT_SET_REVOKING,
@@ -30,10 +41,16 @@ enum mac_six_grant_set_state {
 };
 
 struct six_grant_set;
+struct six_resource_guard;
 struct mac_six_procdesc_grant;
 struct mac_six_procdesc_tag;
+struct six_resource_key;
+struct six_resource_tag;
+struct label;
+struct shmfd;
 struct thread;
 struct ucred;
+struct vnode;
 
 struct mac_six_subject_token {
 	uint64_t	mst_principal_id;
@@ -87,12 +104,32 @@ int	mac_six_cred_verify(const struct ucred *, struct six_grant_set *,
 bool	mac_six_cred_is_managed(const struct ucred *);
 int	mac_six_subject_token(const struct ucred *,
 	    struct mac_six_subject_token *);
+int	mac_six_subject_acquire(const struct ucred *,
+	    struct mac_six_subject_token *, struct six_grant_set **);
 bool	mac_six_cred_managed(const struct ucred *);
 int	mac_six_process_check(const struct ucred *, const struct ucred *);
+
+int	mac_six_vnode_resource_acquire(struct vnode *,
+	    const struct six_resource_key *, struct six_resource_tag **);
+int	mac_six_vnode_resource_persist(struct vnode *,
+	    const struct six_resource_key *, struct six_resource_tag **);
+int	mac_six_vnode_resource_hold(struct vnode *, uint32_t,
+	    struct six_resource_tag **);
+int	mac_six_resource_label_grant(struct label *, const struct ucred *,
+	    const struct ucred *, uint64_t);
+int	mac_six_resource_label_import(struct label *, const struct ucred *,
+	    uint32_t);
+void	mac_six_resource_label_revoke(struct label *);
 
 int	mac_six_effect_guard_enter(struct six_grant_set *, uint64_t,
 	    uint64_t, struct mac_six_effect_guard *);
 void	mac_six_effect_guard_exit(struct mac_six_effect_guard *);
+int	mac_six_vnode_mapping_enter(const struct ucred *, struct vnode *,
+	    int, int, struct six_resource_guard *);
+int	mac_six_device_ioctl_enter(const struct ucred *, struct vnode *, u_long,
+	    struct six_resource_guard *);
+int	mac_six_posixshm_mapping_enter(const struct ucred *, struct shmfd *,
+	    int, int, struct six_resource_guard *);
 
 int	mac_six_procdesc_tag_alloc(const struct ucred *,
 	    struct mac_six_procdesc_tag **);

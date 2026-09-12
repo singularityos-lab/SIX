@@ -66,6 +66,13 @@ typedef void pgo_getvp_t(vm_object_t object, struct vnode **vpp,
     bool *vp_heldp);
 typedef void pgo_freespace_t(vm_object_t object, vm_pindex_t start,
     vm_size_t size);
+/*
+ * Runs with the object write-locked after radix insertion but before resident
+ * publication.  It must not wait for memory.  FALSE rolls the radix insertion
+ * back.
+ */
+typedef boolean_t pgo_page_insert_pre_t(vm_object_t object,
+    vm_pindex_t pindex);
 typedef void pgo_page_inserted_t(vm_object_t object, vm_page_t m);
 typedef void pgo_page_removed_t(vm_object_t object, vm_page_t m);
 typedef boolean_t pgo_can_alloc_page_t(vm_object_t object, vm_pindex_t pindex);
@@ -87,6 +94,7 @@ struct pagerops {
 	pgo_mightbedirty_t	*pgo_mightbedirty;
 	pgo_getvp_t		*pgo_getvp;
 	pgo_freespace_t		*pgo_freespace;
+	pgo_page_insert_pre_t	*pgo_page_insert_pre;
 	pgo_page_inserted_t	*pgo_page_inserted;
 	pgo_page_removed_t	*pgo_page_removed;
 	pgo_can_alloc_page_t	*pgo_can_alloc_page;
@@ -250,6 +258,15 @@ vm_pager_freespace(vm_object_t object, vm_pindex_t start,
 	method = pagertab[object->type]->pgo_freespace;
 	if (method != NULL)
 		method(object, start, size);
+}
+
+static __inline boolean_t
+vm_pager_page_insert_pre(vm_object_t object, vm_pindex_t pindex)
+{
+	pgo_page_insert_pre_t *method;
+
+	method = pagertab[object->type]->pgo_page_insert_pre;
+	return (method != NULL ? method(object, pindex) : TRUE);
 }
 
 static __inline void

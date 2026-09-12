@@ -28,29 +28,11 @@
 #ifndef _SIX_EVLOG_H_
 #define _SIX_EVLOG_H_
 
-#include <sys/types.h>
-
-#define	SIX_EVLOG_MAGIC		0x53495845u	/* "SIXE" */
-#define	SIX_EVLOG_VERSION	1u
-#define	SIX_EVLOG_MAX		64
-#define	SIX_EVLOG_DIGEST_LEN	32
-#define	SIX_EVLOG_DESC_LEN	48
-
-struct six_evlog_entry {
-	uint32_t	se_pcr;
-	uint32_t	se_evtype;
-	uint8_t		se_digest[SIX_EVLOG_DIGEST_LEN];
-	char		se_desc[SIX_EVLOG_DESC_LEN];
-};
-
-struct six_evlog_hdr {
-	uint32_t	sh_magic;
-	uint32_t	sh_version;
-	uint32_t	sh_count;
-	uint32_t	sh_reserved;
-};
+#include <sys/six_evlog.h>
 
 void	six_evlog_init(void);
+void	six_evlog_set_initial(const unsigned char initial
+	    [SIX_EVLOG_INITIAL_COUNT][SIX_EVLOG_DIGEST_LEN]);
 void	six_evlog_record(uint32_t pcr, uint32_t evtype,
 	    const unsigned char *digest, size_t dlen, const char *desc);
 void	six_evlog_export(void);

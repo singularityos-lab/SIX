@@ -33,6 +33,7 @@ six_set_syscall_retval(struct thread *td, int error)
 	case ENOMEM:
 	case EMFILE:
 	case ENFILE:
+	case EDQUOT:
 		error = SIX_STATUS_RESOURCE_EXHAUSTED;
 		break;
 	case EBADF:

@@ -3897,7 +3897,10 @@ kern/kern_sx.c			standard
 kern/kern_synch.c		standard
 kern/kern_syscalls.c		standard
 six/six_exec.c			optional six
+six/six_device.c		optional six
 six/six_handle.c		optional six
+six/six_portal.c		optional six
+six/six_wait.c			optional six
 six/six_linux_policy.c		optional six compat_linux
 six/six_tpm.c			optional six_tpm
 six/six_sxi_launch.c		optional six
@@ -5296,6 +5299,7 @@ security/mac_priority/mac_priority.c	optional mac_priority
 security/mac_seeotheruids/mac_seeotheruids.c optional mac_seeotheruids
 security/mac_six/mac_six.c	optional mac_six six
 security/mac_six/six_domain.c	optional mac_six six
+security/mac_six/six_resource.c	optional mac_six six
 security/mac_stub/mac_stub.c	optional mac_stub
 security/mac_test/mac_test.c	optional mac_test
 security/mac_grantbylabel/mac_grantbylabel.c		optional mac_grantbylabel

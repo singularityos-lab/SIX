@@ -489,11 +489,14 @@ tpm2_unseal(uint32_t itemhandle, uint32_t session, uint8_t *out,
 		return (EIO);
 	avail = (outlen != NULL) ? *outlen : 0;
 	if (out != NULL && avail > 0) {
-		size_t n = (dlen < avail) ? dlen : avail;
-
-		memcpy(out, rsp + p, n);
+		if (dlen > avail) {
+			if (outlen != NULL)
+				*outlen = dlen;
+			return (EMSGSIZE);
+		}
+		memcpy(out, rsp + p, dlen);
 		if (outlen != NULL)
-			*outlen = n;
+			*outlen = dlen;
 	} else if (outlen != NULL) {
 		*outlen = dlen;
 	}

@@ -37,6 +37,7 @@
 #endif
 
 #define	SXI_IMPORT_CRASH_STATUS	86
+#define	SXI_IMPORT_CONTROL_MAX	SXI_V1_MANIFEST_MAX
 #define	SXI_IMPORT_DEPTH_MAX	256
 #define	SXI_IMPORT_MARKER_MAGIC	"SIX-SXI-IMPORT-v1\n"
 #define	SXI_IMPORT_RECOVERY_BATCH	64
@@ -565,6 +566,11 @@ digest_source_control(struct sxi_import *import, int parent,
 	descriptor = -1;
 	if (open_control_file(import, parent, name, &descriptor, &before) != 0)
 		return (-1);
+	if (before.st_size <= 0 ||
+	    (uintmax_t)before.st_size > SXI_IMPORT_CONTROL_MAX) {
+		(void)close(descriptor);
+		return (import_fail(import, "SXI_IMPORT_CONTROL_SIZE"));
+	}
 	result = digest_descriptor(import, descriptor, &before, digest);
 	if (close(descriptor) == -1 && result == 0)
 		result = import_fail(import, "SXI_IMPORT_CLOSE");
@@ -611,11 +617,17 @@ copy_control_file(struct sxi_import *import, int source_parent,
 	int source, target, result;
 
 	digest = NULL;
+	source = -1;
 	target = -1;
 	result = -1;
 	if (open_control_file(import, source_parent, name, &source,
 	    &before) != 0 || source == -1)
 		goto done;
+	if (before.st_size <= 0 ||
+	    (uintmax_t)before.st_size > SXI_IMPORT_CONTROL_MAX) {
+		(void)import_fail(import, "SXI_IMPORT_CONTROL_SIZE");
+		goto done;
+	}
 	target = openat(target_parent, name, O_WRONLY | O_CLOEXEC | O_CREAT |
 	    O_EXCL | O_NOFOLLOW, 0600);
 	if (target == -1) {

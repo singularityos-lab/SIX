@@ -3,7 +3,7 @@
 #
 # Attempt to unseal the SIX boot secret against the LIVE PCR state and
 # report the outcome.  Mirrors exactly what the kernel does in
-# six_tpm_launch_gate(): a policy session bound to the current PCR 7,8,9,11
+# six_tpm_launch_gate(): a policy session bound to the current PCR 7-11
 # followed by TPM2_Unseal of the persistent object.
 #
 # This is the harness oracle for Phase 2.3:
@@ -23,7 +23,7 @@
 #
 set -eu
 
-pcr_list="sha256:7,8,9,11"
+pcr_list="sha256:7,8,9,10,11"
 nopcr=0
 if [ "${1:-}" = "--nopcr" ]; then
 	nopcr=1

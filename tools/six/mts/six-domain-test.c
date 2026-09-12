@@ -242,10 +242,10 @@ static void
 six_test_policy_epoch(void)
 {
 	struct six_domain_controller controller;
-	struct six_domain_config config;
+	struct six_domain_config config, other_config;
 	struct six_domain_request request, replay;
 	struct six_domain_effect effect;
-	struct six_domain *domain;
+	struct six_domain *domain, *other;
 
 	domain = six_test_domain(&config, 4, &controller);
 	if (domain == NULL)
@@ -257,26 +257,40 @@ six_test_policy_epoch(void)
 
 	CHECK(six_domain_request_begin(domain, 1, 1, &request) == 0);
 	CHECK(six_domain_advance_epoch(&controller, 2) == 0);
-	CHECK(six_domain_request_complete(&request) == ESTALE);
+	CHECK(six_domain_request_complete(domain, &request) == ESTALE);
 	/* A duplicate completion is refused and holds no domain pointer. */
-	CHECK(six_domain_request_complete(&request) == EALREADY);
+	CHECK(six_domain_request_complete(domain, &request) == EALREADY);
 	CHECK(request.sdr_domain == NULL);
 	CHECK(request.sdr_state == SIX_DOMAIN_REQUEST_RETIRED);
 	/* Cancelling a retired token is a no-op, not a second release. */
-	CHECK(six_domain_request_cancel(&request) == EALREADY);
+	CHECK(six_domain_request_cancel(domain, &request) == EALREADY);
 	CHECK(request.sdr_state == SIX_DOMAIN_REQUEST_RETIRED);
 
 	CHECK(six_domain_request_begin(domain, 1, 2, &replay) == 0);
-	CHECK(six_domain_request_complete(&replay) == 0);
-	CHECK(six_domain_request_complete(&replay) == EALREADY);
+	CHECK(six_domain_request_complete(domain, &replay) == 0);
+	CHECK(six_domain_request_complete(domain, &replay) == EALREADY);
 	CHECK(replay.sdr_domain == NULL);
 
 	/* A token that was never begun is rejected, not treated as retired. */
 	memset(&replay, 0, sizeof(replay));
-	CHECK(six_domain_request_complete(&replay) == EINVAL);
-	CHECK(six_domain_request_complete(NULL) == EINVAL);
-	CHECK(six_domain_request_cancel(&replay) == EINVAL);
-	CHECK(six_domain_request_cancel(NULL) == EINVAL);
+	CHECK(six_domain_request_complete(domain, &replay) == EINVAL);
+	CHECK(six_domain_request_complete(domain, NULL) == EINVAL);
+	CHECK(six_domain_request_complete(NULL, &replay) == EINVAL);
+	CHECK(six_domain_request_cancel(domain, &replay) == EINVAL);
+	CHECK(six_domain_request_cancel(domain, NULL) == EINVAL);
+	CHECK(six_domain_request_cancel(NULL, &replay) == EINVAL);
+
+	/* A different domain cannot claim or settle this domain's token. */
+	six_test_config(&other_config, six_test_domain_id + 99, 1, 1, 4);
+	other = six_domain_alloc(&other_config);
+	CHECK(other != NULL);
+	mac_six_grant_set_drop(other_config.sdc_grant_set);
+	CHECK(six_domain_request_begin(domain, 1, 2, &replay) == 0);
+	CHECK(six_domain_request_complete(other, &replay) == EINVAL);
+	CHECK(replay.sdr_state == SIX_DOMAIN_REQUEST_PENDING &&
+	    replay.sdr_domain == domain);
+	CHECK(six_domain_request_cancel(domain, &replay) == 0);
+	six_domain_drop(other);
 
 	/* Idempotent forward, refused backward, refused at zero. */
 	CHECK(six_domain_advance_epoch(&controller, 2) == 0);
@@ -327,6 +341,7 @@ six_test_start_release(struct six_test_start *start, u_int racers)
 }
 
 struct six_test_request_race {
+	struct six_domain *srr_domain;
 	struct six_domain_request *srr_request;
 	struct six_test_start *srr_start;
 	u_int		srr_generation;
@@ -342,9 +357,16 @@ six_test_request_worker(void *argument)
 	race = argument;
 	six_test_start_wait(race->srr_start, race->srr_generation);
 	if (race->srr_cancel)
-		race->srr_error = six_domain_request_cancel(race->srr_request);
+		race->srr_error = six_domain_request_cancel(race->srr_domain,
+		    race->srr_request);
 	else
-		race->srr_error = six_domain_request_complete(race->srr_request);
+		race->srr_error = six_domain_request_complete(race->srr_domain,
+		    race->srr_request);
+	if (race->srr_error == EALREADY &&
+	    (atomic_load_acq_int(&race->srr_request->sdr_state) !=
+	    SIX_DOMAIN_REQUEST_RETIRED ||
+	    race->srr_request->sdr_domain != NULL))
+		race->srr_error = EBUSY;
 	return (NULL);
 }
 
@@ -372,6 +394,7 @@ six_test_request_race(void)
 		CHECK(six_domain_request_begin(domain, 1, 1, &request) == 0);
 		memset(&start, 0, sizeof(start));
 		for (index = 0; index < SIX_TEST_REQUEST_RACERS; index++) {
+			race[index].srr_domain = domain;
 			race[index].srr_request = &request;
 			race[index].srr_start = &start;
 			race[index].srr_generation = 0;
@@ -401,6 +424,7 @@ six_test_request_race(void)
 		CHECK(six_domain_request_begin(domain, 1, 1, &request) == 0);
 		memset(&start, 0, sizeof(start));
 		for (index = 0; index < SIX_TEST_REQUEST_RACERS; index++) {
+			race[index].srr_domain = domain;
 			race[index].srr_request = &request;
 			race[index].srr_start = &start;
 			race[index].srr_generation = 0;
@@ -651,6 +675,101 @@ six_test_release_races(void)
 	six_domain_drop(domain);
 }
 
+#define	SIX_TEST_CHURN_RACERS	8
+#define	SIX_TEST_CHURN_ROUNDS	256
+
+struct six_test_churn_work {
+	struct six_domain *scw_domain;
+	pthread_barrier_t *scw_barrier;
+	u_int		scw_index;
+	u_int		scw_failures;
+};
+
+static void *
+six_test_churn_worker(void *argument)
+{
+	struct six_test_churn_work *work;
+	struct six_domain_charge *charge;
+	struct six_domain_effect effect;
+	struct six_domain_request request;
+	u_int round;
+	int error;
+
+	work = argument;
+	(void)pthread_barrier_wait(work->scw_barrier);
+	for (round = 0; round < SIX_TEST_CHURN_ROUNDS; round++) {
+		charge = NULL;
+		error = six_domain_charge_acquire(work->scw_domain,
+		    SIX_DOMAIN_CHARGE_TASK, 1, 1, &charge);
+		if (error != 0) {
+			work->scw_failures++;
+			continue;
+		}
+		error = six_domain_effect_enter(work->scw_domain, 1, 1,
+		    &effect);
+		if (error != 0) {
+			work->scw_failures++;
+			six_domain_charge_release(charge);
+			continue;
+		}
+		error = six_domain_request_begin(work->scw_domain, 1, 1,
+		    &request);
+		if (error == 0) {
+			if (((round + work->scw_index) & 1) == 0)
+				error = six_domain_request_complete(work->scw_domain,
+				    &request);
+			else
+				error = six_domain_request_cancel(work->scw_domain,
+				    &request);
+		}
+		if (error != 0)
+			work->scw_failures++;
+		six_domain_effect_exit(&effect);
+		six_domain_charge_release(charge);
+	}
+	return (NULL);
+}
+
+/* Acquisitions and releases churn together instead of running in phases. */
+static void
+six_test_bidirectional_churn(void)
+{
+	struct six_test_churn_work work[SIX_TEST_CHURN_RACERS];
+	struct six_domain_controller controller;
+	struct six_domain_config config;
+	struct six_domain_status status;
+	pthread_barrier_t barrier;
+	pthread_t thread[SIX_TEST_CHURN_RACERS];
+	struct six_domain *domain;
+	u_int index;
+
+	domain = six_test_domain(&config, SIX_TEST_CHURN_RACERS, &controller);
+	if (domain == NULL)
+		return;
+	(void)pthread_barrier_init(&barrier, NULL, SIX_TEST_CHURN_RACERS);
+	for (index = 0; index < SIX_TEST_CHURN_RACERS; index++) {
+		work[index].scw_domain = domain;
+		work[index].scw_barrier = &barrier;
+		work[index].scw_index = index;
+		work[index].scw_failures = 0;
+		CHECK(pthread_create(&thread[index], NULL,
+		    six_test_churn_worker, &work[index]) == 0);
+	}
+	for (index = 0; index < SIX_TEST_CHURN_RACERS; index++) {
+		CHECK(pthread_join(thread[index], NULL) == 0);
+		CHECK(work[index].scw_failures == 0);
+	}
+	(void)pthread_barrier_destroy(&barrier);
+	six_domain_snapshot(domain, &status);
+	CHECK(status.sds_used[SIX_DOMAIN_CHARGE_TASK] == 0 &&
+	    status.sds_used[SIX_DOMAIN_CHARGE_REQUEST] == 0 &&
+	    status.sds_active_effects == 0 &&
+	    status.sds_pending_requests == 0 && status.sds_references == 2);
+	CHECK(six_domain_teardown(&controller) == 0);
+	six_domain_controller_release(&controller);
+	six_domain_drop(domain);
+}
+
 struct six_test_teardown_work {
 	struct six_domain_controller *stw_controller;
 	int		stw_error;
@@ -696,7 +815,7 @@ six_test_teardown(void)
 	struct six_domain_effect effect;
 	struct six_domain_charge *charge;
 	struct six_domain_status status;
-	struct six_domain_request request;
+	struct six_domain_request pending, refused;
 	struct six_domain *domain;
 	pthread_t thread, threads[2];
 	unsigned int index;
@@ -705,6 +824,7 @@ six_test_teardown(void)
 	if (domain == NULL)
 		return;
 
+	CHECK(six_domain_request_begin(domain, 1, 1, &pending) == 0);
 	/* An effect guard holds teardown in REVOKING until it linearizes. */
 	CHECK(six_domain_effect_enter(domain, 1, 1, &effect) == 0);
 	work.stw_controller = &controller;
@@ -719,13 +839,17 @@ six_test_teardown(void)
 	CHECK(six_domain_charge_acquire(domain, SIX_DOMAIN_CHARGE_TASK, 1, 1,
 	    &charge) == ECANCELED);
 	CHECK(charge == NULL);
-	CHECK(six_domain_request_begin(domain, 1, 1, &request) == ECANCELED);
+	CHECK(six_domain_request_begin(domain, 1, 1, &refused) == ECANCELED);
 	six_domain_effect_exit(&effect);
 	CHECK(pthread_join(thread, NULL) == 0);
 	CHECK(work.stw_error == 0);
 	six_domain_snapshot(domain, &status);
 	CHECK(status.sds_state == (uint32_t)SIX_DOMAIN_DEAD);
 	CHECK(status.sds_active_effects == 0);
+	CHECK(status.sds_pending_requests == 0);
+	CHECK(pending.sdr_state == SIX_DOMAIN_REQUEST_RETIRED);
+	CHECK(pending.sdr_domain == NULL);
+	CHECK(six_domain_request_cancel(domain, &pending) == EALREADY);
 
 	/* Everything stays refused after DEAD, including a repeat teardown. */
 	CHECK(six_domain_effect_enter(domain, 1, 1, &effect) == ECANCELED);
@@ -877,10 +1001,8 @@ six_test_generation_reuse(void)
 	CHECK(six_domain_successor(&controller, &successor_config,
 	    &successor) == EBUSY);
 	six_domain_charge_release(charge);
-	/* An abandoned request still counts against reuse. */
-	CHECK(six_domain_successor(&controller, &successor_config,
-	    &successor) == EBUSY);
-	CHECK(six_domain_request_cancel(&request) == 0);
+	/* Teardown settled the abandoned request before reporting DEAD. */
+	CHECK(six_domain_request_cancel(domain, &request) == EALREADY);
 	six_domain_snapshot(domain, &status);
 	CHECK(status.sds_references == 2);
 
@@ -1080,6 +1202,7 @@ main(void)
 	six_test_request_race();
 	six_test_budget();
 	six_test_release_races();
+	six_test_bidirectional_churn();
 	six_test_teardown();
 	six_test_partial_teardown();
 	six_test_generation_reuse();
@@ -1098,7 +1221,8 @@ main(void)
 	}
 	(void)printf("SIX_S2_DOMAIN_OK checks=%u control=1 stale=1 "
 	    "epoch_precheck=1 epoch=1 "
-	    "request_race=1 budget=1 release_races=1 teardown=1 rollback=1 "
+	    "request_race=1 budget=1 release_races=1 bidirectional_churn=1 "
+	    "teardown=1 rollback=1 "
 	    "reuse=1 "
 	    "successor_single_use=1 "
 	    "successor_race=1 leaked=0\n", six_test_checks);

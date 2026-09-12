@@ -73,6 +73,9 @@ static const struct fp_flag flags_table[] = {
 	{"six_launch_root", VERIEXEC_SIX_LAUNCH_ROOT},
 	{"six_compat_image", VERIEXEC_SIX_COMPAT_IMAGE},
 	{"six_launch_sxi", VERIEXEC_SIX_LAUNCH_SXI},
+	{"six_sxi_manifest", VERIEXEC_SIX_SXI_MANIFEST},
+	{"six_sxi_publisher", VERIEXEC_SIX_SXI_PUBLISHER},
+	{"six_sxi_admission", VERIEXEC_SIX_SXI_ADMISSION},
 	{NULL, 0}
 };
 

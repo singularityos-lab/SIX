@@ -35,8 +35,9 @@ migrate=$root/sys/vm/six_mts_migrate.c
 test_src=$root/tools/six/mts/six-mts-pager-test.c
 build=$root/tools/six/build-mts-pager-tests.sh
 coverage=$root/tools/six/check-mts-lock-coverage.py
+reservation=$root/tools/six/check-mts-reservation.py
 
-expected='SIX_MTS_PAGER_OK checks=57 p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 p2c=1 '
+expected='SIX_MTS_PAGER_OK checks=72 p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 p2c=1 p2d=1 '
 expected="${expected}p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0"
 
 run_env()
@@ -88,6 +89,7 @@ if ! python3 -B "$coverage" "$pager" "$test_src"; then
 	echo "lock-coverage check failed" >&2
 	exit 1
 fi
+python3 -B "$reservation" "$root"
 
 # ---- R3/R4: mutation gates ---------------------------------------------
 #
@@ -160,15 +162,19 @@ mutant=$work/p1-n1.c
 python3 -B - "$pager" "$mutant" <<'PY'
 import pathlib, sys
 src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
-old = """\t\tmtx_lock(&sc->sm_lock);
-\t\tmtx_assert(&sc->sm_lock, MA_OWNED);
-\t\tSLIST_INSERT_HEAD(&sc->sm_charges, node, scn_link);
-\t\tsc->sm_charged += PAGE_SIZE;
-\t\tmtx_unlock(&sc->sm_lock);
+old = """\tmtx_lock(&sc->sm_lock);
+\tmtx_assert(&sc->sm_lock, MA_OWNED);
+\tSLIST_INSERT_HEAD(&sc->sm_charges, node, scn_link);
+\tsc->sm_charged += PAGE_SIZE;
+\tif (reserve)
+\t\tsc->sm_reserved++;
+\tmtx_unlock(&sc->sm_lock);
 """
-new = """\t\tmtx_assert(&sc->sm_lock, MA_OWNED);
-\t\tSLIST_INSERT_HEAD(&sc->sm_charges, node, scn_link);
-\t\tsc->sm_charged += PAGE_SIZE;
+new = """\tmtx_assert(&sc->sm_lock, MA_OWNED);
+\tSLIST_INSERT_HEAD(&sc->sm_charges, node, scn_link);
+\tsc->sm_charged += PAGE_SIZE;
+\tif (reserve)
+\t\tsc->sm_reserved++;
 """
 if src.count(old) != 1:
     raise SystemExit("P1-N1 anchor count != 1")
@@ -214,8 +220,8 @@ mutant=$work/p1-n3.c
 python3 -B - "$pager" "$mutant" <<'PY'
 import pathlib, sys
 src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
-old = "\t\tsc->sm_charged += PAGE_SIZE;\n"
-new = "\t\tsc->sm_charged = PAGE_SIZE;\n"
+old = "\tsc->sm_charged += PAGE_SIZE;\n"
+new = "\tsc->sm_charged = PAGE_SIZE;\n"
 if src.count(old) != 1:
     raise SystemExit("P1-N3 anchor count != 1")
 pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")
@@ -254,8 +260,10 @@ mutant=$work/p2-n1.c
 python3 -B - "$pager" "$mutant" <<'PY'
 import pathlib, sys
 src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
-old = """\tif (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] + PAGE_SIZE >
-\t    status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY])
+old = """\tif (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] >
+\t    status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY] ||
+\t    PAGE_SIZE > status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY] -
+\t    status.sds_used[SIX_DOMAIN_CHARGE_MEMORY])
 \t\treturn (FALSE);
 """
 new = "\t(void)status;\n"
@@ -270,23 +278,24 @@ mutant=$work/p2-n2.c
 python3 -B - "$pager" "$mutant" <<'PY'
 import pathlib, sys
 src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
-old = "\tif (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] + PAGE_SIZE >\n"
-new = "\tif (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] + PAGE_SIZE >=\n"
+old = "\t    PAGE_SIZE > status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY] -\n"
+new = "\t    PAGE_SIZE >= status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY] -\n"
 if src.count(old) != 1:
     raise SystemExit("P2-N2 anchor count != 1")
 pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")
 PY
 gate_mutant p2-n2 "$mutant" 0 SIX_MTS_CHECK_FAIL
 
-# P2-N3: drop the double-count guard in page_inserted.
+# P2-N3: drop the swap-backing guard in the authoritative reservation.
 mutant=$work/p2-n3.c
 python3 -B - "$pager" "$mutant" <<'PY'
 import pathlib, sys
 src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
-old = """\tif (!vm_pager_has_page(object, m->pindex, NULL, NULL))
-\t\tsix_mts_charge(sc, 1);
+old = """\tif (vm_pager_has_page(object, pindex, NULL, NULL))
+\t\treturn (TRUE);
+\treturn (six_mts_charge_one(sc, M_NOWAIT, true));
 """
-new = "\tsix_mts_charge(sc, 1);\n"
+new = "\treturn (six_mts_charge_one(sc, M_NOWAIT, true));\n"
 if src.count(old) != 1:
     raise SystemExit("P2-N3 anchor count != 1")
 pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")

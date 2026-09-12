@@ -1,0 +1,301 @@
+#!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
+set -eu
+
+root=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
+lab_root=${SIX_LAB_ROOT:-$root/..}
+obj_root=$lab_root/six-obj
+run_id=${1:-candidate-final1}
+provenance=${SIX_PROVENANCE_MODE:-candidate}
+amd64_run=${SIX_AMD64_KERNEL_RUN:-allblocksv2disc1}
+arm64_run=${SIX_ARM64_KERNEL_RUN:-sealarm1}
+mts_run=${SIX_MTS_EVIDENCE_RUN:-candidate-mts1}
+sxi_run=${SIX_SXI_EVIDENCE_RUN:-candidate-sxi15}
+root_trust_run=${SIX_ROOT_TRUST_RUN:-runtime-gate-v2}
+
+case "$run_id" in
+	''|.|..|*[!A-Za-z0-9._-]*)
+		echo "invalid run ID: $run_id" >&2
+		exit 2
+		;;
+esac
+case "$provenance" in
+	candidate|main)
+		;;
+	*)
+		echo "SIX_PROVENANCE_MODE must be candidate or main" >&2
+		exit 2
+		;;
+esac
+
+for command_name in awk cmp date df file find git grep mkdir mktemp python3 \
+    readelf rm sed sha256sum sort stat strings timeout tr wc; do
+	command -v "$command_name" >/dev/null 2>&1 || {
+		echo "missing command: $command_name" >&2
+		exit 1
+	}
+done
+
+run_root=$obj_root/final-gate
+run_dir=$run_root/$run_id
+minimum_kb=$((20 * 1024 * 1024))
+available_kb=$(df -Pk "$obj_root" | awk 'NR == 2 { print $4 }')
+if [ "$available_kb" -lt "$minimum_kb" ]; then
+	echo "the SIX final gate requires 20 GiB free" >&2
+	exit 1
+fi
+if [ -e "$run_dir" ]; then
+	echo "final gate run already exists: $run_dir" >&2
+	exit 1
+fi
+mkdir -p "$run_root"
+mkdir "$run_dir"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/six-kernel-final.XXXXXX")
+cleanup()
+{
+	rm -rf "$work"
+}
+trap cleanup EXIT HUP INT TERM
+
+manifest_value()
+{
+	manifest=$1
+	key=$2
+	count=$(awk -F= -v key="$key" '$1 == key { count++ }
+	    END { print count + 0 }' "$manifest")
+	if [ "$count" -ne 1 ]; then
+		echo "expected one $key in $manifest" >&2
+		exit 1
+	fi
+	sed -n "s/^${key}=//p" "$manifest"
+}
+
+require_line()
+{
+	line=$1
+	path=$2
+	test "$(grep -Fxc "$line" "$path")" = 1 || {
+		echo "missing exact gate marker in $path: $line" >&2
+		exit 1
+	}
+}
+
+source_commit=$(git -C "$root" rev-parse HEAD)
+source_tree=$(git -C "$root" rev-parse 'HEAD^{tree}')
+git -C "$root" status --porcelain --untracked-files=normal > \
+    "$run_dir/source.status"
+git -C "$root" diff --binary HEAD > "$run_dir/source.diff"
+git -C "$root" ls-files --others --exclude-standard | LC_ALL=C sort > \
+    "$run_dir/untracked.list"
+while IFS= read -r relative; do
+	[ -z "$relative" ] && continue
+	test -f "$root/$relative" || {
+		echo "unsupported untracked source object: $relative" >&2
+		exit 1
+	}
+	sha256sum "$root/$relative"
+done < "$run_dir/untracked.list" > "$run_dir/untracked.sha256"
+source_state=dirty
+if [ ! -s "$run_dir/source.status" ]; then
+	source_state=clean
+fi
+if [ "$provenance" = main ] && [ "$source_state" != clean ]; then
+	echo "main provenance requires a clean source tree" >&2
+	exit 1
+fi
+source_state_sha256=$(
+	sha256sum "$run_dir/source.status" "$run_dir/source.diff" \
+	    "$run_dir/untracked.sha256" | sha256sum | awk '{ print $1 }'
+)
+
+validate_kernel()
+{
+	machine=$1
+	run=$2
+	arch_pattern=$3
+	root_dir=$obj_root/$machine/$run
+	manifest=$root_dir/six-kernel-build.manifest
+	stage=$root_dir/stage/boot/SIX
+	kernel=$stage/kernel
+
+	for artifact in "$manifest" "$kernel" "$stage/linker.hints"; do
+		test -f "$artifact" || {
+			echo "missing production kernel artifact: $artifact" >&2
+			exit 1
+		}
+	done
+	test "$(manifest_value "$manifest" source_commit)" = "$source_commit"
+	test "$(manifest_value "$manifest" source_tree)" = "$source_tree"
+	test "$(manifest_value "$manifest" machine)" = "$machine"
+	test "$(manifest_value "$manifest" kernconf)" = SIX
+	test "$(manifest_value "$manifest" stage)" = 1
+	if [ "$provenance" = main ]; then
+		test "$(manifest_value "$manifest" source_dirty)" = 0
+		test "$(manifest_value "$manifest" incremental)" = 0
+	fi
+	kernel_sha256=$(sha256sum "$kernel" | awk '{ print $1 }')
+	test "$kernel_sha256" = \
+	    "$(manifest_value "$manifest" kernel_sha256)"
+	test "$kernel_sha256" = \
+	    "$(manifest_value "$manifest" stage_kernel_sha256)"
+	module_count=$(find "$stage" -type f -name '*.ko' | wc -l | tr -d ' ')
+	test "$module_count" = "$(manifest_value "$manifest" module_count)"
+	test "$module_count" = \
+	    "$(manifest_value "$manifest" stage_module_count)"
+	file "$kernel" | grep -F "$arch_pattern" >/dev/null
+	if readelf -W -l "$kernel" | awk '$1 == "LOAD" && $0 ~ /RWE/ {
+	    found = 1 } END { exit !found }'; then
+		echo "production kernel contains an RWX load segment: $machine" >&2
+		exit 1
+	fi
+	if strings "$kernel" | grep -Eq \
+	    'SIX_[A-Z0-9_]*(_DBG|_FAIL|_KERNEL_OK)|SIX_S[0-9]_[A-Z0-9_]*_OK|SIX_AUTHORITY_RACE_OK|SIX_EFFECT_GUARD_OK|SIX_SXI_LAUNCH_OK'; then
+		echo "development marker present in production kernel: $machine" >&2
+		exit 1
+	fi
+	printf '%s\t%s\t%s\t%s\n' "$machine" "$kernel_sha256" \
+	    "$module_count" "$(stat -c '%s' "$kernel")" >> \
+	    "$run_dir/kernels.tsv"
+}
+
+: > "$run_dir/kernels.tsv"
+validate_kernel amd64 "$amd64_run" 'x86-64'
+validate_kernel arm64 "$arm64_run" 'ARM aarch64'
+
+for config in "$root/sys/amd64/conf/SIX" "$root/sys/arm64/conf/SIX"; do
+	for option in SIX SIX_MTS MAC_SIX MAC_VERIEXEC MAC_VERIEXEC_SHA256 \
+	    GEOM_VERITY SIX_TPM; do
+		test "$(grep -Ec "^options[[:space:]]+$option$" "$config")" = 1
+	done
+	test "$(grep -Ec '^device[[:space:]]+mac_veriexec_parser$' "$config")" = 1
+	test "$(grep -Ec '^device[[:space:]]+tpm$' "$config")" = 1
+	if grep -q 'SIX_DEVELOPMENT_NATIVE' "$config"; then
+		echo "development option present in production config: $config" >&2
+		exit 1
+	fi
+done
+
+# Native SIX exposes only typed identity, task, image, event, compatibility,
+# seal, power, and SXI admission calls. Resource adapters remain unavailable
+# until their USH/MTS slices have runtime gates.
+if grep -Eiq '\b(open|read|write|socket|connect|ioctl|mmap|portal|device)\b' \
+    "$root/sys/six/syscalls.master"; then
+	echo "ambient resource operation exposed by the native syscall table" >&2
+	exit 1
+fi
+if grep -Eq '^#define[[:space:]]+SIX_OBJECT_(FILE|SOCKET|DEVICE|PORTAL|DISPLAY|SECRET|STATE)' \
+    "$root/sys/sys/six_abi.h"; then
+	echo "ungated native resource object is enabled" >&2
+	exit 1
+fi
+
+mts_dir=$obj_root/images/amd64/$mts_run
+mts_evidence=$mts_dir/evidence.manifest
+mts_log=$mts_dir/measured-boot-mts/positive.normalized.log
+sxi_dir=$obj_root/images/amd64/$sxi_run/measured-boot-sxi
+sxi_evidence=$sxi_dir/evidence.manifest
+sxi_log=$sxi_dir/positive.normalized.log
+root_trust_dir=$obj_root/root-trust-gate/$root_trust_run
+root_trust_evidence=$root_trust_dir/evidence.manifest
+root_trust_positive=$root_trust_dir/positive.normalized.log
+root_trust_tampered=$root_trust_dir/tampered.normalized.log
+
+for artifact in "$mts_evidence" "$mts_log" "$sxi_evidence" "$sxi_log" \
+    "$root_trust_evidence" "$root_trust_positive" \
+    "$root_trust_tampered"; do
+	test -f "$artifact" || {
+		echo "missing retained runtime evidence: $artifact" >&2
+		exit 1
+	}
+done
+
+require_line 'SIX_MTS_PAGER_KERNEL_OK pager=registered object=swap page=resident migration=checked' "$mts_log"
+require_line 'SIX_S2_DOMAIN_KERNEL_OK charge=1 budget=1 stale=1 unauthorized=3 transfer=1 exit_release=1' "$mts_log"
+require_line 'SIX_EFFECT_GUARD_OK domain_revoke=1 active_drain=1 new_ops=denied post_return=denied' "$mts_log"
+require_line 'SIX_AUTHORITY_RACE_OK close_reuse=1 revoke_drain=1 restrict_consume=1 derive_revoke=2' "$mts_log"
+require_line 'SIX_NATIVE_ROOT_OK generation=2 authority=handles identity=preserved power=capability personality=six_sysent' "$mts_log"
+require_line 'SIX_TPM_LAUNCH_GATE_OK policy=7,8,9,10,11 cap=8-12' "$mts_log"
+require_line 'All buffers synced.' "$mts_log"
+
+require_line 'SIX_SXI_LAUNCH_OK generation=2 authority=none confinement=managed-native-sxi image=admitted' "$sxi_log"
+require_line 'SIX_NATIVE_ATOM_OK generation=2 clones=2 waits=2 failures=1 power=capability personality=six_sysent' "$sxi_log"
+require_line 'All buffers synced.' "$sxi_log"
+
+grep -F 'SIX_NATIVE_ROOT_OK generation=2 authority=handles identity=preserved power=capability personality=six_sysent' \
+    "$root_trust_positive" >/dev/null
+grep -E 'verity.*(mismatch|failed)|root hash.*mismatch' \
+    "$root_trust_tampered" >/dev/null
+if grep -Eq 'SIX_NATIVE_ROOT_OK|SIX_TPM_LAUNCH_GATE_OK' \
+    "$root_trust_tampered"; then
+	echo "tampered root reached the native launch gate" >&2
+	exit 1
+fi
+
+for positive in "$mts_log" "$sxi_log" "$root_trust_positive"; do
+	if grep -Eiq 'panic:|Fatal trap|init: not found|SIX_[A-Z0-9_]*_FAIL' \
+	    "$positive"; then
+		echo "failure marker in positive runtime evidence: $positive" >&2
+		exit 1
+	fi
+done
+
+start_ns=$(date +%s%N)
+"$root/tools/six/build-mts-pager-tests.sh" "$work/mts-pager" >/dev/null
+timeout 30 "$work/mts-pager" > "$run_dir/mts-pager.log"
+pager_ns=$(($(date +%s%N) - start_ns))
+require_line 'SIX_MTS_PAGER_OK checks=72 p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 p2c=1 p2d=1 p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0' "$run_dir/mts-pager.log"
+
+start_ns=$(date +%s%N)
+"$root/tools/six/build-mts-domain-tests.sh" "$work/mts-domain" >/dev/null
+timeout 30 "$work/mts-domain" > "$run_dir/mts-domain.log"
+domain_ns=$(($(date +%s%N) - start_ns))
+require_line 'SIX_S2_DOMAIN_OK checks=3894 control=1 stale=1 epoch_precheck=1 epoch=1 request_race=1 budget=1 release_races=1 bidirectional_churn=1 teardown=1 rollback=1 reuse=1 successor_single_use=1 successor_race=1 leaked=0' "$run_dir/mts-domain.log"
+python3 -B "$root/tools/six/check-mts-reservation.py" "$root" > \
+    "$run_dir/mts-reservation.log"
+
+final_status=$work/final.status
+git -C "$root" status --porcelain --untracked-files=normal > "$final_status"
+cmp -s "$run_dir/source.status" "$final_status" || {
+	echo "source status changed during final gate" >&2
+	exit 1
+}
+available_kb=$(df -Pk "$obj_root" | awk 'NR == 2 { print $4 }')
+if [ "$available_kb" -lt "$minimum_kb" ]; then
+	echo "the SIX final gate crossed the 20 GiB free-space floor" >&2
+	exit 1
+fi
+
+sha256sum "$mts_evidence" "$sxi_evidence" "$root_trust_evidence" \
+    "$mts_log" "$sxi_log" "$root_trust_positive" \
+    "$root_trust_tampered" > "$run_dir/runtime-evidence.sha256"
+{
+	printf 'certification=%s\n' \
+	    "$([ "$provenance" = main ] && printf kernel-final-main || printf kernel-final-candidate)"
+	printf '%s\n' 'certification_scope=six-kernel-enabled-surface'
+	printf 'source_commit=%s\n' "$source_commit"
+	printf 'source_tree=%s\n' "$source_tree"
+	printf 'source_state=%s\n' "$source_state"
+	printf 'source_state_sha256=%s\n' "$source_state_sha256"
+	printf '%s\n' 'architectures=amd64,arm64'
+	printf '%s\n' 'production_configs=passed'
+	printf '%s\n' 'production_development_markers=absent'
+	printf '%s\n' 'production_rwx_segments=absent'
+	printf '%s\n' 'native_ambient_resource_syscalls=absent'
+	printf '%s\n' 'native_resource_surfaces=file,ipc,network,device,portal:disabled'
+	printf '%s\n' 'tpm_root_trust_g_verity=passed'
+	printf '%s\n' 'sxi_launch=passed'
+	printf '%s\n' 'ush_mts_core_runtime=passed'
+	printf 'mts_pager_gate_ns=%s\n' "$pager_ns"
+	printf 'mts_domain_gate_ns=%s\n' "$domain_ns"
+	printf 'runtime_evidence_sha256=%s\n' \
+	    "$(sha256sum "$run_dir/runtime-evidence.sha256" | awk '{ print $1 }')"
+	printf 'free_kb_after=%s\n' "$available_kb"
+} > "$run_dir/evidence.manifest"
+
+sha256sum "$run_dir/evidence.manifest" "$run_dir/kernels.tsv" \
+    "$run_dir/source.status" "$run_dir/source.diff" \
+    "$run_dir/untracked.sha256" "$run_dir/mts-pager.log" \
+    "$run_dir/mts-domain.log" "$run_dir/mts-reservation.log"
+printf 'SIX_KERNEL_FINAL_GATE_OK provenance=%s architectures=2 hardening=passed runtime=passed resources=disabled-fail-closed\n' \
+    "$provenance"

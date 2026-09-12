@@ -73,7 +73,7 @@ struct vattr;
 struct vnode;
 
 int	mac_veriexec_metadata_fetch_fingerprint_status(struct vnode *vp,
-	    struct vattr *vap, struct thread *td, int check_files);
+	    struct vattr *vap, struct thread *td, int check_files, int ioflags);
 int	mac_veriexec_metadata_get_executable_flags(struct ucred *cred,
 	    struct proc *p, int *flags, int check_files);
 int	mac_veriexec_metadata_get_file_flags(dev_t fsid, long fileid,
@@ -91,7 +91,7 @@ int	mac_veriexec_fingerprint_check_image(struct image_params *imgp,
 	    int check_files, struct thread *td);
 int	mac_veriexec_fingerprint_check_vnode(struct vnode *vp,
 	    struct mac_veriexec_file_info *ip, struct thread *td,
-	    off_t file_size, unsigned char *fingerprint);
+	    off_t file_size, unsigned char *fingerprint, int ioflags);
 void	mac_veriexec_fingerprint_init(void);
 struct mac_veriexec_fpops *
 	mac_veriexec_fingerprint_lookup_ops(const char *type);

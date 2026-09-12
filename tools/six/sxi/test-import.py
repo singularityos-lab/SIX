@@ -414,6 +414,30 @@ def test_rejections(importer, workspace):
 
 
 def test_bounds(importer, workspace):
+    def oversized_control(name):
+        def mutate(bundle):
+            path = bundle / "SXI/Signatures" / name
+            chmod(path, 0o644)
+            path.write_bytes(b"x" * (262144 + 1))
+            chmod(path, 0o444)
+
+        return mutate
+
+    rejection_case(
+        importer,
+        workspace,
+        "oversized-cose",
+        oversized_control("Manifest.cose"),
+        "SXI_IMPORT_CONTROL_SIZE",
+    )
+    rejection_case(
+        importer,
+        workspace,
+        "oversized-publisher",
+        oversized_control("Publisher.certs"),
+        "SXI_IMPORT_CONTROL_SIZE",
+    )
+
     case = workspace / "depth"
     source = case / "source"
     target = case / "target"

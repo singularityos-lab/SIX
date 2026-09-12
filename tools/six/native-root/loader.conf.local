@@ -1,6 +1,7 @@
 kernel="SIX"
 init_path="/usr/local/libexec/six-native-root"
 vfs.root.mountfrom="ufs:/dev/gpt/six-root"
+vfs.six.development_root_rw="1"
 six_launch_manifest_load="YES"
 six_launch_manifest_name="/boot/six.manifest"
 six_launch_manifest_type="pass_manifest"

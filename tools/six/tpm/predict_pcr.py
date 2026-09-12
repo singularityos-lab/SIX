@@ -19,6 +19,7 @@ Usage:
     predict_pcr.py --selftest
     predict_pcr.py extend <file> [<file> ...]   # from a zero PCR
     predict_pcr.py manifest <manifest-file>     # PCR 9 after one extend
+    predict_pcr.py launch <file>                # PCR 11 for launch root
 """
 
 import hashlib
@@ -26,6 +27,8 @@ import sys
 
 PCR_LEN = 32
 ZERO = b"\x00" * PCR_LEN
+LAUNCH_DOMAIN = b"SIX-PCR11-LAUNCH-v1\x00"
+VERIEXEC_LAUNCH_STATE = 14
 
 
 def h(data: bytes) -> bytes:
@@ -109,6 +112,14 @@ def main(argv) -> int:
         data = open(argv[2], "rb").read()
         # PCR 9 after a single extend from a freshly reset (zero) PCR.
         print(predict([data]).hex())
+        return 0
+    if cmd == "launch":
+        if len(argv) != 3:
+            print("usage: predict_pcr.py launch <file>", file=sys.stderr)
+            return 2
+        fingerprint = h(open(argv[2], "rb").read())
+        state = VERIEXEC_LAUNCH_STATE.to_bytes(4, "big")
+        print(predict([LAUNCH_DOMAIN + state + fingerprint]).hex())
         return 0
 
     print(__doc__, file=sys.stderr)

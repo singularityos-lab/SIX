@@ -1523,6 +1523,16 @@ vm_page_insert_lookup(vm_page_t m, vm_object_t object, vm_pindex_t pindex,
 		m->ref_count &= ~VPRC_OBJREF;
 		return (1);
 	}
+	if (__predict_false(!vm_pager_page_insert_pre(object, pindex))) {
+		if (iter)
+			vm_radix_iter_remove(pages);
+		else
+			(void)vm_radix_remove(&object->rtree, pindex);
+		m->object = NULL;
+		m->pindex = 0;
+		m->ref_count &= ~VPRC_OBJREF;
+		return (1);
+	}
 
 	vm_page_insert_radixdone(m, object);
 	vm_pager_page_inserted(object, m);
@@ -1927,7 +1937,7 @@ vm_page_replace(vm_page_t mnew, vm_object_t object, vm_pindex_t pindex,
  *	Tries to move the specified page from its current object to a new object
  *	and pindex, using the given iterator to remove the page from its current
  *	object.  Returns true if the move was successful, and false if the move
- *	was aborted due to a failed memory allocation.
+ *	was aborted due to a failed memory allocation or pager reservation.
  *
  *	Panics if a page already resides in the new object at the new pindex.
  *
@@ -1957,6 +1967,11 @@ vm_page_iter_rename(struct pctrie_iter *old_pages, vm_page_t m,
 	opidx = m->pindex;
 	m->pindex = new_pindex;
 	if (vm_radix_insert(&new_object->rtree, m) != 0) {
+		m->pindex = opidx;
+		return (false);
+	}
+	if (!vm_pager_page_insert_pre(new_object, new_pindex)) {
+		(void)vm_radix_remove(&new_object->rtree, new_pindex);
 		m->pindex = opidx;
 		return (false);
 	}

@@ -69,6 +69,9 @@
 #define VERIEXEC_SIX_LAUNCH_ROOT (1<<6) /**< SIX native launch root */
 #define VERIEXEC_SIX_COMPAT_IMAGE (1<<7) /**< SIX compatibility image */
 #define VERIEXEC_SIX_LAUNCH_SXI	(1<<8)	/**< Admitted SIX .sxi bundle */
+#define VERIEXEC_SIX_SXI_MANIFEST (1<<9) /**< Verified SXI manifest */
+#define VERIEXEC_SIX_SXI_PUBLISHER (1<<10) /**< Verified SXI publisher */
+#define VERIEXEC_SIX_SXI_ADMISSION (1<<11) /**< Verified SXI admission */
 
 #define VERIEXEC_STATE_INACTIVE	0	/**< Ignore */
 #define VERIEXEC_STATE_LOADED	(1<<0)	/**< Sigs have been loaded */
@@ -83,7 +86,7 @@ struct mac_veriexec_syscall_params  {
 	unsigned char fingerprint[MAXFINGERPRINTLEN];
 	char label[MAXLABELLEN];
 	size_t labellen;
-	unsigned char flags;
+	uint32_t flags;
 };
 
 struct mac_veriexec_syscall_params_args {

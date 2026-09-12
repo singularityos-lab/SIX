@@ -16,7 +16,48 @@ enum model_result {
 	MODEL_CANCELED = 2,
 	MODEL_RIGHT = 3,
 	MODEL_BUSY = 4,
+	MODEL_NOT_FOUND = 5,
 };
+
+#ifdef SIX_S1_TEST_MAIN
+struct model_reaper_kill {
+	int error;
+	int fpid;
+	uint32_t killed;
+};
+
+static void
+model_reaper_kill_success(struct model_reaper_kill *result)
+{
+
+	result->killed++;
+	result->error = MODEL_OK;
+}
+
+static void
+model_reaper_child_failure(struct model_reaper_kill *result,
+    uint32_t observable, int error, int pid)
+{
+
+	if (observable && result->error == MODEL_NOT_FOUND) {
+		result->fpid = pid;
+		result->error = error;
+	}
+}
+
+static void
+model_reaper_subtree_failure(struct model_reaper_kill *result,
+    uint32_t observable, int error, int pid)
+{
+
+	if (!observable)
+		return;
+	if (error != MODEL_NOT_FOUND && result->error == MODEL_OK) {
+		result->fpid = pid;
+		result->error = error;
+	}
+}
+#endif
 
 struct model_subject {
 	uint64_t domain;
@@ -499,6 +540,7 @@ main(void)
 	struct model_tag active_tag, tag;
 	struct model_task_binding binding;
 	struct model_target target;
+	struct model_reaper_kill reaper_kill;
 	uint32_t descendants;
 	int failures, pid;
 
@@ -726,12 +768,21 @@ main(void)
 	failures += check(model_enter(&tag, (void *)0, &same, MODEL_CONTROL,
 	    1, 0) == MODEL_CANCELED);
 
+	reaper_kill = (struct model_reaper_kill){ MODEL_NOT_FOUND, -1, 0 };
+	model_reaper_child_failure(&reaper_kill, 0, MODEL_AUTH, 41);
+	failures += check(reaper_kill.error == MODEL_NOT_FOUND &&
+	    reaper_kill.fpid == -1 && reaper_kill.killed == 0);
+	model_reaper_kill_success(&reaper_kill);
+	model_reaper_subtree_failure(&reaper_kill, 0, MODEL_AUTH, 42);
+	failures += check(reaper_kill.error == MODEL_OK &&
+	    reaper_kill.fpid == -1 && reaper_kill.killed == 1);
+
 	if (failures != 0)
 		return (1);
-	puts("SIX_S1_PROCESS_MODEL_OK checks=100 exact_grant=1 close_modes=2 "
+	puts("SIX_S1_PROCESS_MODEL_OK checks=102 exact_grant=1 close_modes=2 "
 	    "terminal_close=1 reaper_handoff=1 reaper_wait=1 pid_lifetime=1 "
 	    "direct_wait_filter=1 ptrace_wait=1 reaper_zombie_only=1 "
-	    "reap_status_hidden=1 "
+	    "reap_status_hidden=1 reaper_kill_oracle=2 "
 	    "bind_before_publish=1 local_ref=1");
 	puts("SIX_S1_PROCESS_MODEL_NEGATIVE_OK close_order=4 arm_window=5 "
 	    "close_lifecycle=11 zombie_drain=3 ordinary_close=3 lineage=3 "

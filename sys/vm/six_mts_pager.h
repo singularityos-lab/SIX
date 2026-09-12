@@ -5,7 +5,7 @@
  *
  * Phase 0: dynamic pager-type registration and vm_object lifecycle.
  * Phase 1: per-object domain binding and MEMORY charge accounting.
- * Phase 2: admission control through pgo_can_alloc_page.
+ * Phase 2: advisory admission plus atomic pre-publication reservation.
  * Phase 3: NUMA tier placement (sys/vm/six_mts_tier.c).
  */
 
@@ -47,6 +47,7 @@
 
 /* Cheap corruption / wrong-type guard for the lifecycle asserts. */
 #define	SIX_MTS_SOFTC_MAGIC	0x736d7473u	/* "smts" */
+#define	SIX_MTS_SOFTC_MANAGED	0x00000001u
 
 /* Drain sentinel for six_mts_uncharge(): release every outstanding charge. */
 #define	SIX_MTS_UNCHARGE_ALL	((u_int)~0U)
@@ -70,12 +71,12 @@ SLIST_HEAD(six_mts_charge_list, six_mts_charge_node);
  *
  * sm_domain is resolved ONCE in pgo_alloc (six_handle_domain_borrow) in the
  * mmap/exec context and held for the object's life; it is never resolved per
- * fault.  sm_lock guards sm_charged and sm_charges; it is the pager's own lock
- * and the subject of the R1-R6 race/mutation/coverage suite.
+ * fault.  sm_lock guards sm_charged, sm_reserved, and sm_charges; it is the
+ * pager's own lock and the subject of the R1-R6 race/mutation/coverage suite.
  */
 struct six_mts_softc {
 	uint32_t	sm_magic;	/* SIX_MTS_SOFTC_MAGIC */
-	uint32_t	sm_flags;	/* reserved */
+	uint32_t	sm_flags;	/* SIX_MTS_SOFTC_* */
 	vm_object_t	sm_object;	/* owning object (back pointer) */
 	vm_pindex_t	sm_size;	/* object size in pages at pgo_alloc */
 	int		sm_tier;	/* NUMA tier (domain id) or -1 */
@@ -83,6 +84,7 @@ struct six_mts_softc {
 	struct six_domain *sm_domain;	/* bound domain, held; NULL = no charge */
 	uint64_t	sm_generation;	/* domain generation at bind time */
 	uint64_t	sm_charged;	/* bytes currently charged to MEMORY */
+	u_int		sm_reserved;	/* admitted pages not yet published */
 	struct six_mts_charge_list sm_charges; /* outstanding PAGE_SIZE charges */
 };
 
@@ -98,6 +100,7 @@ void	six_mts_page_inserted(vm_object_t object, vm_page_t m);
 void	six_mts_page_removed(vm_object_t object, vm_page_t m);
 void	six_mts_freespace(vm_object_t object, vm_pindex_t start, vm_size_t size);
 boolean_t six_mts_can_alloc_page(vm_object_t object, vm_pindex_t pindex);
+boolean_t six_mts_page_reserve(vm_object_t object, vm_pindex_t pindex);
 
 /*
  * Phase 3: tier placement.  six_mts_tier_for() is the pure tier-selection core
@@ -135,7 +138,10 @@ extern int six_mts_pager_type;
 int	six_mts_pager_register(void);
 void	six_mts_pager_unregister(void);
 
-/* Phase 5 integration seam: allocate an MTS object, or NULL if unregistered. */
+/*
+ * Phase 5 integration seam.  Managed callers fail closed until MTS bindings
+ * survive COW shadow and collapse.
+ */
 vm_object_t six_mts_object_alloc(vm_ooffset_t size, struct ucred *cred);
 
 /*

@@ -176,12 +176,29 @@ prot = read("sys/kern/kern_prot.c")
 reap_locked = function(procctl, "reap_kill_proc_locked")
 require(reap_locked, "cr_cansignal(w->cr, w->target, w->rk->rk_sig)",
         "reaper subtree kill authorization")
+require_normalized(
+    reap_locked,
+    "if (!reap_six_observable(w->target)) return;",
+    "reaper subtree hidden-result suppression",
+)
+hidden = reap_locked.find("if (!reap_six_observable(w->target))")
+failure_pid = reap_locked.find("w->rk->rk_fpid = w->target->p_pid")
+failure_error = reap_locked.find("*w->error = error")
+if min(hidden, failure_pid, failure_error) == -1 or not (
+        hidden < failure_pid < failure_error):
+    raise SystemExit("reaper subtree exposes hidden failure state")
 if (reap_locked.find("cr_cansignal(w->cr, w->target") >
         reap_locked.find("pksignal(w->target")):
     raise SystemExit("reaper subtree kill signals before authorization")
 reap_kids = function(procctl, "reap_kill_children")
 require(reap_kids, "p_cansignal(td, p2, rk->rk_sig)",
         "reaper children kill authorization")
+require_normalized(
+    reap_kids,
+    "if (reap_six_observable(p2) && *error == ESRCH) { "
+    "rk->rk_fpid = p2->p_pid; *error = error1; }",
+    "reaper child hidden-result suppression",
+)
 if reap_kids.find("p_cansignal(td, p2") > reap_kids.find("pksignal(p2"):
     raise SystemExit("reaper children kill signals before authorization")
 cansignal = function(prot, "cr_cansignal")
@@ -197,6 +214,20 @@ require_normalized(
 pcansignal = function(prot, "p_cansignal")
 require(pcansignal, "return (cr_cansignal(td->td_ucred, p, signum));",
         "p_cansignal shared authorization core")
+if pcansignal.count("mac_proc_check_signal(td->td_ucred, p, signum)") != 2:
+    raise SystemExit("p_cansignal special cases bypass MAC signal checks")
+require_normalized(
+    pcansignal,
+    "if (signum == SIGCONT && td->td_proc->p_session == p->p_session) { "
+    "#ifdef MAC return (mac_proc_check_signal(td->td_ucred, p, signum));",
+    "same-session SIGCONT MAC check",
+)
+require_normalized(
+    pcansignal,
+    "signum < SIGTHR + 4 && td->td_proc->p_leader == p->p_leader) { "
+    "#ifdef MAC return (mac_proc_check_signal(td->td_ucred, p, signum));",
+    "same-leader SIGTHR MAC check",
+)
 require_normalized(
     pcansignal,
     "if ((p->p_flag & P_SIX_TRANSITION) != 0 || "
@@ -431,5 +462,5 @@ for forbidden in (
     if forbidden in abi:
         raise SystemExit(f"unexpected public process-control ABI: {forbidden}")
 
-print("SIX_S1_PROCESS_SOURCE_OK hooks=5 effects=8 rights=2 exact_grant=1 close_arm=1 close_modes=2 terminal_close=1 zombie_drain=1 reaper_handoff=1 reaper_wait=1 ptrace_wait=1 reaper_visibility=1 pid_lifetime=1 noinstall=1 bind_before_publish=1 local_ref=1 reaper_kill=1")
+print("SIX_S1_PROCESS_SOURCE_OK hooks=5 effects=8 rights=2 exact_grant=1 close_arm=1 close_modes=2 terminal_close=1 zombie_drain=1 reaper_handoff=1 reaper_wait=1 ptrace_wait=1 reaper_visibility=1 pid_lifetime=1 noinstall=1 bind_before_publish=1 local_ref=1 reaper_kill=1 signal_fastpaths=2 rk_result_hidden=1")
 print("SIX_S1_PROCESS_SOURCE_NEGATIVE_OK generic_denials=8 null_subject=1 close_lifecycle=2 denied_cleanup=1 ordinary_close=1 managed_untagged=1 callerless_control=0 arm_grant_race=2 bind_revoke_race=0 close_drain=1 raw_fd=0 drain_lock=1 sleeping_alloc=0")

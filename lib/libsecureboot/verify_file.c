@@ -626,9 +626,11 @@ verify_pcr_export(void)
 	char *hinfo;
 	char *hex;
 	ssize_t hlen;
+	size_t digestlen;
 
 	hlen = ve_pcr_get(hbuf, sizeof(hbuf));
 	if (hlen > 0) {
+		digestlen = (size_t)hlen;
 		hex = hexdigest(hexbuf, sizeof(hexbuf), hbuf, hlen);
 		if (hex) {
 			hex[hlen*2] = '\0'; /* clobber newline */
@@ -666,7 +668,7 @@ verify_pcr_export(void)
 		 * PCR 10.  This is the "extended properly" companion to the
 		 * legacy loader.ve.pcr export above.
 		 */
-		(void)ve_pcr_extend(10, hbuf, hlen, "ve-must-chain");
+		(void)ve_pcr_extend(10, hbuf, digestlen, "ve-must-chain");
 	}
 
 	/*
@@ -726,5 +728,4 @@ hash_string(char *s, size_t n, char *buf, size_t bufsz)
 	md->out(&mctx.vtable, buf);
 	return bufsz;
 }
-
 

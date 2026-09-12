@@ -149,10 +149,18 @@ if [ "$incremental" -eq 0 ] &&
 	exit 1
 fi
 stage_dir=$obj_dir/stage
+refresh_stage=0
+if [ -L "$stage_dir" ]; then
+	echo "stage directory must not be a symbolic link: $stage_dir" >&2
+	exit 1
+fi
 if [ "$stage" -eq 1 ] && [ -d "$stage_dir" ] &&
     find "$stage_dir" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
-	echo "stage directory is not empty: $stage_dir" >&2
-	exit 1
+	if [ "$incremental" -eq 0 ]; then
+		echo "stage directory is not empty: $stage_dir" >&2
+		exit 1
+	fi
+	refresh_stage=1
 fi
 
 staged_members=
@@ -260,6 +268,42 @@ if [ "$compiler_major" != "$linker_major" ]; then
 fi
 
 manifest=$obj_dir/six-world-build.manifest
+parent_manifest_sha256=none
+parent_source_commit=none
+parent_candidate=
+if [ "$incremental" -eq 1 ]; then
+	if [ -f "$manifest" ]; then
+		parent_candidate=$manifest
+	elif [ -f "$manifest.tmp" ]; then
+		parent_candidate=$manifest.tmp
+	fi
+fi
+if [ -n "$parent_candidate" ]; then
+	parent_manifest_sha256=$(sha256sum "$parent_candidate" | awk '{ print $1 }')
+	parent_source_commit=$(sed -n 's/^source_commit=//p' "$parent_candidate")
+	test -n "$parent_source_commit" || {
+		echo "missing source_commit in incremental parent manifest" >&2
+		exit 1
+	}
+	parent_dir=$obj_dir/manifests
+	parent_copy=$parent_dir/$parent_manifest_sha256.manifest
+	mkdir -p "$parent_dir"
+	if [ -f "$parent_copy" ]; then
+		if [ "$(sha256sum "$parent_copy" | awk '{ print $1 }')" != \
+		    "$parent_manifest_sha256" ]; then
+			echo "incremental parent manifest archive is corrupt" >&2
+			exit 1
+		fi
+	else
+		cp "$parent_candidate" "$parent_copy"
+		chmod 0444 "$parent_copy"
+	fi
+elif [ "$incremental" -eq 1 ] &&
+    find "$obj_dir" -mindepth 1 -maxdepth 1 ! -name stage -print -quit |
+    grep -q .; then
+	echo "incremental object tree has no build manifest: $obj_dir" >&2
+	exit 1
+fi
 {
 	printf 'source_commit=%s\n' "$source_commit"
 	printf 'source_tree=%s\n' "$source_tree"
@@ -271,6 +315,16 @@ manifest=$obj_dir/six-world-build.manifest
 	printf 'jobs=%s\n' "$jobs"
 	printf 'stage=%s\n' "$stage"
 	printf 'incremental=%s\n' "$incremental"
+	printf 'incremental_parent_manifest_sha256=%s\n' \
+	    "$parent_manifest_sha256"
+	printf 'incremental_parent_source_commit=%s\n' \
+	    "$parent_source_commit"
+	if [ "$parent_candidate" = "$manifest.tmp" ]; then
+		printf '%s\n' 'incremental_parent_incomplete=1'
+	else
+		printf '%s\n' 'incremental_parent_incomplete=0'
+	fi
+	printf 'stage_refreshed=%s\n' "$refresh_stage"
 	printf 'loader_veriexec=%s\n' "$veriexec"
 	if [ "$veriexec" -eq 1 ]; then
 		printf 'loader_trust_anchor=%s\n' \
@@ -309,6 +363,10 @@ manifest=$obj_dir/six-world-build.manifest
 	printf 'ranlib_sha256=%s\n' \
 		"$(sha256sum "$(readlink -f "$XRANLIB")" | awk '{ print $1 }')"
 } > "$manifest.tmp"
+
+# A failed incremental build must not leave an old manifest beside mutated
+# objects. Its archived parent remains available for provenance inspection.
+rm -f "$manifest"
 
 export MAKEOBJDIRPREFIX="$obj_dir"
 export SOURCE_DATE_EPOCH="$source_epoch"
@@ -369,6 +427,9 @@ if [ "$veriexec" -eq 1 ]; then
 fi
 
 if [ "$stage" -eq 1 ]; then
+	if [ "$refresh_stage" -eq 1 ]; then
+		find "$stage_dir" -mindepth 1 -delete
+	fi
 	mkdir -p "$stage_dir"
 	run_world_make installworld distribution DESTDIR="$stage_dir" -DNO_ROOT
 	for artifact in METALOG bin/sh usr/bin/clang; do

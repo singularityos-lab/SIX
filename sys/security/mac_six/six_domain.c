@@ -72,6 +72,7 @@ struct six_domain {
 	uint64_t	sdm_limit[SIX_DOMAIN_CHARGE_COUNT];
 	u_int		sdm_active_effects;
 	u_int		sdm_pending_requests;
+	TAILQ_HEAD(, six_domain_request) sdm_requests;
 	enum six_domain_state sdm_state;
 	enum six_domain_successor_state sdm_successor;
 	bool		sdm_controller_bound;
@@ -84,6 +85,9 @@ struct six_domain_charge {
 	uint64_t	sdg_amount;
 	enum six_domain_charge_class sdg_class;
 };
+
+static void	six_domain_request_retire(struct six_domain *,
+		    struct six_domain_request *);
 
 /*
  * A successor may only be created while the record holds exactly the caller's
@@ -133,6 +137,7 @@ six_domain_alloc(const struct six_domain_config *config)
 	for (class = 0; class < SIX_DOMAIN_CHARGE_COUNT; class++)
 		domain->sdm_limit[class] = config->sdc_limits.sdl_limit[class];
 	domain->sdm_state = SIX_DOMAIN_ACTIVE;
+	TAILQ_INIT(&domain->sdm_requests);
 	return (domain);
 }
 
@@ -157,6 +162,8 @@ six_domain_drop(struct six_domain *domain)
 	KASSERT(domain->sdm_active_effects == 0 &&
 	    domain->sdm_pending_requests == 0,
 	    ("SIX domain freed with in-flight work"));
+	KASSERT(TAILQ_EMPTY(&domain->sdm_requests),
+	    ("SIX domain freed with linked requests"));
 	grant_set = domain->sdm_grant_set;
 	domain->sdm_grant_set = NULL;
 	cv_destroy(&domain->sdm_drain);
@@ -417,8 +424,10 @@ int
 six_domain_teardown(const struct six_domain_controller *controller)
 {
 	struct six_domain *domain;
+	struct six_domain_request *request;
 	six_domain_release_fn *release;
 	void *release_arg;
+	u_int canceled;
 	int error;
 
 	error = six_domain_controller_resolve(controller,
@@ -436,9 +445,23 @@ six_domain_teardown(const struct six_domain_controller *controller)
 	domain->sdm_teardown_active = true;
 	while (domain->sdm_active_effects != 0)
 		cv_wait(&domain->sdm_drain, &domain->sdm_lock);
+	canceled = 0;
+	while ((request = TAILQ_FIRST(&domain->sdm_requests)) != NULL) {
+		KASSERT(atomic_load_acq_int(&request->sdr_state) ==
+		    SIX_DOMAIN_REQUEST_PENDING,
+		    ("SIX domain request list contains a non-pending request"));
+		atomic_store_rel_int(&request->sdr_state,
+		    SIX_DOMAIN_REQUEST_RETIRING);
+		six_domain_request_retire(domain, request);
+		canceled++;
+	}
 	release = domain->sdm_release;
 	release_arg = domain->sdm_release_arg;
 	mtx_unlock(&domain->sdm_lock);
+	while (canceled != 0) {
+		canceled--;
+		six_domain_drop(domain);
+	}
 
 	error = release != NULL ? release(release_arg) : 0;
 	if (error == 0)
@@ -451,6 +474,19 @@ six_domain_teardown(const struct six_domain_controller *controller)
 	cv_broadcast(&domain->sdm_drain);
 	mtx_unlock(&domain->sdm_lock);
 	return (error);
+}
+
+void
+six_domain_quarantine(struct six_domain *domain)
+{
+
+	if (domain == NULL)
+		return;
+	mtx_lock(&domain->sdm_lock);
+	if (domain->sdm_state == SIX_DOMAIN_ACTIVE)
+		domain->sdm_state = SIX_DOMAIN_REVOKING;
+	cv_broadcast(&domain->sdm_drain);
+	mtx_unlock(&domain->sdm_lock);
 }
 
 /*
@@ -483,6 +519,7 @@ six_domain_successor(const struct six_domain_controller *controller,
 		return (error);
 	if (config == NULL || successorp == NULL)
 		return (EINVAL);
+	*successorp = NULL;
 	if (config->sdc_id == domain->sdm_id ||
 	    config->sdc_generation <= domain->sdm_generation)
 		return (EINVAL);
@@ -531,10 +568,10 @@ six_domain_successor(const struct six_domain_controller *controller,
 	return (0);
 }
 
-int
-six_domain_charge_acquire(struct six_domain *domain,
+static int
+six_domain_charge_acquire_flags(struct six_domain *domain,
     enum six_domain_charge_class class, uint64_t amount, uint64_t generation,
-    struct six_domain_charge **chargep)
+    struct six_domain_charge **chargep, int flags)
 {
 	struct six_domain_charge *charge;
 	int error;
@@ -542,7 +579,10 @@ six_domain_charge_acquire(struct six_domain *domain,
 	if (chargep == NULL || amount == 0 ||
 	    (u_int)class >= SIX_DOMAIN_CHARGE_COUNT)
 		return (EINVAL);
-	charge = malloc(sizeof(*charge), M_SIX_DOMAIN, M_WAITOK | M_ZERO);
+	*chargep = NULL;
+	charge = malloc(sizeof(*charge), M_SIX_DOMAIN, flags | M_ZERO);
+	if (charge == NULL)
+		return (ENOMEM);
 	mtx_lock(&domain->sdm_lock);
 	if (domain->sdm_state != SIX_DOMAIN_ACTIVE)
 		error = ECANCELED;
@@ -567,6 +607,26 @@ six_domain_charge_acquire(struct six_domain *domain,
 	charge->sdg_class = class;
 	*chargep = charge;
 	return (0);
+}
+
+int
+six_domain_charge_acquire(struct six_domain *domain,
+    enum six_domain_charge_class class, uint64_t amount, uint64_t generation,
+    struct six_domain_charge **chargep)
+{
+
+	return (six_domain_charge_acquire_flags(domain, class, amount,
+	    generation, chargep, M_WAITOK));
+}
+
+int
+six_domain_charge_try_acquire(struct six_domain *domain,
+    enum six_domain_charge_class class, uint64_t amount, uint64_t generation,
+    struct six_domain_charge **chargep)
+{
+
+	return (six_domain_charge_acquire_flags(domain, class, amount,
+	    generation, chargep, M_NOWAIT));
 }
 
 void
@@ -686,6 +746,7 @@ six_domain_request_begin(struct six_domain *domain, uint64_t generation,
 		request->sdr_generation = generation;
 		request->sdr_policy_epoch = policy_epoch;
 		request->sdr_nonce = ++domain->sdm_request_nonce;
+		TAILQ_INSERT_TAIL(&domain->sdm_requests, request, sdr_link);
 		atomic_store_rel_int(&request->sdr_state,
 		    SIX_DOMAIN_REQUEST_PENDING);
 		error = 0;
@@ -712,6 +773,7 @@ six_domain_request_retire(struct six_domain *domain,
 	    ("retiring an unclaimed SIX domain request"));
 	domain->sdm_pending_requests--;
 	domain->sdm_used[SIX_DOMAIN_CHARGE_REQUEST]--;
+	TAILQ_REMOVE(&domain->sdm_requests, request, sdr_link);
 	request->sdr_domain = NULL;
 	atomic_store_rel_int(&request->sdr_state,
 	    SIX_DOMAIN_REQUEST_RETIRED);
@@ -719,20 +781,25 @@ six_domain_request_retire(struct six_domain *domain,
 }
 
 /*
- * Claim the sole right to retire a token.  The acquire pairs with request
- * publication, so the winner owns the token's domain reference and pointer.
+ * Claim and retire use one domain-lock critical section.  EALREADY therefore
+ * means no winner still accesses the token.
  */
 static int
-six_domain_request_claim(struct six_domain_request *request)
+six_domain_request_claim(struct six_domain *domain,
+    struct six_domain_request *request)
 {
 	u_int state;
 
-	if (atomic_cmpset_acq_int(&request->sdr_state,
-	    SIX_DOMAIN_REQUEST_PENDING, SIX_DOMAIN_REQUEST_RETIRING))
-		return (0);
+	mtx_assert(&domain->sdm_lock, MA_OWNED);
 	state = atomic_load_acq_int(&request->sdr_state);
-	return (state == SIX_DOMAIN_REQUEST_RETIRING ||
-	    state == SIX_DOMAIN_REQUEST_RETIRED ? EALREADY : EINVAL);
+	if (state != SIX_DOMAIN_REQUEST_PENDING)
+		return (state == SIX_DOMAIN_REQUEST_RETIRING ||
+		    state == SIX_DOMAIN_REQUEST_RETIRED ? EALREADY : EINVAL);
+	if (request->sdr_domain != domain)
+		return (EINVAL);
+	atomic_store_rel_int(&request->sdr_state,
+	    SIX_DOMAIN_REQUEST_RETIRING);
+	return (0);
 }
 
 /*
@@ -741,19 +808,19 @@ six_domain_request_claim(struct six_domain_request *request)
  * replay one approval into two effects.
  */
 int
-six_domain_request_complete(struct six_domain_request *request)
+six_domain_request_complete(struct six_domain *domain,
+    struct six_domain_request *request)
 {
-	struct six_domain *domain;
 	int error;
 
-	if (request == NULL)
+	if (domain == NULL || request == NULL)
 		return (EINVAL);
-	error = six_domain_request_claim(request);
-	if (error != 0)
-		return (error);
-	domain = request->sdr_domain;
-	KASSERT(domain != NULL, ("claimed SIX domain request lost its domain"));
 	mtx_lock(&domain->sdm_lock);
+	error = six_domain_request_claim(domain, request);
+	if (error != 0) {
+		mtx_unlock(&domain->sdm_lock);
+		return (error);
+	}
 	if (domain->sdm_state != SIX_DOMAIN_ACTIVE)
 		error = ECANCELED;
 	else if (domain->sdm_generation != request->sdr_generation ||
@@ -768,19 +835,19 @@ six_domain_request_complete(struct six_domain_request *request)
 }
 
 int
-six_domain_request_cancel(struct six_domain_request *request)
+six_domain_request_cancel(struct six_domain *domain,
+    struct six_domain_request *request)
 {
-	struct six_domain *domain;
 	int error;
 
-	if (request == NULL)
+	if (domain == NULL || request == NULL)
 		return (EINVAL);
-	error = six_domain_request_claim(request);
-	if (error != 0)
-		return (error);
-	domain = request->sdr_domain;
-	KASSERT(domain != NULL, ("claimed SIX domain request lost its domain"));
 	mtx_lock(&domain->sdm_lock);
+	error = six_domain_request_claim(domain, request);
+	if (error != 0) {
+		mtx_unlock(&domain->sdm_lock);
+		return (error);
+	}
 	six_domain_request_retire(domain, request);
 	mtx_unlock(&domain->sdm_lock);
 	six_domain_drop(domain);

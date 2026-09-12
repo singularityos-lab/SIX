@@ -8,6 +8,10 @@
 #include <sys/condvar.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
+#include <sys/extattr.h>
+#include <sys/fcntl.h>
+#include <sys/imgact.h>
+#include <sys/ioccom.h>
 #include <sys/kernel.h>
 #include <sys/kthread.h>
 #include <sys/libkern.h>
@@ -16,13 +20,19 @@
 #include <sys/malloc.h>
 #include <sys/module.h>
 #include <sys/mutex.h>
+#include <sys/mman.h>
 #include <sys/proc.h>
 #include <sys/refcount.h>
+#include <sys/shm.h>
+#include <sys/socket.h>
 #include <sys/six_abi.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/ucred.h>
 #include <sys/unistd.h>
+#include <sys/vnode.h>
+
+#include <netinet/in.h>
 
 #include <machine/atomic.h>
 
@@ -30,6 +40,8 @@
 #include <security/mac/mac_internal.h>
 #include <security/mac/mac_policy.h>
 #include <security/mac_six/mac_six.h>
+#include <security/mac_six/six_resource.h>
+#include <six/six_wait.h>
 
 struct six_grant_set {
 	u_int		mgs_refs;
@@ -87,6 +99,1024 @@ static void mac_six_bind_test_pause(struct six_grant_set *);
 				    (label), mac_six_slot))
 #define	MAC_SIX_SLOT_SET(label, context)	mac_label_set((label), \
 				    mac_six_slot, (intptr_t)(context))
+#define	MAC_SIX_RESOURCE_SLOT(label)	((struct six_resource_tag *)(void *) \
+				    MAC_SIX_SLOT(label))
+
+#define	MAC_SIX_RESOURCE_EXTATTR	"six"
+#define	MAC_SIX_RESOURCE_LABEL_MAGIC	UINT64_C(0x5349585245533031)
+#define	MAC_SIX_RESOURCE_LABEL_VERSION	1
+
+struct mac_six_resource_delegate {
+	TAILQ_ENTRY(mac_six_resource_delegate) msd_link;
+	struct six_resource_grant *msd_grant;
+};
+
+struct mac_six_resource_binding {
+	u_int		msb_refs;
+	struct mtx	msb_lock;
+	TAILQ_HEAD(, mac_six_resource_delegate) msb_delegates;
+	struct six_resource_tag *msb_tag;
+	struct six_resource_grant *msb_root;
+};
+
+#define	MAC_SIX_BINDING_SLOT(label) \
+	((struct mac_six_resource_binding *)(void *)MAC_SIX_SLOT(label))
+
+struct mac_six_resource_label {
+	uint64_t	msl_magic;
+	uint32_t	msl_version;
+	uint32_t	msl_size;
+	struct six_resource_key msl_key;
+	uint64_t	msl_reserved[2];
+};
+
+_Static_assert(sizeof(struct mac_six_resource_label) == 64,
+    "SIX resource label size changed");
+
+static void
+mac_six_resource_binding_hold(struct mac_six_resource_binding *binding)
+{
+
+	refcount_acquire(&binding->msb_refs);
+}
+
+static void
+mac_six_resource_binding_drop(struct mac_six_resource_binding *binding)
+{
+	struct mac_six_resource_delegate *delegate;
+
+	if (binding == NULL || !refcount_release(&binding->msb_refs))
+		return;
+	for (;;) {
+		mtx_lock(&binding->msb_lock);
+		delegate = TAILQ_FIRST(&binding->msb_delegates);
+		if (delegate != NULL)
+			TAILQ_REMOVE(&binding->msb_delegates, delegate, msd_link);
+		mtx_unlock(&binding->msb_lock);
+		if (delegate == NULL)
+			break;
+		six_resource_grant_drop(delegate->msd_grant);
+		free(delegate, M_MAC_SIX);
+	}
+	six_resource_grant_drop(binding->msb_root);
+	six_resource_tag_drop(binding->msb_tag);
+	mtx_destroy(&binding->msb_lock);
+	free(binding, M_MAC_SIX);
+}
+
+static int
+mac_six_resource_binding_alloc(const struct ucred *cred, uint32_t class,
+    struct mac_six_resource_binding **bindingp)
+{
+	struct mac_six_resource_binding *binding;
+	struct mac_six_subject_token subject;
+	struct six_resource_key key;
+	int error;
+
+	*bindingp = NULL;
+	if (!mac_six_cred_managed(cred))
+		return (0);
+	error = mac_six_subject_token(cred, &subject);
+	if (error != 0)
+		return (error);
+	memset(&key, 0, sizeof(key));
+	key.srk_scope = subject.mst_domain_id;
+	key.srk_object = mac_six_random_cookie();
+	key.srk_generation = subject.mst_domain_generation;
+	key.srk_class = class;
+	key.srk_flags = SIX_RESOURCE_KEY_TEMPORARY |
+	    SIX_RESOURCE_KEY_DIRECTIONAL;
+	binding = malloc(sizeof(*binding), M_MAC_SIX, M_WAITOK | M_ZERO);
+	refcount_init(&binding->msb_refs, 1);
+	mtx_init(&binding->msb_lock, "SIX resource binding", NULL, MTX_DEF);
+	TAILQ_INIT(&binding->msb_delegates);
+	error = six_resource_tag_alloc(&key, &binding->msb_tag);
+	if (error == 0)
+		error = six_resource_grant_alloc(binding->msb_tag, NULL, cred,
+		    MAC_SIX_RESOURCE_RIGHTS_ALL, &binding->msb_root);
+	if (error != 0) {
+		if (binding->msb_tag != NULL)
+			six_resource_tag_drop(binding->msb_tag);
+		mtx_destroy(&binding->msb_lock);
+		free(binding, M_MAC_SIX);
+		return (error);
+	}
+	*bindingp = binding;
+	return (0);
+}
+
+static void
+mac_six_resource_label_init(struct label *label)
+{
+
+	MAC_SIX_SLOT_SET(label, NULL);
+}
+
+static void
+mac_six_resource_label_destroy(struct label *label)
+{
+	struct mac_six_resource_binding *binding;
+
+	binding = MAC_SIX_BINDING_SLOT(label);
+	MAC_SIX_SLOT_SET(label, NULL);
+	mac_six_resource_binding_drop(binding);
+}
+
+static void
+mac_six_resource_label_copy(struct label *src, struct label *dest)
+{
+	struct mac_six_resource_binding *binding, *old;
+
+	if (src == dest)
+		return;
+
+	binding = MAC_SIX_BINDING_SLOT(src);
+	if (binding != NULL)
+		mac_six_resource_binding_hold(binding);
+	old = MAC_SIX_BINDING_SLOT(dest);
+	MAC_SIX_SLOT_SET(dest, binding);
+	mac_six_resource_binding_drop(old);
+}
+
+static void
+mac_six_resource_label_create(const struct ucred *cred, struct label *label,
+    uint32_t class)
+{
+	struct mac_six_resource_binding *binding;
+
+	binding = NULL;
+	if (mac_six_resource_binding_alloc(cred, class, &binding) != 0)
+		binding = NULL;
+	MAC_SIX_SLOT_SET(label, binding);
+}
+
+static int
+mac_six_resource_label_check(const struct ucred *cred, struct label *label,
+    uint64_t rights)
+{
+	struct mac_six_resource_binding *binding;
+	struct six_resource_guard guard;
+	int error;
+
+	binding = MAC_SIX_BINDING_SLOT(label);
+	if (!mac_six_cred_managed(cred))
+		return (binding == NULL ? 0 : EACCES);
+	if (binding == NULL)
+		return (EACCES);
+	error = six_resource_guard_lookup(binding->msb_tag, cred, rights,
+	    &guard);
+	if (error == 0)
+		six_resource_guard_exit(&guard);
+	return (error == 0 ? 0 : EACCES);
+}
+
+static int
+mac_six_resource_label_cred_check(const struct ucred *active_cred,
+    const struct ucred *file_cred, struct label *label, uint64_t rights)
+{
+
+	if (mac_six_cred_managed(active_cred))
+		return (mac_six_resource_label_check(active_cred, label, rights));
+	if (mac_six_cred_managed(file_cred))
+		return (EACCES);
+	return (MAC_SIX_BINDING_SLOT(label) == NULL ? 0 : EACCES);
+}
+
+int
+mac_six_resource_label_grant(struct label *label, const struct ucred *owner,
+    const struct ucred *target, uint64_t rights)
+{
+	struct mac_six_resource_binding *binding;
+	struct mac_six_resource_delegate *delegate;
+	struct six_resource_guard guard;
+	int error;
+
+	if (label == NULL || owner == NULL || target == NULL || rights == 0 ||
+	    (rights & ~MAC_SIX_RESOURCE_RIGHTS_ALL) != 0)
+		return (EINVAL);
+	binding = MAC_SIX_BINDING_SLOT(label);
+	if (binding == NULL)
+		return (EACCES);
+	error = six_resource_guard_lookup(binding->msb_tag, owner,
+	    MAC_SIX_RESOURCE_CONTROL, &guard);
+	if (error != 0)
+		return (EACCES);
+	delegate = malloc(sizeof(*delegate), M_MAC_SIX, M_WAITOK | M_ZERO);
+	error = six_resource_grant_alloc(binding->msb_tag, binding->msb_root,
+	    target, rights, &delegate->msd_grant);
+	six_resource_guard_exit(&guard);
+	if (error != 0) {
+		free(delegate, M_MAC_SIX);
+		return (error);
+	}
+	mtx_lock(&binding->msb_lock);
+	TAILQ_INSERT_TAIL(&binding->msb_delegates, delegate, msd_link);
+	mtx_unlock(&binding->msb_lock);
+	return (0);
+}
+
+int
+mac_six_resource_label_import(struct label *label, const struct ucred *target,
+    uint32_t class)
+{
+	struct mac_six_resource_binding *binding;
+	int error;
+
+	if (label == NULL || target == NULL ||
+	    (class != SIX_RESOURCE_IPC && class != SIX_RESOURCE_NETWORK))
+		return (EINVAL);
+	if (MAC_SIX_BINDING_SLOT(label) != NULL)
+		return (EEXIST);
+	error = mac_six_resource_binding_alloc(target, class, &binding);
+	if (error != 0)
+		return (error);
+	if (binding == NULL)
+		return (EACCES);
+	MAC_SIX_SLOT_SET(label, binding);
+	return (0);
+}
+
+void
+mac_six_resource_label_revoke(struct label *label)
+{
+	struct mac_six_resource_binding *binding;
+
+	if (label == NULL)
+		return;
+	binding = MAC_SIX_BINDING_SLOT(label);
+	if (binding == NULL)
+		return;
+	six_resource_tag_revoke_begin(binding->msb_tag);
+	six_resource_tag_revoke_drain(binding->msb_tag);
+}
+
+static void
+mac_six_pipe_create(struct ucred *cred, struct pipepair *pp,
+    struct label *pplabel)
+{
+
+	(void)pp;
+	mac_six_resource_label_create(cred, pplabel, SIX_RESOURCE_IPC);
+}
+
+static int
+mac_six_pipe_check_ioctl(struct ucred *cred, struct pipepair *pp,
+    struct label *pplabel, unsigned long cmd, void *data)
+{
+
+	(void)pp;
+	(void)cmd;
+	(void)data;
+	return (mac_six_resource_label_check(cred, pplabel,
+	    MAC_SIX_RESOURCE_CONTROL));
+}
+
+static int
+mac_six_pipe_check_poll(struct ucred *cred, struct pipepair *pp,
+    struct label *pplabel)
+{
+
+	(void)pp;
+	return (mac_six_resource_label_check(cred, pplabel,
+	    MAC_SIX_RESOURCE_POLL));
+}
+
+static int
+mac_six_pipe_check_read(struct ucred *cred, struct pipepair *pp,
+    struct label *pplabel)
+{
+
+	(void)pp;
+	return (mac_six_resource_label_check(cred, pplabel,
+	    MAC_SIX_RESOURCE_READ));
+}
+
+static int
+mac_six_pipe_check_stat(struct ucred *cred, struct pipepair *pp,
+    struct label *pplabel)
+{
+
+	(void)pp;
+	return (mac_six_resource_label_check(cred, pplabel,
+	    MAC_SIX_RESOURCE_STAT));
+}
+
+static int
+mac_six_pipe_check_write(struct ucred *cred, struct pipepair *pp,
+    struct label *pplabel)
+{
+
+	(void)pp;
+	return (mac_six_resource_label_check(cred, pplabel,
+	    MAC_SIX_RESOURCE_WRITE));
+}
+
+static void
+mac_six_posixsem_create(struct ucred *cred, struct ksem *ks,
+    struct label *kslabel)
+{
+
+	(void)ks;
+	mac_six_resource_label_create(cred, kslabel, SIX_RESOURCE_IPC);
+}
+
+static int
+mac_six_posixsem_check_active(struct ucred *active_cred,
+    struct ucred *file_cred, struct ksem *ks, struct label *kslabel,
+    uint64_t rights)
+{
+
+	(void)ks;
+	return (mac_six_resource_label_cred_check(active_cred, file_cred,
+	    kslabel, rights));
+}
+
+static int
+mac_six_posixsem_check_getvalue(struct ucred *active_cred,
+    struct ucred *file_cred, struct ksem *ks, struct label *kslabel)
+{
+
+	return (mac_six_posixsem_check_active(active_cred, file_cred, ks,
+	    kslabel, MAC_SIX_RESOURCE_STAT));
+}
+
+static int
+mac_six_posixsem_check_open(struct ucred *cred, struct ksem *ks,
+    struct label *kslabel)
+{
+
+	(void)ks;
+	return (mac_six_resource_label_check(cred, kslabel,
+	    MAC_SIX_RESOURCE_READ));
+}
+
+static int
+mac_six_posixsem_check_post(struct ucred *active_cred,
+    struct ucred *file_cred, struct ksem *ks, struct label *kslabel)
+{
+
+	return (mac_six_posixsem_check_active(active_cred, file_cred, ks,
+	    kslabel, MAC_SIX_RESOURCE_WRITE));
+}
+
+static int
+mac_six_posixsem_check_setmode(struct ucred *cred, struct ksem *ks,
+    struct label *kslabel, mode_t mode)
+{
+
+	(void)ks;
+	(void)mode;
+	return (mac_six_resource_label_check(cred, kslabel,
+	    MAC_SIX_RESOURCE_MUTATE));
+}
+
+static int
+mac_six_posixsem_check_setowner(struct ucred *cred, struct ksem *ks,
+    struct label *kslabel, uid_t uid, gid_t gid)
+{
+
+	(void)ks;
+	(void)uid;
+	(void)gid;
+	return (mac_six_resource_label_check(cred, kslabel,
+	    MAC_SIX_RESOURCE_MUTATE));
+}
+
+static int
+mac_six_posixsem_check_stat(struct ucred *active_cred,
+    struct ucred *file_cred, struct ksem *ks, struct label *kslabel)
+{
+
+	return (mac_six_posixsem_check_active(active_cred, file_cred, ks,
+	    kslabel, MAC_SIX_RESOURCE_STAT));
+}
+
+static int
+mac_six_posixsem_check_unlink(struct ucred *cred, struct ksem *ks,
+    struct label *kslabel)
+{
+
+	(void)ks;
+	return (mac_six_resource_label_check(cred, kslabel,
+	    MAC_SIX_RESOURCE_MUTATE));
+}
+
+static int
+mac_six_posixsem_check_wait(struct ucred *active_cred,
+    struct ucred *file_cred, struct ksem *ks, struct label *kslabel)
+{
+
+	return (mac_six_posixsem_check_active(active_cred, file_cred, ks,
+	    kslabel, MAC_SIX_RESOURCE_READ));
+}
+
+static int
+mac_six_posixshm_check_create(struct ucred *cred, const char *path)
+{
+
+	(void)cred;
+	(void)path;
+	return (0);
+}
+
+static void
+mac_six_posixshm_create(struct ucred *cred, struct shmfd *shmfd,
+    struct label *shmlabel)
+{
+
+	(void)shmfd;
+	mac_six_resource_label_create(cred, shmlabel, SIX_RESOURCE_IPC);
+}
+
+static int
+mac_six_posixshm_check_mmap(struct ucred *cred, struct shmfd *shmfd,
+    struct label *shmlabel, int prot, int flags)
+{
+	uint64_t rights;
+
+	(void)shmfd;
+	(void)flags;
+	rights = MAC_SIX_RESOURCE_MAP;
+	if ((prot & PROT_READ) != 0)
+		rights |= MAC_SIX_RESOURCE_READ;
+	if ((prot & PROT_WRITE) != 0)
+		rights |= MAC_SIX_RESOURCE_WRITE;
+	return (mac_six_resource_label_check(cred, shmlabel, rights));
+}
+
+int
+mac_six_posixshm_mapping_enter(const struct ucred *cred,
+    struct shmfd *shmfd, int prot, int flags,
+    struct six_resource_guard *guard)
+{
+	struct mac_six_subject_token subject;
+	struct six_resource_key key;
+	struct six_resource_tag *tag;
+	uint64_t rights;
+
+	if (guard == NULL)
+		return (EINVAL);
+	memset(guard, 0, sizeof(*guard));
+	if (!mac_six_cred_managed(cred))
+		return (0);
+	if (mac_six_subject_token(cred, &subject) == 0 &&
+	    (subject.mst_confinement_flags & MAC_SIX_CONTEXT_LAUNCH_ROOT) != 0)
+		return (0);
+	if ((flags & MAP_FIXED) != 0)
+		return (EACCES);
+	tag = shmfd == NULL || shmfd->shm_label == NULL ? NULL :
+	    MAC_SIX_RESOURCE_SLOT(shmfd->shm_label);
+	if (tag == NULL || six_resource_tag_key(tag, &key) != 0 ||
+	    key.srk_class != SIX_RESOURCE_IPC)
+		return (EACCES);
+	rights = MAC_SIX_RESOURCE_MAP;
+	if ((prot & PROT_READ) != 0)
+		rights |= MAC_SIX_RESOURCE_READ;
+	if ((prot & PROT_WRITE) != 0)
+		rights |= MAC_SIX_RESOURCE_WRITE;
+	return (six_resource_guard_lookup(tag, cred, rights, guard));
+}
+
+static int
+mac_six_posixshm_check_open(struct ucred *cred, struct shmfd *shmfd,
+    struct label *shmlabel, accmode_t accmode)
+{
+	uint64_t rights;
+
+	(void)shmfd;
+	rights = 0;
+	if ((accmode & FREAD) != 0)
+		rights |= MAC_SIX_RESOURCE_READ;
+	if ((accmode & FWRITE) != 0)
+		rights |= MAC_SIX_RESOURCE_WRITE;
+	return (mac_six_resource_label_check(cred, shmlabel, rights));
+}
+
+static int
+mac_six_posixshm_check_active(struct ucred *active_cred,
+    struct ucred *file_cred, struct shmfd *shmfd, struct label *shmlabel,
+    uint64_t rights)
+{
+
+	(void)shmfd;
+	return (mac_six_resource_label_cred_check(active_cred, file_cred,
+	    shmlabel, rights));
+}
+
+static int
+mac_six_posixshm_check_read(struct ucred *active_cred,
+    struct ucred *file_cred, struct shmfd *shmfd, struct label *shmlabel)
+{
+
+	return (mac_six_posixshm_check_active(active_cred, file_cred, shmfd,
+	    shmlabel, MAC_SIX_RESOURCE_READ));
+}
+
+static int
+mac_six_posixshm_check_setmode(struct ucred *cred, struct shmfd *shmfd,
+    struct label *shmlabel, mode_t mode)
+{
+
+	(void)shmfd;
+	(void)mode;
+	return (mac_six_resource_label_check(cred, shmlabel,
+	    MAC_SIX_RESOURCE_MUTATE));
+}
+
+static int
+mac_six_posixshm_check_setowner(struct ucred *cred, struct shmfd *shmfd,
+    struct label *shmlabel, uid_t uid, gid_t gid)
+{
+
+	(void)shmfd;
+	(void)uid;
+	(void)gid;
+	return (mac_six_resource_label_check(cred, shmlabel,
+	    MAC_SIX_RESOURCE_MUTATE));
+}
+
+static int
+mac_six_posixshm_check_stat(struct ucred *active_cred,
+    struct ucred *file_cred, struct shmfd *shmfd, struct label *shmlabel)
+{
+
+	return (mac_six_posixshm_check_active(active_cred, file_cred, shmfd,
+	    shmlabel, MAC_SIX_RESOURCE_STAT));
+}
+
+static int
+mac_six_posixshm_check_truncate(struct ucred *active_cred,
+    struct ucred *file_cred, struct shmfd *shmfd, struct label *shmlabel)
+{
+
+	return (mac_six_posixshm_check_active(active_cred, file_cred, shmfd,
+	    shmlabel, MAC_SIX_RESOURCE_MUTATE | MAC_SIX_RESOURCE_WRITE));
+}
+
+static int
+mac_six_posixshm_check_unlink(struct ucred *cred, struct shmfd *shmfd,
+    struct label *shmlabel)
+{
+
+	(void)shmfd;
+	return (mac_six_resource_label_check(cred, shmlabel,
+	    MAC_SIX_RESOURCE_MUTATE));
+}
+
+static int
+mac_six_posixshm_check_write(struct ucred *active_cred,
+    struct ucred *file_cred, struct shmfd *shmfd, struct label *shmlabel)
+{
+
+	return (mac_six_posixshm_check_active(active_cred, file_cred, shmfd,
+	    shmlabel, MAC_SIX_RESOURCE_WRITE));
+}
+
+static int
+mac_six_socket_check_create(struct ucred *cred, int domain, int type,
+    int protocol)
+{
+
+	(void)domain;
+	(void)type;
+	(void)protocol;
+	return (mac_six_cred_managed(cred) ? EACCES : 0);
+}
+
+static void
+mac_six_socket_create(struct ucred *cred, struct socket *so,
+    struct label *solabel)
+{
+
+	(void)so;
+	mac_six_resource_label_create(cred, solabel,
+	    SIX_RESOURCE_NETWORK);
+}
+
+static int
+mac_six_socket_check(struct ucred *cred, struct socket *so,
+    struct label *solabel, uint64_t rights)
+{
+
+	(void)so;
+	return (mac_six_resource_label_check(cred, solabel, rights));
+}
+
+static int
+mac_six_socket_check_accept(struct ucred *cred, struct socket *so,
+    struct label *solabel)
+{
+
+	return (mac_six_socket_check(cred, so, solabel,
+	    MAC_SIX_RESOURCE_ACCEPT));
+}
+
+static int
+mac_six_socket_check_bind(struct ucred *cred, struct socket *so,
+    struct label *solabel, struct sockaddr *sa)
+{
+
+	(void)sa;
+	return (mac_six_socket_check(cred, so, solabel,
+	    MAC_SIX_RESOURCE_CONTROL));
+}
+
+static int
+mac_six_socket_check_connect(struct ucred *cred, struct socket *so,
+    struct label *solabel, struct sockaddr *sa)
+{
+
+	(void)sa;
+	return (mac_six_socket_check(cred, so, solabel,
+	    MAC_SIX_RESOURCE_CONTROL));
+}
+
+static int
+mac_six_socket_check_listen(struct ucred *cred, struct socket *so,
+    struct label *solabel)
+{
+
+	return (mac_six_socket_check(cred, so, solabel,
+	    MAC_SIX_RESOURCE_CONTROL));
+}
+
+static int
+mac_six_socket_check_poll(struct ucred *cred, struct socket *so,
+    struct label *solabel)
+{
+
+	return (mac_six_socket_check(cred, so, solabel,
+	    MAC_SIX_RESOURCE_POLL));
+}
+
+static int
+mac_six_socket_check_receive(struct ucred *cred, struct socket *so,
+    struct label *solabel)
+{
+
+	return (mac_six_socket_check(cred, so, solabel,
+	    MAC_SIX_RESOURCE_READ));
+}
+
+static int
+mac_six_socket_check_send(struct ucred *cred, struct socket *so,
+    struct label *solabel)
+{
+
+	return (mac_six_socket_check(cred, so, solabel,
+	    MAC_SIX_RESOURCE_WRITE));
+}
+
+static int
+mac_six_socket_check_stat(struct ucred *cred, struct socket *so,
+    struct label *solabel)
+{
+
+	return (mac_six_socket_check(cred, so, solabel,
+	    MAC_SIX_RESOURCE_STAT));
+}
+
+static int
+mac_six_socket_check_visible(struct ucred *cred, struct socket *so,
+    struct label *solabel)
+{
+
+	return (mac_six_socket_check(cred, so, solabel,
+	    MAC_SIX_RESOURCE_STAT));
+}
+
+static void
+mac_six_socket_newconn(struct socket *oldso, struct label *oldsolabel,
+    struct socket *newso, struct label *newsolabel)
+{
+
+	(void)oldso;
+	(void)newso;
+	mac_six_resource_label_copy(oldsolabel, newsolabel);
+}
+
+static int
+mac_six_resource_label_init_flag(struct label *label, int flag)
+{
+
+	(void)flag;
+	mac_six_resource_label_init(label);
+	return (0);
+}
+
+static void
+mac_six_socket_create_mbuf(struct socket *so, struct label *solabel,
+    struct mbuf *m, struct label *mlabel)
+{
+
+	(void)so;
+	(void)m;
+	mac_six_resource_label_copy(solabel, mlabel);
+}
+
+static int
+mac_six_socket_check_deliver(struct socket *so, struct label *solabel,
+    struct mbuf *m, struct label *mlabel)
+{
+	struct mac_six_resource_binding *packet, *socket;
+
+	(void)so;
+	(void)m;
+	socket = MAC_SIX_BINDING_SLOT(solabel);
+	packet = MAC_SIX_BINDING_SLOT(mlabel);
+	if (socket == NULL)
+		return (packet == NULL ? 0 : EACCES);
+	return (packet == NULL || packet == socket ? 0 : EACCES);
+}
+
+static void
+mac_six_inpcb_create(struct socket *so, struct label *solabel,
+    struct inpcb *inp, struct label *inplabel)
+{
+
+	(void)so;
+	(void)inp;
+	mac_six_resource_label_copy(solabel, inplabel);
+}
+
+static void
+mac_six_inpcb_create_mbuf(struct inpcb *inp, struct label *inplabel,
+    struct mbuf *m, struct label *mlabel)
+{
+
+	(void)inp;
+	(void)m;
+	mac_six_resource_label_copy(inplabel, mlabel);
+}
+
+static int
+mac_six_inpcb_check_deliver(struct inpcb *inp, struct label *inplabel,
+    struct mbuf *m, struct label *mlabel)
+{
+	struct mac_six_resource_binding *packet, *socket;
+
+	(void)inp;
+	(void)m;
+	socket = MAC_SIX_BINDING_SLOT(inplabel);
+	packet = MAC_SIX_BINDING_SLOT(mlabel);
+	if (socket == NULL)
+		return (packet == NULL ? 0 : EACCES);
+	return (packet == NULL || packet == socket ? 0 : EACCES);
+}
+
+static int
+mac_six_inpcb_check_visible(struct ucred *cred, struct inpcb *inp,
+    struct label *inplabel)
+{
+
+	(void)inp;
+	return (mac_six_resource_label_check(cred, inplabel,
+	    MAC_SIX_RESOURCE_STAT));
+}
+
+static void
+mac_six_inpcb_sosetlabel(struct socket *so, struct label *solabel,
+    struct inpcb *inp, struct label *inplabel)
+{
+
+	(void)so;
+	(void)inp;
+	mac_six_resource_label_copy(solabel, inplabel);
+}
+
+static void
+mac_six_sysv_cleanup(struct label *label)
+{
+	struct mac_six_resource_binding *binding;
+
+	binding = MAC_SIX_BINDING_SLOT(label);
+	if (binding != NULL)
+		six_resource_grant_revoke_begin(binding->msb_root);
+}
+
+static void
+mac_six_sysv_create(struct ucred *cred, struct label *label)
+{
+
+	mac_six_resource_label_create(cred, label, SIX_RESOURCE_IPC);
+}
+
+static void
+mac_six_sysvmsg_create(struct ucred *cred, struct msqid_kernel *msqkptr,
+    struct label *msqlabel, struct msg *msgptr, struct label *msglabel)
+{
+
+	(void)cred;
+	(void)msqkptr;
+	(void)msgptr;
+	mac_six_resource_label_copy(msqlabel, msglabel);
+}
+
+static void
+mac_six_sysvmsq_create(struct ucred *cred, struct msqid_kernel *msqkptr,
+    struct label *msqlabel)
+{
+
+	(void)msqkptr;
+	mac_six_sysv_create(cred, msqlabel);
+}
+
+static int
+mac_six_sysvmsq_check_msgmsq(struct ucred *cred, struct msg *msgptr,
+    struct label *msglabel, struct msqid_kernel *msqkptr,
+    struct label *msqklabel)
+{
+	int error;
+
+	(void)msgptr;
+	(void)msqkptr;
+	error = mac_six_resource_label_check(cred, msglabel,
+	    MAC_SIX_RESOURCE_READ);
+	if (error == 0)
+		error = mac_six_resource_label_check(cred, msqklabel,
+		    MAC_SIX_RESOURCE_WRITE);
+	return (error);
+}
+
+static int
+mac_six_sysvmsg_check(struct ucred *cred, struct msg *msgptr,
+    struct label *msglabel, uint64_t rights)
+{
+
+	(void)msgptr;
+	return (mac_six_resource_label_check(cred, msglabel, rights));
+}
+
+static int
+mac_six_sysvmsq_check(struct ucred *cred, struct msqid_kernel *msqkptr,
+    struct label *msqklabel, uint64_t rights)
+{
+
+	(void)msqkptr;
+	return (mac_six_resource_label_check(cred, msqklabel, rights));
+}
+
+static int
+mac_six_sysvmsq_check_msgrcv(struct ucred *cred, struct msg *msgptr,
+    struct label *msglabel)
+{
+
+	return (mac_six_sysvmsg_check(cred, msgptr, msglabel,
+	    MAC_SIX_RESOURCE_READ));
+}
+
+static int
+mac_six_sysvmsq_check_msgrmid(struct ucred *cred, struct msg *msgptr,
+    struct label *msglabel)
+{
+
+	return (mac_six_sysvmsg_check(cred, msgptr, msglabel,
+	    MAC_SIX_RESOURCE_MUTATE));
+}
+
+static int
+mac_six_sysvmsq_check_msqget(struct ucred *cred,
+    struct msqid_kernel *msqkptr, struct label *msqklabel)
+{
+
+	return (mac_six_sysvmsq_check(cred, msqkptr, msqklabel,
+	    MAC_SIX_RESOURCE_READ));
+}
+
+static int
+mac_six_sysvmsq_check_msqctl(struct ucred *cred,
+    struct msqid_kernel *msqkptr, struct label *msqklabel, int cmd)
+{
+
+	(void)cmd;
+	return (mac_six_sysvmsq_check(cred, msqkptr, msqklabel,
+	    MAC_SIX_RESOURCE_CONTROL));
+}
+
+static int
+mac_six_sysvmsq_check_msqrcv(struct ucred *cred,
+    struct msqid_kernel *msqkptr, struct label *msqklabel)
+{
+
+	return (mac_six_sysvmsq_check(cred, msqkptr, msqklabel,
+	    MAC_SIX_RESOURCE_READ));
+}
+
+static int
+mac_six_sysvmsq_check_msqsnd(struct ucred *cred,
+    struct msqid_kernel *msqkptr, struct label *msqklabel)
+{
+
+	return (mac_six_sysvmsq_check(cred, msqkptr, msqklabel,
+	    MAC_SIX_RESOURCE_WRITE));
+}
+
+static void
+mac_six_sysvsem_create(struct ucred *cred, struct semid_kernel *semakptr,
+    struct label *semalabel)
+{
+
+	(void)semakptr;
+	mac_six_sysv_create(cred, semalabel);
+}
+
+static int
+mac_six_sysvsem_check(struct ucred *cred, struct semid_kernel *semakptr,
+    struct label *semaklabel, uint64_t rights)
+{
+
+	(void)semakptr;
+	return (mac_six_resource_label_check(cred, semaklabel, rights));
+}
+
+static int
+mac_six_sysvsem_check_semctl(struct ucred *cred,
+    struct semid_kernel *semakptr, struct label *semaklabel, int cmd)
+{
+
+	(void)cmd;
+	return (mac_six_sysvsem_check(cred, semakptr, semaklabel,
+	    MAC_SIX_RESOURCE_CONTROL));
+}
+
+static int
+mac_six_sysvsem_check_semget(struct ucred *cred,
+    struct semid_kernel *semakptr, struct label *semaklabel)
+{
+
+	return (mac_six_sysvsem_check(cred, semakptr, semaklabel,
+	    MAC_SIX_RESOURCE_READ));
+}
+
+static int
+mac_six_sysvsem_check_semop(struct ucred *cred,
+    struct semid_kernel *semakptr, struct label *semaklabel,
+    size_t accesstype)
+{
+
+	(void)accesstype;
+	return (mac_six_sysvsem_check(cred, semakptr, semaklabel,
+	    MAC_SIX_RESOURCE_READ | MAC_SIX_RESOURCE_WRITE));
+}
+
+static void
+mac_six_sysvshm_create(struct ucred *cred, struct shmid_kernel *shmsegptr,
+    struct label *shmlabel)
+{
+
+	(void)shmsegptr;
+	mac_six_sysv_create(cred, shmlabel);
+}
+
+static int
+mac_six_sysvshm_check(struct ucred *cred, struct shmid_kernel *shmsegptr,
+    struct label *shmseglabel, uint64_t rights)
+{
+
+	(void)shmsegptr;
+	return (mac_six_resource_label_check(cred, shmseglabel, rights));
+}
+
+static int
+mac_six_sysvshm_check_shmat(struct ucred *cred,
+    struct shmid_kernel *shmsegptr, struct label *shmseglabel, int shmflg)
+{
+	uint64_t rights;
+
+	rights = MAC_SIX_RESOURCE_MAP | MAC_SIX_RESOURCE_READ;
+	if ((shmflg & SHM_RDONLY) == 0)
+		rights |= MAC_SIX_RESOURCE_WRITE;
+	return (mac_six_sysvshm_check(cred, shmsegptr, shmseglabel, rights));
+}
+
+static int
+mac_six_sysvshm_check_shmctl(struct ucred *cred,
+    struct shmid_kernel *shmsegptr, struct label *shmseglabel, int cmd)
+{
+
+	(void)cmd;
+	return (mac_six_sysvshm_check(cred, shmsegptr, shmseglabel,
+	    MAC_SIX_RESOURCE_CONTROL));
+}
+
+static int
+mac_six_sysvshm_check_shmdt(struct ucred *cred,
+    struct shmid_kernel *shmsegptr, struct label *shmseglabel)
+{
+
+	return (mac_six_sysvshm_check(cred, shmsegptr, shmseglabel,
+	    MAC_SIX_RESOURCE_MAP));
+}
+
+static int
+mac_six_sysvshm_check_shmget(struct ucred *cred,
+    struct shmid_kernel *shmsegptr, struct label *shmseglabel, int shmflg)
+{
+
+	(void)shmflg;
+	return (mac_six_sysvshm_check(cred, shmsegptr, shmseglabel,
+	    MAC_SIX_RESOURCE_READ));
+}
 
 static struct mac_six_context *
 mac_six_context_get(const struct ucred *cred)
@@ -224,6 +1254,10 @@ mac_six_grant_set_advance_epoch(struct six_grant_set *grant_set,
 		error = 0;
 	}
 	mtx_unlock(&grant_set->mgs_lock);
+	if (error == 0) {
+		six_wait_notify(grant_set);
+		six_resource_grant_set_revoke(grant_set);
+	}
 	return (error);
 }
 
@@ -237,11 +1271,13 @@ mac_six_grant_set_revoke(struct six_grant_set *grant_set)
 		return (0);
 	}
 	grant_set->mgs_state = MAC_SIX_GRANT_SET_REVOKING;
+	six_wait_notify(grant_set);
 	while (grant_set->mgs_active_effects != 0)
 		cv_wait(&grant_set->mgs_drain, &grant_set->mgs_lock);
 	grant_set->mgs_state = MAC_SIX_GRANT_SET_DEAD;
 	cv_broadcast(&grant_set->mgs_drain);
 	mtx_unlock(&grant_set->mgs_lock);
+	six_resource_grant_set_revoke(grant_set);
 	return (0);
 }
 
@@ -347,6 +1383,9 @@ mac_six_context_valid(uint32_t personality, uint32_t confinement_flags)
 	if ((confinement_flags & MAC_SIX_CONTEXT_MANAGED) == 0 ||
 	    (confinement_flags & ~MAC_SIX_CONTEXT_FLAGS_ALL) != 0)
 		return (false);
+	if ((confinement_flags & MAC_SIX_CONTEXT_LAUNCH_ROOT) != 0 &&
+	    (confinement_flags & MAC_SIX_CONTEXT_LAUNCH_SXI) != 0)
+		return (false);
 	kind = confinement_flags &
 	    (MAC_SIX_CONTEXT_NATIVE | MAC_SIX_CONTEXT_COMPAT);
 	if (personality == SIX_PERSONALITY_NATIVE)
@@ -354,7 +1393,8 @@ mac_six_context_valid(uint32_t personality, uint32_t confinement_flags)
 	if (personality == SIX_PERSONALITY_BSD ||
 	    personality == SIX_PERSONALITY_LINUX)
 		return (kind == MAC_SIX_CONTEXT_COMPAT &&
-		    (confinement_flags & MAC_SIX_CONTEXT_LAUNCH_ROOT) == 0);
+		    (confinement_flags & (MAC_SIX_CONTEXT_LAUNCH_ROOT |
+		    MAC_SIX_CONTEXT_LAUNCH_SXI)) == 0);
 	return (false);
 }
 
@@ -512,31 +1552,51 @@ mac_six_cred_verify(const struct ucred *cred,
 }
 
 int
-mac_six_subject_token(const struct ucred *cred,
-    struct mac_six_subject_token *token)
+mac_six_subject_acquire(const struct ucred *cred,
+    struct mac_six_subject_token *token, struct six_grant_set **grant_setp)
 {
 	struct mac_six_context *context;
+	struct six_grant_set *grant_set;
 	int error;
 
-	if (token == NULL)
+	if (token == NULL || grant_setp == NULL)
 		return (EINVAL);
 	memset(token, 0, sizeof(*token));
+	*grant_setp = NULL;
 	if (cred == NULL || (cred->cr_flags & CRED_FLAG_SIX_SHADOW) == 0)
 		return (EAUTH);
 	context = mac_six_context_get(cred);
 	if (context == NULL)
 		return (EAUTH);
-	error = mac_six_grant_set_check(context->msc_grant_set,
+	grant_set = context->msc_grant_set;
+	mac_six_grant_set_hold(grant_set);
+	error = mac_six_grant_set_check(grant_set,
 	    context->msc_domain_generation, context->msc_policy_epoch);
-	if (error != 0)
+	if (error != 0) {
+		mac_six_grant_set_drop(grant_set);
 		return (error);
+	}
 	token->mst_principal_id = context->msc_principal_id;
 	token->mst_domain_id = context->msc_domain_id;
 	token->mst_domain_generation = context->msc_domain_generation;
 	token->mst_policy_epoch = context->msc_policy_epoch;
 	token->mst_personality = context->msc_personality;
 	token->mst_confinement_flags = context->msc_confinement_flags;
+	*grant_setp = grant_set;
 	return (0);
+}
+
+int
+mac_six_subject_token(const struct ucred *cred,
+    struct mac_six_subject_token *token)
+{
+	struct six_grant_set *grant_set;
+	int error;
+
+	error = mac_six_subject_acquire(cred, token, &grant_set);
+	if (error == 0)
+		mac_six_grant_set_drop(grant_set);
+	return (error);
 }
 
 int
@@ -558,6 +1618,84 @@ mac_six_process_check(const struct ucred *subject, const struct ucred *target)
 	    subject_token.mst_domain_generation !=
 	    target_token.mst_domain_generation)
 		return (ESRCH);
+	return (0);
+}
+
+int
+mac_six_vnode_resource_acquire(struct vnode *vp,
+    const struct six_resource_key *key, struct six_resource_tag **tagp)
+{
+	struct six_resource_key current;
+	struct six_resource_tag *tag;
+	int error;
+
+	if (vp == NULL || vp->v_label == NULL || key == NULL || tagp == NULL)
+		return (EINVAL);
+	ASSERT_VOP_LOCKED(vp, "mac_six_vnode_resource_acquire");
+	*tagp = NULL;
+	tag = MAC_SIX_RESOURCE_SLOT(vp->v_label);
+	if (tag != NULL) {
+		error = six_resource_tag_key(tag, &current);
+		if (error != 0 || memcmp(&current, key, sizeof(current)) != 0)
+			return (EAUTH);
+		six_resource_tag_hold(tag);
+		*tagp = tag;
+		return (0);
+	}
+	error = six_resource_tag_alloc(key, &tag);
+	if (error != 0)
+		return (error);
+	MAC_SIX_SLOT_SET(vp->v_label, tag);
+	six_resource_tag_hold(tag);
+	*tagp = tag;
+	return (0);
+}
+
+int
+mac_six_vnode_resource_persist(struct vnode *vp,
+    const struct six_resource_key *key, struct six_resource_tag **tagp)
+{
+	struct mac_six_resource_label disk_label;
+	struct six_resource_key current;
+	struct six_resource_tag *tag;
+	int error;
+
+	if (vp == NULL || key == NULL || tagp == NULL)
+		return (EINVAL);
+	ASSERT_VOP_LOCKED(vp, "mac_six_vnode_resource_persist");
+	tag = vp->v_label == NULL ? NULL : MAC_SIX_RESOURCE_SLOT(vp->v_label);
+	if (tag != NULL && (six_resource_tag_key(tag, &current) != 0 ||
+	    memcmp(&current, key, sizeof(current)) != 0))
+		return (EAUTH);
+	memset(&disk_label, 0, sizeof(disk_label));
+	disk_label.msl_magic = MAC_SIX_RESOURCE_LABEL_MAGIC;
+	disk_label.msl_version = MAC_SIX_RESOURCE_LABEL_VERSION;
+	disk_label.msl_size = sizeof(disk_label);
+	disk_label.msl_key = *key;
+	error = vn_extattr_set(vp, IO_NODELOCKED, EXTATTR_NAMESPACE_SYSTEM,
+	    MAC_SIX_RESOURCE_EXTATTR, sizeof(disk_label),
+	    (char *)&disk_label, curthread);
+	if (error != 0)
+		return (error);
+	return (mac_six_vnode_resource_acquire(vp, key, tagp));
+}
+
+int
+mac_six_vnode_resource_hold(struct vnode *vp, uint32_t resource_class,
+    struct six_resource_tag **tagp)
+{
+	struct six_resource_key key;
+	struct six_resource_tag *tag;
+
+	if (vp == NULL || vp->v_label == NULL || tagp == NULL)
+		return (EINVAL);
+	*tagp = NULL;
+	tag = MAC_SIX_RESOURCE_SLOT(vp->v_label);
+	if (tag == NULL || six_resource_tag_key(tag, &key) != 0 ||
+	    key.srk_class != resource_class)
+		return (EACCES);
+	six_resource_tag_hold(tag);
+	*tagp = tag;
 	return (0);
 }
 
@@ -755,6 +1893,7 @@ mac_six_procdesc_grant_update_begin(
 		error = EINVAL;
 	else {
 		grant->mpg_rights = new_rights;
+		six_wait_notify(tag);
 		error = 0;
 	}
 	mtx_unlock(&tag->mpt_lock);
@@ -775,6 +1914,7 @@ mac_six_procdesc_grant_unregister_begin(
 	    ("unregistering stale SIX procdesc grant"));
 	grant->mpg_registered = false;
 	tag->mpt_grant_refs--;
+	six_wait_notify(tag);
 	tag->mpt_close_pending = tag->mpt_grant_refs == 0 &&
 	    close_authorized && !tag->mpt_revoked &&
 	    (grant->mpg_rights & MAC_SIX_PROCDESC_CONTROL) != 0;
@@ -795,6 +1935,7 @@ mac_six_procdesc_grant_revoke_begin(
 	    ("revoking stale SIX procdesc grant"));
 	grant->mpg_registered = false;
 	grant->mpg_revoked = true;
+	six_wait_notify(tag);
 	tag->mpt_grant_refs--;
 	tag->mpt_close_pending = false;
 	mtx_unlock(&tag->mpt_lock);
@@ -822,6 +1963,7 @@ mac_six_procdesc_tag_revoke_begin(struct mac_six_procdesc_tag *tag)
 		return;
 	mtx_lock(&tag->mpt_lock);
 	tag->mpt_revoked = true;
+	six_wait_notify(tag);
 	tag->mpt_close_pending = false;
 	tag->mpt_close_thread = NULL;
 	tag->mpt_close_control = false;
@@ -1088,6 +2230,740 @@ mac_six_cred_destroy_label(struct label *label)
 	MAC_SIX_SLOT_SET(label, NULL);
 	if (context != NULL)
 		mac_six_context_drop(context);
+}
+
+static void
+mac_six_vnode_init_label(struct label *label)
+{
+
+	MAC_SIX_SLOT_SET(label, NULL);
+}
+
+static void
+mac_six_vnode_copy_label(struct label *src, struct label *dest)
+{
+	struct six_resource_tag *old_tag, *tag;
+
+	tag = src == NULL ? NULL : MAC_SIX_RESOURCE_SLOT(src);
+	if (tag != NULL)
+		six_resource_tag_hold(tag);
+	old_tag = MAC_SIX_RESOURCE_SLOT(dest);
+	MAC_SIX_SLOT_SET(dest, tag);
+	if (old_tag != NULL)
+		six_resource_tag_drop(old_tag);
+}
+
+static void
+mac_six_vnode_destroy_label(struct label *label)
+{
+	struct six_resource_tag *tag;
+
+	tag = MAC_SIX_RESOURCE_SLOT(label);
+	MAC_SIX_SLOT_SET(label, NULL);
+	if (tag != NULL)
+		six_resource_tag_drop(tag);
+}
+
+static uint32_t
+mac_six_device_class(const struct cdev *dev)
+{
+	const char *name;
+
+	name = dev == NULL ? NULL : dev->si_name;
+	if (name == NULL)
+		return (SIX_DEVICE_CLASS_MEDIATED);
+	if (strncmp(name, "dri/card", 8) == 0 || strncmp(name, "fb", 2) == 0)
+		return (SIX_DEVICE_CLASS_DISPLAY_CAPTURE);
+	if (strncmp(name, "dri/render", 10) == 0 ||
+	    strncmp(name, "drm/", 4) == 0)
+		return (SIX_DEVICE_CLASS_GPU_RENDER);
+	if (strncmp(name, "input/", 6) == 0 || strncmp(name, "kbd", 3) == 0 ||
+	    strncmp(name, "ukbd", 4) == 0 || strncmp(name, "ums", 3) == 0)
+		return (SIX_DEVICE_CLASS_INPUT);
+	if (strncmp(name, "video", 5) == 0 || strncmp(name, "webcam", 6) == 0)
+		return (SIX_DEVICE_CLASS_CAMERA);
+	if (strncmp(name, "dsp", 3) == 0 || strncmp(name, "mixer", 5) == 0 ||
+	    strncmp(name, "sndstat", 7) == 0)
+		return (SIX_DEVICE_CLASS_MICROPHONE);
+	if (strncmp(name, "ada", 3) == 0 || strncmp(name, "da", 2) == 0 ||
+	    strncmp(name, "nvme", 4) == 0 || strncmp(name, "mmcsd", 5) == 0)
+		return (SIX_DEVICE_CLASS_RAW_STORAGE);
+	return (SIX_DEVICE_CLASS_MEDIATED);
+}
+
+static void
+mac_six_devfs_create_device(struct ucred *cred __unused,
+    struct mount *mp __unused, struct cdev *dev,
+    struct devfs_dirent *de __unused, struct label *delabel)
+{
+	struct six_resource_key key;
+	struct six_resource_tag *tag;
+
+	memset(&key, 0, sizeof(key));
+	key.srk_scope = mac_six_device_class(dev);
+	key.srk_object = (uint64_t)(uintptr_t)dev;
+	key.srk_generation = mac_six_random_cookie();
+	key.srk_class = key.srk_scope == SIX_DEVICE_CLASS_DISPLAY_CAPTURE ?
+	    SIX_RESOURCE_DISPLAY : SIX_RESOURCE_DEVICE;
+	key.srk_flags = SIX_RESOURCE_KEY_DIRECTIONAL;
+	if (six_resource_tag_alloc(&key, &tag) != 0)
+		return;
+	if (MAC_SIX_RESOURCE_SLOT(delabel) == NULL)
+		MAC_SIX_SLOT_SET(delabel, tag);
+	else
+		six_resource_tag_drop(tag);
+}
+
+static void
+mac_six_devfs_vnode_associate(struct mount *mp __unused,
+    struct label *mplabel __unused, struct devfs_dirent *de __unused,
+    struct label *delabel, struct vnode *vp __unused, struct label *vplabel)
+{
+
+	mac_six_vnode_copy_label(delabel, vplabel);
+}
+
+static int
+mac_six_vnode_associate_extattr(struct mount *mp __unused,
+    struct label *mplabel __unused, struct vnode *vp,
+    struct label *vplabel)
+{
+	struct mac_six_resource_label disk_label;
+	struct six_resource_tag *tag;
+	int length, error;
+
+	memset(&disk_label, 0, sizeof(disk_label));
+	length = sizeof(disk_label);
+	error = vn_extattr_get(vp, IO_NODELOCKED, EXTATTR_NAMESPACE_SYSTEM,
+	    MAC_SIX_RESOURCE_EXTATTR, &length, (char *)&disk_label, curthread);
+	if (error == ENOATTR || error == EOPNOTSUPP)
+		return (0);
+	if (error != 0)
+		return (error);
+	if (length != sizeof(disk_label) ||
+	    disk_label.msl_magic != MAC_SIX_RESOURCE_LABEL_MAGIC ||
+	    disk_label.msl_version != MAC_SIX_RESOURCE_LABEL_VERSION ||
+	    disk_label.msl_size != sizeof(disk_label) ||
+	    disk_label.msl_reserved[0] != 0 ||
+	    disk_label.msl_reserved[1] != 0)
+		return (EAUTH);
+	error = six_resource_tag_alloc(&disk_label.msl_key, &tag);
+	if (error != 0)
+		return (error);
+	if (MAC_SIX_RESOURCE_SLOT(vplabel) != NULL) {
+		six_resource_tag_drop(tag);
+		return (EAUTH);
+	}
+	MAC_SIX_SLOT_SET(vplabel, tag);
+	return (0);
+}
+
+static void
+mac_six_vnode_associate_singlelabel(struct mount *mp __unused,
+    struct label *mplabel __unused, struct vnode *vp __unused,
+    struct label *vplabel __unused)
+{
+}
+
+static int
+mac_six_vnode_resource_check(const struct ucred *cred, struct label *label,
+    uint64_t rights)
+{
+	struct mac_six_subject_token subject;
+	struct six_resource_key key;
+	struct six_resource_guard guard;
+	struct six_resource_tag *tag;
+	int error;
+
+	if (!mac_six_cred_managed(cred))
+		return (0);
+	tag = label == NULL ? NULL : MAC_SIX_RESOURCE_SLOT(label);
+	if (tag == NULL || rights == 0 || six_resource_tag_key(tag, &key) != 0)
+		return (EACCES);
+	if (key.srk_class == SIX_RESOURCE_FILE &&
+	    mac_six_subject_token(cred, &subject) == 0 &&
+	    (subject.mst_confinement_flags & MAC_SIX_CONTEXT_LAUNCH_ROOT) != 0)
+		return (0);
+	error = six_resource_guard_lookup(tag, cred, rights, &guard);
+	if (error != 0)
+		return (EACCES);
+	six_resource_guard_exit(&guard);
+	return (0);
+}
+
+static int
+mac_six_vnode_cred_check(struct ucred *active_cred, struct ucred *file_cred,
+    struct label *label, uint64_t rights)
+{
+
+	if (mac_six_cred_managed(active_cred))
+		return (mac_six_vnode_resource_check(active_cred, label, rights));
+	if (mac_six_cred_managed(file_cred))
+		return (EACCES);
+	return (0);
+}
+
+static uint64_t
+mac_six_vnode_access_rights(struct label *label, accmode_t accmode)
+{
+	struct six_resource_key key;
+	struct six_resource_tag *tag;
+	uint64_t rights;
+
+	tag = label == NULL ? NULL : MAC_SIX_RESOURCE_SLOT(label);
+	if (tag != NULL && six_resource_tag_key(tag, &key) == 0 &&
+	    (key.srk_class == SIX_RESOURCE_DEVICE ||
+	    key.srk_class == SIX_RESOURCE_DISPLAY)) {
+		rights = 0;
+		if ((accmode & VREAD) != 0)
+			rights |= SIX_RIGHT_DEVICE_READ;
+		if ((accmode & (VWRITE | VAPPEND)) != 0)
+			rights |= SIX_RIGHT_DEVICE_WRITE;
+		if ((accmode & (VEXEC | VADMIN_PERMS)) != 0)
+			return (0);
+		return (rights == 0 ? SIX_RIGHT_DEVICE_POLL : rights);
+	}
+	rights = 0;
+	if ((accmode & VREAD) != 0)
+		rights |= SIX_RIGHT_FILE_READ;
+	if ((accmode & (VWRITE | VAPPEND)) != 0)
+		rights |= SIX_RIGHT_FILE_WRITE;
+	if ((accmode & VEXEC) != 0)
+		rights |= SIX_RIGHT_FILE_EXEC;
+	if ((accmode & VSTAT_PERMS) != 0)
+		rights |= SIX_RIGHT_FILE_STAT;
+	if ((accmode & VADMIN_PERMS) != 0)
+		rights |= SIX_RIGHT_FILE_MUTATE;
+	return (rights == 0 ? SIX_RIGHT_FILE_STAT : rights);
+}
+
+static int
+mac_six_vnode_check_access(struct ucred *cred, struct vnode *vp __unused,
+    struct label *vplabel, accmode_t accmode)
+{
+
+	return (mac_six_vnode_resource_check(cred, vplabel,
+	    mac_six_vnode_access_rights(vplabel, accmode)));
+}
+
+static int
+mac_six_vnode_check_lookup(struct ucred *cred, struct vnode *dvp __unused,
+    struct label *dvplabel, struct componentname *cnp __unused)
+{
+
+	return (mac_six_vnode_resource_check(cred, dvplabel,
+	    SIX_RIGHT_FILE_STAT));
+}
+
+static int
+mac_six_vnode_check_open(struct ucred *cred, struct vnode *vp __unused,
+    struct label *vplabel, accmode_t accmode)
+{
+
+	return (mac_six_vnode_resource_check(cred, vplabel,
+	    mac_six_vnode_access_rights(vplabel, accmode)));
+}
+
+static int
+mac_six_vnode_check_exec(struct ucred *cred, struct vnode *vp __unused,
+	struct label *vplabel, struct image_params *imgp,
+	struct label *execlabel __unused)
+{
+
+	if (imgp != NULL && imgp->args != NULL &&
+	    imgp->args->exec_vp_authorized)
+		return (0);
+	return (mac_six_vnode_resource_check(cred, vplabel,
+	    SIX_RIGHT_FILE_EXEC));
+}
+
+static int
+mac_six_vnode_check_read(struct ucred *active_cred,
+    struct ucred *file_cred, struct vnode *vp __unused,
+    struct label *vplabel)
+{
+
+	return (mac_six_vnode_cred_check(active_cred, file_cred, vplabel,
+	    mac_six_vnode_access_rights(vplabel, VREAD)));
+}
+
+static int
+mac_six_vnode_check_write(struct ucred *active_cred,
+    struct ucred *file_cred, struct vnode *vp __unused,
+    struct label *vplabel)
+{
+
+	return (mac_six_vnode_cred_check(active_cred, file_cred, vplabel,
+	    mac_six_vnode_access_rights(vplabel, VWRITE)));
+}
+
+static int
+mac_six_vnode_check_poll(struct ucred *active_cred,
+    struct ucred *file_cred, struct vnode *vp __unused,
+    struct label *vplabel)
+{
+
+	return (mac_six_vnode_cred_check(active_cred, file_cred, vplabel,
+	    mac_six_vnode_access_rights(vplabel, 0)));
+}
+
+static uint64_t
+mac_six_vnode_map_rights(int prot)
+{
+	uint64_t rights;
+
+	rights = SIX_RIGHT_FILE_MAP;
+	if ((prot & PROT_READ) != 0)
+		rights |= SIX_RIGHT_FILE_READ;
+	if ((prot & PROT_WRITE) != 0)
+		rights |= SIX_RIGHT_FILE_WRITE;
+	if ((prot & PROT_EXEC) != 0)
+		rights |= SIX_RIGHT_FILE_EXEC;
+	return (rights);
+}
+
+static uint64_t
+mac_six_device_map_rights(int prot)
+{
+	uint64_t rights;
+
+	if ((prot & PROT_EXEC) != 0)
+		return (0);
+	rights = SIX_RIGHT_DEVICE_MAP;
+	if ((prot & PROT_READ) != 0)
+		rights |= SIX_RIGHT_DEVICE_READ;
+	if ((prot & PROT_WRITE) != 0)
+		rights |= SIX_RIGHT_DEVICE_WRITE;
+	return (rights);
+}
+
+static int
+mac_six_vnode_map_check(struct ucred *cred, struct label *vplabel, int prot,
+    int flags)
+{
+	struct mac_six_subject_token subject;
+	struct six_resource_key key;
+	struct six_resource_tag *tag;
+
+	if (!mac_six_cred_managed(cred))
+		return (0);
+	if (mac_six_subject_token(cred, &subject) == 0 &&
+	    (subject.mst_confinement_flags & MAC_SIX_CONTEXT_LAUNCH_ROOT) != 0)
+		return (0);
+	tag = vplabel == NULL ? NULL : MAC_SIX_RESOURCE_SLOT(vplabel);
+	if (tag == NULL || six_resource_tag_key(tag, &key) != 0)
+		return (EACCES);
+	if (key.srk_class == SIX_RESOURCE_DEVICE ||
+	    key.srk_class == SIX_RESOURCE_DISPLAY)
+		return (mac_six_vnode_resource_check(cred, vplabel,
+		    mac_six_device_map_rights(prot)));
+	if (key.srk_class != SIX_RESOURCE_FILE ||
+	    ((prot & PROT_WRITE) != 0 && (flags & MAP_PRIVATE) == 0))
+		return (EACCES);
+	return (mac_six_vnode_resource_check(cred, vplabel,
+	    mac_six_vnode_map_rights(prot)));
+}
+
+int
+mac_six_vnode_mapping_enter(const struct ucred *cred, struct vnode *vp,
+    int prot, int flags, struct six_resource_guard *guard)
+{
+	struct mac_six_subject_token subject;
+	struct six_resource_key key;
+	struct six_resource_tag *tag;
+
+	if (guard == NULL)
+		return (EINVAL);
+	memset(guard, 0, sizeof(*guard));
+	if (!mac_six_cred_managed(cred))
+		return (0);
+	if (mac_six_subject_token(cred, &subject) == 0 &&
+	    (subject.mst_confinement_flags & MAC_SIX_CONTEXT_LAUNCH_ROOT) != 0)
+		return (0);
+	if ((flags & MAP_FIXED) != 0)
+		return (EACCES);
+	tag = vp == NULL || vp->v_label == NULL ? NULL :
+	    MAC_SIX_RESOURCE_SLOT(vp->v_label);
+	if (tag == NULL || six_resource_tag_key(tag, &key) != 0)
+		return (EACCES);
+	if (key.srk_class == SIX_RESOURCE_DEVICE ||
+	    key.srk_class == SIX_RESOURCE_DISPLAY)
+		return (six_resource_guard_lookup(tag, cred,
+		    mac_six_device_map_rights(prot), guard));
+	if (key.srk_class != SIX_RESOURCE_FILE)
+		return (EACCES);
+	return (six_resource_guard_lookup(tag, cred,
+	    mac_six_vnode_map_rights(prot), guard));
+}
+
+static int
+mac_six_vnode_check_mmap(struct ucred *cred, struct vnode *vp __unused,
+    struct label *vplabel, int prot, int flags)
+{
+
+	if ((prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC))
+		return (mac_six_cred_managed(cred) ? EACCES : 0);
+	return (mac_six_vnode_map_check(cred, vplabel, prot, flags));
+}
+
+static uint64_t
+mac_six_device_class_right(uint64_t device_class)
+{
+
+	switch (device_class) {
+	case SIX_DEVICE_CLASS_GPU_RENDER:
+		return (SIX_RIGHT_GPU_RENDER);
+	case SIX_DEVICE_CLASS_INPUT:
+		return (SIX_RIGHT_RAW_INPUT);
+	case SIX_DEVICE_CLASS_CAMERA:
+		return (SIX_RIGHT_CAMERA);
+	case SIX_DEVICE_CLASS_MICROPHONE:
+		return (SIX_RIGHT_MICROPHONE);
+	case SIX_DEVICE_CLASS_RAW_STORAGE:
+		return (SIX_RIGHT_RAW_STORAGE);
+	case SIX_DEVICE_CLASS_DISPLAY_CAPTURE:
+		return (SIX_RIGHT_DISPLAY_CAPTURE);
+	default:
+		return (0);
+	}
+}
+
+static bool
+mac_six_device_ioctl_group_allowed(uint64_t device_class, u_long command)
+{
+	int group;
+
+	group = IOCGROUP(command);
+	switch (device_class) {
+	case SIX_DEVICE_CLASS_GPU_RENDER:
+		return (group == 'd');
+	case SIX_DEVICE_CLASS_INPUT:
+		return (group == 'U' || group == 'K' || group == 'k');
+	case SIX_DEVICE_CLASS_CAMERA:
+		return (group == 'V');
+	case SIX_DEVICE_CLASS_MICROPHONE:
+		return (group == 'A' || group == 'M' || group == 'm');
+	case SIX_DEVICE_CLASS_RAW_STORAGE:
+		return (group == 'd');
+	case SIX_DEVICE_CLASS_DISPLAY_CAPTURE:
+		return (group == 'F' || group == 'f' || group == 'd');
+	default:
+		return (false);
+	}
+}
+
+int
+mac_six_device_ioctl_enter(const struct ucred *cred, struct vnode *vp,
+    u_long command, struct six_resource_guard *guard)
+{
+	struct six_resource_key key;
+	struct six_resource_tag *tag;
+	uint64_t class_right;
+
+	if (guard == NULL)
+		return (EINVAL);
+	memset(guard, 0, sizeof(*guard));
+	if (!mac_six_cred_managed(cred))
+		return (0);
+	tag = vp == NULL || vp->v_label == NULL ? NULL :
+	    MAC_SIX_RESOURCE_SLOT(vp->v_label);
+	if (tag == NULL || six_resource_tag_key(tag, &key) != 0 ||
+	    (key.srk_class != SIX_RESOURCE_DEVICE &&
+	    key.srk_class != SIX_RESOURCE_DISPLAY) ||
+	    !mac_six_device_ioctl_group_allowed(key.srk_scope, command))
+		return (EACCES);
+	class_right = mac_six_device_class_right(key.srk_scope);
+	if (class_right == 0)
+		return (EACCES);
+	return (six_resource_guard_lookup(tag, cred,
+	    SIX_RIGHT_DEVICE_IOCTL | class_right, guard));
+}
+
+static int
+mac_six_vnode_check_mprotect(struct ucred *cred,
+    struct vnode *vp __unused, struct label *vplabel, int prot)
+{
+
+	if ((prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC))
+		return (mac_six_cred_managed(cred) ? EACCES : 0);
+	return (mac_six_vnode_map_check(cred, vplabel, prot, 0));
+}
+
+static void
+mac_six_vnode_check_mmap_downgrade(struct ucred *cred,
+    struct vnode *vp __unused, struct label *vplabel, int *prot)
+{
+
+	if (!mac_six_cred_managed(cred))
+		return;
+	if (mac_six_vnode_map_check(cred, vplabel, *prot, MAP_PRIVATE) != 0) {
+		*prot = 0;
+		return;
+	}
+	if ((*prot & PROT_WRITE) != 0 &&
+	    mac_six_vnode_resource_check(cred, vplabel,
+	    SIX_RIGHT_FILE_MAP | SIX_RIGHT_FILE_WRITE) != 0)
+		*prot &= ~PROT_WRITE;
+	if ((*prot & PROT_EXEC) != 0 &&
+	    mac_six_vnode_resource_check(cred, vplabel,
+	    SIX_RIGHT_FILE_MAP | SIX_RIGHT_FILE_EXEC) != 0)
+		*prot &= ~PROT_EXEC;
+}
+
+static int
+mac_six_vnode_check_stat(struct ucred *active_cred,
+    struct ucred *file_cred, struct vnode *vp __unused,
+    struct label *vplabel)
+{
+
+	return (mac_six_vnode_cred_check(active_cred, file_cred, vplabel,
+	    SIX_RIGHT_FILE_STAT));
+}
+
+static int
+mac_six_vnode_check_readdir(struct ucred *cred,
+    struct vnode *dvp __unused, struct label *dvplabel)
+{
+
+	return (mac_six_vnode_resource_check(cred, dvplabel,
+	    SIX_RIGHT_FILE_READ));
+}
+
+static int
+mac_six_vnode_check_readlink(struct ucred *cred,
+    struct vnode *vp __unused, struct label *vplabel)
+{
+
+	return (mac_six_vnode_resource_check(cred, vplabel,
+	    SIX_RIGHT_FILE_READ));
+}
+
+static int
+mac_six_vnode_check_chdir(struct ucred *cred, struct vnode *dvp __unused,
+    struct label *dvplabel)
+{
+
+	return (mac_six_vnode_resource_check(cred, dvplabel,
+	    SIX_RIGHT_FILE_STAT));
+}
+
+static int
+mac_six_vnode_check_chroot(struct ucred *cred, struct vnode *dvp __unused,
+    struct label *dvplabel)
+{
+
+	return (mac_six_cred_managed(cred) ? EACCES : 0);
+}
+
+static int
+mac_six_vnode_mutate_check(struct ucred *cred, struct label *label)
+{
+
+	return (mac_six_vnode_resource_check(cred, label,
+	    SIX_RIGHT_FILE_MUTATE));
+}
+
+static int
+mac_six_vnode_check_relabel(struct ucred *cred, struct vnode *vp __unused,
+    struct label *vplabel, struct label *newlabel __unused)
+{
+
+	return (mac_six_cred_managed(cred) ||
+	    (newlabel != NULL && MAC_SIX_RESOURCE_SLOT(newlabel) != NULL) ?
+	    EPERM : mac_six_vnode_mutate_check(cred, vplabel));
+}
+
+static int
+mac_six_vnode_check_revoke(struct ucred *cred, struct vnode *vp __unused,
+    struct label *vplabel)
+{
+
+	return (mac_six_vnode_mutate_check(cred, vplabel));
+}
+
+static int
+mac_six_vnode_check_create(struct ucred *cred, struct vnode *dvp __unused,
+    struct label *dvplabel, struct componentname *cnp __unused,
+    struct vattr *vap __unused)
+{
+
+	return (mac_six_vnode_mutate_check(cred, dvplabel));
+}
+
+static int
+mac_six_vnode_check_link(struct ucred *cred, struct vnode *dvp __unused,
+    struct label *dvplabel, struct vnode *vp __unused,
+    struct label *vplabel, struct componentname *cnp __unused)
+{
+	int error;
+
+	error = mac_six_vnode_mutate_check(cred, dvplabel);
+	return (error == 0 ? mac_six_vnode_mutate_check(cred, vplabel) : error);
+}
+
+static int
+mac_six_vnode_check_unlink(struct ucred *cred, struct vnode *dvp __unused,
+    struct label *dvplabel, struct vnode *vp __unused,
+    struct label *vplabel, struct componentname *cnp __unused)
+{
+	int error;
+
+	error = mac_six_vnode_mutate_check(cred, dvplabel);
+	return (error == 0 ? mac_six_vnode_mutate_check(cred, vplabel) : error);
+}
+
+static int
+mac_six_vnode_check_rename_from(struct ucred *cred,
+    struct vnode *dvp __unused, struct label *dvplabel,
+    struct vnode *vp __unused, struct label *vplabel,
+    struct componentname *cnp __unused)
+{
+	int error;
+
+	error = mac_six_vnode_mutate_check(cred, dvplabel);
+	return (error == 0 ? mac_six_vnode_mutate_check(cred, vplabel) : error);
+}
+
+static int
+mac_six_vnode_check_rename_to(struct ucred *cred,
+    struct vnode *dvp __unused, struct label *dvplabel,
+    struct vnode *vp __unused, struct label *vplabel, int samedir __unused,
+    struct componentname *cnp __unused)
+{
+	int error;
+
+	error = mac_six_vnode_mutate_check(cred, dvplabel);
+	if (error == 0 && vplabel != NULL)
+		error = mac_six_vnode_mutate_check(cred, vplabel);
+	return (error);
+}
+
+static int
+mac_six_vnode_check_getacl(struct ucred *cred, struct vnode *vp __unused,
+    struct label *vplabel, acl_type_t type __unused)
+{
+
+	return (mac_six_vnode_resource_check(cred, vplabel,
+	    SIX_RIGHT_FILE_STAT));
+}
+
+static int
+mac_six_vnode_check_getextattr(struct ucred *cred,
+    struct vnode *vp __unused, struct label *vplabel,
+    int attrnamespace __unused, const char *name __unused)
+{
+
+	return (mac_six_vnode_resource_check(cred, vplabel,
+	    SIX_RIGHT_FILE_STAT));
+}
+
+static int
+mac_six_vnode_check_listextattr(struct ucred *cred,
+    struct vnode *vp __unused, struct label *vplabel,
+    int attrnamespace __unused)
+{
+
+	return (mac_six_vnode_resource_check(cred, vplabel,
+	    SIX_RIGHT_FILE_STAT));
+}
+
+static int
+mac_six_vnode_check_setacl(struct ucred *cred, struct vnode *vp __unused,
+    struct label *vplabel, acl_type_t type __unused, struct acl *acl __unused)
+{
+
+	return (mac_six_vnode_mutate_check(cred, vplabel));
+}
+
+static int
+mac_six_vnode_check_deleteacl(struct ucred *cred,
+    struct vnode *vp __unused, struct label *vplabel,
+    acl_type_t type __unused)
+{
+
+	return (mac_six_vnode_mutate_check(cred, vplabel));
+}
+
+static int
+mac_six_vnode_check_setextattr(struct ucred *cred,
+    struct vnode *vp __unused, struct label *vplabel,
+    int attrnamespace __unused, const char *name __unused)
+{
+
+	return (mac_six_vnode_mutate_check(cred, vplabel));
+}
+
+static int
+mac_six_vnode_check_deleteextattr(struct ucred *cred,
+    struct vnode *vp __unused, struct label *vplabel,
+    int attrnamespace __unused, const char *name __unused)
+{
+
+	return (mac_six_vnode_mutate_check(cred, vplabel));
+}
+
+static int
+mac_six_vnode_check_setowner(struct ucred *cred,
+    struct vnode *vp __unused, struct label *vplabel, uid_t uid __unused,
+    gid_t gid __unused)
+{
+
+	return (mac_six_vnode_mutate_check(cred, vplabel));
+}
+
+static int
+mac_six_vnode_check_setmode(struct ucred *cred, struct vnode *vp __unused,
+    struct label *vplabel, mode_t mode __unused)
+{
+
+	return (mac_six_vnode_mutate_check(cred, vplabel));
+}
+
+static int
+mac_six_vnode_check_setflags(struct ucred *cred,
+    struct vnode *vp __unused, struct label *vplabel, u_long flags __unused)
+{
+
+	return (mac_six_vnode_mutate_check(cred, vplabel));
+}
+
+static int
+mac_six_vnode_check_setutimes(struct ucred *cred,
+    struct vnode *vp __unused, struct label *vplabel,
+    struct timespec atime __unused, struct timespec mtime __unused)
+{
+
+	return (mac_six_vnode_mutate_check(cred, vplabel));
+}
+
+static int
+mac_six_vnode_create_extattr(struct ucred *cred,
+    struct mount *mp __unused, struct label *mplabel __unused,
+    struct vnode *dvp __unused, struct label *dvplabel __unused,
+    struct vnode *vp __unused, struct label *vplabel __unused,
+    struct componentname *cnp __unused)
+{
+
+	return (mac_six_cred_managed(cred) ? EACCES : 0);
+}
+
+static int
+mac_six_vnode_setlabel_extattr(struct ucred *cred,
+    struct vnode *vp __unused, struct label *vplabel,
+    struct label *intlabel)
+{
+
+	if (mac_six_cred_managed(cred) ||
+	    (intlabel != NULL && MAC_SIX_RESOURCE_SLOT(intlabel) != NULL))
+		return (EPERM);
+	return (mac_six_vnode_mutate_check(cred, vplabel));
+}
+
+static void
+mac_six_vnode_relabel(struct ucred *cred __unused,
+    struct vnode *vp __unused, struct label *vplabel __unused,
+    struct label *newlabel __unused)
+{
 }
 
 static int
@@ -1975,6 +3851,264 @@ out:
 	return (error);
 }
 
+static int
+mac_six_resource_selftest(void)
+{
+	struct six_resource_guard guard;
+	struct six_resource_grant *child, *grant;
+	struct six_resource_key key;
+	struct six_resource_tag *tag;
+	struct six_grant_set *domain, *other_domain;
+	struct ucred *cross, *owner, *peer;
+	int error;
+
+	child = NULL;
+	grant = NULL;
+	tag = NULL;
+	domain = mac_six_grant_set_alloc(17, 1);
+	other_domain = mac_six_grant_set_alloc(18, 1);
+	owner = crdup(curthread->td_ucred);
+	peer = crdup(curthread->td_ucred);
+	cross = crdup(curthread->td_ucred);
+	owner->cr_flags |= CRED_FLAG_SIX_SHADOW;
+	peer->cr_flags |= CRED_FLAG_SIX_SHADOW;
+	cross->cr_flags |= CRED_FLAG_SIX_SHADOW;
+	error = mac_six_cred_bind(owner, domain, 0x501, 0x601, 17, 1,
+	    SIX_PERSONALITY_NATIVE, MAC_SIX_CONTEXT_MANAGED |
+	    MAC_SIX_CONTEXT_NATIVE);
+	if (error == 0)
+		error = mac_six_cred_bind(peer, domain, 0x502, 0x601, 17, 1,
+		    SIX_PERSONALITY_NATIVE, MAC_SIX_CONTEXT_MANAGED |
+		    MAC_SIX_CONTEXT_NATIVE);
+	if (error == 0)
+		error = mac_six_cred_bind(cross, other_domain, 0x501, 0x602,
+		    18, 1, SIX_PERSONALITY_NATIVE, MAC_SIX_CONTEXT_MANAGED |
+		    MAC_SIX_CONTEXT_NATIVE);
+	memset(&key, 0, sizeof(key));
+	key.srk_scope = 1;
+	key.srk_object = 2;
+	key.srk_generation = 3;
+	key.srk_class = SIX_RESOURCE_FILE;
+	key.srk_flags = SIX_RESOURCE_KEY_SEALED;
+	if (error == 0)
+		error = six_resource_tag_alloc(&key, &tag);
+	if (error == 0)
+		error = six_resource_grant_alloc(tag, NULL, owner,
+		    SIX_RIGHT_FILE_READ | SIX_RIGHT_FILE_STAT, &grant);
+	if (error == 0)
+		error = six_resource_grant_alloc(tag, grant, owner,
+		    SIX_RIGHT_FILE_READ, &child);
+	if (error == 0)
+		error = six_resource_guard_lookup(tag, owner,
+		    SIX_RIGHT_FILE_READ, &guard);
+	if (error == 0)
+		six_resource_guard_exit(&guard);
+	if (error == 0 &&
+	    (six_resource_guard_lookup(tag, owner, SIX_RIGHT_FILE_WRITE,
+	    &guard) != ENOTCAPABLE || six_resource_guard_lookup(tag, peer,
+	    SIX_RIGHT_FILE_READ, &guard) != ENOTCAPABLE ||
+	    six_resource_guard_lookup(tag, cross, SIX_RIGHT_FILE_READ,
+	    &guard) != ENOTCAPABLE))
+		error = EIO;
+	if (error == 0) {
+		six_resource_grant_revoke_begin(grant);
+		six_resource_grant_revoke_drain(grant);
+		if (six_resource_guard_lookup(tag, owner, SIX_RIGHT_FILE_READ,
+		    &guard) != ENOTCAPABLE)
+			error = EIO;
+	}
+	if (child != NULL)
+		six_resource_grant_drop(child);
+	if (grant != NULL)
+		six_resource_grant_drop(grant);
+	if (tag != NULL)
+		six_resource_tag_drop(tag);
+	crfree(cross);
+	crfree(peer);
+	crfree(owner);
+	mac_six_grant_set_drop(other_domain);
+	mac_six_grant_set_drop(domain);
+	return (error);
+}
+
+static int
+mac_six_ipc_network_selftest(void)
+{
+	struct label *copy, *label, *untagged;
+	struct six_grant_set *domain, *other_domain;
+	struct ucred *cross, *owner, *peer, *plain;
+	int error;
+
+	domain = mac_six_grant_set_alloc(27, 3);
+	other_domain = mac_six_grant_set_alloc(28, 3);
+	owner = crdup(curthread->td_ucred);
+	peer = crdup(curthread->td_ucred);
+	cross = crdup(curthread->td_ucred);
+	plain = crdup(curthread->td_ucred);
+	owner->cr_flags |= CRED_FLAG_SIX_SHADOW;
+	peer->cr_flags |= CRED_FLAG_SIX_SHADOW;
+	cross->cr_flags |= CRED_FLAG_SIX_SHADOW;
+	error = mac_six_cred_bind(owner, domain, 0x701, 0x801, 27, 3,
+	    SIX_PERSONALITY_NATIVE, MAC_SIX_CONTEXT_MANAGED |
+	    MAC_SIX_CONTEXT_NATIVE);
+	if (error == 0)
+		error = mac_six_cred_bind(peer, domain, 0x702, 0x801, 27, 3,
+		    SIX_PERSONALITY_NATIVE, MAC_SIX_CONTEXT_MANAGED |
+		    MAC_SIX_CONTEXT_NATIVE);
+	if (error == 0)
+		error = mac_six_cred_bind(cross, other_domain, 0x701, 0x802,
+		    28, 3, SIX_PERSONALITY_NATIVE, MAC_SIX_CONTEXT_MANAGED |
+		    MAC_SIX_CONTEXT_NATIVE);
+	label = mac_labelzone_alloc(M_WAITOK);
+	copy = mac_labelzone_alloc(M_WAITOK);
+	untagged = mac_labelzone_alloc(M_WAITOK);
+	mac_six_resource_label_init(label);
+	mac_six_resource_label_init(copy);
+	mac_six_resource_label_init(untagged);
+	if (error == 0)
+		mac_six_resource_label_create(owner, label,
+		    SIX_RESOURCE_IPC);
+	if (error == 0 &&
+	    (mac_six_resource_label_check(owner, label,
+	    MAC_SIX_RESOURCE_READ | MAC_SIX_RESOURCE_WRITE) != 0 ||
+	    mac_six_resource_label_check(peer, label,
+	    MAC_SIX_RESOURCE_READ) != EACCES ||
+	    mac_six_resource_label_check(cross, label,
+	    MAC_SIX_RESOURCE_READ) != EACCES ||
+	    mac_six_resource_label_check(owner, untagged,
+	    MAC_SIX_RESOURCE_READ) != EACCES ||
+	    mac_six_resource_label_check(plain, untagged,
+	    MAC_SIX_RESOURCE_READ) != 0 ||
+	    mac_six_socket_check_create(owner, AF_INET, SOCK_STREAM,
+	    IPPROTO_TCP) != EACCES ||
+	    mac_six_socket_check_create(plain, AF_INET, SOCK_STREAM,
+	    IPPROTO_TCP) != 0))
+		error = EIO;
+	if (error == 0)
+		error = mac_six_resource_label_grant(label, owner, peer,
+		    MAC_SIX_RESOURCE_READ | MAC_SIX_RESOURCE_POLL);
+	if (error == 0 &&
+	    (mac_six_resource_label_check(peer, label,
+	    MAC_SIX_RESOURCE_READ) != 0 ||
+	    mac_six_resource_label_check(peer, label,
+	    MAC_SIX_RESOURCE_WRITE) != EACCES))
+		error = EIO;
+	if (error == 0) {
+		mac_six_resource_label_copy(label, copy);
+		if (mac_six_resource_label_check(peer, copy,
+		    MAC_SIX_RESOURCE_POLL) != 0)
+			error = EIO;
+	}
+	if (error == 0) {
+		mac_six_resource_label_revoke(label);
+		if (mac_six_resource_label_check(owner, label,
+		    MAC_SIX_RESOURCE_READ) != EACCES ||
+		    mac_six_resource_label_check(peer, copy,
+		    MAC_SIX_RESOURCE_READ) != EACCES)
+			error = EIO;
+	}
+	mac_six_resource_label_destroy(untagged);
+	mac_six_resource_label_destroy(copy);
+	mac_six_resource_label_destroy(label);
+	mac_labelzone_free(untagged);
+	mac_labelzone_free(copy);
+	mac_labelzone_free(label);
+	crfree(plain);
+	crfree(cross);
+	crfree(peer);
+	crfree(owner);
+	mac_six_grant_set_drop(other_domain);
+	mac_six_grant_set_drop(domain);
+	return (error);
+}
+
+static int
+mac_six_device_selftest(void)
+{
+	struct six_resource_guard guard;
+	struct six_resource_grant *grant;
+	struct six_resource_key alias_key, key, replacement_key;
+	struct six_resource_tag *tag;
+	struct six_grant_set *domain;
+	struct label *alias, *label, *replacement;
+	struct ucred *owner;
+	struct cdev device;
+	struct vnode vnode;
+	int error;
+
+	grant = NULL;
+	tag = NULL;
+	domain = mac_six_grant_set_alloc(37, 5);
+	owner = crdup(curthread->td_ucred);
+	owner->cr_flags |= CRED_FLAG_SIX_SHADOW;
+	error = mac_six_cred_bind(owner, domain, 0xa01, 0xb01, 37, 5,
+	    SIX_PERSONALITY_NATIVE, MAC_SIX_CONTEXT_MANAGED |
+	    MAC_SIX_CONTEXT_NATIVE | MAC_SIX_CONTEXT_LAUNCH_ROOT);
+	label = mac_labelzone_alloc(M_WAITOK);
+	alias = mac_labelzone_alloc(M_WAITOK);
+	replacement = mac_labelzone_alloc(M_WAITOK);
+	mac_six_vnode_init_label(label);
+	mac_six_vnode_init_label(alias);
+	mac_six_vnode_init_label(replacement);
+	memset(&device, 0, sizeof(device));
+	strlcpy(device.si_name, "ukbd0", sizeof(device.si_name));
+	memset(&vnode, 0, sizeof(vnode));
+	vnode.v_type = VCHR;
+	vnode.v_label = label;
+	mac_six_devfs_create_device(NULL, NULL, &device, NULL, label);
+	tag = MAC_SIX_RESOURCE_SLOT(label);
+	if (error == 0 && (tag == NULL || six_resource_tag_key(tag, &key) != 0 ||
+	    key.srk_class != SIX_RESOURCE_DEVICE ||
+	    key.srk_scope != SIX_DEVICE_CLASS_INPUT ||
+	    mac_six_vnode_check_open(owner, &vnode, label, VREAD) != EACCES ||
+	    mac_six_vnode_check_poll(owner, owner, &vnode, label) != EACCES))
+		error = EIO;
+	if (error == 0)
+		error = six_resource_grant_alloc(tag, NULL, owner,
+		    SIX_RIGHT_DEVICE_READ | SIX_RIGHT_DEVICE_POLL |
+		    SIX_RIGHT_DEVICE_IOCTL | SIX_RIGHT_RAW_INPUT, &grant);
+	if (error == 0 &&
+	    (mac_six_vnode_check_open(owner, &vnode, label, VREAD) != 0 ||
+	    mac_six_vnode_check_write(owner, owner, &vnode, label) != EACCES ||
+	    mac_six_vnode_check_poll(owner, owner, &vnode, label) != 0 ||
+	    mac_six_device_ioctl_enter(owner, &vnode, _IO('V', 1),
+	    &guard) != EACCES))
+		error = EIO;
+	if (error == 0)
+		error = mac_six_device_ioctl_enter(owner, &vnode, _IO('U', 1),
+		    &guard);
+	if (error == 0)
+		six_resource_guard_exit(&guard);
+	if (error == 0) {
+		mac_six_vnode_copy_label(label, alias);
+		mac_six_devfs_create_device(NULL, NULL, &device, NULL,
+		    replacement);
+		if (six_resource_tag_key(MAC_SIX_RESOURCE_SLOT(alias),
+		    &alias_key) != 0 || memcmp(&alias_key, &key, sizeof(key)) != 0 ||
+		    six_resource_tag_key(MAC_SIX_RESOURCE_SLOT(replacement),
+		    &replacement_key) != 0 || replacement_key.srk_generation ==
+		    key.srk_generation)
+			error = EIO;
+	}
+	if (grant != NULL) {
+		six_resource_grant_revoke_begin(grant);
+		six_resource_grant_revoke_drain(grant);
+		if (error == 0 && mac_six_vnode_check_open(owner, &vnode, label,
+		    VREAD) != EACCES)
+			error = EIO;
+		six_resource_grant_drop(grant);
+	}
+	mac_six_vnode_destroy_label(replacement);
+	mac_six_vnode_destroy_label(alias);
+	mac_six_vnode_destroy_label(label);
+	mac_labelzone_free(replacement);
+	mac_labelzone_free(alias);
+	mac_labelzone_free(label);
+	crfree(owner);
+	mac_six_grant_set_drop(domain);
+	return (error);
+}
+
 static void
 mac_six_selftest_main(void)
 {
@@ -1983,6 +4117,12 @@ mac_six_selftest_main(void)
 	error = mac_six_selftest();
 	if (error == 0)
 		error = mac_six_process_selftest();
+	if (error == 0)
+		error = mac_six_resource_selftest();
+	if (error == 0)
+		error = mac_six_ipc_network_selftest();
+	if (error == 0)
+		error = mac_six_device_selftest();
 	if (error == 0) {
 		printf("SIX_MAC_CONTEXT_OK immutable=1 credentials=locked "
 		    "subject=kernel\n");
@@ -1997,6 +4137,15 @@ mac_six_selftest_main(void)
 		printf("SIX_S1_PROCESS_NEGATIVE_OK cross_domain=2 "
 		    "managed_boundary=2 missing_right=3 close_order=4 "
 		    "transfer_guard=1 root_bypass=1 stale=1\n");
+		printf("SIX_S4_RESOURCE_OK typed=1 lineage=1 rights=1 "
+		    "cross_principal=1 cross_domain=1 revoke=1\n");
+		printf("SIX_S5_IPC_OK hooks=pipe,socket,posix,sysv "
+		    "directional_grant=1 inherit=1 revoke=1\n");
+		printf("SIX_S6_NETWORK_OK raw_native=absent raw_linux=denied "
+		    "typed=connection,listener endpoint=bound revoke=1\n");
+		printf("SIX_S7_DEVICE_OK devfs=class,instance open=gate "
+		    "read=gate write=gate poll=gate mmap=gate ioctl=allowlist "
+		    "alias=stable hotplug=fresh root_direct=denied revoke=1\n");
 		atomic_store_rel_int(&mac_six_selftest_status, 1);
 	} else {
 		printf("SIX_MAC_CONTEXT_FAIL error=%d\n", error);
@@ -2029,6 +4178,100 @@ SYSCTL_PROC(_security_mac_six, OID_AUTO, selftest_status,
 #endif
 
 static struct mac_policy_ops mac_six_ops = {
+	.mpo_devfs_create_device = mac_six_devfs_create_device,
+	.mpo_devfs_destroy_label = mac_six_vnode_destroy_label,
+	.mpo_devfs_init_label = mac_six_vnode_init_label,
+	.mpo_devfs_vnode_associate = mac_six_devfs_vnode_associate,
+	.mpo_inpcb_check_deliver = mac_six_inpcb_check_deliver,
+	.mpo_inpcb_check_visible = mac_six_inpcb_check_visible,
+	.mpo_inpcb_create = mac_six_inpcb_create,
+	.mpo_inpcb_create_mbuf = mac_six_inpcb_create_mbuf,
+	.mpo_inpcb_destroy_label = mac_six_resource_label_destroy,
+	.mpo_inpcb_init_label = mac_six_resource_label_init_flag,
+	.mpo_inpcb_sosetlabel = mac_six_inpcb_sosetlabel,
+	.mpo_mbuf_copy_label = mac_six_resource_label_copy,
+	.mpo_mbuf_destroy_label = mac_six_resource_label_destroy,
+	.mpo_mbuf_init_label = mac_six_resource_label_init_flag,
+	.mpo_pipe_check_ioctl = mac_six_pipe_check_ioctl,
+	.mpo_pipe_check_poll = mac_six_pipe_check_poll,
+	.mpo_pipe_check_read = mac_six_pipe_check_read,
+	.mpo_pipe_check_stat = mac_six_pipe_check_stat,
+	.mpo_pipe_check_write = mac_six_pipe_check_write,
+	.mpo_pipe_copy_label = mac_six_resource_label_copy,
+	.mpo_pipe_create = mac_six_pipe_create,
+	.mpo_pipe_destroy_label = mac_six_resource_label_destroy,
+	.mpo_pipe_init_label = mac_six_resource_label_init,
+	.mpo_posixsem_check_getvalue = mac_six_posixsem_check_getvalue,
+	.mpo_posixsem_check_open = mac_six_posixsem_check_open,
+	.mpo_posixsem_check_post = mac_six_posixsem_check_post,
+	.mpo_posixsem_check_setmode = mac_six_posixsem_check_setmode,
+	.mpo_posixsem_check_setowner = mac_six_posixsem_check_setowner,
+	.mpo_posixsem_check_stat = mac_six_posixsem_check_stat,
+	.mpo_posixsem_check_unlink = mac_six_posixsem_check_unlink,
+	.mpo_posixsem_check_wait = mac_six_posixsem_check_wait,
+	.mpo_posixsem_create = mac_six_posixsem_create,
+	.mpo_posixsem_destroy_label = mac_six_resource_label_destroy,
+	.mpo_posixsem_init_label = mac_six_resource_label_init,
+	.mpo_posixshm_check_create = mac_six_posixshm_check_create,
+	.mpo_posixshm_check_mmap = mac_six_posixshm_check_mmap,
+	.mpo_posixshm_check_open = mac_six_posixshm_check_open,
+	.mpo_posixshm_check_read = mac_six_posixshm_check_read,
+	.mpo_posixshm_check_setmode = mac_six_posixshm_check_setmode,
+	.mpo_posixshm_check_setowner = mac_six_posixshm_check_setowner,
+	.mpo_posixshm_check_stat = mac_six_posixshm_check_stat,
+	.mpo_posixshm_check_truncate = mac_six_posixshm_check_truncate,
+	.mpo_posixshm_check_unlink = mac_six_posixshm_check_unlink,
+	.mpo_posixshm_check_write = mac_six_posixshm_check_write,
+	.mpo_posixshm_create = mac_six_posixshm_create,
+	.mpo_posixshm_destroy_label = mac_six_resource_label_destroy,
+	.mpo_posixshm_init_label = mac_six_resource_label_init,
+	.mpo_socket_check_accept = mac_six_socket_check_accept,
+	.mpo_socket_check_bind = mac_six_socket_check_bind,
+	.mpo_socket_check_connect = mac_six_socket_check_connect,
+	.mpo_socket_check_create = mac_six_socket_check_create,
+	.mpo_socket_check_deliver = mac_six_socket_check_deliver,
+	.mpo_socket_check_listen = mac_six_socket_check_listen,
+	.mpo_socket_check_poll = mac_six_socket_check_poll,
+	.mpo_socket_check_receive = mac_six_socket_check_receive,
+	.mpo_socket_check_send = mac_six_socket_check_send,
+	.mpo_socket_check_stat = mac_six_socket_check_stat,
+	.mpo_socket_check_visible = mac_six_socket_check_visible,
+	.mpo_socket_copy_label = mac_six_resource_label_copy,
+	.mpo_socket_create = mac_six_socket_create,
+	.mpo_socket_create_mbuf = mac_six_socket_create_mbuf,
+	.mpo_socket_destroy_label = mac_six_resource_label_destroy,
+	.mpo_socket_init_label = mac_six_resource_label_init_flag,
+	.mpo_socket_newconn = mac_six_socket_newconn,
+	.mpo_sysvmsg_cleanup = mac_six_sysv_cleanup,
+	.mpo_sysvmsg_create = mac_six_sysvmsg_create,
+	.mpo_sysvmsg_destroy_label = mac_six_resource_label_destroy,
+	.mpo_sysvmsg_init_label = mac_six_resource_label_init,
+	.mpo_sysvmsq_check_msgmsq = mac_six_sysvmsq_check_msgmsq,
+	.mpo_sysvmsq_check_msgrcv = mac_six_sysvmsq_check_msgrcv,
+	.mpo_sysvmsq_check_msgrmid = mac_six_sysvmsq_check_msgrmid,
+	.mpo_sysvmsq_check_msqctl = mac_six_sysvmsq_check_msqctl,
+	.mpo_sysvmsq_check_msqget = mac_six_sysvmsq_check_msqget,
+	.mpo_sysvmsq_check_msqrcv = mac_six_sysvmsq_check_msqrcv,
+	.mpo_sysvmsq_check_msqsnd = mac_six_sysvmsq_check_msqsnd,
+	.mpo_sysvmsq_cleanup = mac_six_sysv_cleanup,
+	.mpo_sysvmsq_create = mac_six_sysvmsq_create,
+	.mpo_sysvmsq_destroy_label = mac_six_resource_label_destroy,
+	.mpo_sysvmsq_init_label = mac_six_resource_label_init,
+	.mpo_sysvsem_check_semctl = mac_six_sysvsem_check_semctl,
+	.mpo_sysvsem_check_semget = mac_six_sysvsem_check_semget,
+	.mpo_sysvsem_check_semop = mac_six_sysvsem_check_semop,
+	.mpo_sysvsem_cleanup = mac_six_sysv_cleanup,
+	.mpo_sysvsem_create = mac_six_sysvsem_create,
+	.mpo_sysvsem_destroy_label = mac_six_resource_label_destroy,
+	.mpo_sysvsem_init_label = mac_six_resource_label_init,
+	.mpo_sysvshm_check_shmat = mac_six_sysvshm_check_shmat,
+	.mpo_sysvshm_check_shmctl = mac_six_sysvshm_check_shmctl,
+	.mpo_sysvshm_check_shmdt = mac_six_sysvshm_check_shmdt,
+	.mpo_sysvshm_check_shmget = mac_six_sysvshm_check_shmget,
+	.mpo_sysvshm_cleanup = mac_six_sysv_cleanup,
+	.mpo_sysvshm_create = mac_six_sysvshm_create,
+	.mpo_sysvshm_destroy_label = mac_six_resource_label_destroy,
+	.mpo_sysvshm_init_label = mac_six_resource_label_init,
 	.mpo_cred_check_relabel = mac_six_cred_check_relabel,
 	.mpo_cred_check_setcred = mac_six_cred_check_setcred,
 	.mpo_cred_check_setegid = mac_six_cred_check_setegid,
@@ -2050,6 +4293,47 @@ static struct mac_policy_ops mac_six_ops = {
 	.mpo_proc_check_sched = mac_six_proc_check_sched,
 	.mpo_proc_check_signal = mac_six_proc_check_signal,
 	.mpo_proc_check_wait = mac_six_proc_check_wait,
+	.mpo_vnode_associate_extattr = mac_six_vnode_associate_extattr,
+	.mpo_vnode_associate_singlelabel = mac_six_vnode_associate_singlelabel,
+	.mpo_vnode_check_access = mac_six_vnode_check_access,
+	.mpo_vnode_check_chdir = mac_six_vnode_check_chdir,
+	.mpo_vnode_check_chroot = mac_six_vnode_check_chroot,
+	.mpo_vnode_check_create = mac_six_vnode_check_create,
+	.mpo_vnode_check_deleteacl = mac_six_vnode_check_deleteacl,
+	.mpo_vnode_check_deleteextattr = mac_six_vnode_check_deleteextattr,
+	.mpo_vnode_check_exec = mac_six_vnode_check_exec,
+	.mpo_vnode_check_getacl = mac_six_vnode_check_getacl,
+	.mpo_vnode_check_getextattr = mac_six_vnode_check_getextattr,
+	.mpo_vnode_check_link = mac_six_vnode_check_link,
+	.mpo_vnode_check_listextattr = mac_six_vnode_check_listextattr,
+	.mpo_vnode_check_lookup = mac_six_vnode_check_lookup,
+	.mpo_vnode_check_mmap = mac_six_vnode_check_mmap,
+	.mpo_vnode_check_mmap_downgrade = mac_six_vnode_check_mmap_downgrade,
+	.mpo_vnode_check_mprotect = mac_six_vnode_check_mprotect,
+	.mpo_vnode_check_open = mac_six_vnode_check_open,
+	.mpo_vnode_check_poll = mac_six_vnode_check_poll,
+	.mpo_vnode_check_read = mac_six_vnode_check_read,
+	.mpo_vnode_check_readdir = mac_six_vnode_check_readdir,
+	.mpo_vnode_check_readlink = mac_six_vnode_check_readlink,
+	.mpo_vnode_check_relabel = mac_six_vnode_check_relabel,
+	.mpo_vnode_check_rename_from = mac_six_vnode_check_rename_from,
+	.mpo_vnode_check_rename_to = mac_six_vnode_check_rename_to,
+	.mpo_vnode_check_revoke = mac_six_vnode_check_revoke,
+	.mpo_vnode_check_setacl = mac_six_vnode_check_setacl,
+	.mpo_vnode_check_setextattr = mac_six_vnode_check_setextattr,
+	.mpo_vnode_check_setflags = mac_six_vnode_check_setflags,
+	.mpo_vnode_check_setmode = mac_six_vnode_check_setmode,
+	.mpo_vnode_check_setowner = mac_six_vnode_check_setowner,
+	.mpo_vnode_check_setutimes = mac_six_vnode_check_setutimes,
+	.mpo_vnode_check_stat = mac_six_vnode_check_stat,
+	.mpo_vnode_check_unlink = mac_six_vnode_check_unlink,
+	.mpo_vnode_check_write = mac_six_vnode_check_write,
+	.mpo_vnode_copy_label = mac_six_vnode_copy_label,
+	.mpo_vnode_create_extattr = mac_six_vnode_create_extattr,
+	.mpo_vnode_destroy_label = mac_six_vnode_destroy_label,
+	.mpo_vnode_init_label = mac_six_vnode_init_label,
+	.mpo_vnode_relabel = mac_six_vnode_relabel,
+	.mpo_vnode_setlabel_extattr = mac_six_vnode_setlabel_extattr,
 };
 
 MAC_POLICY_SET(&mac_six_ops, mac_six, "SIX immutable security context",

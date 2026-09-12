@@ -5,7 +5,7 @@
  *
  * Phase 0: dynamic pager-type registration and vm_object lifecycle.
  * Phase 1: per-object domain binding + MEMORY charge accounting.
- * Phase 2: admission control through pgo_can_alloc_page.
+ * Phase 2: advisory admission plus atomic pre-publication reservation.
  * Phase 5: sysctl reporting and SYSINIT registration.
  *
  * MTS claims exactly one dynamic pager type derived from OBJT_SWAP.  The swap
@@ -17,12 +17,15 @@
  * (vm_pager.c:414-437).  This mirrors, op-for-op, the in-tree template
  * tmpfs_pager_ops (fs/tmpfs/tmpfs_subr.c:305).
  *
- * The accounting core (six_mts_charge/uncharge and the pgo_page_inserted,
- * pgo_page_removed, pgo_freespace and pgo_can_alloc_page ops) carries the
- * pager's own mtx_lock() calls and is compiled both into the kernel and into
- * the host test harness so that the same source is raced and mutated by the
- * suite in tools/six/mts/.
+ * The accounting core and its pager callbacks carry the pager's own
+ * mtx_lock() calls and are compiled both into the kernel and into the host
+ * test harness so that the same source is raced and mutated by the suite in
+ * tools/six/mts/.
  */
+
+#ifndef SIX_MTS_HOST_HARNESS
+#include "opt_six.h"
+#endif
 
 #ifdef SIX_MTS_HOST_HARNESS
 #include "six-mts-pager-harness.h"
@@ -48,6 +51,7 @@
 #include <vm/vm_pager.h>
 #include <vm/swap_pager.h>
 
+#include <security/mac_six/mac_six.h>
 #include <security/mac_six/six_domain.h>
 #include <six/six_handle.h>
 #endif /* SIX_MTS_HOST_HARNESS */
@@ -84,36 +88,50 @@ volatile uint64_t six_mts_total_charged;
  * a tmpfs mount.  The increment of sm_charged is the mutation target of the
  * P1-N1 negative control.
  */
-void
-six_mts_charge(struct six_mts_softc *sc, u_int npages)
+static boolean_t
+six_mts_charge_one(struct six_mts_softc *sc, int flags, bool reserve)
 {
 	struct six_mts_charge_node *node;
 	struct six_domain_charge *charge;
-	u_int i;
 	int error;
 
-	for (i = 0; i < npages; i++) {
+	if ((flags & M_NOWAIT) != 0)
+		error = six_domain_charge_try_acquire(sc->sm_domain,
+		    SIX_DOMAIN_CHARGE_MEMORY, PAGE_SIZE, sc->sm_generation,
+		    &charge);
+	else
 		error = six_domain_charge_acquire(sc->sm_domain,
 		    SIX_DOMAIN_CHARGE_MEMORY, PAGE_SIZE, sc->sm_generation,
 		    &charge);
-		/*
-		 * page_inserted runs after admission (six_mts_can_alloc_page)
-		 * has reserved headroom, so acquire is not expected to fail; a
-		 * failure means the resident state and the charge diverged, so
-		 * stop rather than leave a half charge.
-		 */
-		if (error != 0)
+	if (error != 0)
+		return (FALSE);
+	node = malloc(sizeof(*node), M_SIX_MTS, flags);
+	if (node == NULL) {
+		six_domain_charge_release(charge);
+		return (FALSE);
+	}
+	node->scn_charge = charge;
+
+	mtx_lock(&sc->sm_lock);
+	mtx_assert(&sc->sm_lock, MA_OWNED);
+	SLIST_INSERT_HEAD(&sc->sm_charges, node, scn_link);
+	sc->sm_charged += PAGE_SIZE;
+	if (reserve)
+		sc->sm_reserved++;
+	mtx_unlock(&sc->sm_lock);
+
+	atomic_add_64(&six_mts_total_charged, PAGE_SIZE);
+	return (TRUE);
+}
+
+void
+six_mts_charge(struct six_mts_softc *sc, u_int npages)
+{
+	u_int i;
+
+	for (i = 0; i < npages; i++) {
+		if (!six_mts_charge_one(sc, M_WAITOK, false))
 			break;
-		node = malloc(sizeof(*node), M_SIX_MTS, M_WAITOK);
-		node->scn_charge = charge;
-
-		mtx_lock(&sc->sm_lock);
-		mtx_assert(&sc->sm_lock, MA_OWNED);
-		SLIST_INSERT_HEAD(&sc->sm_charges, node, scn_link);
-		sc->sm_charged += PAGE_SIZE;
-		mtx_unlock(&sc->sm_lock);
-
-		atomic_add_64(&six_mts_total_charged, PAGE_SIZE);
 	}
 }
 
@@ -170,9 +188,8 @@ six_mts_charged(struct six_mts_softc *sc)
 /*
  * six_mts_page_inserted()  <-  tmpfs_page_inserted (fs/tmpfs/tmpfs_subr.c:248)
  *
- * Charge one page unless it is already backed by swap, which would double
- * count it.  The vm_pager_has_page() guard is the exact guard tmpfs uses and
- * the one the P2-N3 negative control removes.
+ * Consume the reservation established by six_mts_page_reserve().  Backed
+ * pages require no new reservation and keep their existing charge.
  */
 void
 six_mts_page_inserted(vm_object_t object, vm_page_t m)
@@ -182,10 +199,15 @@ six_mts_page_inserted(vm_object_t object, vm_page_t m)
 	if ((object->flags & OBJ_SIX_MTS) == 0)
 		return;
 	sc = object->un_pager.swp.swp_priv;
-	if (sc == NULL || sc->sm_domain == NULL)
+	if (sc == NULL || sc->sm_domain == NULL ||
+	    vm_pager_has_page(object, m->pindex, NULL, NULL))
 		return;
-	if (!vm_pager_has_page(object, m->pindex, NULL, NULL))
-		six_mts_charge(sc, 1);
+	mtx_lock(&sc->sm_lock);
+	mtx_assert(&sc->sm_lock, MA_OWNED);
+	KASSERT(sc->sm_reserved != 0,
+	    ("six mts: page inserted without a MEMORY reservation"));
+	sc->sm_reserved--;
+	mtx_unlock(&sc->sm_lock);
 }
 
 /*
@@ -259,19 +281,48 @@ six_mts_can_alloc_page(vm_object_t object, vm_pindex_t pindex)
 	if ((object->flags & OBJ_SIX_MTS) == 0)
 		return (TRUE);
 	sc = object->un_pager.swp.swp_priv;
-	if (sc == NULL || sc->sm_domain == NULL)
-		return (TRUE);
+	if (sc == NULL || pindex >= sc->sm_size)
+		return (FALSE);
+	if (sc->sm_domain == NULL)
+		return ((sc->sm_flags & SIX_MTS_SOFTC_MANAGED) == 0);
+	six_domain_snapshot(sc->sm_domain, &status);
+	if (status.sds_state != SIX_DOMAIN_ACTIVE ||
+	    status.sds_generation != sc->sm_generation)
+		return (FALSE);
 	/*
-	 * A page already backed by swap is not a new charge, so never veto it:
-	 * this is the same double-count guard six_mts_page_inserted() applies.
+	 * A page already backed by swap is not a new charge after the binding has
+	 * passed the live state and generation checks.
 	 */
 	if (vm_pager_has_page(object, pindex, NULL, NULL))
 		return (TRUE);
-	six_domain_snapshot(sc->sm_domain, &status);
-	if (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] + PAGE_SIZE >
-	    status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY])
+	if (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] >
+	    status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY] ||
+	    PAGE_SIZE > status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY] -
+	    status.sds_used[SIX_DOMAIN_CHARGE_MEMORY])
 		return (FALSE);
 	return (TRUE);
+}
+
+boolean_t
+six_mts_page_reserve(vm_object_t object, vm_pindex_t pindex)
+{
+	struct six_mts_softc *sc;
+	struct six_domain_status status;
+
+	if ((object->flags & OBJ_SIX_MTS) == 0)
+		return (TRUE);
+	sc = object->un_pager.swp.swp_priv;
+	if (sc == NULL || pindex >= sc->sm_size)
+		return (FALSE);
+	if (sc->sm_domain == NULL)
+		return ((sc->sm_flags & SIX_MTS_SOFTC_MANAGED) == 0);
+	six_domain_snapshot(sc->sm_domain, &status);
+	if (status.sds_state != SIX_DOMAIN_ACTIVE ||
+	    status.sds_generation != sc->sm_generation)
+		return (FALSE);
+	if (vm_pager_has_page(object, pindex, NULL, NULL))
+		return (TRUE);
+	return (six_mts_charge_one(sc, M_NOWAIT, true));
 }
 
 #ifndef SIX_MTS_HOST_HARNESS
@@ -287,7 +338,7 @@ static vm_object_t	six_mts_pager_alloc(void *handle, vm_ooffset_t size,
 static void		six_mts_pager_dealloc(vm_object_t object);
 
 /*
- * Only pgo_alloc, pgo_dealloc and the four accounting ops are provided; every
+ * Only pgo_alloc, pgo_dealloc and the accounting ops are provided; every
  * other op is inherited from swappagerops by FIX() at registration.
  * pgo_kvme_type is an int, not in the FIX() list, so it keeps KVME_TYPE_SWAP.
  */
@@ -296,6 +347,7 @@ struct pagerops six_mts_pager_ops = {
 	.pgo_alloc = six_mts_pager_alloc,
 	.pgo_dealloc = six_mts_pager_dealloc,
 	.pgo_freespace = six_mts_freespace,
+	.pgo_page_insert_pre = six_mts_page_reserve,
 	.pgo_page_inserted = six_mts_page_inserted,
 	.pgo_page_removed = six_mts_page_removed,
 	.pgo_can_alloc_page = six_mts_can_alloc_page,
@@ -308,9 +360,9 @@ struct pagerops six_mts_pager_ops = {
  * pctrie is initialised at vm_object.c:236) and complete swap state with
  * swap_pager_init_object().  Then resolve the caller's MTS domain ONCE here,
  * in the mmap/exec context, with six_handle_domain_borrow(); the fault path
- * never resolves a domain.  A caller with no bound domain gets a working
- * swap-backed object with charging disabled, so an MTS mapping degrades to
- * plain swap rather than failing.
+ * never resolves a domain.  Managed allocation fails closed until COW shadow
+ * and collapse preserve the MTS binding.  An unmanaged caller may use the
+ * swap-backed object without domain charging.
  */
 static vm_object_t
 six_mts_pager_alloc(void *handle, vm_ooffset_t size, vm_prot_t prot,
@@ -320,10 +372,19 @@ six_mts_pager_alloc(void *handle, vm_ooffset_t size, vm_prot_t prot,
 	struct six_mts_softc *sc;
 	struct six_domain *domain;
 	uint64_t generation;
+	bool managed;
 
 	MPASS(handle == NULL);
 	MPASS(offset == 0);
 
+	managed = mac_six_cred_is_managed(cred);
+	/*
+	 * vm_object_shadow() creates a plain OBJT_SWAP COW object and
+	 * swap_pager_copy() does not transfer MTS accounting.  Refuse managed
+	 * objects until shadow and collapse can preserve the binding.
+	 */
+	if (managed)
+		return (NULL);
 	generation = 0;
 	domain = six_handle_domain_borrow(curproc, &generation);
 
@@ -340,6 +401,7 @@ six_mts_pager_alloc(void *handle, vm_ooffset_t size, vm_prot_t prot,
 	sc->sm_magic = SIX_MTS_SOFTC_MAGIC;
 	sc->sm_object = object;
 	sc->sm_size = object->size;
+	sc->sm_flags = 0;
 	sc->sm_domain = domain;
 	sc->sm_generation = generation;
 	sc->sm_tier = domain != NULL ? six_mts_tier_for(domain, vm_ndomains) : -1;
@@ -377,9 +439,9 @@ six_mts_pager_dealloc(vm_object_t object)
 		MPASS(sc->sm_magic == SIX_MTS_SOFTC_MAGIC);
 		MPASS(sc->sm_object == object);
 		six_mts_uncharge(sc, SIX_MTS_UNCHARGE_ALL);
-		KASSERT(sc->sm_charged == 0,
-		    ("six mts: object %p leaked %ju charged bytes", object,
-		    (uintmax_t)sc->sm_charged));
+		KASSERT(sc->sm_charged == 0 && sc->sm_reserved == 0,
+		    ("six mts: object %p leaked %ju bytes and %u reservations",
+		    object, (uintmax_t)sc->sm_charged, sc->sm_reserved));
 		object->un_pager.swp.swp_priv = NULL;
 		if (sc->sm_domain != NULL)
 			six_domain_drop(sc->sm_domain);
@@ -421,11 +483,9 @@ SYSCTL_PROC(_vm_six_mts, OID_AUTO, charged,
  *
  * Integration seam: create a swap-backed vm_object of the MTS type through the
  * generic vm_pager_allocate() path (which dispatches to six_mts_pager_alloc).
- * If the pager never registered -- no free dynamic slot, or the kernel was
- * built without options SIX_MTS -- six_mts_pager_type is -1 and this returns
- * NULL, so the caller falls back to a plain OBJT_SWAP object.  That fallback is
- * exactly what the P5-N1 negative control observes: with MTS deliberately
- * unregistered the mapping is ordinary swap and vm.six_mts.charged stays 0.
+ * If the pager never registered, or if the caller is managed while COW
+ * propagation is unavailable, this returns NULL.  A managed caller must treat
+ * NULL as denial rather than falling back to an unaccounted object.
  */
 vm_object_t
 six_mts_object_alloc(vm_ooffset_t size, struct ucred *cred)
@@ -527,5 +587,58 @@ six_mts_pager_sysinit(void *arg __unused)
  * place.
  */
 SYSINIT(six_mts_pager, SI_SUB_KMEM, SI_ORDER_ANY, six_mts_pager_sysinit, NULL);
+
+#ifdef SIX_DEVELOPMENT_NATIVE
+static void
+six_mts_pager_runtime_test(void *arg __unused)
+{
+	struct six_mts_softc *sc;
+	vm_object_t object;
+	vm_page_t page;
+	uint64_t charged_before;
+	int error, migrated;
+
+	charged_before = atomic_load_64(&six_mts_total_charged);
+	error = 0;
+	object = six_mts_object_alloc(PAGE_SIZE, curthread->td_ucred);
+	if (object == NULL) {
+		error = ENOMEM;
+		goto out;
+	}
+	VM_OBJECT_WLOCK(object);
+	sc = object->un_pager.swp.swp_priv;
+	if ((object->flags & (OBJ_SIX_MTS | OBJ_SWAP)) !=
+	    (OBJ_SIX_MTS | OBJ_SWAP) || sc == NULL ||
+	    sc->sm_magic != SIX_MTS_SOFTC_MAGIC)
+		error = EINVAL;
+	page = error == 0 ? vm_page_grab(object, 0,
+	    VM_ALLOC_WAITOK | VM_ALLOC_ZERO) : NULL;
+	if (error == 0 && page == NULL)
+		error = ENOMEM;
+	if (page != NULL) {
+		page->valid = VM_PAGE_BITS_ALL;
+		vm_page_xunbusy(page);
+	}
+	VM_OBJECT_WUNLOCK(object);
+	if (error == 0) {
+		migrated = six_mts_object_migrate(object, 0);
+		if (migrated < 0 || migrated > 1)
+			error = EIO;
+	}
+	vm_object_deallocate(object);
+	if (error == 0 && atomic_load_64(&six_mts_total_charged) !=
+	    charged_before)
+		error = EIO;
+out:
+	if (error == 0)
+		printf("SIX_MTS_PAGER_KERNEL_OK pager=registered object=swap "
+		    "page=resident migration=checked\n");
+	else
+		printf("SIX_MTS_PAGER_KERNEL_FAIL error=%d\n", error);
+}
+
+SYSINIT(six_mts_pager_runtime, SI_SUB_KTHREAD_VM, SI_ORDER_ANY,
+	    six_mts_pager_runtime_test, NULL);
+#endif
 
 #endif /* !SIX_MTS_HOST_HARNESS */

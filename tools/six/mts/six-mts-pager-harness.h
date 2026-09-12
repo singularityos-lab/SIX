@@ -113,6 +113,7 @@ void	six_mts_mtx_assert(struct mtx *, int, const char *, int);
 /* Tracked allocator.                                                  */
 /* ------------------------------------------------------------------ */
 #define	M_WAITOK	0x0001
+#define	M_NOWAIT	0x0002
 #define	M_ZERO		0x0100
 #define	M_SIX_MTS	0
 
@@ -274,6 +275,7 @@ vm_page_t six_mts_radix_insert(vm_object_t object, vm_pindex_t pindex,
 
 struct six_domain *six_mts_domain_create(uint64_t id, uint64_t generation,
 	    uint64_t memory_limit);
+void	six_mts_domain_set_state(struct six_domain *, int);
 void	six_mts_domain_destroy(struct six_domain *);
 uint64_t six_mts_domain_used_memory(struct six_domain *);
 

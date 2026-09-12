@@ -42,6 +42,7 @@
 
 #include "opt_hwpmc_hooks.h"
 #include "opt_hwt_hooks.h"
+#include "opt_six.h"
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -74,6 +75,10 @@
 
 #include <security/audit/audit.h>
 #include <security/mac/mac_framework.h>
+#ifdef SIX
+#include <security/mac_six/mac_six.h>
+#include <security/mac_six/six_resource.h>
+#endif
 
 #include <vm/vm.h>
 #include <vm/vm_extern.h>
@@ -1854,6 +1859,9 @@ static int
 vn_ioctl(struct file *fp, u_long com, void *data, struct ucred *active_cred,
     struct thread *td)
 {
+#ifdef SIX
+	struct six_resource_guard six_guard;
+#endif
 	struct vnode *vp;
 	struct fiobmap2_arg *bmarg;
 	off_t size;
@@ -1890,8 +1898,17 @@ vn_ioctl(struct file *fp, u_long com, void *data, struct ucred *active_cred,
 		}
 		break;
 	case VCHR:
-		return (VOP_IOCTL(vp, com, data, fp->f_flag,
-		    active_cred, td));
+#ifdef SIX
+		error = mac_six_device_ioctl_enter(active_cred, vp, com,
+		    &six_guard);
+		if (error == 0)
+#endif
+			error = VOP_IOCTL(vp, com, data, fp->f_flag,
+			    active_cred, td);
+#ifdef SIX
+		six_resource_guard_exit(&six_guard);
+#endif
+		return (error);
 	default:
 		return (ENOTTY);
 	}
@@ -3061,6 +3078,9 @@ vn_mmap(struct file *fp, vm_map_t map, vm_offset_t *addr, vm_size_t size,
 	vm_object_t object;
 	vm_prot_t maxprot;
 	boolean_t writecounted;
+#ifdef SIX
+	struct six_resource_guard resource_guard;
+#endif
 	int error;
 
 #if defined(COMPAT_FREEBSD7) || defined(COMPAT_FREEBSD6) || \
@@ -3134,12 +3154,26 @@ vn_mmap(struct file *fp, vm_map_t map, vm_offset_t *addr, vm_size_t size,
 		return (EINVAL);
 
 	writecounted = FALSE;
+#ifdef SIX
+	memset(&resource_guard, 0, sizeof(resource_guard));
+#endif
 	error = vm_mmap_vnode(td, size, prot, &maxprot, &flags, vp,
 	    &foff, &object, &writecounted);
 	if (error != 0)
 		return (error);
-	error = vm_mmap_object(map, addr, size, prot, maxprot, flags, object,
-	    foff, writecounted, td);
+#ifdef SIX
+	error = mac_six_vnode_mapping_enter(td->td_ucred, vp, prot, flags,
+	    &resource_guard);
+	if (error == 0 && resource_guard.srg_active)
+		error = vm_mmap_object_six(map, addr, size, prot, maxprot, flags,
+		    object, foff, writecounted, td, resource_guard.srg_grant);
+	else if (error == 0)
+#endif
+		error = vm_mmap_object(map, addr, size, prot, maxprot, flags,
+		    object, foff, writecounted, td);
+#ifdef SIX
+	six_resource_guard_exit(&resource_guard);
+#endif
 	if (error != 0) {
 		/*
 		 * If this mapping was accounted for in the vnode's

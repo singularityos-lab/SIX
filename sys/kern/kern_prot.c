@@ -2184,8 +2184,13 @@ p_cansignal(struct thread *td, struct proc *p, int signum)
 	 * overriding the remaining protections.
 	 */
 	/* XXX: This will require an additional lock of some sort. */
-	if (signum == SIGCONT && td->td_proc->p_session == p->p_session)
+	if (signum == SIGCONT && td->td_proc->p_session == p->p_session) {
+#ifdef MAC
+		return (mac_proc_check_signal(td->td_ucred, p, signum));
+#else
 		return (0);
+#endif
+	}
 	/*
 	 * Some compat layers use SIGTHR and higher signals for
 	 * communication between different kernel threads of the same
@@ -2196,8 +2201,13 @@ p_cansignal(struct thread *td, struct proc *p, int signum)
 	 * with the same p_leader is via rfork(2).
 	 */
 	if (td->td_proc->p_leader != NULL && signum >= SIGTHR &&
-	    signum < SIGTHR + 4 && td->td_proc->p_leader == p->p_leader)
+	    signum < SIGTHR + 4 && td->td_proc->p_leader == p->p_leader) {
+#ifdef MAC
+		return (mac_proc_check_signal(td->td_ucred, p, signum));
+#else
 		return (0);
+#endif
+	}
 
 	return (cr_cansignal(td->td_ucred, p, signum));
 }

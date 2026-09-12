@@ -12,7 +12,7 @@
  * OUTCOME -- proof that veriexec actually reached ACTIVE|LOCKED|ENFORCE
  * and that this exact file was authorised as the launch root, not merely
  * that the loader promised it would.  It then unseals a secret under a
- * policy bound to PCR 7, 8, 9, 11: if any of those PCRs is wrong the TPM
+ * policy bound to PCR 7-11: if any of those PCRs is wrong the TPM
  * refuses to release the secret and the gate cannot pass.  On success it
  * caps PCR 8-12 with a terminator so nothing later can re-drive them, and
  * a second unseal attempt (replay) fails.  Order: extend, unseal, cap.
@@ -25,10 +25,12 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
+#include <sys/linker.h>
 #include <sys/lock.h>
 #include <sys/mutex.h>
 #include <sys/malloc.h>
 #include <sys/sysctl.h>
+#include <sys/six_evlog.h>
 #include <sys/imgact.h>
 #include <sys/vnode.h>
 
@@ -47,21 +49,59 @@
  * and never has to TPM2_Load it.  Overridable from the loader environment.
  */
 static u_long six_tpm_sealed_handle = 0x81010001UL;
-static u_long six_tpm_nv_index = 0x01800001UL;
 
 /* PCR set the SIX secret is sealed against. */
 static const uint32_t six_tpm_policy_pcrs[] = {
-	SIX_PCR_SECUREBOOT, SIX_PCR_ANCHOR, SIX_PCR_MANIFEST, SIX_PCR_LAUNCH
+	SIX_PCR_SECUREBOOT, SIX_PCR_ANCHOR, SIX_PCR_MANIFEST,
+	SIX_PCR_VEMUST, SIX_PCR_LAUNCH
 };
 
 static struct mtx six_tpm_mtx;
 static int six_tpm_gate_ok;		/* an unseal has succeeded */
 static int six_tpm_capped;		/* PCR 8-12 have been capped */
+static int six_tpm_event_log_ok;	/* loader events match live PCR 8-10 */
 
-/* The unsealed secret (e.g. the token the launch root requires). */
-#define	SIX_TPM_SECRET_MAX	128
-static uint8_t six_tpm_secret[SIX_TPM_SECRET_MAX];
-static size_t six_tpm_secret_len;
+static int
+six_tpm_evlog_error(const char *stage, int error, uint32_t arg0,
+    uint32_t arg1)
+{
+
+#ifdef SIX_DEVELOPMENT_NATIVE
+	printf("SIX_TPM_EVLOG_DBG stage=%s error=%d arg0=%u arg1=%u\n",
+	    stage, error, arg0, arg1);
+#else
+	(void)stage;
+	(void)arg0;
+	(void)arg1;
+#endif
+	return (error);
+}
+
+static const uint8_t six_tpm_expected_secret[] = "SIX-MEASURED-BOOT-v1";
+
+#ifdef SIX_DEVELOPMENT_NATIVE
+static void
+six_tpm_debug_pcrs(const char *phase)
+{
+	uint8_t digest[SHA256_DIGEST_LENGTH];
+	uint32_t rc;
+	uint32_t pcr;
+	int error;
+
+	for (pcr = SIX_PCR_SECUREBOOT; pcr <= SIX_PCR_LAUNCH; pcr++) {
+		error = tpm2_pcr_read(pcr, digest, &rc);
+		if (error != 0 || rc != TPM2_RC_SUCCESS) {
+			printf("SIX_TPM_PCR_DBG phase=%s pcr=%u error=%d rc=0x%x\n",
+			    phase, pcr, error, rc);
+			continue;
+		}
+		printf("SIX_TPM_PCR_DBG phase=%s pcr=%u val=", phase, pcr);
+		for (size_t i = 0; i < sizeof(digest); i++)
+			printf("%02x", digest[i]);
+		printf("\n");
+	}
+}
+#endif
 
 static SYSCTL_NODE(_security, OID_AUTO, six_tpm,
     CTLFLAG_RD | CTLFLAG_MPSAFE, 0, "SIX TPM measured boot");
@@ -69,6 +109,8 @@ SYSCTL_INT(_security_six_tpm, OID_AUTO, gate_passed, CTLFLAG_RD,
     &six_tpm_gate_ok, 0, "SIX launch gate has unsealed the secret");
 SYSCTL_INT(_security_six_tpm, OID_AUTO, capped, CTLFLAG_RD,
     &six_tpm_capped, 0, "SIX has capped PCR 8-12");
+SYSCTL_INT(_security_six_tpm, OID_AUTO, event_log_verified, CTLFLAG_RD,
+    &six_tpm_event_log_ok, 0, "SIX loader event log matches PCR 8-10");
 
 static void
 six_tpm_sysinit(void *arg __unused)
@@ -79,10 +121,6 @@ six_tpm_sysinit(void *arg __unused)
 
 	if ((cp = kern_getenv("six.tpm.sealed_handle")) != NULL) {
 		six_tpm_sealed_handle = strtoul(cp, NULL, 0);
-		freeenv(cp);
-	}
-	if ((cp = kern_getenv("six.tpm.nv_index")) != NULL) {
-		six_tpm_nv_index = strtoul(cp, NULL, 0);
 		freeenv(cp);
 	}
 }
@@ -96,23 +134,127 @@ six_tpm_gate_passed(void)
 }
 
 /*
- * Extend PCR 11 with H(veriexec-state-word || launch-root identity).  The
- * identity is the file's (fsid, fileid, gen): a lookalike image is a
- * different file and yields a different PCR 11 (Phase 2.2 control).
+ * Replay the loader-owned event log from the PCR values captured before the
+ * first loader extend and compare it with the live SHA-256 bank.  This proves
+ * that the signed loader log describes the TPM state used by PolicyPCR.
+ */
+static int
+six_tpm_verify_event_log(void)
+{
+	const struct six_evlog_entry *entry;
+	const struct six_evlog_hdr *hdr;
+	SHA256_CTX ctx;
+	uint8_t bank[3][SHA256_DIGEST_LENGTH];
+	uint8_t live[SHA256_DIGEST_LENGTH];
+	bool seen[3];
+	caddr_t metadata;
+	uint32_t expected_size, index, metadata_size, rc;
+	int error, slot;
+
+	if (six_tpm_event_log_ok)
+		return (0);
+	if (preload_kmdp == NULL)
+		return (six_tpm_evlog_error("preload-kmdp", EAUTH, 0, 0));
+	metadata = preload_search_info(preload_kmdp,
+	    MODINFO_METADATA | MODINFOMD_SIX_EVLOG);
+	if (metadata == NULL)
+		return (six_tpm_evlog_error("metadata-missing", EAUTH, 0, 0));
+	metadata_size = ((const uint32_t *)metadata)[-1];
+	if (metadata_size < sizeof(struct six_evlog_hdr))
+		return (six_tpm_evlog_error("metadata-size", EAUTH,
+		    metadata_size, sizeof(struct six_evlog_hdr)));
+	hdr = (const struct six_evlog_hdr *)metadata;
+	if (hdr->sh_magic != SIX_EVLOG_MAGIC ||
+	    hdr->sh_version != SIX_EVLOG_VERSION ||
+	    hdr->sh_header_size != sizeof(*hdr) ||
+	    hdr->sh_entry_size != sizeof(struct six_evlog_entry) ||
+	    hdr->sh_flags != SIX_EVLOG_F_INITIAL || hdr->sh_reserved != 0 ||
+	    hdr->sh_count == 0 || hdr->sh_count > SIX_EVLOG_MAX)
+		return (six_tpm_evlog_error("header", EAUTH, hdr->sh_count,
+		    hdr->sh_flags));
+	expected_size = sizeof(*hdr) +
+	    hdr->sh_count * sizeof(struct six_evlog_entry);
+	if (hdr->sh_total_size != expected_size || metadata_size != expected_size)
+		return (six_tpm_evlog_error("total-size", EAUTH,
+		    metadata_size, expected_size));
+
+	memcpy(bank, hdr->sh_initial, sizeof(bank));
+	bzero(seen, sizeof(seen));
+	entry = (const struct six_evlog_entry *)(hdr + 1);
+	for (index = 0; index < hdr->sh_count; index++, entry++) {
+		if (entry->se_pcr < SIX_PCR_ANCHOR ||
+		    entry->se_pcr > SIX_PCR_VEMUST)
+			return (six_tpm_evlog_error("entry-pcr", EAUTH, index,
+			    entry->se_pcr));
+		slot = (int)(entry->se_pcr - SIX_PCR_ANCHOR);
+		SHA256_Init(&ctx);
+		SHA256_Update(&ctx, bank[slot], sizeof(bank[slot]));
+		SHA256_Update(&ctx, entry->se_digest,
+		    sizeof(entry->se_digest));
+		SHA256_Final(bank[slot], &ctx);
+		seen[slot] = true;
+	}
+
+	for (slot = 0; slot < 3; slot++) {
+		if (!seen[slot])
+			return (six_tpm_evlog_error("missing-pcr", EAUTH,
+			    SIX_PCR_ANCHOR + slot, 0));
+		error = tpm2_pcr_read((uint32_t)(SIX_PCR_ANCHOR + slot), live,
+		    &rc);
+		if (error != 0)
+			return (six_tpm_evlog_error("pcr-read", error,
+			    SIX_PCR_ANCHOR + slot, rc));
+		if (rc != TPM2_RC_SUCCESS ||
+		    timingsafe_bcmp(bank[slot], live, sizeof(live)) != 0)
+			return (six_tpm_evlog_error("pcr-mismatch", EAUTH,
+			    SIX_PCR_ANCHOR + slot, rc));
+	}
+	six_tpm_event_log_ok = 1;
+	return (0);
+}
+
+/*
+ * Extend PCR 11 with the achieved veriexec state and the launch root's
+ * SHA-256 fingerprint.  Both inputs are stable outside the running kernel,
+ * so the provisioning tool can compute the same policy without trusting
+ * runtime vnode identifiers.
  */
 static int
 six_tpm_extend_launch(struct image_params *imgp, uint32_t stateword)
 {
+	static const char domain[] = "SIX-PCR11-LAUNCH-v1";
+	struct mac_veriexec_file_info *file_info;
 	SHA256_CTX ctx;
 	uint8_t digest[SHA256_DIGEST_LENGTH];
 	uint8_t hdr[4];
-	uint64_t fileid, fsid, gen;
 	uint32_t rc;
 	int error;
 
-	fsid = (uint64_t)imgp->attr->va_fsid;
-	fileid = (uint64_t)imgp->attr->va_fileid;
-	gen = (uint64_t)imgp->attr->va_gen;
+	error = mac_veriexec_metadata_get_file_info(imgp->attr->va_fsid,
+	    imgp->attr->va_fileid, imgp->attr->va_gen, NULL, &file_info, 0);
+	if (error != 0 || file_info == NULL) {
+#ifdef SIX_DEVELOPMENT_NATIVE
+		printf("SIX_TPM_EXTEND_DBG stage=metadata error=%d present=%d\n",
+		    error, file_info != NULL);
+#endif
+		return (EAUTH);
+	}
+	if (file_info->ops == NULL || file_info->ops->type == NULL) {
+#ifdef SIX_DEVELOPMENT_NATIVE
+		printf("SIX_TPM_EXTEND_DBG stage=ops present=%d type=%d\n",
+		    file_info->ops != NULL,
+		    file_info->ops != NULL && file_info->ops->type != NULL);
+#endif
+		return (EAUTH);
+	}
+	if (strcasecmp(file_info->ops->type, "SHA256") != 0 ||
+	    file_info->ops->digest_len != SHA256_DIGEST_LENGTH) {
+#ifdef SIX_DEVELOPMENT_NATIVE
+		printf("SIX_TPM_EXTEND_DBG stage=digest type=%s length=%zu\n",
+		    file_info->ops->type, file_info->ops->digest_len);
+#endif
+		return (EAUTH);
+	}
 
 	hdr[0] = (uint8_t)(stateword >> 24);
 	hdr[1] = (uint8_t)(stateword >> 16);
@@ -120,15 +262,19 @@ six_tpm_extend_launch(struct image_params *imgp, uint32_t stateword)
 	hdr[3] = (uint8_t)(stateword);
 
 	SHA256_Init(&ctx);
+	SHA256_Update(&ctx, domain, sizeof(domain));
 	SHA256_Update(&ctx, hdr, sizeof(hdr));
-	SHA256_Update(&ctx, (const uint8_t *)&fsid, sizeof(fsid));
-	SHA256_Update(&ctx, (const uint8_t *)&fileid, sizeof(fileid));
-	SHA256_Update(&ctx, (const uint8_t *)&gen, sizeof(gen));
+	SHA256_Update(&ctx, file_info->fingerprint, SHA256_DIGEST_LENGTH);
 	SHA256_Final(digest, &ctx);
 
 	error = tpm2_pcr_extend(SIX_PCR_LAUNCH, digest, &rc);
-	if (error != 0)
+	if (error != 0) {
+#ifdef SIX_DEVELOPMENT_NATIVE
+		printf("SIX_TPM_EXTEND_DBG stage=transport error=%d rc=0x%x\n",
+		    error, rc);
+#endif
 		return (error);
+	}
 	if (rc != TPM2_RC_SUCCESS) {
 		printf("six_tpm: PCR %d extend failed, rc=0x%x\n",
 		    SIX_PCR_LAUNCH, rc);
@@ -141,35 +287,44 @@ six_tpm_extend_launch(struct image_params *imgp, uint32_t stateword)
  * Cap PCR 8-12 with a fixed terminator so nothing after the gate can drive
  * them toward a "good" value.  Idempotent within a boot.
  */
-static void
+static int
 six_tpm_cap(void)
 {
 	static const char capstr[] = "SIX-MEASURED-BOOT-CAP";
 	SHA256_CTX ctx;
 	uint8_t digest[SHA256_DIGEST_LENGTH];
 	uint32_t rc;
-	int p;
+	int error, p;
 
 	if (six_tpm_capped)
-		return;
+		return (0);
 
 	SHA256_Init(&ctx);
 	SHA256_Update(&ctx, capstr, sizeof(capstr));
 	SHA256_Final(digest, &ctx);
 
-	for (p = SIX_PCR_ANCHOR; p <= SIX_PCR_CAP; p++)
-		(void)tpm2_pcr_extend((uint32_t)p, digest, &rc);
+	for (p = SIX_PCR_ANCHOR; p <= SIX_PCR_CAP; p++) {
+		error = tpm2_pcr_extend((uint32_t)p, digest, &rc);
+		if (error != 0)
+			return (error);
+		if (rc != TPM2_RC_SUCCESS) {
+			printf("six_tpm: PCR %d cap failed, rc=0x%x\n", p, rc);
+			return (EIO);
+		}
+	}
 	six_tpm_capped = 1;
+	return (0);
 }
 
 /*
  * The verifier.  Start a policy session bound to the current values of
- * PCR 7, 8, 9, 11 and unseal the SIX secret.  A mismatch on any bound PCR
+ * PCR 7-11 and unseal the SIX secret.  A mismatch on any bound PCR
  * makes TPM2_Unseal fail; that failure is the whole point.
  */
 static int
 six_tpm_unseal(void)
 {
+	uint8_t secret[sizeof(six_tpm_expected_secret)];
 	uint32_t session, rc;
 	size_t outlen;
 	int error;
@@ -184,18 +339,26 @@ six_tpm_unseal(void)
 		return (EAUTH);
 	}
 
-	outlen = sizeof(six_tpm_secret);
+	outlen = sizeof(secret);
 	error = tpm2_unseal((uint32_t)six_tpm_sealed_handle, session,
-	    six_tpm_secret, &outlen, &rc);
+	    secret, &outlen, &rc);
 	(void)tpm2_flush_context(session, NULL);
-	if (error != 0)
+	if (error != 0) {
+		explicit_bzero(secret, sizeof(secret));
 		return (error);
+	}
 	if (rc != TPM2_RC_SUCCESS) {
-		/* Wrong PCRs -> the TPM refused. This is a real failure. */
 		printf("six_tpm: unseal refused, rc=0x%x\n", rc);
+		explicit_bzero(secret, sizeof(secret));
 		return (EAUTH);
 	}
-	six_tpm_secret_len = outlen;
+	if (outlen != sizeof(six_tpm_expected_secret) - 1 ||
+	    timingsafe_bcmp(secret, six_tpm_expected_secret,
+	    sizeof(six_tpm_expected_secret) - 1) != 0) {
+		explicit_bzero(secret, sizeof(secret));
+		return (EAUTH);
+	}
+	explicit_bzero(secret, sizeof(secret));
 	return (0);
 }
 
@@ -218,6 +381,11 @@ six_tpm_launch_gate(struct image_params *imgp)
 		mtx_unlock(&six_tpm_mtx);
 		return (EAUTH);
 	}
+	error = six_tpm_verify_event_log();
+	if (error != 0) {
+		mtx_unlock(&six_tpm_mtx);
+		return (error);
+	}
 
 	/* extend (PCR 11) */
 	error = six_tpm_extend_launch(imgp, stateword);
@@ -225,6 +393,9 @@ six_tpm_launch_gate(struct image_params *imgp)
 		mtx_unlock(&six_tpm_mtx);
 		return (error);
 	}
+#ifdef SIX_DEVELOPMENT_NATIVE
+	six_tpm_debug_pcrs("post-extend");
+#endif
 
 	/* unseal (the verifier) */
 	error = six_tpm_unseal();
@@ -232,10 +403,14 @@ six_tpm_launch_gate(struct image_params *imgp)
 		mtx_unlock(&six_tpm_mtx);
 		return (error);
 	}
-	six_tpm_gate_ok = 1;
-
 	/* cap (anti-replay), only after a successful unseal */
-	six_tpm_cap();
+	error = six_tpm_cap();
+	if (error != 0) {
+		mtx_unlock(&six_tpm_mtx);
+		return (error);
+	}
+	six_tpm_gate_ok = 1;
+	printf("SIX_TPM_LAUNCH_GATE_OK policy=7,8,9,10,11 cap=8-12\n");
 
 	mtx_unlock(&six_tpm_mtx);
 	return (0);

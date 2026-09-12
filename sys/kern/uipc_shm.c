@@ -50,6 +50,7 @@
 #include <sys/cdefs.h>
 #include "opt_capsicum.h"
 #include "opt_ktrace.h"
+#include "opt_six.h"
 
 #include <sys/param.h>
 #include <sys/capsicum.h>
@@ -89,6 +90,10 @@
 
 #include <security/audit/audit.h>
 #include <security/mac/mac_framework.h>
+#ifdef SIX
+#include <security/mac_six/mac_six.h>
+#include <security/mac_six/six_resource.h>
+#endif
 
 #include <vm/vm.h>
 #include <vm/vm_param.h>
@@ -1692,6 +1697,9 @@ shm_mmap(struct file *fp, vm_map_t map, vm_offset_t *addr, vm_size_t objsize,
     vm_ooffset_t foff, struct thread *td)
 {
 	struct shmfd *shmfd;
+#ifdef SIX
+	struct six_resource_guard resource_guard;
+#endif
 	vm_prot_t maxprot;
 	int error;
 	bool writecnt;
@@ -1749,6 +1757,12 @@ shm_mmap(struct file *fp, vm_map_t map, vm_offset_t *addr, vm_size_t objsize,
 	if (error != 0)
 		goto out;
 #endif
+#ifdef SIX
+	error = mac_six_posixshm_mapping_enter(td->td_ucred, shmfd, prot,
+	    flags, &resource_guard);
+	if (error != 0)
+		goto out;
+#endif
 
 	mtx_lock(&shm_timestamp_lock);
 	vfs_timestamp(&shmfd->shm_atime);
@@ -1757,6 +1771,12 @@ shm_mmap(struct file *fp, vm_map_t map, vm_offset_t *addr, vm_size_t objsize,
 
 	if (shm_largepage(shmfd)) {
 		writecnt = false;
+#ifdef SIX
+		if (resource_guard.srg_active) {
+			error = EOPNOTSUPP;
+			goto out_guard;
+		}
+#endif
 		error = shm_mmap_large(shmfd, map, addr, objsize, prot,
 		    maxprot, flags, foff, td);
 	} else {
@@ -1764,9 +1784,20 @@ shm_mmap(struct file *fp, vm_map_t map, vm_offset_t *addr, vm_size_t objsize,
 			vm_pager_update_writecount(shmfd->shm_object, 0,
 			    objsize);
 		}
-		error = vm_mmap_object(map, addr, objsize, prot, maxprot, flags,
-		    shmfd->shm_object, foff, writecnt, td);
+#ifdef SIX
+		if (resource_guard.srg_active)
+			error = vm_mmap_object_six(map, addr, objsize, prot,
+			    maxprot, flags, shmfd->shm_object, foff, writecnt,
+			    td, resource_guard.srg_grant);
+		else
+#endif
+			error = vm_mmap_object(map, addr, objsize, prot, maxprot,
+			    flags, shmfd->shm_object, foff, writecnt, td);
 	}
+#ifdef SIX
+out_guard:
+	six_resource_guard_exit(&resource_guard);
+#endif
 	if (error != 0) {
 		if (writecnt)
 			vm_pager_release_writecount(shmfd->shm_object, 0,

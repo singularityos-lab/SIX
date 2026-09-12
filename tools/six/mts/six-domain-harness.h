@@ -106,6 +106,7 @@ refcount_load(u_int *count)
 }
 
 #define	M_WAITOK		0x0001
+#define	M_NOWAIT		0x0002
 #define	M_ZERO			0x0100
 #define	M_SIX_DOMAIN		0
 

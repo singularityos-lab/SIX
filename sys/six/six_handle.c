@@ -7,6 +7,7 @@
 #include <sys/condvar.h>
 #include <sys/param.h>
 #include <sys/conf.h>
+#include <sys/domain.h>
 #include <sys/errno.h>
 #include <sys/event.h>
 #include <sys/file.h>
@@ -16,39 +17,52 @@
 #include <sys/kernel.h>
 #include <sys/kthread.h>
 #include <sys/libkern.h>
+#include <sys/limits.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mutex.h>
 #include <sys/namei.h>
+#include <sys/protosw.h>
 #include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/procdesc.h>
+#include <sys/random.h>
 #include <sys/refcount.h>
 #include <sys/reboot.h>
 #include <sys/resourcevar.h>
 #include <sys/sched.h>
 #include <sys/signalvar.h>
 #include <sys/six_abi.h>
+#include <sys/socket.h>
+#include <sys/socketvar.h>
 #include <sys/stat.h>
 #include <sys/sx.h>
 #include <sys/sysent.h>
 #include <sys/sysctl.h>
 #include <sys/syscallsubr.h>
 #include <sys/systm.h>
+#include <sys/time.h>
 #include <sys/ucred.h>
 #include <sys/uio.h>
 #include <sys/unistd.h>
 #include <sys/vnode.h>
 #include <sys/wait.h>
 
+#include <netinet/in.h>
+
 #include <machine/atomic.h>
 
 #include <security/mac_veriexec/mac_veriexec.h>
 #include <security/mac_veriexec/mac_veriexec_internal.h>
+#include <security/mac/mac_framework.h>
 #include <security/mac_six/mac_six.h>
 #include <security/mac_six/six_domain.h>
+#include <security/mac_six/six_resource.h>
 
 #include <six/six_handle.h>
+#include <six/six_device.h>
+#include <six/six_portal.h>
+#include <six/six_wait.h>
 #include <six/six_sxi_launch.h>
 #include <six/six_sysproto.h>
 #include <six/six_tpm.h>
@@ -68,11 +82,61 @@
 _Static_assert((SIX_DOMAIN_RIGHTS_CONTROLLER & (SIX_RIGHT_QUERY |
     SIX_RIGHT_DERIVE | SIX_RIGHT_REVOKE | SIX_RIGHTS_EVENT_ALL |
     SIX_RIGHTS_IMAGE_ALL | SIX_RIGHTS_TASK_ALL | SIX_RIGHTS_PRINCIPAL_SELF |
-    SIX_RIGHTS_DOMAIN_SELF | SIX_RIGHTS_POWER_ALL)) == 0,
+    SIX_RIGHTS_DOMAIN_SELF | SIX_RIGHTS_POWER_ALL |
+    SIX_RIGHTS_FILE_SEALED | SIX_RIGHTS_FILE_STATE |
+    SIX_RIGHTS_CONNECTION | SIX_RIGHTS_LISTENER |
+    SIX_RIGHTS_DEVICE | SIX_RIGHTS_CLOCK | SIX_RIGHTS_RANDOM |
+    SIX_RIGHTS_TIMER)) == 0,
     "MTS domain control rights overlap the public SIX right namespace");
+
+_Static_assert(sizeof(struct six_clock_info) == SIX_CLOCK_INFO_SIZE,
+    "SIX clock info size changed");
+_Static_assert(offsetof(struct six_clock_info, sci_seconds) ==
+    SIX_CLOCK_SECONDS_OFFSET, "SIX clock seconds offset changed");
+_Static_assert(offsetof(struct six_clock_info, sci_nanoseconds) ==
+    SIX_CLOCK_NANOSECONDS_OFFSET, "SIX clock nanoseconds offset changed");
+_Static_assert(sizeof(struct six_timer_arm_desc) == SIX_TIMER_ARM_DESC_SIZE,
+    "SIX timer arm size changed");
+_Static_assert(sizeof(struct six_timer_info) == SIX_TIMER_INFO_SIZE,
+    "SIX timer info size changed");
+_Static_assert(offsetof(struct six_timer_arm_desc, sta_deadline_ns) ==
+    SIX_TIMER_DEADLINE_OFFSET, "SIX timer deadline offset changed");
+_Static_assert(offsetof(struct six_timer_arm_desc, sta_interval_ns) ==
+    SIX_TIMER_INTERVAL_OFFSET, "SIX timer interval offset changed");
+_Static_assert(offsetof(struct six_timer_info, sti_expirations) ==
+    SIX_TIMER_EXPIRATIONS_OFFSET, "SIX timer expirations offset changed");
+_Static_assert(offsetof(struct six_timer_info, sti_next_ns) ==
+    SIX_TIMER_NEXT_OFFSET, "SIX timer next offset changed");
 
 #define	SIX_HANDLE_SLOT_COUNT	256
 #define	SIX_GRANT_MAX_DEPTH	64
+
+struct six_wait_slot {
+	struct six_wait_entry sws_entry;
+	struct six_grant *sws_grant;
+	struct file *sws_task_file;
+	struct six_wait_link sws_links[4];
+	u_int sws_link_count;
+};
+
+struct six_wait_request {
+	struct six_waiter swr_waiter;
+	struct six_wait_link swr_links[2];
+	struct six_wait_slot swr_slots[SIX_WAIT_MAX_ENTRIES + 1];
+};
+
+_Static_assert(sizeof(struct six_wait_entry) == SIX_WAIT_ENTRY_SIZE,
+    "SIX wait entry size changed");
+_Static_assert(sizeof(struct six_wait_result) == SIX_WAIT_RESULT_SIZE,
+    "SIX wait result size changed");
+_Static_assert(offsetof(struct six_wait_entry, swe_value) == SIX_WAIT_VALUE_OFFSET,
+    "SIX wait value offset changed");
+_Static_assert(offsetof(struct six_wait_entry, swe_tag) == SIX_WAIT_TAG_OFFSET,
+    "SIX wait tag offset changed");
+_Static_assert(offsetof(struct six_wait_result, swr_value) ==
+    SIX_WAIT_RESULT_VALUE_OFFSET, "SIX wait result value offset changed");
+_Static_assert(offsetof(struct six_wait_result, swr_tag) ==
+    SIX_WAIT_RESULT_TAG_OFFSET, "SIX wait result tag offset changed");
 #define	SIX_TASK_TRANSITION_MAGIC UINT32_C(0x53495854)
 #define	SIX_CONTEXT_FAULT_MISSING	1
 #define	SIX_CONTEXT_FAULT_MISMATCH	2
@@ -90,9 +154,34 @@ struct six_object {
 	uint64_t	so_id;
 	uint64_t	so_generation;
 	uint32_t	so_type;
+	uint32_t	so_clock_kind;
+	struct six_grant *so_timer_clock;
+	struct six_grant_set *so_timer_creator;
+	uint64_t	so_timer_domain_generation;
+	uint64_t	so_timer_policy_epoch;
+	uint64_t	so_timer_deadline;
+	uint64_t	so_timer_interval;
+	bool		so_timer_armed;
 	struct mtx	so_lock;
 	uint64_t	so_event_value;
 	struct vnode	*so_image_vp;
+	struct vnode	*so_sxi_admission_vp;
+	struct vnode	*so_sxi_manifest_vp;
+	struct vnode	*so_sxi_publisher_vp;
+	uint64_t	so_sxi_release_sequence;
+	uint64_t	so_sxi_policy_epoch;
+	uint64_t	so_sxi_trust_epoch;
+	uint32_t	so_sxi_architecture;
+	uint32_t	so_sxi_personality;
+	uint32_t	so_sxi_abi_epoch;
+	uint32_t	so_sxi_requested_grants;
+	char		so_sxi_application_id[SIX_SXI_APPLICATION_ID_SIZE];
+	char		so_sxi_argv0[SIX_SXI_APPLICATION_ID_SIZE];
+	uint8_t		so_sxi_admission_digest[SIX_SXI_DIGEST_SIZE];
+	uint8_t		so_sxi_entry_digest[SIX_SXI_DIGEST_SIZE];
+	uint8_t		so_sxi_manifest_digest[SIX_SXI_DIGEST_SIZE];
+	uint8_t		so_sxi_publisher_digest[SIX_SXI_DIGEST_SIZE];
+	uint8_t		so_sxi_release_id[SIX_SXI_DIGEST_SIZE];
 	uint64_t	so_seal_file_system;
 	uint64_t	so_seal_file_id;
 	uint64_t	so_seal_file_generation;
@@ -105,6 +194,32 @@ struct six_object {
 	char		so_seal_digest_type[SIX_SEAL_DIGEST_TYPE_SIZE];
 	uint8_t		so_seal_digest[SIX_SEAL_DIGEST_SIZE];
 	struct six_grant *so_seal_source_grant;
+	struct six_resource_tag *so_resource_tag;
+	struct six_resource_grant *so_resource_grant;
+	struct file	*so_network_file;
+	struct file	*so_device_file;
+	struct six_device_backend *so_device_backend;
+	struct six_domain *so_device_domain;
+	struct six_endpoint_policy so_endpoint;
+	struct six_domain_request so_portal_request;
+	struct six_object *so_portal_response;
+	struct six_portal_session *so_portal_session;
+	struct six_portal_context so_portal_context;
+	uint64_t	so_portal_principal_id;
+	uint64_t	so_portal_domain_id;
+	uint64_t	so_portal_domain_generation;
+	uint64_t	so_portal_policy_epoch;
+	uint64_t	so_portal_requested_rights;
+	uint64_t	so_portal_granted_rights;
+	uint64_t	so_portal_nonce;
+	uint32_t	so_portal_operation;
+	uint32_t	so_portal_decision;
+	uint8_t		so_portal_scope_hash[SIX_PORTAL_SCOPE_HASH_SIZE];
+	bool		so_portal_completed;
+	bool		so_portal_taken;
+#ifdef SIX_DEVELOPMENT_NATIVE
+	bool		so_portal_test_unbound;
+#endif
 	struct mac_six_procdesc_tag *so_procdesc_tag;
 	struct file	*so_task_file;
 	struct six_object *so_ticket_image;
@@ -133,6 +248,8 @@ struct six_grant {
 	u_int		sg_refs;
 	struct six_authority *sg_authority;
 	struct six_grant *sg_parent;
+	struct six_domain_charge *sg_handle_charge;
+	struct six_domain_charge *sg_memory_charge;
 	uint64_t	sg_id;
 	uint64_t	sg_rights;
 	uint64_t	sg_generation;
@@ -148,6 +265,15 @@ struct six_handle_entry {
 	struct six_grant *she_grant;
 	uint64_t	she_rights;
 	uint32_t	she_generation;
+};
+
+struct six_handle_message {
+	TAILQ_ENTRY(six_handle_message) shm_link;
+	struct six_grant *shm_grant;
+	struct six_domain_charge *shm_ipc_charge;
+	struct six_domain_charge *shm_memory_charge;
+	struct six_grant_set *shm_sender;
+	struct six_handle_message_info shm_info;
 };
 
 struct six_handle_table {
@@ -180,6 +306,10 @@ struct six_handle_table {
 	struct six_domain *sht_domain_control;
 	struct six_domain_charge *sht_domain_charge;
 	struct six_domain_controller sht_domain_controller;
+	struct six_portal_session *sht_portal_session;
+	TAILQ_HEAD(, six_handle_message) sht_messages;
+	u_int		sht_message_count;
+	bool		sht_mailbox_closed;
 	uint64_t	sht_context[SIX_TASK_CONTEXT_WORDS];
 	bool		sht_domain_controller_held;
 	bool		sht_kernel_launch_root;
@@ -218,6 +348,13 @@ struct six_consumed_handle {
 	struct six_object *sch_object;
 	struct mac_six_effect_guard sch_effect_guard;
 	uint64_t	sch_rights;
+};
+
+struct six_task_target {
+	struct six_consumed_handle stt_handle;
+	struct mac_six_procdesc_guard stt_guard;
+	struct proc	*stt_proc;
+	struct file	*stt_file;
 };
 
 struct six_seal_consumption {
@@ -460,6 +597,167 @@ _Static_assert(offsetof(struct six_handle_info, shi_grant_generation) ==
 _Static_assert(offsetof(struct six_handle_info, shi_reserved) ==
     SIX_HANDLE_INFO_RESERVED_OFFSET,
     "SIX handle info reserved offset changed");
+_Static_assert(sizeof(struct six_file_io_desc) == SIX_FILE_IO_DESC_SIZE,
+    "SIX file I/O descriptor size changed");
+_Static_assert(offsetof(struct six_file_io_desc, sfi_size) ==
+    SIX_FILE_IO_SIZE_OFFSET, "SIX file I/O size offset changed");
+_Static_assert(offsetof(struct six_file_io_desc, sfi_flags) ==
+    SIX_FILE_IO_FLAGS_OFFSET, "SIX file I/O flags offset changed");
+_Static_assert(offsetof(struct six_file_io_desc, sfi_offset) ==
+    SIX_FILE_IO_OFFSET_OFFSET, "SIX file I/O offset offset changed");
+_Static_assert(offsetof(struct six_file_io_desc, sfi_buffer) ==
+    SIX_FILE_IO_BUFFER_OFFSET, "SIX file I/O buffer offset changed");
+_Static_assert(offsetof(struct six_file_io_desc, sfi_length) ==
+    SIX_FILE_IO_LENGTH_OFFSET, "SIX file I/O length offset changed");
+_Static_assert(offsetof(struct six_file_io_desc, sfi_actual) ==
+    SIX_FILE_IO_ACTUAL_OFFSET, "SIX file I/O actual offset changed");
+_Static_assert(offsetof(struct six_file_io_desc, sfi_reserved) ==
+    SIX_FILE_IO_RESERVED_OFFSET, "SIX file I/O reserved offset changed");
+_Static_assert(sizeof(struct six_network_io_desc) ==
+    SIX_NETWORK_IO_DESC_SIZE, "SIX network I/O ABI size changed");
+_Static_assert(offsetof(struct six_network_io_desc, sni_size) ==
+    SIX_NETWORK_IO_SIZE_OFFSET, "SIX network I/O size offset changed");
+_Static_assert(offsetof(struct six_network_io_desc, sni_flags) ==
+    SIX_NETWORK_IO_FLAGS_OFFSET, "SIX network I/O flags offset changed");
+_Static_assert(offsetof(struct six_network_io_desc, sni_buffer) ==
+    SIX_NETWORK_IO_BUFFER_OFFSET, "SIX network I/O buffer offset changed");
+_Static_assert(offsetof(struct six_network_io_desc, sni_length) ==
+    SIX_NETWORK_IO_LENGTH_OFFSET, "SIX network I/O length offset changed");
+_Static_assert(offsetof(struct six_network_io_desc, sni_actual) ==
+    SIX_NETWORK_IO_ACTUAL_OFFSET, "SIX network I/O actual offset changed");
+_Static_assert(offsetof(struct six_network_io_desc, sni_reserved) ==
+    SIX_NETWORK_IO_RESERVED_OFFSET,
+    "SIX network I/O reserved offset changed");
+_Static_assert(sizeof(struct six_endpoint_policy) ==
+    SIX_ENDPOINT_POLICY_SIZE, "SIX endpoint policy ABI size changed");
+_Static_assert(offsetof(struct six_endpoint_policy, sep_size) ==
+    SIX_ENDPOINT_SIZE_OFFSET, "SIX endpoint size offset changed");
+_Static_assert(offsetof(struct six_endpoint_policy, sep_flags) ==
+    SIX_ENDPOINT_FLAGS_OFFSET, "SIX endpoint flags offset changed");
+_Static_assert(offsetof(struct six_endpoint_policy, sep_family) ==
+    SIX_ENDPOINT_FAMILY_OFFSET, "SIX endpoint family offset changed");
+_Static_assert(offsetof(struct six_endpoint_policy, sep_type) ==
+    SIX_ENDPOINT_TYPE_OFFSET, "SIX endpoint type offset changed");
+_Static_assert(offsetof(struct six_endpoint_policy, sep_protocol) ==
+    SIX_ENDPOINT_PROTOCOL_OFFSET, "SIX endpoint protocol offset changed");
+_Static_assert(offsetof(struct six_endpoint_policy, sep_direction) ==
+    SIX_ENDPOINT_DIRECTION_OFFSET, "SIX endpoint direction offset changed");
+_Static_assert(offsetof(struct six_endpoint_policy, sep_port) ==
+    SIX_ENDPOINT_PORT_OFFSET, "SIX endpoint port offset changed");
+_Static_assert(offsetof(struct six_endpoint_policy, sep_address) ==
+    SIX_ENDPOINT_ADDRESS_OFFSET, "SIX endpoint address offset changed");
+_Static_assert(offsetof(struct six_endpoint_policy, sep_name_hash) ==
+    SIX_ENDPOINT_NAME_HASH_OFFSET, "SIX endpoint name hash offset changed");
+_Static_assert(offsetof(struct six_endpoint_policy, sep_dns_epoch) ==
+    SIX_ENDPOINT_DNS_EPOCH_OFFSET, "SIX endpoint DNS epoch offset changed");
+_Static_assert(offsetof(struct six_endpoint_policy, sep_reserved) ==
+    SIX_ENDPOINT_RESERVED_OFFSET, "SIX endpoint reserved offset changed");
+_Static_assert(sizeof(struct six_portal_request_desc) ==
+    SIX_PORTAL_REQUEST_DESC_SIZE, "SIX portal request size changed");
+_Static_assert(offsetof(struct six_portal_request_desc, spr_size) ==
+    SIX_PORTAL_REQUEST_SIZE_OFFSET, "SIX portal request size offset changed");
+_Static_assert(offsetof(struct six_portal_request_desc, spr_flags) ==
+    SIX_PORTAL_REQUEST_FLAGS_OFFSET,
+    "SIX portal request flags offset changed");
+_Static_assert(offsetof(struct six_portal_request_desc, spr_operation) ==
+    SIX_PORTAL_REQUEST_OPERATION_OFFSET,
+    "SIX portal request operation offset changed");
+_Static_assert(offsetof(struct six_portal_request_desc,
+    spr_requested_rights) == SIX_PORTAL_REQUEST_RIGHTS_OFFSET,
+    "SIX portal request rights offset changed");
+_Static_assert(offsetof(struct six_portal_request_desc, spr_scope_hash) ==
+    SIX_PORTAL_REQUEST_SCOPE_OFFSET,
+    "SIX portal request scope offset changed");
+_Static_assert(offsetof(struct six_portal_request_desc, spr_reserved) ==
+    SIX_PORTAL_REQUEST_RESERVED_OFFSET,
+    "SIX portal request reserved offset changed");
+_Static_assert(sizeof(struct six_portal_response_info) ==
+    SIX_PORTAL_RESPONSE_INFO_SIZE, "SIX portal response size changed");
+_Static_assert(sizeof(struct six_portal_prompt_info) ==
+    SIX_PORTAL_PROMPT_INFO_SIZE, "SIX portal prompt size changed");
+_Static_assert(sizeof(struct six_handle_message_desc) ==
+    SIX_HANDLE_MESSAGE_DESC_SIZE, "SIX handle message descriptor changed");
+_Static_assert(sizeof(struct six_handle_message_info) ==
+    SIX_HANDLE_MESSAGE_INFO_SIZE, "SIX handle message result changed");
+_Static_assert(offsetof(struct six_handle_message_desc, sms_handle) ==
+    SIX_HANDLE_MESSAGE_HANDLE_OFFSET, "SIX message handle offset changed");
+_Static_assert(offsetof(struct six_handle_message_info, smi_handle) ==
+    SIX_HANDLE_MESSAGE_HANDLE_OFFSET, "SIX message result handle changed");
+_Static_assert(offsetof(struct six_handle_message_desc, sms_data) ==
+    SIX_HANDLE_MESSAGE_DESC_DATA_OFFSET, "SIX message payload offset changed");
+_Static_assert(offsetof(struct six_handle_message_info, smi_data) ==
+    SIX_HANDLE_MESSAGE_INFO_DATA_OFFSET, "SIX message result payload changed");
+_Static_assert(offsetof(struct six_portal_prompt_info, spp_request) ==
+    SIX_PORTAL_PROMPT_REQUEST_OFFSET, "SIX portal prompt request changed");
+_Static_assert(offsetof(struct six_portal_prompt_info, spp_seat) ==
+    SIX_PORTAL_PROMPT_SEAT_OFFSET, "SIX portal prompt seat changed");
+_Static_assert(offsetof(struct six_portal_prompt_info, spp_generation) ==
+    SIX_PORTAL_PROMPT_GENERATION_OFFSET, "SIX portal prompt generation changed");
+_Static_assert(sizeof(struct six_portal_decision_desc) ==
+    SIX_PORTAL_DECISION_DESC_SIZE, "SIX portal decision size changed");
+_Static_assert(offsetof(struct six_portal_decision_desc, spd_granted_rights) ==
+    SIX_PORTAL_DECISION_RIGHTS_OFFSET, "SIX portal decision rights changed");
+_Static_assert(offsetof(struct six_portal_decision_desc, spd_decision) ==
+    SIX_PORTAL_DECISION_VALUE_OFFSET, "SIX portal decision value changed");
+_Static_assert(offsetof(struct six_portal_decision_desc, spd_reserved) ==
+    SIX_PORTAL_DECISION_RESERVED_OFFSET, "SIX portal decision reserved changed");
+_Static_assert(offsetof(struct six_portal_response_info, spi_size) ==
+    SIX_PORTAL_RESPONSE_SIZE_OFFSET,
+    "SIX portal response size offset changed");
+_Static_assert(offsetof(struct six_portal_response_info, spi_decision) ==
+    SIX_PORTAL_RESPONSE_DECISION_OFFSET,
+    "SIX portal response decision offset changed");
+_Static_assert(offsetof(struct six_portal_response_info, spi_operation) ==
+    SIX_PORTAL_RESPONSE_OPERATION_OFFSET,
+    "SIX portal response operation offset changed");
+_Static_assert(offsetof(struct six_portal_response_info,
+    spi_requested_rights) == SIX_PORTAL_RESPONSE_REQUESTED_OFFSET,
+    "SIX portal response requested rights offset changed");
+_Static_assert(offsetof(struct six_portal_response_info,
+    spi_granted_rights) == SIX_PORTAL_RESPONSE_GRANTED_OFFSET,
+    "SIX portal response granted rights offset changed");
+_Static_assert(offsetof(struct six_portal_response_info, spi_nonce) ==
+    SIX_PORTAL_RESPONSE_NONCE_OFFSET,
+    "SIX portal response nonce offset changed");
+_Static_assert(offsetof(struct six_portal_response_info, spi_principal_id) ==
+    SIX_PORTAL_RESPONSE_PRINCIPAL_OFFSET,
+    "SIX portal response principal offset changed");
+_Static_assert(offsetof(struct six_portal_response_info, spi_domain_id) ==
+    SIX_PORTAL_RESPONSE_DOMAIN_OFFSET,
+    "SIX portal response domain offset changed");
+_Static_assert(offsetof(struct six_portal_response_info,
+    spi_domain_generation) == SIX_PORTAL_RESPONSE_DOMAIN_GEN_OFFSET,
+    "SIX portal response domain generation offset changed");
+_Static_assert(offsetof(struct six_portal_response_info, spi_policy_epoch) ==
+    SIX_PORTAL_RESPONSE_EPOCH_OFFSET,
+    "SIX portal response policy epoch offset changed");
+_Static_assert(offsetof(struct six_portal_response_info, spi_scope_hash) ==
+    SIX_PORTAL_RESPONSE_SCOPE_OFFSET,
+    "SIX portal response scope offset changed");
+_Static_assert(sizeof(struct six_file_info) == SIX_FILE_INFO_SIZE,
+    "SIX file info size changed");
+_Static_assert(offsetof(struct six_file_info, sfi_size) ==
+    SIX_FILE_INFO_SIZE_OFFSET, "SIX file info size offset changed");
+_Static_assert(offsetof(struct six_file_info, sfi_flags) ==
+    SIX_FILE_INFO_FLAGS_OFFSET, "SIX file info flags offset changed");
+_Static_assert(offsetof(struct six_file_info, sfi_file_size) ==
+    SIX_FILE_INFO_FILE_SIZE_OFFSET, "SIX file info file size offset changed");
+_Static_assert(offsetof(struct six_file_info, sfi_file_system) ==
+    SIX_FILE_INFO_FSID_OFFSET, "SIX file info fsid offset changed");
+_Static_assert(offsetof(struct six_file_info, sfi_file_id) ==
+    SIX_FILE_INFO_FILE_ID_OFFSET, "SIX file info file ID offset changed");
+_Static_assert(offsetof(struct six_file_info, sfi_file_generation) ==
+    SIX_FILE_INFO_FILE_GEN_OFFSET,
+    "SIX file info file generation offset changed");
+_Static_assert(offsetof(struct six_file_info, sfi_class) ==
+    SIX_FILE_INFO_CLASS_OFFSET, "SIX file info class offset changed");
+_Static_assert(offsetof(struct six_file_info, sfi_reserved0) ==
+    SIX_FILE_INFO_RESERVED0_OFFSET,
+    "SIX file info reserved0 offset changed");
+_Static_assert(offsetof(struct six_file_info, sfi_policy_epoch) ==
+    SIX_FILE_INFO_EPOCH_OFFSET, "SIX file info epoch offset changed");
+_Static_assert(offsetof(struct six_file_info, sfi_reserved) ==
+    SIX_FILE_INFO_RESERVED_OFFSET, "SIX file info reserved offset changed");
 _Static_assert(sizeof(struct six_task_info) == SIX_TASK_INFO_SIZE,
     "SIX task info size changed");
 _Static_assert(offsetof(struct six_task_info, sti_size) ==
@@ -589,6 +887,31 @@ _Static_assert(offsetof(struct six_compat_ticket_desc, sct_reserved0) ==
 _Static_assert(offsetof(struct six_compat_ticket_desc, sct_reserved) ==
     SIX_COMPAT_TICKET_RESERVED_OFFSET,
     "SIX compatibility ticket reserved array offset changed");
+_Static_assert(sizeof(struct six_sxi_admit_desc) == SIX_SXI_ADMIT_DESC_SIZE,
+    "SIX SXI admission descriptor size changed");
+_Static_assert(offsetof(struct six_sxi_admit_desc, sad_release_sequence) ==
+    SIX_SXI_ADMIT_RELEASE_OFFSET, "SIX SXI release offset changed");
+_Static_assert(offsetof(struct six_sxi_admit_desc, sad_application_id) ==
+    SIX_SXI_ADMIT_APP_ID_OFFSET, "SIX SXI application ID offset changed");
+_Static_assert(offsetof(struct six_sxi_admit_desc, sad_entry_path) ==
+    SIX_SXI_ADMIT_ENTRY_OFFSET, "SIX SXI entry offset changed");
+_Static_assert(offsetof(struct six_sxi_admit_desc, sad_manifest_path) ==
+    SIX_SXI_ADMIT_MANIFEST_OFFSET, "SIX SXI manifest offset changed");
+_Static_assert(offsetof(struct six_sxi_admit_desc, sad_publisher_path) ==
+    SIX_SXI_ADMIT_PUBLISHER_OFFSET, "SIX SXI publisher offset changed");
+_Static_assert(offsetof(struct six_sxi_admit_desc, sad_entry_digest) ==
+    SIX_SXI_ADMIT_ENTRY_DIGEST_OFFSET,
+    "SIX SXI entry digest offset changed");
+_Static_assert(offsetof(struct six_sxi_admit_desc, sad_manifest_digest) ==
+    SIX_SXI_ADMIT_MANIFEST_DIGEST_OFFSET,
+    "SIX SXI manifest digest offset changed");
+_Static_assert(offsetof(struct six_sxi_admit_desc, sad_publisher_digest) ==
+    SIX_SXI_ADMIT_PUBLISHER_DIGEST_OFFSET,
+    "SIX SXI publisher digest offset changed");
+_Static_assert(offsetof(struct six_sxi_admit_desc, sad_release_id) ==
+    SIX_SXI_ADMIT_RELEASE_ID_OFFSET, "SIX SXI release ID offset changed");
+_Static_assert(offsetof(struct six_sxi_admit_desc, sad_reserved) ==
+    SIX_SXI_ADMIT_RESERVED_OFFSET, "SIX SXI reserved offset changed");
 
 static uint64_t
 six_random_id(void)
@@ -617,6 +940,7 @@ six_handle_table_alloc(void)
 	table->sht_domain_generation = 1;
 	table->sht_policy_epoch = 1;
 	table->sht_personality = SIX_PERSONALITY_NATIVE;
+	TAILQ_INIT(&table->sht_messages);
 	for (slot = 0; slot < SIX_HANDLE_SLOT_COUNT; slot++)
 		table->sht_entries[slot].she_generation = 1;
 	return (table);
@@ -638,6 +962,147 @@ six_image_alloc(struct vnode *vp)
 	vrefact(vp);
 	mtx_init(&object->so_lock, "six image", NULL, MTX_DEF);
 	return (object);
+}
+
+static int
+six_sxi_image_alloc(struct thread *td, struct vnode *admission,
+    struct vnode *entry,
+    struct vnode *manifest, struct vnode *publisher,
+    const struct six_sxi_admit_desc *desc,
+    const uint8_t admission_digest[SIX_SXI_DIGEST_SIZE],
+    struct six_object **objectp)
+{
+	const char *argv0;
+	struct six_resource_key key;
+	struct six_resource_grant *resource_grant;
+	struct six_resource_tag *resource_tag;
+	struct six_object *object;
+	struct vattr attr;
+	int error;
+
+	error = vn_lock(entry, LK_SHARED | LK_RETRY);
+	if (error != 0)
+		return (error);
+	error = VOP_GETATTR(entry, &attr, td->td_ucred);
+	if (error == 0 && (attr.va_fsid == 0 || attr.va_fileid == 0 ||
+	    attr.va_gen == 0))
+		error = EOPNOTSUPP;
+	if (error == 0) {
+		memset(&key, 0, sizeof(key));
+		key.srk_scope = attr.va_fsid;
+		key.srk_object = attr.va_fileid;
+		key.srk_generation = attr.va_gen;
+		key.srk_class = SIX_RESOURCE_FILE;
+		key.srk_flags = SIX_RESOURCE_KEY_SEALED;
+		error = mac_six_vnode_resource_acquire(entry, &key,
+		    &resource_tag);
+	}
+	VOP_UNLOCK(entry);
+	if (error != 0)
+		return (error);
+	error = six_resource_grant_alloc(resource_tag, NULL, td->td_ucred,
+	    SIX_RIGHTS_FILE_SEALED, &resource_grant);
+	if (error != 0) {
+		six_resource_tag_drop(resource_tag);
+		return (error);
+	}
+
+	argv0 = strrchr(desc->sad_entry_path, '/');
+	argv0 = argv0 == NULL ? desc->sad_entry_path : argv0 + 1;
+	if (argv0[0] == '\0' || strlen(argv0) >= SIX_SXI_APPLICATION_ID_SIZE) {
+		six_resource_grant_drop(resource_grant);
+		six_resource_tag_drop(resource_tag);
+		return (EINVAL);
+	}
+	object = malloc(sizeof(*object), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	refcount_init(&object->so_refs, 1);
+	object->so_id = six_random_id();
+	object->so_type = SIX_OBJECT_SXI_IMAGE;
+	object->so_image_vp = entry;
+	object->so_sxi_admission_vp = admission;
+	object->so_sxi_manifest_vp = manifest;
+	object->so_sxi_publisher_vp = publisher;
+	vrefact(admission);
+	vrefact(entry);
+	vrefact(manifest);
+	vrefact(publisher);
+	object->so_sxi_release_sequence = desc->sad_release_sequence;
+	object->so_sxi_policy_epoch = desc->sad_policy_epoch;
+	object->so_sxi_trust_epoch = desc->sad_trust_epoch;
+	object->so_sxi_architecture = desc->sad_architecture;
+	object->so_sxi_personality = desc->sad_personality;
+	object->so_sxi_abi_epoch = desc->sad_abi_epoch;
+	object->so_sxi_requested_grants = desc->sad_requested_grants;
+	memcpy(object->so_sxi_application_id, desc->sad_application_id,
+	    sizeof(object->so_sxi_application_id));
+	strlcpy(object->so_sxi_argv0, argv0, sizeof(object->so_sxi_argv0));
+	memcpy(object->so_sxi_admission_digest, admission_digest,
+	    sizeof(object->so_sxi_admission_digest));
+	memcpy(object->so_sxi_entry_digest, desc->sad_entry_digest,
+	    sizeof(object->so_sxi_entry_digest));
+	memcpy(object->so_sxi_manifest_digest, desc->sad_manifest_digest,
+	    sizeof(object->so_sxi_manifest_digest));
+	memcpy(object->so_sxi_publisher_digest, desc->sad_publisher_digest,
+	    sizeof(object->so_sxi_publisher_digest));
+	memcpy(object->so_sxi_release_id, desc->sad_release_id,
+	    sizeof(object->so_sxi_release_id));
+	object->so_resource_tag = resource_tag;
+	object->so_resource_grant = resource_grant;
+	mtx_init(&object->so_lock, "six sxi image", NULL, MTX_DEF);
+	*objectp = object;
+	return (0);
+}
+
+static int
+six_sxi_image_policy_check(struct thread *td, struct six_object *object,
+    bool entry_text_active)
+{
+	struct vattr attr;
+	int error;
+
+	if (object == NULL || object->so_type != SIX_OBJECT_SXI_IMAGE ||
+	    object->so_image_vp == NULL || object->so_sxi_admission_vp == NULL ||
+	    object->so_sxi_manifest_vp == NULL ||
+	    object->so_sxi_publisher_vp == NULL)
+		return (EAUTH);
+	error = vn_lock(object->so_sxi_admission_vp, LK_SHARED | LK_RETRY);
+	if (error == 0) {
+		error = six_sxi_admit_file_check(td,
+		    object->so_sxi_admission_vp, VERIEXEC_SIX_SXI_ADMISSION,
+		    object->so_sxi_admission_digest, SIX_SXI_ADMIT_DESC_SIZE,
+		    false, &attr, NULL);
+		if (error == 0 && attr.va_size != SIX_SXI_ADMIT_DESC_SIZE)
+			error = EAUTH;
+		VOP_UNLOCK(object->so_sxi_admission_vp);
+	}
+	if (error != 0)
+		return (error);
+	error = vn_lock(object->so_image_vp, LK_SHARED | LK_RETRY);
+	if (error == 0) {
+		error = six_sxi_admit_file_check(td, object->so_image_vp,
+		    VERIEXEC_SIX_LAUNCH_SXI, object->so_sxi_entry_digest, 0,
+		    entry_text_active, &attr, NULL);
+		VOP_UNLOCK(object->so_image_vp);
+	}
+	if (error != 0)
+		return (error);
+	error = vn_lock(object->so_sxi_manifest_vp, LK_SHARED | LK_RETRY);
+	if (error == 0) {
+		error = six_sxi_admit_file_check(td, object->so_sxi_manifest_vp,
+		    VERIEXEC_SIX_SXI_MANIFEST, object->so_sxi_manifest_digest,
+		    SIX_SXI_CONTROL_SIZE_MAX, false, &attr, NULL);
+		VOP_UNLOCK(object->so_sxi_manifest_vp);
+	}
+	if (error != 0)
+		return (error);
+	error = vn_lock(object->so_sxi_publisher_vp, LK_SHARED | LK_RETRY);
+	if (error == 0) {
+		error = six_sxi_admit_file_check(td, object->so_sxi_publisher_vp,
+		    VERIEXEC_SIX_SXI_PUBLISHER, object->so_sxi_publisher_digest,
+		    SIX_SXI_CONTROL_SIZE_MAX, false, &attr, NULL);
+		VOP_UNLOCK(object->so_sxi_publisher_vp);
+	}
+	return (error);
 }
 
 static struct six_object *
@@ -670,6 +1135,111 @@ six_seal_alloc(struct vnode *vp, const struct vattr *va,
 	    object->so_seal_digest_size);
 	mtx_init(&object->so_lock, "six seal", NULL, MTX_DEF);
 	return (object);
+}
+
+static int
+six_file_alloc_from_seal(struct thread *td, struct six_object *seal,
+    uint64_t rights, struct six_object **objectp)
+{
+	struct six_resource_key key;
+	struct six_resource_grant *resource_grant;
+	struct six_resource_tag *resource_tag;
+	struct six_object *object;
+	int error;
+
+	memset(&key, 0, sizeof(key));
+	key.srk_scope = seal->so_seal_file_system;
+	key.srk_object = seal->so_seal_file_id;
+	key.srk_generation = seal->so_seal_file_generation;
+	key.srk_class = SIX_RESOURCE_FILE;
+	key.srk_flags = SIX_RESOURCE_KEY_SEALED;
+	error = vn_lock(seal->so_image_vp, LK_EXCLUSIVE | LK_RETRY);
+	if (error != 0)
+		return (error);
+	error = mac_six_vnode_resource_acquire(seal->so_image_vp, &key,
+	    &resource_tag);
+	VOP_UNLOCK(seal->so_image_vp);
+	if (error != 0)
+		return (error);
+	error = six_resource_grant_alloc(resource_tag, NULL, td->td_ucred,
+	    rights, &resource_grant);
+	if (error != 0) {
+		six_resource_tag_drop(resource_tag);
+		return (error);
+	}
+	object = malloc(sizeof(*object), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	refcount_init(&object->so_refs, 1);
+	object->so_id = six_random_id();
+	object->so_type = SIX_OBJECT_FILE;
+	object->so_image_vp = seal->so_image_vp;
+	vrefact(object->so_image_vp);
+	object->so_seal_file_system = seal->so_seal_file_system;
+	object->so_seal_file_id = seal->so_seal_file_id;
+	object->so_seal_file_generation = seal->so_seal_file_generation;
+	object->so_seal_file_size = seal->so_seal_file_size;
+	object->so_seal_principal_id = seal->so_seal_principal_id;
+	object->so_seal_domain_id = seal->so_seal_domain_id;
+	object->so_seal_domain_generation = seal->so_seal_domain_generation;
+	object->so_seal_policy_epoch = seal->so_seal_policy_epoch;
+	object->so_seal_digest_size = seal->so_seal_digest_size;
+	strlcpy(object->so_seal_digest_type, seal->so_seal_digest_type,
+	    sizeof(object->so_seal_digest_type));
+	memcpy(object->so_seal_digest, seal->so_seal_digest,
+	    sizeof(object->so_seal_digest));
+	object->so_seal_source_grant = seal->so_seal_source_grant;
+	six_grant_hold(object->so_seal_source_grant);
+	object->so_resource_tag = resource_tag;
+	object->so_resource_grant = resource_grant;
+	mtx_init(&object->so_lock, "six file", NULL, MTX_DEF);
+	*objectp = object;
+	return (0);
+}
+
+static int
+six_state_alloc(struct thread *td, struct six_handle_table *table,
+    struct vnode *vp, const struct vattr *va, uint64_t rights,
+    struct six_object **objectp)
+{
+	struct six_resource_key key;
+	struct six_resource_grant *resource_grant;
+	struct six_resource_tag *resource_tag;
+	struct six_object *object;
+	int error;
+
+	ASSERT_VOP_LOCKED(vp, "six_state_alloc");
+	memset(&key, 0, sizeof(key));
+	key.srk_scope = va->va_fsid;
+	key.srk_object = va->va_fileid;
+	key.srk_generation = va->va_gen;
+	key.srk_class = SIX_RESOURCE_STATE;
+	error = mac_six_vnode_resource_persist(vp, &key, &resource_tag);
+	if (error != 0)
+		return (error);
+	error = six_resource_grant_alloc(resource_tag, NULL, td->td_ucred,
+	    rights, &resource_grant);
+	if (error != 0) {
+		six_resource_tag_drop(resource_tag);
+		return (error);
+	}
+	object = malloc(sizeof(*object), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	refcount_init(&object->so_refs, 1);
+	object->so_id = six_random_id();
+	object->so_type = SIX_OBJECT_STATE;
+	object->so_image_vp = vp;
+	vrefact(vp);
+	object->so_seal_file_system = va->va_fsid;
+	object->so_seal_file_id = va->va_fileid;
+	object->so_seal_file_generation = va->va_gen;
+	object->so_seal_file_size = va->va_size;
+	object->so_seal_principal_id = table->sht_principal_object->so_id;
+	object->so_seal_domain_id = table->sht_domain_object->so_id;
+	object->so_seal_domain_generation = table->sht_domain_generation;
+	object->so_seal_policy_epoch = table->sht_policy_epoch;
+	object->so_resource_tag = resource_tag;
+	object->so_resource_grant = resource_grant;
+	mtx_init(&object->so_lock, "six state", NULL, MTX_DEF);
+	*objectp = object;
+	return (0);
 }
 
 static struct six_object *
@@ -763,7 +1333,8 @@ six_task_procdesc_rights(uint64_t rights)
 	uint32_t procdesc_rights;
 
 	procdesc_rights = 0;
-	if ((rights & SIX_RIGHT_TASK_WAIT) != 0)
+	if ((rights & (SIX_RIGHT_TASK_WAIT | SIX_RIGHT_TASK_PORTAL |
+	    SIX_RIGHT_TASK_SEND)) != 0)
 		procdesc_rights |= MAC_SIX_PROCDESC_OBSERVE;
 	if ((rights & SIX_RIGHT_REVOKE) != 0)
 		procdesc_rights |= MAC_SIX_PROCDESC_CONTROL;
@@ -825,20 +1396,70 @@ six_object_drop(struct six_object *object)
 	struct mac_six_procdesc_tag *procdesc_tag;
 	struct six_domain_charge *charge;
 	struct file *task_file;
+	struct file *network_file;
+	struct file *device_file;
 
 	if (!refcount_release(&object->so_refs))
 		return;
-	if (object->so_type == SIX_OBJECT_IMAGE ||
-	    object->so_type == SIX_OBJECT_SEAL)
-		vrele(object->so_image_vp);
+	if (object->so_type == SIX_OBJECT_SXI_IMAGE) {
+		vrele(object->so_sxi_admission_vp);
+		vrele(object->so_sxi_manifest_vp);
+		vrele(object->so_sxi_publisher_vp);
+	}
 	if (object->so_seal_source_grant != NULL)
 		six_grant_drop(object->so_seal_source_grant);
+	if (object->so_timer_clock != NULL)
+		six_grant_drop(object->so_timer_clock);
+	if (object->so_timer_creator != NULL)
+		mac_six_grant_set_drop(object->so_timer_creator);
+	if (object->so_device_backend != NULL) {
+		(void)six_device_backend_revoke(object->so_device_backend,
+		    object->so_device_domain, object->so_generation);
+		six_device_backend_drop(object->so_device_backend);
+		six_domain_drop(object->so_device_domain);
+		object->so_device_backend = NULL;
+		object->so_device_domain = NULL;
+	}
+	if (object->so_resource_grant != NULL) {
+		if (object->so_type != SIX_OBJECT_SXI_IMAGE) {
+			six_resource_grant_revoke_begin(
+			    object->so_resource_grant);
+			six_resource_grant_revoke_drain(
+			    object->so_resource_grant);
+		}
+		six_resource_grant_drop(object->so_resource_grant);
+	}
+	if (object->so_resource_tag != NULL)
+		six_resource_tag_drop(object->so_resource_tag);
+	if (object->so_type == SIX_OBJECT_IMAGE ||
+	    object->so_type == SIX_OBJECT_SXI_IMAGE ||
+	    object->so_type == SIX_OBJECT_SEAL ||
+	    object->so_type == SIX_OBJECT_FILE ||
+	    object->so_type == SIX_OBJECT_STATE)
+		vrele(object->so_image_vp);
 	if (object->so_type == SIX_OBJECT_COMPAT_TICKET) {
 		six_object_drop(object->so_ticket_image);
 		six_object_drop(object->so_ticket_principal);
 		six_object_drop(object->so_ticket_domain);
 		mac_six_grant_set_drop(object->so_ticket_grant_set);
 	}
+	if (object->so_type == SIX_OBJECT_PORTAL_REQUEST &&
+	    object->so_portal_request.sdr_domain != NULL)
+		(void)six_domain_request_cancel(
+		    object->so_portal_request.sdr_domain,
+		    &object->so_portal_request);
+	if (object->so_portal_response != NULL)
+		six_object_drop(object->so_portal_response);
+	if (object->so_portal_session != NULL)
+		six_portal_session_drop(object->so_portal_session);
+	network_file = object->so_network_file;
+	object->so_network_file = NULL;
+	if (network_file != NULL)
+		fdrop(network_file, curthread);
+	device_file = object->so_device_file;
+	object->so_device_file = NULL;
+	if (device_file != NULL)
+		fdrop(device_file, curthread);
 	procdesc_tag = object->so_procdesc_tag;
 	object->so_procdesc_tag = NULL;
 	task_file = object->so_task_file;
@@ -920,6 +1541,7 @@ static void
 six_grant_drop(struct six_grant *grant)
 {
 	struct six_authority *authority;
+	struct six_domain_charge *handle_charge, *memory_charge;
 	struct mac_six_procdesc_grant *procdesc_grant;
 	struct mac_six_procdesc_tag *procdesc_tag;
 	struct six_grant *parent;
@@ -932,12 +1554,16 @@ six_grant_drop(struct six_grant *grant)
 	procdesc_grant = grant->sg_procdesc_grant;
 	procdesc_tag = grant->sg_procdesc_tag;
 	parent = grant->sg_parent;
+	handle_charge = grant->sg_handle_charge;
+	memory_charge = grant->sg_memory_charge;
 	free(grant, M_SIX_HANDLE);
 	mac_six_procdesc_grant_drop(procdesc_grant);
 	mac_six_procdesc_tag_drop(procdesc_tag);
+	six_authority_drop(authority);
 	if (parent != NULL)
 		six_grant_drop(parent);
-	six_authority_drop(authority);
+	six_domain_charge_release(handle_charge);
+	six_domain_charge_release(memory_charge);
 }
 
 static struct six_grant *
@@ -1014,6 +1640,29 @@ six_object_rights(const struct six_object *object)
 		return (SIX_RIGHTS_SEAL_ALL);
 	case SIX_OBJECT_COMPAT_TICKET:
 		return (SIX_RIGHTS_COMPAT_TICKET_ALL);
+	case SIX_OBJECT_SXI_IMAGE:
+		return (SIX_RIGHTS_SXI_IMAGE);
+	case SIX_OBJECT_FILE:
+		return (SIX_RIGHTS_FILE_SEALED | SIX_RIGHTS_FILE_STATE);
+	case SIX_OBJECT_STATE:
+		return (SIX_RIGHTS_FILE_STATE);
+	case SIX_OBJECT_CONNECTION:
+		return (SIX_RIGHTS_CONNECTION);
+	case SIX_OBJECT_LISTENER:
+		return (SIX_RIGHTS_LISTENER);
+	case SIX_OBJECT_PORTAL_REQUEST:
+		return (SIX_RIGHTS_PORTAL_REQUEST);
+	case SIX_OBJECT_PORTAL_RESPONSE:
+		return (SIX_RIGHTS_PORTAL_RESPONSE);
+	case SIX_OBJECT_DEVICE:
+	case SIX_OBJECT_DISPLAY:
+		return (SIX_RIGHTS_DEVICE);
+	case SIX_OBJECT_CLOCK:
+		return (SIX_RIGHTS_CLOCK);
+	case SIX_OBJECT_RANDOM:
+		return (SIX_RIGHTS_RANDOM);
+	case SIX_OBJECT_TIMER:
+		return (SIX_RIGHTS_TIMER);
 	default:
 		return (0);
 	}
@@ -1297,6 +1946,7 @@ six_handle_close_value(struct six_handle_table *table,
 		entry->she_grant = NULL;
 		entry->she_rights = 0;
 		entry->she_generation++;
+		six_wait_notify(table);
 	} else {
 		entry_grant = NULL;
 	}
@@ -1405,6 +2055,55 @@ six_handle_release(struct six_consumed_handle *consumed)
 }
 
 static void
+six_handle_message_drop(struct six_handle_message *message)
+{
+	struct six_domain_charge *ipc_charge, *memory_charge;
+
+	if (message->shm_grant != NULL)
+		six_grant_drop(message->shm_grant);
+	mac_six_grant_set_drop(message->shm_sender);
+	ipc_charge = message->shm_ipc_charge;
+	memory_charge = message->shm_memory_charge;
+	free(message, M_SIX_HANDLE);
+	six_domain_charge_release(ipc_charge);
+	six_domain_charge_release(memory_charge);
+}
+
+static void
+six_handle_mailbox_close(struct six_handle_table *table)
+{
+	struct six_handle_message *message;
+	TAILQ_HEAD(, six_handle_message) pending;
+
+	TAILQ_INIT(&pending);
+	mtx_lock(&table->sht_lock);
+	table->sht_mailbox_closed = true;
+	TAILQ_CONCAT(&pending, &table->sht_messages, shm_link);
+	TAILQ_FOREACH(message, &pending, shm_link)
+		table->sht_message_count--;
+	mtx_unlock(&table->sht_lock);
+	while ((message = TAILQ_FIRST(&pending)) != NULL) {
+		TAILQ_REMOVE(&pending, message, shm_link);
+		six_handle_message_drop(message);
+	}
+}
+
+static void
+six_portal_table_revoke(struct six_handle_table *table)
+{
+	struct six_portal_session *session;
+
+	mtx_lock(&table->sht_lock);
+	session = table->sht_portal_session;
+	table->sht_portal_session = NULL;
+	mtx_unlock(&table->sht_lock);
+	if (session != NULL) {
+		six_portal_session_revoke(session);
+		six_portal_session_drop(session);
+	}
+}
+
+static void
 six_handle_table_drop(struct six_handle_table *table)
 {
 	struct six_authority *authority;
@@ -1415,6 +2114,8 @@ six_handle_table_drop(struct six_handle_table *table)
 
 	if (!refcount_release(&table->sht_refs))
 		return;
+	six_portal_table_revoke(table);
+	six_handle_mailbox_close(table);
 	for (slot = 0; slot < SIX_HANDLE_SLOT_COUNT; slot++) {
 		grant = table->sht_entries[slot].she_grant;
 		if (grant != NULL) {
@@ -1469,8 +2170,12 @@ six_handle_table_destroy(struct proc *p)
 	table = p->p_six_handles;
 	p->p_six_handles = NULL;
 	PROC_UNLOCK(p);
-	if (table != NULL)
+	if (table != NULL) {
+		six_wait_notify(table);
+		six_portal_table_revoke(table);
+		six_handle_mailbox_close(table);
 		six_handle_table_drop(table);
+	}
 }
 
 static bool
@@ -1585,8 +2290,15 @@ six_handle_exec_activate(struct image_params *imgp,
 	    transition->stt_confinement_flags !=
 	    SIX_COMPAT_CONFINEMENT_MANAGED ||
 	    !imgp->args->exec_vp_authorized || imgp->credential_setid ||
-	    transition->stt_previous == NULL || ticket == NULL ||
-	    ticket->so_type != SIX_OBJECT_COMPAT_TICKET ||
+	    transition->stt_previous == NULL || ticket == NULL)
+		return (EAUTH);
+	if (transition->stt_sxi_launch) {
+		if (ticket->so_type != SIX_OBJECT_SXI_IMAGE ||
+		    ticket->so_sxi_personality != transition->stt_personality ||
+		    ticket->so_image_vp != imgp->vp ||
+		    six_sxi_image_policy_check(curthread, ticket, true) != 0)
+			return (EAUTH);
+	} else if (ticket->so_type != SIX_OBJECT_COMPAT_TICKET ||
 	    ticket->so_ticket_image == NULL ||
 	    ticket->so_ticket_image->so_image_vp != imgp->vp ||
 	    !six_compat_image_valid(imgp))
@@ -1668,13 +2380,16 @@ six_kernel_launch_policy_check(struct image_params *imgp)
 	    imgp->attr->va_fileid, imgp->attr->va_gen, &flags, 0);
 	if (error != 0)
 		return (error);
-	if ((flags & VERIEXEC_SIX_LAUNCH_ROOT) == 0)
+	if ((flags & VERIEXEC_SIX_LAUNCH_ROOT) == 0 ||
+	    (flags & (VERIEXEC_SIX_COMPAT_IMAGE | VERIEXEC_SIX_LAUNCH_SXI |
+	    VERIEXEC_SIX_SXI_MANIFEST | VERIEXEC_SIX_SXI_PUBLISHER |
+	    VERIEXEC_SIX_SXI_ADMISSION)) != 0)
 		return (EAUTH);
 #ifdef SIX_TPM
 	/*
 	 * Measured-boot verifier: the kernel must extend PCR 11 with the
 	 * achieved launch state and then unseal the SIX secret under a
-	 * policy bound to PCR 7, 8, 9, 11.  If the TPM refuses to release
+	 * policy bound to PCR 7, 8, 9, 10, 11.  If the TPM refuses to release
 	 * the secret the launch root is not authorised, however valid the
 	 * veriexec state looks.
 	 */
@@ -1829,6 +2544,14 @@ six_handle_onexec_pre(struct proc *p, struct image_params *imgp)
 			error = six_sxi_launch_policy_check(imgp);
 			if (error != 0)
 				return (error);
+			if (transition->stt_effect_authority == NULL ||
+			    transition->stt_effect_authority->sa_object->so_image_vp !=
+			    imgp->vp)
+				return (EAUTH);
+			error = six_sxi_image_policy_check(curthread,
+			    transition->stt_effect_authority->sa_object, true);
+			if (error != 0)
+				return (error);
 		}
 	}
 
@@ -1979,8 +2702,10 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 	ticket = compatibility && transition->stt_effect_authority != NULL ?
 	    transition->stt_effect_authority->sa_object : NULL;
 	if (compatibility && (ticket == NULL ||
-	    ticket->so_type != SIX_OBJECT_COMPAT_TICKET ||
-	    ticket->so_ticket_image == NULL))
+	    (transition->stt_sxi_launch ?
+	    ticket->so_type != SIX_OBJECT_SXI_IMAGE :
+	    (ticket->so_type != SIX_OBJECT_COMPAT_TICKET ||
+	    ticket->so_ticket_image == NULL))))
 		return (EACCES);
 	table = six_handle_table_alloc();
 	bind_context = true;
@@ -2013,8 +2738,15 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 	}
 	memcpy(table->sht_context, transition->stt_context,
 	    sizeof(table->sht_context));
-	if (compatibility) {
+	if (compatibility && transition->stt_sxi_launch) {
+		table->sht_image_object = ticket;
+		six_object_hold(table->sht_image_object);
+	} else if (compatibility) {
 		table->sht_image_object = ticket->so_ticket_image;
+		six_object_hold(table->sht_image_object);
+	} else if (transition->stt_sxi_launch) {
+		table->sht_image_object =
+		    transition->stt_effect_authority->sa_object;
 		six_object_hold(table->sht_image_object);
 	} else {
 		table->sht_image_object = six_image_alloc(imgp->vp);
@@ -2027,7 +2759,8 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 		    domain_generation);
 		table->sht_power_object = six_power_alloc();
 		table->sht_authority_ceiling = SIX_RIGHT_TASK_REPLACE |
-		    SIX_RIGHT_TASK_CLONE | SIX_RIGHT_COMPAT_LAUNCH;
+		    SIX_RIGHT_TASK_CLONE | SIX_RIGHT_COMPAT_LAUNCH |
+		    SIX_RIGHT_SXI_LAUNCH;
 		error = six_handle_domain_bootstrap(table);
 		if (error != 0) {
 			six_handle_table_drop(table);
@@ -2095,9 +2828,13 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 			    transition->stt_previous->sht_confinement_flags;
 		}
 	}
-	if (table->sht_sxi_launch)
+	if (table->sht_sxi_launch) {
+		table->sht_authority_ceiling = 0;
+		table->sht_kernel_launch_root = false;
+		table->sht_confinement_flags &= ~MAC_SIX_CONTEXT_LAUNCH_ROOT;
 		table->sht_confinement_flags |= MAC_SIX_CONTEXT_LAUNCH_SXI;
-	image_rights = compatibility ? SIX_RIGHT_QUERY :
+	}
+	image_rights = compatibility || table->sht_sxi_launch ? SIX_RIGHT_QUERY :
 	    SIX_RIGHTS_IMAGE_ALL;
 	error = six_handle_install_object(table, table->sht_image_object,
 	    image_rights, &table->sht_image);
@@ -2244,7 +2981,19 @@ six_handle_onexec_commit(struct proc *p, struct image_params *imgp)
 		sx_assert(&transition->stt_effect_authority->sa_lock,
 		    SA_SLOCKED);
 #ifdef SIX_DEVELOPMENT_NATIVE
-		if (transition->stt_kind == SIX_TASK_TRANSITION_REPLACE)
+		if (transition->stt_sxi_launch &&
+		    transition->stt_kind == SIX_TASK_TRANSITION_COMPAT)
+			printf("SIX_SXI_LAUNCH_OK generation=%ju "
+			    "authority=none confinement=managed-compat-sxi "
+			    "image=admitted personality=%u\n",
+			    (uintmax_t)transition->stt_generation,
+			    transition->stt_personality);
+		else if (transition->stt_sxi_launch)
+			printf("SIX_SXI_LAUNCH_OK generation=%ju "
+			    "authority=none confinement=managed-native-sxi "
+			    "image=admitted\n",
+			    (uintmax_t)transition->stt_generation);
+		else if (transition->stt_kind == SIX_TASK_TRANSITION_REPLACE)
 			printf("SIX_S0_REPLACE_GUARD_OK authority=held "
 			    "domain=held context=matched\n");
 		else
@@ -2495,14 +3244,43 @@ six_seal_consume_handoff(struct six_seal_consumption *consumption,
 }
 
 static int
+six_sealed_object_validate(struct thread *td, struct six_object *object)
+{
+	struct mac_veriexec_file_info *file_info;
+	struct vattr va;
+	struct vnode *vp;
+	int error;
+
+	vp = object->so_image_vp;
+	error = vn_lock(vp, LK_SHARED | LK_RETRY);
+	if (error != 0)
+		return (error);
+	error = VOP_GETATTR(vp, &va, td->td_ucred);
+	if (error == 0 && (vp->v_type != VREG || va.va_type != VREG ||
+	    vp->v_writecount > 0 ||
+	    (uint64_t)va.va_fsid != object->so_seal_file_system ||
+	    (uint64_t)va.va_fileid != object->so_seal_file_id ||
+	    (uint64_t)va.va_gen != object->so_seal_file_generation ||
+	    (uint64_t)va.va_size != object->so_seal_file_size))
+		error = ESTALE;
+	if (error == 0)
+		error = six_seal_veriexec_info(vp, &va, &file_info);
+	if (error == 0 &&
+	    (file_info->ops->digest_len != object->so_seal_digest_size ||
+	    strcmp(file_info->ops->type, object->so_seal_digest_type) != 0 ||
+	    memcmp(file_info->fingerprint, object->so_seal_digest,
+	    object->so_seal_digest_size) != 0))
+		error = ESTALE;
+	VOP_UNLOCK(vp);
+	return (error);
+}
+
+static int
 six_seal_consume_value(struct thread *td, struct six_handle_table *table,
     const struct six_handle *seal, struct six_seal_info *info,
     struct six_seal_consumption *consumption)
 {
-	struct mac_veriexec_file_info *file_info;
 	struct six_object *object;
-	struct vattr va;
-	struct vnode *vp;
 	int error;
 
 	memset(consumption, 0, sizeof(*consumption));
@@ -2525,27 +3303,7 @@ six_seal_consume_value(struct thread *td, struct six_handle_table *table,
 		error = ESTALE;
 		goto out;
 	}
-	vp = object->so_image_vp;
-	error = vn_lock(vp, LK_SHARED | LK_RETRY);
-	if (error != 0)
-		goto out;
-	error = VOP_GETATTR(vp, &va, td->td_ucred);
-	if (error == 0 && (vp->v_type != VREG || va.va_type != VREG ||
-	    vp->v_writecount > 0 ||
-	    (uint64_t)va.va_fsid != object->so_seal_file_system ||
-	    (uint64_t)va.va_fileid != object->so_seal_file_id ||
-	    (uint64_t)va.va_gen != object->so_seal_file_generation ||
-	    (uint64_t)va.va_size != object->so_seal_file_size))
-		error = ESTALE;
-	if (error == 0)
-		error = six_seal_veriexec_info(vp, &va, &file_info);
-	if (error == 0 &&
-	    (file_info->ops->digest_len != object->so_seal_digest_size ||
-	    strcmp(file_info->ops->type, object->so_seal_digest_type) != 0 ||
-	    memcmp(file_info->fingerprint, object->so_seal_digest,
-	    object->so_seal_digest_size) != 0))
-		error = ESTALE;
-	VOP_UNLOCK(vp);
+	error = six_sealed_object_validate(td, object);
 	if (error != 0)
 		goto out;
 	memset(info, 0, sizeof(*info));
@@ -2582,6 +3340,505 @@ six_seal_consume_value(struct thread *td, struct six_handle_table *table,
 out:
 	if (error != 0)
 		six_seal_consumption_release(consumption);
+	return (error);
+}
+
+static int
+six_file_from_seal_value(struct thread *td, struct six_handle_table *table,
+    const struct six_handle *seal, uint64_t rights, struct six_handle *file)
+{
+	struct six_seal_consumption consumption;
+	struct six_seal_info info;
+	struct six_object *object;
+	struct six_grant *grant;
+	int error;
+
+	if (rights == 0 ||
+	    (rights & (SIX_RIGHT_FILE_READ | SIX_RIGHT_FILE_EXEC |
+	    SIX_RIGHT_FILE_MAP | SIX_RIGHT_FILE_STAT)) == 0 ||
+	    !six_rights_subset(rights, SIX_RIGHTS_FILE_SEALED))
+		return (EINVAL);
+	error = six_seal_consume_value(td, table, seal, &info, &consumption);
+	if (error != 0)
+		return (error);
+	error = six_file_alloc_from_seal(td,
+	    consumption.ssc_seal.sch_object, rights, &object);
+	if (error == 0) {
+		grant = six_grant_alloc_root(object, rights);
+		mtx_lock(&table->sht_lock);
+		error = six_handle_install_locked(table, grant, rights, file);
+		mtx_unlock(&table->sht_lock);
+		if (error != 0)
+			six_grant_drop(grant);
+	}
+	six_seal_consumption_release(&consumption);
+	return (error);
+}
+
+static int
+six_file_read_value(struct thread *td, struct six_handle_table *table,
+    const struct six_handle *file, uint64_t offset, void *buffer,
+    uint64_t length, uint64_t *actual)
+{
+	struct six_consumed_handle consumed;
+	struct six_resource_guard resource_guard;
+	struct six_authority *source_authority;
+	struct six_object *object;
+	ssize_t resid;
+	bool source_locked;
+	int error;
+
+	if (buffer == NULL || actual == NULL || length > SIX_FILE_IO_SIZE_MAX ||
+	    offset > OFF_MAX || length > (uint64_t)OFF_MAX - offset)
+		return (EINVAL);
+	*actual = 0;
+	error = six_handle_consume(table, file, SIX_RIGHT_FILE_READ, 0, &consumed);
+	if (error != 0)
+		return (error);
+	object = consumed.sch_object;
+	if (object->so_type != SIX_OBJECT_FILE &&
+	    object->so_type != SIX_OBJECT_STATE) {
+		error = ENOTTY;
+		goto out;
+	}
+	if (length == 0) {
+		six_handle_release(&consumed);
+		return (0);
+	}
+	source_locked = false;
+	if (object->so_type == SIX_OBJECT_FILE) {
+		if (!six_seal_source_lock(object, &source_authority)) {
+			error = ECANCELED;
+			goto out;
+		}
+		source_locked = true;
+		error = six_sealed_object_validate(td, object);
+		if (error != 0)
+			goto out_source;
+	}
+	error = six_resource_guard_enter(object->so_resource_tag,
+	    object->so_resource_grant, td->td_ucred, SIX_RIGHT_FILE_READ,
+	    &resource_guard);
+	if (error != 0)
+		goto out_source;
+	resid = 0;
+	error = vn_rdwr(UIO_READ, object->so_image_vp, buffer, (int)length,
+	    (off_t)offset, UIO_USERSPACE, 0, td->td_ucred, NOCRED, &resid, td);
+	if (error == 0)
+		*actual = length - (uint64_t)resid;
+	six_resource_guard_exit(&resource_guard);
+out_source:
+	if (source_locked)
+		sx_sunlock(&source_authority->sa_lock);
+out:
+	six_handle_release(&consumed);
+	return (error);
+}
+
+static int
+six_file_write_value(struct thread *td, struct six_handle_table *table,
+    const struct six_handle *state, uint64_t offset, const void *buffer,
+    uint64_t length, uint64_t *actual)
+{
+	struct six_consumed_handle consumed;
+	struct six_resource_guard resource_guard;
+	struct six_object *object;
+	ssize_t resid;
+	int error;
+
+	if (buffer == NULL || actual == NULL || length > SIX_FILE_IO_SIZE_MAX ||
+	    offset > OFF_MAX || length > (uint64_t)OFF_MAX - offset)
+		return (EINVAL);
+	*actual = 0;
+	error = six_handle_consume(table, state, SIX_RIGHT_FILE_WRITE,
+	    SIX_OBJECT_STATE, &consumed);
+	if (error != 0)
+		return (error);
+	if (length == 0) {
+		six_handle_release(&consumed);
+		return (0);
+	}
+	object = consumed.sch_object;
+	error = six_resource_guard_enter(object->so_resource_tag,
+	    object->so_resource_grant, td->td_ucred, SIX_RIGHT_FILE_WRITE,
+	    &resource_guard);
+	if (error != 0)
+		goto out;
+	resid = 0;
+	error = vn_rdwr(UIO_WRITE, object->so_image_vp,
+	    __DECONST(void *, buffer), (int)length, (off_t)offset, UIO_USERSPACE,
+	    0, td->td_ucred, NOCRED, &resid, td);
+	if (error == 0)
+		*actual = length - (uint64_t)resid;
+	six_resource_guard_exit(&resource_guard);
+out:
+	six_handle_release(&consumed);
+	return (error);
+}
+
+static int
+six_file_stat_value(struct thread *td, struct six_handle_table *table,
+    const struct six_handle *file, struct six_file_info *info)
+{
+	struct six_consumed_handle consumed;
+	struct six_resource_guard resource_guard;
+	struct six_authority *source_authority;
+	struct six_object *object;
+	struct vattr attr;
+	bool source_locked;
+	int error;
+
+	error = six_handle_consume(table, file, SIX_RIGHT_FILE_STAT, 0, &consumed);
+	if (error != 0)
+		return (error);
+	object = consumed.sch_object;
+	if (object->so_type != SIX_OBJECT_FILE &&
+	    object->so_type != SIX_OBJECT_STATE) {
+		error = ENOTTY;
+		goto out;
+	}
+	source_locked = false;
+	if (object->so_type == SIX_OBJECT_FILE) {
+		if (!six_seal_source_lock(object, &source_authority)) {
+			error = ECANCELED;
+			goto out;
+		}
+		source_locked = true;
+		error = six_sealed_object_validate(td, object);
+		if (error != 0)
+			goto out_source;
+	}
+	error = six_resource_guard_enter(object->so_resource_tag,
+	    object->so_resource_grant, td->td_ucred, SIX_RIGHT_FILE_STAT,
+	    &resource_guard);
+	if (error != 0)
+		goto out_source;
+	error = vn_lock(object->so_image_vp, LK_SHARED | LK_RETRY);
+	if (error == 0) {
+		error = VOP_GETATTR(object->so_image_vp, &attr, td->td_ucred);
+		VOP_UNLOCK(object->so_image_vp);
+	}
+	if (error == 0) {
+		memset(info, 0, sizeof(*info));
+		info->sfi_size = sizeof(*info);
+		info->sfi_flags = object->so_type == SIX_OBJECT_FILE ?
+		    SIX_FILE_INFO_SEALED : SIX_FILE_INFO_STATE;
+		info->sfi_file_size = attr.va_size;
+		info->sfi_file_system = attr.va_fsid;
+		info->sfi_file_id = attr.va_fileid;
+		info->sfi_file_generation = attr.va_gen;
+		info->sfi_class = object->so_type == SIX_OBJECT_FILE ?
+		    SIX_FILE_CLASS_FILE : SIX_FILE_CLASS_STATE;
+		info->sfi_policy_epoch = object->so_seal_policy_epoch;
+	}
+	six_resource_guard_exit(&resource_guard);
+out_source:
+	if (source_locked)
+		sx_sunlock(&source_authority->sa_lock);
+out:
+	six_handle_release(&consumed);
+	return (error);
+}
+
+static bool
+six_endpoint_name_present(const struct six_endpoint_policy *endpoint)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof(endpoint->sep_name_hash); i++) {
+		if (endpoint->sep_name_hash[i] != 0)
+			return (true);
+	}
+	return (false);
+}
+
+static int
+six_endpoint_policy_check(const struct six_endpoint_policy *endpoint,
+    bool listener)
+{
+	bool named;
+
+	if (endpoint == NULL || endpoint->sep_size != sizeof(*endpoint) ||
+	    endpoint->sep_flags != 0 || endpoint->sep_reserved0 != 0 ||
+	    endpoint->sep_reserved != 0 ||
+	    (endpoint->sep_family != AF_INET &&
+	    endpoint->sep_family != AF_INET6) || endpoint->sep_type == 0 ||
+	    endpoint->sep_protocol == 0 || endpoint->sep_port == 0)
+		return (EINVAL);
+	if (listener) {
+		if (endpoint->sep_direction != SIX_ENDPOINT_DIRECTION_INGRESS &&
+		    endpoint->sep_direction != SIX_ENDPOINT_DIRECTION_BIDIRECTIONAL)
+			return (EINVAL);
+	} else if (endpoint->sep_direction != SIX_ENDPOINT_DIRECTION_INGRESS &&
+	    endpoint->sep_direction != SIX_ENDPOINT_DIRECTION_EGRESS &&
+	    endpoint->sep_direction != SIX_ENDPOINT_DIRECTION_BIDIRECTIONAL) {
+		return (EINVAL);
+	}
+	named = six_endpoint_name_present(endpoint);
+	if (named != (endpoint->sep_dns_epoch != 0))
+		return (EINVAL);
+	return (0);
+}
+
+static int
+six_endpoint_socket_export(struct socket *so, uint32_t direction,
+    struct six_endpoint_policy *endpoint)
+{
+	struct sockaddr_storage storage;
+	struct sockaddr *sa;
+	int error;
+
+	if (so == NULL || so->so_proto == NULL ||
+	    so->so_proto->pr_domain == NULL || endpoint == NULL)
+		return (EINVAL);
+	memset(&storage, 0, sizeof(storage));
+	storage.ss_len = sizeof(storage);
+	sa = (struct sockaddr *)&storage;
+	error = sopeeraddr(so, sa);
+	if (error != 0)
+		return (error);
+	memset(endpoint, 0, sizeof(*endpoint));
+	endpoint->sep_size = sizeof(*endpoint);
+	endpoint->sep_family = so->so_proto->pr_domain->dom_family;
+	endpoint->sep_type = so->so_type;
+	endpoint->sep_protocol = so->so_proto->pr_protocol;
+	endpoint->sep_direction = direction;
+	if (sa->sa_family == AF_INET) {
+		struct sockaddr_in *sin;
+
+		sin = (struct sockaddr_in *)sa;
+		endpoint->sep_port = ntohs(sin->sin_port);
+		memcpy(endpoint->sep_address, &sin->sin_addr,
+		    sizeof(sin->sin_addr));
+	} else if (sa->sa_family == AF_INET6) {
+		struct sockaddr_in6 *sin6;
+
+		sin6 = (struct sockaddr_in6 *)sa;
+		endpoint->sep_port = ntohs(sin6->sin6_port);
+		memcpy(endpoint->sep_address, &sin6->sin6_addr,
+		    sizeof(sin6->sin6_addr));
+	} else {
+		return (EAFNOSUPPORT);
+	}
+	return (six_endpoint_policy_check(endpoint, false));
+}
+
+static int
+six_endpoint_socket_check(struct socket *so,
+    const struct six_endpoint_policy *endpoint, bool listener)
+{
+	struct sockaddr_storage storage;
+	struct sockaddr *sa;
+	uint16_t port;
+	const void *address;
+	size_t address_size;
+	int error;
+
+	error = six_endpoint_policy_check(endpoint, listener);
+	if (error != 0 || so == NULL || so->so_proto == NULL ||
+	    so->so_proto->pr_domain == NULL ||
+	    so->so_proto->pr_domain->dom_family != endpoint->sep_family ||
+	    so->so_type != endpoint->sep_type ||
+	    so->so_proto->pr_protocol != endpoint->sep_protocol ||
+	    (listener != SOLISTENING(so)))
+		return (error != 0 ? error : EACCES);
+	memset(&storage, 0, sizeof(storage));
+	storage.ss_len = sizeof(storage);
+	sa = (struct sockaddr *)&storage;
+	error = listener ? sosockaddr(so, sa) : sopeeraddr(so, sa);
+	if (error != 0 || sa->sa_family != endpoint->sep_family)
+		return (error != 0 ? error : EACCES);
+	if (sa->sa_family == AF_INET) {
+		struct sockaddr_in *sin;
+
+		sin = (struct sockaddr_in *)sa;
+		port = ntohs(sin->sin_port);
+		address = &sin->sin_addr;
+		address_size = sizeof(sin->sin_addr);
+	} else {
+		struct sockaddr_in6 *sin6;
+
+		sin6 = (struct sockaddr_in6 *)sa;
+		port = ntohs(sin6->sin6_port);
+		address = &sin6->sin6_addr;
+		address_size = sizeof(sin6->sin6_addr);
+	}
+	if (port != endpoint->sep_port || memcmp(address,
+	    endpoint->sep_address, address_size) != 0)
+		return (EACCES);
+	return (0);
+}
+
+static int
+six_network_object_alloc(struct six_handle_table *table,
+    const struct ucred *cred, struct file *fp,
+    const struct six_endpoint_policy *endpoint, bool listener,
+    struct six_object **objectp)
+{
+	struct six_resource_key key;
+	struct six_resource_grant *resource_grant;
+	struct six_resource_tag *resource_tag;
+	struct six_object *object;
+	struct socket *so;
+	uint64_t resource_rights;
+	int error;
+
+	*objectp = NULL;
+	if (fp == NULL || fp->f_type != DTYPE_SOCKET || fp->f_data == NULL)
+		return (ENOTSOCK);
+	so = fp->f_data;
+	error = six_endpoint_socket_check(so, endpoint, listener);
+	if (error != 0)
+		return (error);
+	if (!fhold(fp))
+		return (EBADF);
+	memset(&key, 0, sizeof(key));
+	key.srk_scope = table->sht_domain_object->so_id;
+	key.srk_object = six_random_id();
+	key.srk_generation = table->sht_domain_generation;
+	key.srk_class = SIX_RESOURCE_NETWORK;
+	key.srk_flags = SIX_RESOURCE_KEY_TEMPORARY |
+	    SIX_RESOURCE_KEY_DIRECTIONAL;
+	error = six_resource_tag_alloc(&key, &resource_tag);
+	if (error != 0) {
+		fdrop(fp, curthread);
+		return (error);
+	}
+	resource_rights = listener ?
+	    MAC_SIX_RESOURCE_ACCEPT | MAC_SIX_RESOURCE_STAT :
+	    MAC_SIX_RESOURCE_READ | MAC_SIX_RESOURCE_WRITE |
+	    MAC_SIX_RESOURCE_POLL | MAC_SIX_RESOURCE_STAT |
+	    MAC_SIX_RESOURCE_DELIVER;
+	error = six_resource_grant_alloc(resource_tag, NULL, cred,
+	    resource_rights, &resource_grant);
+	if (error != 0) {
+		six_resource_tag_drop(resource_tag);
+		fdrop(fp, curthread);
+		return (error);
+	}
+	object = malloc(sizeof(*object), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	refcount_init(&object->so_refs, 1);
+	object->so_id = six_random_id();
+	object->so_generation = table->sht_domain_generation;
+	object->so_type = listener ? SIX_OBJECT_LISTENER :
+	    SIX_OBJECT_CONNECTION;
+	object->so_resource_tag = resource_tag;
+	object->so_resource_grant = resource_grant;
+	object->so_network_file = fp;
+	object->so_endpoint = *endpoint;
+	mtx_init(&object->so_lock, "six network", NULL, MTX_DEF);
+	*objectp = object;
+	return (0);
+}
+
+static int
+six_network_install(struct six_handle_table *table, const struct ucred *cred,
+    struct file *fp, const struct six_endpoint_policy *endpoint,
+    bool listener, struct six_handle *handle)
+{
+	struct six_object *object;
+	struct six_grant *grant;
+	uint64_t rights;
+	int error;
+
+	error = six_network_object_alloc(table, cred, fp, endpoint, listener,
+	    &object);
+	if (error != 0)
+		return (error);
+	rights = listener ? SIX_RIGHTS_LISTENER : SIX_RIGHTS_CONNECTION;
+	grant = six_grant_alloc_root(object, rights);
+	mtx_lock(&table->sht_lock);
+	error = six_handle_install_locked(table, grant, rights, handle);
+	mtx_unlock(&table->sht_lock);
+	if (error != 0)
+		six_grant_drop(grant);
+	return (error);
+}
+
+int
+six_network_handle_import(struct proc *target, struct file *fp,
+    const struct six_endpoint_policy *endpoint, bool listener,
+    struct six_handle *handle)
+{
+	struct six_handle_table *table;
+	struct socket *so;
+	struct ucred *cred;
+	int error;
+
+	if (target == NULL || fp == NULL || endpoint == NULL || handle == NULL ||
+	    fp->f_type != DTYPE_SOCKET || fp->f_data == NULL)
+		return (EINVAL);
+	error = six_handle_table_get(target, &table);
+	if (error != 0)
+		return (error);
+	PROC_LOCK(target);
+	cred = crhold(target->p_ucred);
+	PROC_UNLOCK(target);
+	so = fp->f_data;
+	error = six_endpoint_socket_check(so, endpoint, listener);
+	if (error == 0)
+		error = mac_six_resource_label_import(so->so_label, cred,
+		    SIX_RESOURCE_NETWORK);
+	if (error == 0)
+		error = six_network_install(table, cred, fp, endpoint, listener,
+		    handle);
+	crfree(cred);
+	six_handle_table_drop(table);
+	return (error);
+}
+
+static int
+six_connection_io_value(struct thread *td, struct six_handle_table *table,
+    const struct six_handle *connection, void *buffer, uint64_t length,
+    uint64_t *actual, bool send)
+{
+	struct six_consumed_handle consumed;
+	struct six_resource_guard resource_guard;
+	struct six_object *object;
+	struct socket *so;
+	struct iovec iov;
+	struct uio uio;
+	uint64_t handle_right, resource_right;
+	int error;
+
+	if (buffer == NULL || actual == NULL ||
+	    length > SIX_NETWORK_IO_SIZE_MAX)
+		return (EINVAL);
+	*actual = 0;
+	handle_right = send ? SIX_RIGHT_NETWORK_SEND :
+	    SIX_RIGHT_NETWORK_RECEIVE;
+	resource_right = send ? MAC_SIX_RESOURCE_WRITE :
+	    MAC_SIX_RESOURCE_READ;
+	error = six_handle_consume(table, connection, handle_right,
+	    SIX_OBJECT_CONNECTION, &consumed);
+	if (error != 0)
+		return (error);
+	object = consumed.sch_object;
+	so = object->so_network_file->f_data;
+	error = six_endpoint_socket_check(so, &object->so_endpoint, false);
+	if (error != 0)
+		goto out;
+	error = six_resource_guard_enter(object->so_resource_tag,
+	    object->so_resource_grant, td->td_ucred, resource_right,
+	    &resource_guard);
+	if (error != 0)
+		goto out;
+	iov.iov_base = buffer;
+	iov.iov_len = length;
+	memset(&uio, 0, sizeof(uio));
+	uio.uio_iov = &iov;
+	uio.uio_iovcnt = 1;
+	uio.uio_resid = length;
+	uio.uio_segflg = UIO_USERSPACE;
+	uio.uio_rw = send ? UIO_WRITE : UIO_READ;
+	uio.uio_td = td;
+	error = send ? sosend(so, NULL, &uio, NULL, NULL, 0, td) :
+	    soreceive(so, NULL, &uio, NULL, NULL, NULL);
+	if (error == 0)
+		*actual = length - uio.uio_resid;
+	six_resource_guard_exit(&resource_guard);
+out:
+	six_handle_release(&consumed);
 	return (error);
 }
 
@@ -2733,7 +3990,8 @@ six_handle_table_clone(struct six_handle_table *parent,
 	child->sht_domain_control = parent->sht_domain_control;
 	six_domain_hold(child->sht_domain_control);
 	child->sht_task_generation = 1;
-	child->sht_authority_ceiling = SIX_RIGHT_TASK_REPLACE;
+	child->sht_authority_ceiling = SIX_RIGHT_TASK_REPLACE |
+	    SIX_RIGHT_SXI_LAUNCH;
 	child->sht_supervised_task = true;
 	memcpy(child->sht_context, desc->stc_context,
 	    sizeof(child->sht_context));
@@ -2742,8 +4000,14 @@ six_handle_table_clone(struct six_handle_table *parent,
 	child->sht_flags = parent->sht_flags;
 	child->sht_domain_generation = parent->sht_domain_generation;
 	child->sht_policy_epoch = parent->sht_policy_epoch;
-	child->sht_confinement_flags = parent->sht_confinement_flags;
+	child->sht_confinement_flags = parent->sht_confinement_flags &
+	    ~MAC_SIX_CONTEXT_LAUNCH_ROOT;
 	child->sht_personality = parent->sht_personality;
+	child->sht_kernel_launch_root = false;
+	child->sht_sxi_launch = parent->sht_sxi_launch;
+	if (!child->sht_sxi_launch)
+		child->sht_confinement_flags &=
+		    ~MAC_SIX_CONTEXT_LAUNCH_SXI;
 	child->sht_image_object = parent->sht_image_object;
 	child->sht_principal_object = parent->sht_principal_object;
 	child->sht_domain_object = parent->sht_domain_object;
@@ -2811,7 +4075,11 @@ six_handle_restrict_value(struct six_handle_table *table,
 	    SIX_RIGHTS_EVENT_ALL | SIX_RIGHTS_IMAGE_ALL |
 	    SIX_RIGHTS_TASK_ALL | SIX_RIGHTS_POWER_ALL |
 	    SIX_RIGHTS_SEAL_ALL |
-	    SIX_RIGHTS_COMPAT_TICKET_ALL))
+	    SIX_RIGHTS_COMPAT_TICKET_ALL | SIX_RIGHTS_SXI_IMAGE |
+	    SIX_RIGHTS_FILE_SEALED | SIX_RIGHTS_FILE_STATE |
+	    SIX_RIGHTS_CONNECTION | SIX_RIGHTS_LISTENER |
+	    SIX_RIGHTS_PORTAL_REQUEST | SIX_RIGHTS_PORTAL_RESPONSE |
+	    SIX_RIGHTS_DEVICE))
 		return (EINVAL);
 	error = mac_six_effect_guard_enter(table->sht_grant_set,
 	    table->sht_domain_generation, table->sht_policy_epoch,
@@ -2850,6 +4118,7 @@ six_handle_restrict_value(struct six_handle_table *table,
 			}
 			if (error == 0) {
 				entry->she_rights = requested;
+				six_wait_notify(table);
 				SIX_HANDLE_TEST_PAUSE(table,
 				    SIX_HANDLE_TEST_RESTRICT_COMMIT);
 			}
@@ -2873,6 +4142,7 @@ six_handle_revoke_value(struct six_handle_table *table,
 	struct six_authority *authority;
 	struct six_grant *grant;
 	uint64_t rights;
+	bool device_revoke;
 	bool drain_procdesc_grant, drain_procdesc_tag;
 	int error;
 
@@ -2889,6 +4159,7 @@ six_handle_revoke_value(struct six_handle_table *table,
 	authority = grant->sg_authority;
 	drain_procdesc_grant = false;
 	drain_procdesc_tag = false;
+	device_revoke = false;
 	SIX_HANDLE_TEST_XLOCK(table, &authority->sa_lock,
 	    SIX_HANDLE_TEST_REVOKE_XLOCK);
 	mtx_lock(&table->sht_lock);
@@ -2902,9 +4173,27 @@ six_handle_revoke_value(struct six_handle_table *table,
 			error = ENOTCAPABLE;
 		else if (!six_grant_lineage_live(grant))
 			error = ECANCELED;
-		else {
+		else
+			device_revoke = grant->sg_parent == NULL &&
+			    authority->sa_object->so_device_backend != NULL;
+	}
+	mtx_unlock(&table->sht_lock);
+	if (error == 0 && device_revoke)
+		error = six_device_backend_revoke(
+		    authority->sa_object->so_device_backend,
+		    authority->sa_object->so_device_domain,
+		    authority->sa_object->so_generation);
+	mtx_lock(&table->sht_lock);
+	if (error == 0) {
+		error = six_handle_validate_locked(table, handle, &entry);
+		if (error == 0 && entry->she_grant != grant)
+			error = ESTALE;
+		if (error == 0 && !six_grant_lineage_live(grant))
+			error = ECANCELED;
+		if (error == 0) {
 			grant->sg_revoked = true;
 			grant->sg_generation++;
+			six_wait_notify(authority);
 			if (grant->sg_procdesc_registered) {
 				mac_six_procdesc_grant_revoke_begin(
 				    grant->sg_procdesc_grant);
@@ -2949,6 +4238,7 @@ six_event_signal_value(struct six_handle_table *table,
 		error = EOVERFLOW;
 	else {
 		consumed.sch_object->so_event_value += value;
+		six_wait_notify(consumed.sch_object);
 		SIX_HANDLE_TEST_PAUSE(table, SIX_HANDLE_TEST_EVENT_EFFECT);
 	}
 	mtx_unlock(&consumed.sch_object->so_lock);
@@ -3050,6 +4340,8 @@ sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
 	struct fork_req fr;
 	struct proc *child;
 	struct file *task_file;
+	struct thread *child_td;
+	struct ucred *child_cred, *oldcred;
 	int error;
 
 	if (uap->size != sizeof(desc))
@@ -3112,6 +4404,7 @@ sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
 	task_grant = six_grant_alloc_root(task_object, SIX_RIGHTS_TASK_ALL);
 	memset(&fr, 0, sizeof(fr));
 	task_file = NULL;
+	child_cred = NULL;
 	fr.fr_flags = RFCFDG | RFPROC | RFSTOPPED | RFPROCDESC;
 	fr.fr_procp = &child;
 	fr.fr_pd_fp = &task_file;
@@ -3123,6 +4416,20 @@ sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
 	mtx_lock(&task_object->so_lock);
 	task_object->so_task_file = task_file;
 	mtx_unlock(&task_object->so_lock);
+	error = six_shadow_cred_alloc(child, &child_cred);
+	if (error == 0)
+		error = mac_six_cred_bind_guarded(child_cred,
+		    child_table->sht_grant_set,
+		    child_table->sht_principal_object->so_id,
+		    child_table->sht_domain_object->so_id,
+		    child_table->sht_domain_generation,
+		    child_table->sht_policy_epoch, child_table->sht_personality,
+		    child_table->sht_confinement_flags, &effect_guard);
+	if (error != 0) {
+		if (child_cred != NULL)
+			crfree(child_cred);
+		goto out_unpublished_child;
+	}
 
 	sx_xlock(&task_grant->sg_authority->sa_lock);
 	PROC_LOCK(child);
@@ -3130,6 +4437,13 @@ sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
 	    ("forked SIX task already has handles"));
 	KASSERT(child->p_procdesc != NULL && child_table->sht_supervised_task,
 	    ("forked SIX task lost managed supervision"));
+	oldcred = child->p_ucred;
+	proc_set_cred(child, child_cred);
+	child_cred = NULL;
+	child_td = FIRST_THREAD_IN_PROC(child);
+	crcowfree(child_td);
+	child_td->td_realucred = crcowget(child->p_ucred);
+	child_td->td_ucred = child_td->td_realucred;
 	error = six_handle_context_match(child_table, child->p_ucred);
 	if (error == 0)
 		error = six_task_procdesc_bind(task_grant, child);
@@ -3141,6 +4455,7 @@ sys_six_task_clone(struct thread *td, struct six_task_clone_args *uap)
 #endif
 	}
 	PROC_UNLOCK(child);
+	crfree(oldcred);
 	sx_xunlock(&task_grant->sg_authority->sa_lock);
 	if (error != 0)
 		goto out_unpublished_child;
@@ -3268,6 +4583,7 @@ sys_six_task_wait(struct thread *td, struct six_task_wait_args *uap)
 		    ("SIX task process descriptor changed during wait"));
 		consumed.sch_object->so_task_file = NULL;
 		consumed.sch_object->so_task_reaped = true;
+		six_wait_notify(consumed.sch_object);
 #ifdef SIX_DEVELOPMENT_NATIVE
 		printf("SIX_S0_WAIT_GUARD_OK observation=nonreaping "
 		    "reap=guarded\n");
@@ -3428,8 +4744,7 @@ sys_six_task_replace(struct thread *td, struct six_task_replace_args *uap)
 	error = copyin(uap->desc, &desc, sizeof(desc));
 	if (error != 0)
 		return (error);
-	if (desc.str_size != sizeof(desc) ||
-	    (desc.str_flags & ~SIX_TASK_REPLACE_FLAG_SXI_LAUNCH) != 0 ||
+	if (desc.str_size != sizeof(desc) || desc.str_flags != 0 ||
 	    desc.str_expected_generation == 0 || desc.str_reserved[0] != 0 ||
 	    desc.str_reserved[1] != 0)
 		return (EINVAL);
@@ -3461,19 +4776,58 @@ sys_six_task_replace(struct thread *td, struct six_task_replace_args *uap)
 	}
 	error = six_handle_consume(table, &image, SIX_RIGHT_TASK_REPLACE,
 	    SIX_OBJECT_IMAGE, &consumed);
+	if (error == ENOTTY)
+		error = six_handle_consume(table, &image, SIX_RIGHT_TASK_REPLACE,
+		    SIX_OBJECT_SXI_IMAGE, &consumed);
 	if (error != 0)
 		goto out_table;
+	if (table->sht_sxi_launch &&
+	    consumed.sch_object->so_type != SIX_OBJECT_SXI_IMAGE) {
+		error = EAUTH;
+		six_handle_release(&consumed);
+		goto out_table;
+	}
+	if (consumed.sch_object->so_type == SIX_OBJECT_SXI_IMAGE) {
+		if (!six_rights_subset(SIX_RIGHT_SXI_LAUNCH,
+		    table->sht_authority_ceiling) ||
+		    !six_rights_subset(SIX_RIGHT_SXI_LAUNCH,
+		    consumed.sch_rights))
+			error = EAUTH;
+		else if (consumed.sch_object->so_sxi_policy_epoch !=
+		    table->sht_policy_epoch ||
+		    !six_sxi_trust_epoch_valid(
+		    consumed.sch_object->so_sxi_trust_epoch))
+			error = EAUTH;
+		else
+			error = six_sxi_image_policy_check(td, consumed.sch_object,
+			    false);
+		if (error != 0) {
+			six_handle_release(&consumed);
+			goto out_table;
+		}
+	}
 	vp = consumed.sch_object->so_image_vp;
 	vrefact(vp);
 
 	transition = malloc(sizeof(*transition), M_SIX_HANDLE,
 	    M_WAITOK | M_ZERO);
 	transition->stt_magic = SIX_TASK_TRANSITION_MAGIC;
-	transition->stt_kind = SIX_TASK_TRANSITION_REPLACE;
-	transition->stt_kernel_launch_root =
-	    table->sht_kernel_launch_root;
+	transition->stt_kind = consumed.sch_object->so_type ==
+	    SIX_OBJECT_SXI_IMAGE && consumed.sch_object->so_sxi_personality !=
+	    SIX_PERSONALITY_NATIVE ? SIX_TASK_TRANSITION_COMPAT :
+	    SIX_TASK_TRANSITION_REPLACE;
 	transition->stt_sxi_launch =
-	    (desc.str_flags & SIX_TASK_REPLACE_FLAG_SXI_LAUNCH) != 0;
+	    consumed.sch_object->so_type == SIX_OBJECT_SXI_IMAGE;
+	transition->stt_kernel_launch_root = transition->stt_sxi_launch ? false :
+	    table->sht_kernel_launch_root;
+	if (transition->stt_kind == SIX_TASK_TRANSITION_COMPAT) {
+		transition->stt_personality =
+		    consumed.sch_object->so_sxi_personality;
+		transition->stt_authority_profile =
+		    SIX_COMPAT_AUTHORITY_PROFILE_MANAGED;
+		transition->stt_confinement_flags =
+		    SIX_COMPAT_CONFINEMENT_MANAGED;
+	}
 	transition->stt_generation = generation + 1;
 	transition->stt_previous = table;
 	transition->stt_effect_grant = consumed.sch_grant;
@@ -3498,17 +4852,27 @@ sys_six_task_replace(struct thread *td, struct six_task_replace_args *uap)
 	if (error == 0)
 		error = exec_args_add_fname(&args, NULL, UIO_SYSSPACE);
 	if (error == 0)
-		error = exec_args_add_arg(&args, "six-task", UIO_SYSSPACE);
+		error = exec_args_add_arg(&args, transition->stt_sxi_launch ?
+		    transition->stt_effect_authority->sa_object->so_sxi_argv0 :
+		    "six-task", UIO_SYSSPACE);
 	if (error == 0)
 		error = kern_execve(td, &args, NULL, oldvmspace);
 	else
 		exec_free_args(&args);
+#ifdef SIX_DEVELOPMENT_NATIVE
+	if (error != 0)
+		printf("SIX_TASK_REPLACE_ERROR stage=exec error=%d "
+		    "generation=%ju\n", error, (uintmax_t)generation);
+#endif
 	post_execve(td, error, oldvmspace);
 	return (error);
 
 out_table:
 	six_handle_table_drop(table);
 out_post:
+#ifdef SIX_DEVELOPMENT_NATIVE
+	printf("SIX_TASK_REPLACE_ERROR stage=prepare error=%d\n", error);
+#endif
 	post_execve(td, error, oldvmspace);
 	return (error);
 }
@@ -3531,6 +4895,185 @@ six_compat_issuer_check(struct six_handle_table *table)
 }
 
 static int
+six_sxi_issuer_check(struct six_handle_table *table)
+{
+	uint32_t flags;
+	int error;
+
+	mtx_lock(&table->sht_lock);
+	flags = table->sht_confinement_flags;
+	if (table->sht_personality != SIX_PERSONALITY_NATIVE ||
+	    table->sht_sxi_launch ||
+	    !six_rights_subset(SIX_RIGHT_TASK_REPLACE | SIX_RIGHT_SXI_LAUNCH,
+	    table->sht_authority_ceiling) ||
+	    (table->sht_kernel_launch_root ?
+	    flags != (MAC_SIX_CONTEXT_MANAGED | MAC_SIX_CONTEXT_NATIVE |
+	    MAC_SIX_CONTEXT_LAUNCH_ROOT) :
+	    (!table->sht_supervised_task ||
+	    flags != (MAC_SIX_CONTEXT_MANAGED | MAC_SIX_CONTEXT_NATIVE))))
+		error = ENOTCAPABLE;
+	else
+		error = 0;
+	mtx_unlock(&table->sht_lock);
+	return (error);
+}
+
+static int
+six_sxi_open(const char *path, enum uio_seg segflg, struct nameidata *nd)
+{
+	int error;
+
+	NDINIT(nd, LOOKUP, FOLLOW | LOCKLEAF | NOMACCHECK | AUDITVNODE1,
+	    segflg, path);
+	error = namei(nd);
+	if (error == 0)
+		NDFREE_PNBUF(nd);
+	else
+		nd->ni_vp = NULL;
+	return (error);
+}
+
+int
+sys_six_sxi_image_admit(struct thread *td,
+    struct six_sxi_image_admit_args *uap)
+{
+	struct mac_six_effect_guard effect_guard;
+	struct six_sxi_admit_desc *desc;
+	struct six_handle_table *table;
+	struct six_handle image;
+	struct six_object *object;
+	struct six_grant *grant;
+	struct nameidata admission_nd, entry_nd, manifest_nd, publisher_nd;
+	struct vattr attr;
+	ssize_t resid;
+	uint8_t admission_digest[SIX_SXI_DIGEST_SIZE];
+	const char *stage;
+	int error;
+
+	if (uap->size != sizeof(image))
+		return (EINVAL);
+	stage = "table";
+	desc = malloc(sizeof(*desc), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		goto out_desc;
+	memset(&effect_guard, 0, sizeof(effect_guard));
+	error = six_sxi_issuer_check(table);
+	if (error == 0)
+		error = mac_six_effect_guard_enter(table->sht_grant_set,
+		    table->sht_domain_generation, table->sht_policy_epoch,
+		    &effect_guard);
+	if (error != 0)
+		goto out_table;
+
+	admission_nd.ni_vp = NULL;
+	entry_nd.ni_vp = NULL;
+	manifest_nd.ni_vp = NULL;
+	publisher_nd.ni_vp = NULL;
+	stage = "admission-open";
+	error = six_sxi_open(uap->admission_path, UIO_USERSPACE, &admission_nd);
+	if (error != 0)
+		goto out_vnodes;
+	stage = "admission-check";
+	error = six_sxi_admit_file_check(td, admission_nd.ni_vp,
+	    VERIEXEC_SIX_SXI_ADMISSION, NULL, SIX_SXI_ADMIT_DESC_SIZE, false,
+	    &attr, admission_digest);
+	if (error == 0 && attr.va_size != SIX_SXI_ADMIT_DESC_SIZE)
+		error = EAUTH;
+	resid = 0;
+	if (error == 0)
+		error = vn_rdwr(UIO_READ, admission_nd.ni_vp, desc,
+		    sizeof(*desc), 0, UIO_SYSSPACE, IO_NODELOCKED, td->td_ucred,
+		    NOCRED, &resid, td);
+	VOP_UNLOCK(admission_nd.ni_vp);
+	if (error != 0)
+		goto out_vnodes;
+	if (resid != 0) {
+		error = EAUTH;
+		goto out_vnodes;
+	}
+	stage = "descriptor";
+	error = six_sxi_admit_desc_check(desc, table->sht_policy_epoch);
+	if (error != 0)
+		goto out_vnodes;
+
+	stage = "entry-open";
+	error = six_sxi_open(desc->sad_entry_path, UIO_SYSSPACE, &entry_nd);
+	if (error != 0)
+		goto out_vnodes;
+	stage = "entry-check";
+	error = six_sxi_admit_file_check(td, entry_nd.ni_vp,
+	    VERIEXEC_SIX_LAUNCH_SXI, desc->sad_entry_digest, 0, false, &attr,
+	    NULL);
+	VOP_UNLOCK(entry_nd.ni_vp);
+	if (error != 0)
+		goto out_vnodes;
+	stage = "manifest-open";
+	error = six_sxi_open(desc->sad_manifest_path, UIO_SYSSPACE,
+	    &manifest_nd);
+	if (error != 0)
+		goto out_vnodes;
+	stage = "manifest-check";
+	error = six_sxi_admit_file_check(td, manifest_nd.ni_vp,
+	    VERIEXEC_SIX_SXI_MANIFEST, desc->sad_manifest_digest,
+	    SIX_SXI_CONTROL_SIZE_MAX, false, &attr, NULL);
+	VOP_UNLOCK(manifest_nd.ni_vp);
+	if (error != 0)
+		goto out_vnodes;
+	stage = "publisher-open";
+	error = six_sxi_open(desc->sad_publisher_path, UIO_SYSSPACE,
+	    &publisher_nd);
+	if (error != 0)
+		goto out_vnodes;
+	stage = "publisher-check";
+	error = six_sxi_admit_file_check(td, publisher_nd.ni_vp,
+	    VERIEXEC_SIX_SXI_PUBLISHER, desc->sad_publisher_digest,
+	    SIX_SXI_CONTROL_SIZE_MAX, false, &attr, NULL);
+	VOP_UNLOCK(publisher_nd.ni_vp);
+	if (error != 0)
+		goto out_vnodes;
+
+	stage = "image-alloc";
+	error = six_sxi_image_alloc(td, admission_nd.ni_vp, entry_nd.ni_vp,
+	    manifest_nd.ni_vp, publisher_nd.ni_vp, desc, admission_digest,
+	    &object);
+	if (error != 0)
+		goto out_vnodes;
+	grant = six_grant_alloc_root(object, SIX_RIGHTS_SXI_IMAGE);
+	mtx_lock(&table->sht_lock);
+	error = six_handle_install_locked(table, grant, SIX_RIGHTS_SXI_IMAGE,
+	    &image);
+	mtx_unlock(&table->sht_lock);
+	if (error != 0)
+		six_grant_drop(grant);
+	if (error == 0) {
+		error = copyout(&image, uap->image, sizeof(image));
+		if (error != 0)
+			(void)six_handle_close_value(table, &image);
+	}
+out_vnodes:
+	if (publisher_nd.ni_vp != NULL)
+		vrele(publisher_nd.ni_vp);
+	if (manifest_nd.ni_vp != NULL)
+		vrele(manifest_nd.ni_vp);
+	if (entry_nd.ni_vp != NULL)
+		vrele(entry_nd.ni_vp);
+	if (admission_nd.ni_vp != NULL)
+		vrele(admission_nd.ni_vp);
+	mac_six_effect_guard_exit(&effect_guard);
+out_table:
+	six_handle_table_drop(table);
+out_desc:
+#ifdef SIX_DEVELOPMENT_NATIVE
+	if (error != 0)
+		printf("SIX_SXI_ADMIT_ERROR stage=%s error=%d\n", stage, error);
+#endif
+	explicit_bzero(desc, sizeof(*desc));
+	free(desc, M_SIX_HANDLE);
+	return (error);
+}
+
+static int
 six_compat_image_policy_check(struct thread *td, struct vnode *vp,
     struct vattr *attr, bool text_active)
 {
@@ -3548,7 +5091,8 @@ six_compat_image_policy_check(struct thread *td, struct vnode *vp,
 		return (error);
 	if ((attr->va_mode & (S_ISUID | S_ISGID)) != 0)
 		return (EAUTH);
-	error = mac_veriexec_metadata_fetch_fingerprint_status(vp, attr, td, 0);
+	error = mac_veriexec_metadata_fetch_fingerprint_status(vp, attr, td, 0,
+	    0);
 	if (error != 0 ||
 	    mac_veriexec_get_fingerprint_status(vp) != FINGERPRINT_VALID)
 		return (error != 0 ? error : EAUTH);
@@ -4135,6 +5679,26 @@ static const struct six_linux_policy_case six_linux_policy_cases[] = {
 	{ LINUX_SYS_linux_ioctl,		0, 0x5401 /* TCGETS */, 0,
 	    "ioctl-tcgets" },
 
+	/* Deny-set: raw networking is owned by a native SIX service. */
+	{ LINUX_SYS_linux_socket,		0, 0, EPERM, "socket" },
+	{ LINUX_SYS_linux_connect,		0, 0, EPERM, "connect" },
+	{ LINUX_SYS_linux_accept,		0, 0, EPERM, "accept" },
+	{ LINUX_SYS_linux_sendto,		0, 0, EPERM, "sendto" },
+	{ LINUX_SYS_linux_recvfrom,		0, 0, EPERM, "recvfrom" },
+	{ LINUX_SYS_linux_sendmsg,		0, 0, EPERM, "sendmsg" },
+	{ LINUX_SYS_linux_recvmsg,		0, 0, EPERM, "recvmsg" },
+	{ LINUX_SYS_linux_shutdown,		0, 0, EPERM, "shutdown" },
+	{ LINUX_SYS_linux_bind,			0, 0, EPERM, "bind" },
+	{ LINUX_SYS_linux_listen,		0, 0, EPERM, "listen" },
+	{ LINUX_SYS_linux_getsockname,		0, 0, EPERM, "getsockname" },
+	{ LINUX_SYS_linux_getpeername,		0, 0, EPERM, "getpeername" },
+	{ LINUX_SYS_linux_socketpair,		0, 0, EPERM, "socketpair" },
+	{ LINUX_SYS_linux_setsockopt,		0, 0, EPERM, "setsockopt" },
+	{ LINUX_SYS_linux_getsockopt,		0, 0, EPERM, "getsockopt" },
+	{ LINUX_SYS_linux_accept4,		0, 0, EPERM, "accept4" },
+	{ LINUX_SYS_linux_recvmmsg,		0, 0, EPERM, "recvmmsg" },
+	{ LINUX_SYS_linux_sendmmsg,		0, 0, EPERM, "sendmmsg" },
+
 	/* Deny-set: namespaces and confinement escape. */
 	{ LINUX_SYS_linux_unshare,		0, 0, EPERM, "unshare" },
 	{ LINUX_SYS_linux_setns,		0, 0, EPERM, "setns" },
@@ -4243,8 +5807,12 @@ sys_six_event_create(struct thread *td, struct six_event_create_args *uap)
 	error = six_handle_table_get(td->td_proc, &table);
 	if (error != 0)
 		return (error);
-	error = six_event_create_value(table, uap->initial, uap->rights,
-	    &handle);
+	mtx_lock(&table->sht_lock);
+	error = table->sht_authority_ceiling == 0 ? ENOTCAPABLE : 0;
+	mtx_unlock(&table->sht_lock);
+	if (error == 0)
+		error = six_event_create_value(table, uap->initial, uap->rights,
+		    &handle);
 	if (error == 0) {
 		error = copyout(&handle, uap->handle, sizeof(handle));
 		if (error != 0)
@@ -4452,6 +6020,2415 @@ sys_six_seal_consume(struct thread *td, struct six_seal_consume_args *uap)
 	if (error == 0)
 		error = six_seal_consume_handoff(&consumption, &info,
 		    uap->info, copyout);
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_file_from_seal(struct thread *td,
+    struct six_file_from_seal_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_handle file, seal;
+	int error;
+
+	if (uap->size != sizeof(file))
+		return (EINVAL);
+	error = six_handle_copyin(uap->seal, &seal);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_file_from_seal_value(td, table, &seal, uap->rights, &file);
+	if (error == 0) {
+		error = copyout(&file, uap->file, sizeof(file));
+		if (error != 0)
+			(void)six_handle_close_value(table, &file);
+	}
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_file_read(struct thread *td, struct six_file_read_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_file_io_desc io;
+	struct six_handle file;
+	int error;
+
+	if (uap->size != sizeof(io))
+		return (EINVAL);
+	error = copyin(uap->io, &io, sizeof(io));
+	if (error != 0)
+		return (error);
+	if (io.sfi_size != sizeof(io) || io.sfi_flags != 0 ||
+	    io.sfi_actual != 0 || io.sfi_reserved[0] != 0 ||
+	    io.sfi_reserved[1] != 0 || io.sfi_reserved[2] != 0)
+		return (EINVAL);
+	error = six_handle_copyin(uap->file, &file);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_file_read_value(td, table, &file, io.sfi_offset,
+	    (void *)(uintptr_t)io.sfi_buffer, io.sfi_length, &io.sfi_actual);
+	if (error == 0)
+		error = copyout(&io, uap->io, sizeof(io));
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_state_admit(struct thread *td, struct six_state_admit_args *uap)
+{
+	struct mac_six_effect_guard effect_guard;
+	struct six_handle_table *table;
+	struct six_handle state;
+	struct six_object *object;
+	struct six_grant *grant;
+	struct nameidata nd;
+	struct vattr attr;
+	fingerprint_status_t fingerprint_status;
+	bool locked;
+	int error;
+
+	if (uap->size != sizeof(state) || uap->rights == 0 ||
+	    (uap->rights & (SIX_RIGHT_FILE_READ | SIX_RIGHT_FILE_WRITE |
+	    SIX_RIGHT_FILE_MAP | SIX_RIGHT_FILE_STAT |
+	    SIX_RIGHT_FILE_MUTATE)) == 0 ||
+	    !six_rights_subset(uap->rights, SIX_RIGHTS_FILE_STATE))
+		return (EINVAL);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	memset(&effect_guard, 0, sizeof(effect_guard));
+	error = six_compat_issuer_check(table);
+	if (error == 0)
+		error = mac_six_effect_guard_enter(table->sht_grant_set,
+		    table->sht_domain_generation, table->sht_policy_epoch,
+		    &effect_guard);
+	if (error != 0)
+		goto out_table;
+
+	nd.ni_vp = NULL;
+	locked = false;
+	NDINIT(&nd, LOOKUP, NOFOLLOW | LOCKLEAF | AUDITVNODE1,
+	    UIO_USERSPACE, uap->path);
+	error = namei(&nd);
+	if (error != 0)
+		goto out_guard;
+	NDFREE_PNBUF(&nd);
+	locked = true;
+	if (nd.ni_vp->v_type != VREG)
+		error = EINVAL;
+	else
+		error = VOP_GETATTR(nd.ni_vp, &attr, td->td_ucred);
+	fingerprint_status = error == 0 ?
+	    mac_veriexec_get_fingerprint_status(nd.ni_vp) : FINGERPRINT_INVALID;
+	if (error == 0 && (VOP_IS_TEXT(nd.ni_vp) ||
+	    fingerprint_status == FINGERPRINT_VALID ||
+	    fingerprint_status == FINGERPRINT_INDIRECT ||
+	    fingerprint_status == FINGERPRINT_FILE))
+		error = EAUTH;
+	if (error == 0 && (attr.va_fsid == 0 || attr.va_fileid == 0 ||
+	    attr.va_gen == 0 || attr.va_size < 0))
+		error = EOPNOTSUPP;
+	if (error == 0)
+		error = six_state_alloc(td, table, nd.ni_vp, &attr,
+		    uap->rights, &object);
+	VOP_UNLOCK(nd.ni_vp);
+	locked = false;
+	if (error != 0)
+		goto out_vnode;
+	grant = six_grant_alloc_root(object, uap->rights);
+	mtx_lock(&table->sht_lock);
+	error = six_handle_install_locked(table, grant, uap->rights, &state);
+	mtx_unlock(&table->sht_lock);
+	if (error != 0)
+		six_grant_drop(grant);
+	if (error == 0) {
+		error = copyout(&state, uap->state, sizeof(state));
+		if (error != 0)
+			(void)six_handle_close_value(table, &state);
+	}
+out_vnode:
+	if (locked)
+		VOP_UNLOCK(nd.ni_vp);
+	if (nd.ni_vp != NULL)
+		vrele(nd.ni_vp);
+out_guard:
+	mac_six_effect_guard_exit(&effect_guard);
+out_table:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_file_write(struct thread *td, struct six_file_write_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_file_io_desc io;
+	struct six_handle state;
+	int error;
+
+	if (uap->size != sizeof(io))
+		return (EINVAL);
+	error = copyin(uap->io, &io, sizeof(io));
+	if (error != 0)
+		return (error);
+	if (io.sfi_size != sizeof(io) || io.sfi_flags != 0 ||
+	    io.sfi_actual != 0 || io.sfi_reserved[0] != 0 ||
+	    io.sfi_reserved[1] != 0 || io.sfi_reserved[2] != 0)
+		return (EINVAL);
+	error = six_handle_copyin(uap->state, &state);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_file_write_value(td, table, &state, io.sfi_offset,
+	    (const void *)(uintptr_t)io.sfi_buffer, io.sfi_length,
+	    &io.sfi_actual);
+	if (error == 0)
+		error = copyout(&io, uap->io, sizeof(io));
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_file_stat(struct thread *td, struct six_file_stat_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_file_info info;
+	struct six_handle file;
+	int error;
+
+	if (uap->size != sizeof(info))
+		return (EINVAL);
+	error = six_handle_copyin(uap->file, &file);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_file_stat_value(td, table, &file, &info);
+	if (error == 0)
+		error = copyout(&info, uap->info, sizeof(info));
+	six_handle_table_drop(table);
+	return (error);
+}
+
+static int
+six_network_io_copyin(struct six_network_io_desc *io, const void *source,
+    uint32_t size)
+{
+	int error;
+
+	if (size != sizeof(*io))
+		return (EINVAL);
+	error = copyin(source, io, sizeof(*io));
+	if (error != 0)
+		return (error);
+	if (io->sni_size != sizeof(*io) || io->sni_flags != 0 ||
+	    io->sni_actual != 0 || io->sni_reserved[0] != 0 ||
+	    io->sni_reserved[1] != 0 || io->sni_length > SIX_NETWORK_IO_SIZE_MAX)
+		return (EINVAL);
+	return (0);
+}
+
+int
+sys_six_connection_send(struct thread *td,
+    struct six_connection_send_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_network_io_desc io;
+	struct six_handle connection;
+	int error;
+
+	error = six_network_io_copyin(&io, uap->io, uap->size);
+	if (error == 0)
+		error = six_handle_copyin(uap->connection, &connection);
+	if (error == 0)
+		error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_connection_io_value(td, table, &connection,
+	    (void *)(uintptr_t)io.sni_buffer, io.sni_length, &io.sni_actual,
+	    true);
+	if (error == 0)
+		error = copyout(&io, uap->io, sizeof(io));
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_connection_receive(struct thread *td,
+    struct six_connection_receive_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_network_io_desc io;
+	struct six_handle connection;
+	int error;
+
+	error = six_network_io_copyin(&io, uap->io, uap->size);
+	if (error == 0)
+		error = six_handle_copyin(uap->connection, &connection);
+	if (error == 0)
+		error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_connection_io_value(td, table, &connection,
+	    (void *)(uintptr_t)io.sni_buffer, io.sni_length, &io.sni_actual,
+	    false);
+	if (error == 0)
+		error = copyout(&io, uap->io, sizeof(io));
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_network_endpoint_query(struct thread *td,
+    struct six_network_endpoint_query_args *uap)
+{
+	struct six_consumed_handle consumed;
+	struct six_handle_table *table;
+	struct six_endpoint_policy endpoint;
+	struct six_handle network;
+	int error;
+
+	if (uap->size != sizeof(endpoint))
+		return (EINVAL);
+	error = six_handle_copyin(uap->network, &network);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	memset(&consumed, 0, sizeof(consumed));
+	error = six_handle_consume(table, &network, SIX_RIGHT_NETWORK_ENDPOINT,
+	    0, &consumed);
+	if (error == 0 && consumed.sch_object->so_type !=
+	    SIX_OBJECT_CONNECTION && consumed.sch_object->so_type !=
+	    SIX_OBJECT_LISTENER)
+		error = ENOTTY;
+	if (error == 0)
+		endpoint = consumed.sch_object->so_endpoint;
+	if (error == 0)
+		error = copyout(&endpoint, uap->endpoint, sizeof(endpoint));
+	if (consumed.sch_object != NULL)
+		six_handle_release(&consumed);
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_listener_accept(struct thread *td,
+    struct six_listener_accept_args *uap)
+{
+	struct six_consumed_handle consumed;
+	struct six_resource_guard resource_guard;
+	struct six_handle_table *table;
+	struct six_endpoint_policy endpoint;
+	struct six_handle connection, listener;
+	struct sockaddr_storage peer;
+	struct socket *head, *so;
+	struct file *fp;
+	int error;
+
+	if (uap->size != sizeof(connection))
+		return (EINVAL);
+	error = six_handle_copyin(uap->listener, &listener);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	memset(&consumed, 0, sizeof(consumed));
+	error = six_handle_consume(table, &listener, SIX_RIGHT_NETWORK_ACCEPT,
+	    SIX_OBJECT_LISTENER, &consumed);
+	if (error != 0)
+		goto out_table;
+	head = consumed.sch_object->so_network_file->f_data;
+	error = six_endpoint_socket_check(head,
+	    &consumed.sch_object->so_endpoint, true);
+	if (error == 0)
+		error = six_resource_guard_enter(
+		    consumed.sch_object->so_resource_tag,
+		    consumed.sch_object->so_resource_grant, td->td_ucred,
+		    MAC_SIX_RESOURCE_ACCEPT, &resource_guard);
+	if (error != 0)
+		goto out_consumed;
+	error = mac_socket_check_accept(td->td_ucred, head);
+	if (error != 0)
+		goto out_guard;
+	SOCK_LOCK(head);
+	if (!SOLISTENING(head)) {
+		SOCK_UNLOCK(head);
+		error = EINVAL;
+		goto out_guard;
+	}
+	error = solisten_dequeue(head, &so, 0);
+	if (error != 0)
+		goto out_guard;
+	error = falloc_noinstall(td, &fp);
+	if (error != 0) {
+		(void)soclose(so);
+		goto out_guard;
+	}
+	memset(&peer, 0, sizeof(peer));
+	peer.ss_len = sizeof(peer);
+	error = soaccept(so, (struct sockaddr *)&peer);
+	if (error == 0)
+		finit(fp, FREAD | FWRITE, DTYPE_SOCKET, so, &socketops);
+	else {
+		(void)soclose(so);
+		fdrop(fp, td);
+		goto out_guard;
+	}
+	error = six_endpoint_socket_export(so, SIX_ENDPOINT_DIRECTION_INGRESS,
+	    &endpoint);
+	if (error == 0)
+		error = six_network_install(table, td->td_ucred, fp, &endpoint,
+		    false, &connection);
+	fdrop(fp, td);
+	if (error == 0) {
+		error = copyout(&connection, uap->connection, sizeof(connection));
+		if (error != 0)
+			(void)six_handle_close_value(table, &connection);
+	}
+out_guard:
+	six_resource_guard_exit(&resource_guard);
+out_consumed:
+	six_handle_release(&consumed);
+out_table:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+static void
+six_task_target_release(struct six_task_target *target)
+{
+
+	PRELE(target->stt_proc);
+	mac_six_procdesc_guard_exit(&target->stt_guard);
+	fdrop(target->stt_file, curthread);
+	six_handle_release(&target->stt_handle);
+}
+
+static int
+six_task_target_acquire(struct thread *td, struct six_handle_table *table,
+    const struct six_handle *task, uint64_t right, uint32_t procdesc_right,
+    struct six_task_target *target)
+{
+	struct six_object *object;
+	struct procdesc *pd;
+	int error;
+
+	memset(target, 0, sizeof(*target));
+	error = six_handle_consume(table, task, right, SIX_OBJECT_TASK,
+	    &target->stt_handle);
+	if (error != 0)
+		return (error);
+	object = target->stt_handle.sch_object;
+	mtx_lock(&object->so_lock);
+	target->stt_file = object->so_task_file;
+	if (target->stt_file == NULL || !fhold(target->stt_file))
+		error = ESTALE;
+	mtx_unlock(&object->so_lock);
+	if (error != 0)
+		goto out_handle;
+	pd = target->stt_file->f_data;
+	sx_slock(&proctree_lock);
+	if (pd->pd_proc == NULL)
+		error = ESRCH;
+	else {
+		PROC_LOCK(pd->pd_proc);
+		if ((pd->pd_proc->p_flag & P_WEXIT) != 0)
+			error = ESRCH;
+		else {
+			error = procdesc_six_guard_enter(pd, td->td_ucred,
+			    target->stt_handle.sch_grant->sg_procdesc_grant,
+			    procdesc_right, &target->stt_guard);
+			if (error == 0) {
+				target->stt_proc = pd->pd_proc;
+				_PHOLD(target->stt_proc);
+			}
+		}
+		PROC_UNLOCK(pd->pd_proc);
+	}
+	sx_sunlock(&proctree_lock);
+	if (error == 0)
+		return (0);
+	fdrop(target->stt_file, td);
+out_handle:
+	six_handle_release(&target->stt_handle);
+	return (error);
+}
+
+static int
+six_wait_probe(struct thread *td, struct six_handle_table *table,
+    struct six_wait_slot *slot,
+    uint64_t *value, uint64_t *deadline)
+{
+	struct six_consumed_handle consumed;
+	struct six_object *object;
+	struct six_authority *clock;
+	struct mac_six_effect_guard effect;
+	struct six_portal_session *session;
+	struct six_portal_context context;
+	struct six_portal_guard portal_guard;
+	struct mac_six_procdesc_guard task_guard;
+	struct procdesc *pd;
+	struct timespec ts;
+	uint64_t now, rights;
+	int error;
+
+	*value = 0;
+	*deadline = 0;
+	object = slot->sws_grant->sg_authority->sa_object;
+	switch (object->so_type) {
+	case SIX_OBJECT_EVENT:
+		rights = SIX_RIGHT_EVENT_WAIT;
+		break;
+	case SIX_OBJECT_TIMER:
+		rights = SIX_RIGHT_TIMER_TAKE;
+		break;
+	case SIX_OBJECT_PORTAL_REQUEST:
+		rights = SIX_RIGHT_PORTAL_COLLECT;
+		break;
+	case SIX_OBJECT_TASK:
+		rights = SIX_RIGHT_TASK_WAIT;
+		break;
+	default:
+		return (ENOTTY);
+	}
+	error = six_handle_consume(table, &slot->sws_entry.swe_handle, rights,
+	    object->so_type, &consumed);
+	if (error != 0)
+		return (error);
+	if (consumed.sch_grant != slot->sws_grant) {
+		error = ESTALE;
+		goto out;
+	}
+	if (object->so_type == SIX_OBJECT_EVENT) {
+		mtx_lock(&object->so_lock);
+		if (object->so_event_value >= slot->sws_entry.swe_value)
+			*value = object->so_event_value;
+		mtx_unlock(&object->so_lock);
+		goto out;
+	}
+	if (object->so_type == SIX_OBJECT_TASK) {
+		mtx_lock(&object->so_lock);
+		if (object->so_task_reaped ||
+		    object->so_task_file != slot->sws_task_file)
+			error = ESTALE;
+		mtx_unlock(&object->so_lock);
+		if (error != 0)
+			goto out;
+		pd = slot->sws_task_file->f_data;
+		error = procdesc_six_guard_enter(pd, td->td_ucred,
+		    consumed.sch_grant->sg_procdesc_grant,
+		    MAC_SIX_PROCDESC_OBSERVE, &task_guard);
+		if (error == 0) {
+			PROCDESC_LOCK(pd);
+			if ((pd->pd_flags & PDF_EXITED) != 0)
+				*value = 1;
+			PROCDESC_UNLOCK(pd);
+			mac_six_procdesc_guard_exit(&task_guard);
+		}
+		goto out;
+	}
+	if (object->so_type == SIX_OBJECT_PORTAL_REQUEST) {
+		if (object->so_portal_principal_id !=
+		    table->sht_principal_object->so_id ||
+		    object->so_portal_domain_id != table->sht_domain_object->so_id ||
+		    object->so_portal_domain_generation !=
+		    table->sht_domain_generation ||
+		    object->so_portal_policy_epoch != table->sht_policy_epoch) {
+			error = ESTALE;
+			goto out;
+		}
+		mtx_lock(&object->so_lock);
+		session = object->so_portal_session;
+		context = object->so_portal_context;
+		/* Binding is one-shot; the pinned request owns the session. */
+		if (session != NULL && slot->sws_link_count == 2) {
+			six_wait_link(&slot->sws_links[2],
+			    slot->sws_links[0].swl_waiter, session);
+			six_wait_link(&slot->sws_links[3],
+			    slot->sws_links[0].swl_waiter,
+			    six_portal_session_grant_set(session));
+			slot->sws_link_count = 4;
+		}
+		mtx_unlock(&object->so_lock);
+		if (session == NULL)
+			goto out;
+		error = six_portal_session_enter(session, &context, &portal_guard);
+		if (error != 0)
+			goto out;
+		mtx_lock(&object->so_lock);
+		if (object->so_portal_taken)
+			error = EALREADY;
+		else if (object->so_portal_completed)
+			*value = 1;
+		mtx_unlock(&object->so_lock);
+		six_portal_session_exit(&portal_guard);
+		goto out;
+	}
+	error = mac_six_effect_guard_enter(object->so_timer_creator,
+	    object->so_timer_domain_generation, object->so_timer_policy_epoch,
+	    &effect);
+	if (error != 0)
+		goto out;
+	clock = object->so_timer_clock->sg_authority;
+	sx_slock(&clock->sa_lock);
+	if (!six_grant_lineage_live(object->so_timer_clock))
+		error = ECANCELED;
+	else {
+		nanouptime(&ts);
+		if (ts.tv_sec < 0 || (uint64_t)ts.tv_sec >
+		    (INT64_MAX - (uint64_t)ts.tv_nsec) / UINT64_C(1000000000))
+			error = EOVERFLOW;
+		else {
+			now = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec;
+			mtx_lock(&object->so_lock);
+			if (object->so_timer_armed) {
+				if (now >= object->so_timer_deadline)
+					*value = object->so_timer_interval == 0 ? 1 :
+					    1 + (now - object->so_timer_deadline) /
+					    object->so_timer_interval;
+				else
+					*deadline = object->so_timer_deadline;
+			}
+			mtx_unlock(&object->so_lock);
+		}
+	}
+	sx_sunlock(&clock->sa_lock);
+	mac_six_effect_guard_exit(&effect);
+out:
+	six_handle_release(&consumed);
+	return (error);
+}
+
+int
+sys_six_wait_many(struct thread *td, struct six_wait_many_args *uap)
+{
+	struct six_wait_entry entries[SIX_WAIT_MAX_ENTRIES];
+	struct six_wait_result result;
+	struct six_wait_request *request;
+	struct six_wait_slot *slot;
+	struct six_handle_table *table;
+	struct six_domain_charge *memory_charge, *request_charge;
+	struct six_object *object;
+	struct six_handle cancel;
+	struct timespec ts;
+	sbintime_t sleep_deadline;
+	uint64_t value, deadline, next;
+	u_int i, j, slots, count;
+	bool ready;
+	int error;
+
+	if (uap->count == 0 || uap->count > SIX_WAIT_MAX_ENTRIES)
+		return (EINVAL);
+	error = copyin(uap->entries, entries, uap->count * sizeof(entries[0]));
+	if (error != 0)
+		return (error);
+	if (uap->cancel != NULL) {
+		error = six_handle_copyin(uap->cancel, &cancel);
+		if (error != 0)
+			return (error);
+	}
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_domain_charge_acquire(table->sht_domain_control,
+	    SIX_DOMAIN_CHARGE_REQUEST, 1, table->sht_domain_generation,
+	    &request_charge);
+	if (error != 0)
+		goto out_table;
+	error = six_domain_charge_acquire(table->sht_domain_control,
+	    SIX_DOMAIN_CHARGE_MEMORY, sizeof(*request), table->sht_domain_generation,
+	    &memory_charge);
+	if (error != 0)
+		goto out_request_charge;
+	request = malloc(sizeof(*request), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	six_waiter_init(&request->swr_waiter);
+	six_wait_link(&request->swr_links[0], &request->swr_waiter, table);
+	six_wait_link(&request->swr_links[1], &request->swr_waiter,
+	    table->sht_grant_set);
+	slots = 0;
+	count = uap->count + (uap->cancel != NULL);
+	for (i = 0; i < count; i++) {
+		slot = &request->swr_slots[i];
+		if (i < uap->count)
+			slot->sws_entry = entries[i];
+		else {
+			slot->sws_entry.swe_handle = cancel;
+			slot->sws_entry.swe_value = 1;
+		}
+		error = six_handle_pin(table, &slot->sws_entry.swe_handle,
+		    &slot->sws_grant);
+		if (error != 0)
+			goto out_links;
+		slots++;
+		object = slot->sws_grant->sg_authority->sa_object;
+		if ((object->so_type != SIX_OBJECT_EVENT &&
+		    object->so_type != SIX_OBJECT_TIMER &&
+		    object->so_type != SIX_OBJECT_PORTAL_REQUEST &&
+		    object->so_type != SIX_OBJECT_TASK) ||
+		    (i == uap->count && object->so_type != SIX_OBJECT_EVENT)) {
+			error = ENOTTY;
+			goto out_links;
+		}
+		if ((object->so_type == SIX_OBJECT_EVENT &&
+		    slot->sws_entry.swe_value == 0) ||
+		    (object->so_type != SIX_OBJECT_EVENT &&
+		    slot->sws_entry.swe_value != 0)) {
+			error = EINVAL;
+			goto out_links;
+		}
+		six_wait_link(&slot->sws_links[0], &request->swr_waiter, object);
+		six_wait_link(&slot->sws_links[1], &request->swr_waiter,
+		    slot->sws_grant->sg_authority);
+		slot->sws_link_count = 2;
+		if (object->so_type == SIX_OBJECT_TIMER) {
+			six_wait_link(&slot->sws_links[2], &request->swr_waiter,
+			    object->so_timer_clock->sg_authority);
+			six_wait_link(&slot->sws_links[3], &request->swr_waiter,
+			    object->so_timer_creator);
+			slot->sws_link_count = 4;
+		}
+		if (object->so_type == SIX_OBJECT_TASK) {
+			mtx_lock(&object->so_lock);
+			if (object->so_task_reaped || object->so_task_file == NULL ||
+			    slot->sws_grant->sg_procdesc_tag == NULL)
+				error = ESTALE;
+			else {
+				slot->sws_task_file = object->so_task_file;
+				fhold(slot->sws_task_file);
+			}
+			mtx_unlock(&object->so_lock);
+			if (error != 0)
+				goto out_links;
+			six_wait_link(&slot->sws_links[2], &request->swr_waiter,
+			    slot->sws_task_file->f_data);
+			six_wait_link(&slot->sws_links[3], &request->swr_waiter,
+			    slot->sws_grant->sg_procdesc_tag);
+			slot->sws_link_count = 4;
+		}
+	}
+	for (;;) {
+		six_waiter_prepare(&request->swr_waiter);
+		PROC_LOCK(td->td_proc);
+		error = td->td_proc->p_six_handles == table ? 0 : ESTALE;
+		PROC_UNLOCK(td->td_proc);
+		if (error != 0)
+			break;
+		if (uap->cancel != NULL) {
+			error = six_wait_probe(td, table,
+			    &request->swr_slots[uap->count], &value, &deadline);
+			if (error != 0)
+				break;
+			if (value != 0) {
+				error = EINTR;
+				break;
+			}
+		}
+		ready = false;
+		next = 0;
+		memset(&result, 0, sizeof(result));
+		for (i = 0; i < uap->count; i++) {
+			slot = &request->swr_slots[i];
+			error = six_wait_probe(td, table, slot, &value, &deadline);
+			if (error != 0)
+				break;
+			if (!ready && value != 0) {
+				ready = true;
+				result.swr_index = i;
+				result.swr_value = value;
+				result.swr_tag = slot->sws_entry.swe_tag;
+			}
+			if (deadline != 0 && (next == 0 || deadline < next))
+				next = deadline;
+		}
+		if (error != 0)
+			break;
+		if (ready) {
+			error = copyout(&result, uap->result, sizeof(result));
+			break;
+		}
+		sleep_deadline = 0;
+		if (next != 0) {
+			ts.tv_sec = next / UINT64_C(1000000000);
+			ts.tv_nsec = next % UINT64_C(1000000000);
+			if (ts.tv_sec > (SBT_MAX >> 32)) {
+				error = EOVERFLOW;
+				break;
+			}
+			sleep_deadline = tstosbt(ts);
+		}
+		error = six_waiter_sleep(&request->swr_waiter, sleep_deadline);
+		if (error != 0 && error != EWOULDBLOCK)
+			break;
+	}
+out_links:
+	for (i = 0; i < slots; i++) {
+		slot = &request->swr_slots[i];
+		for (j = 0; j < slot->sws_link_count; j++)
+			six_wait_unlink(&slot->sws_links[j]);
+		if (slot->sws_task_file != NULL)
+			fdrop(slot->sws_task_file, td);
+		six_grant_drop(slot->sws_grant);
+	}
+	six_wait_unlink(&request->swr_links[0]);
+	six_wait_unlink(&request->swr_links[1]);
+	six_waiter_destroy(&request->swr_waiter);
+	free(request, M_SIX_HANDLE);
+	six_domain_charge_release(memory_charge);
+out_request_charge:
+	six_domain_charge_release(request_charge);
+out_table:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_timer_create(struct thread *td, struct six_timer_create_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_consumed_handle clock;
+	struct six_domain_charge *handle_charge, *memory_charge;
+	struct six_object *object;
+	struct six_grant *grant;
+	struct six_handle handle, timer;
+	int error;
+
+	if (uap->size != sizeof(timer) || uap->rights == 0 ||
+	    !six_rights_subset(uap->rights, SIX_RIGHTS_TIMER))
+		return (EINVAL);
+	error = six_handle_copyin(uap->clock, &handle);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_handle_consume(table, &handle,
+	    SIX_RIGHT_CLOCK_READ | SIX_RIGHT_DERIVE, SIX_OBJECT_CLOCK, &clock);
+	if (error != 0)
+		goto out_table;
+	if (clock.sch_object->so_clock_kind != SIX_CLOCK_MONOTONIC) {
+		error = EINVAL;
+		goto out_clock;
+	}
+	error = six_domain_charge_acquire(table->sht_domain_control,
+	    SIX_DOMAIN_CHARGE_HANDLE, 1, table->sht_domain_generation,
+	    &handle_charge);
+	if (error != 0)
+		goto out_clock;
+	error = six_domain_charge_acquire(table->sht_domain_control,
+	    SIX_DOMAIN_CHARGE_MEMORY, sizeof(*object) + sizeof(*grant) +
+	    sizeof(struct six_authority), table->sht_domain_generation,
+	    &memory_charge);
+	if (error != 0) {
+		six_domain_charge_release(handle_charge);
+		goto out_clock;
+	}
+	object = malloc(sizeof(*object), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	refcount_init(&object->so_refs, 1);
+	object->so_id = six_random_id();
+	object->so_type = SIX_OBJECT_TIMER;
+	object->so_timer_clock = clock.sch_grant;
+	six_grant_hold(object->so_timer_clock);
+	object->so_timer_creator = table->sht_grant_set;
+	mac_six_grant_set_hold(object->so_timer_creator);
+	object->so_timer_domain_generation = table->sht_domain_generation;
+	object->so_timer_policy_epoch = table->sht_policy_epoch;
+	mtx_init(&object->so_lock, "six timer", NULL, MTX_DEF);
+	grant = six_grant_alloc_root(object, uap->rights);
+	grant->sg_handle_charge = handle_charge;
+	grant->sg_memory_charge = memory_charge;
+	mtx_lock(&table->sht_lock);
+	error = six_handle_install_locked(table, grant, uap->rights, &timer);
+	mtx_unlock(&table->sht_lock);
+	if (error != 0)
+		six_grant_drop(grant);
+	else {
+		error = copyout(&timer, uap->timer, sizeof(timer));
+		if (error != 0)
+			(void)six_handle_close_value(table, &timer);
+	}
+out_clock:
+	six_handle_release(&clock);
+out_table:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+static int
+six_timer_operate(struct thread *td, const struct six_handle *user_timer,
+    const struct six_timer_arm_desc *desc, struct six_timer_info *user_info)
+{
+	struct six_handle_table *table;
+	struct six_consumed_handle timer;
+	struct mac_six_effect_guard effect;
+	struct six_authority *clock_authority;
+	struct six_object *object;
+	struct six_timer_info info;
+	struct six_handle handle;
+	struct timespec ts;
+	uint64_t now, deadline, interval, count;
+	int error;
+
+	error = six_handle_copyin(user_timer, &handle);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_handle_consume(table, &handle, desc != NULL ?
+	    SIX_RIGHT_TIMER_ARM : SIX_RIGHT_TIMER_TAKE, SIX_OBJECT_TIMER, &timer);
+	if (error != 0)
+		goto out_table;
+	object = timer.sch_object;
+	error = mac_six_effect_guard_enter(object->so_timer_creator,
+	    object->so_timer_domain_generation, object->so_timer_policy_epoch,
+	    &effect);
+	if (error != 0)
+		goto out_timer;
+	clock_authority = object->so_timer_clock->sg_authority;
+	sx_slock(&clock_authority->sa_lock);
+	if (!six_grant_lineage_live(object->so_timer_clock)) {
+		error = ECANCELED;
+		goto out_clock;
+	}
+	nanouptime(&ts);
+	if (ts.tv_sec < 0 || (uint64_t)ts.tv_sec >
+	    (INT64_MAX - (uint64_t)ts.tv_nsec) / UINT64_C(1000000000)) {
+		error = EOVERFLOW;
+		goto out_clock;
+	}
+	now = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + ts.tv_nsec;
+	memset(&info, 0, sizeof(info));
+	info.sti_size = sizeof(info);
+	mtx_lock(&object->so_lock);
+	if (desc != NULL) {
+		deadline = desc->sta_deadline_ns;
+		if ((desc->sta_flags & SIX_TIMER_DISARM) != 0) {
+			object->so_timer_armed = false;
+			object->so_timer_deadline = 0;
+			object->so_timer_interval = 0;
+		} else {
+			if ((desc->sta_flags & SIX_TIMER_ABSOLUTE) == 0) {
+				if (deadline > INT64_MAX - now)
+					error = EOVERFLOW;
+				else
+					deadline += now;
+			}
+			if (error == 0) {
+				object->so_timer_deadline = deadline;
+				object->so_timer_interval = desc->sta_interval_ns;
+				object->so_timer_armed = true;
+			}
+		}
+	} else if (!object->so_timer_armed || now < object->so_timer_deadline)
+		error = EAGAIN;
+	else {
+		deadline = object->so_timer_deadline;
+		interval = object->so_timer_interval;
+		count = interval == 0 ? 1 : 1 + (now - deadline) / interval;
+		info.sti_expirations = count;
+		if (interval == 0 || count > (INT64_MAX - deadline) / interval) {
+			object->so_timer_armed = false;
+			object->so_timer_deadline = 0;
+			info.sti_flags = SIX_TIMER_INFO_DISARMED;
+			if (interval != 0)
+				info.sti_flags |= SIX_TIMER_INFO_OVERFLOW;
+		} else {
+			object->so_timer_deadline = deadline + count * interval;
+			info.sti_next_ns = object->so_timer_deadline;
+		}
+	}
+	if (error == 0 && desc != NULL)
+		six_wait_notify(object);
+	mtx_unlock(&object->so_lock);
+	if (error == 0 && desc == NULL)
+		error = copyout(&info, user_info, sizeof(info));
+out_clock:
+	sx_sunlock(&clock_authority->sa_lock);
+	mac_six_effect_guard_exit(&effect);
+out_timer:
+	six_handle_release(&timer);
+out_table:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_timer_arm(struct thread *td, struct six_timer_arm_args *uap)
+{
+	struct six_timer_arm_desc desc;
+	int error;
+
+	if (uap->size != sizeof(desc))
+		return (EINVAL);
+	error = copyin(uap->desc, &desc, sizeof(desc));
+	if (error != 0)
+		return (error);
+	if (desc.sta_size != sizeof(desc) || desc.sta_reserved != 0 ||
+	    (desc.sta_flags & ~(SIX_TIMER_ABSOLUTE | SIX_TIMER_DISARM)) != 0 ||
+	    desc.sta_deadline_ns > INT64_MAX || desc.sta_interval_ns > INT64_MAX)
+		return (EINVAL);
+	if ((desc.sta_flags & SIX_TIMER_DISARM) != 0 &&
+	    (desc.sta_flags != SIX_TIMER_DISARM || desc.sta_deadline_ns != 0 ||
+	    desc.sta_interval_ns != 0))
+		return (EINVAL);
+	return (six_timer_operate(td, uap->timer, &desc, NULL));
+}
+
+int
+sys_six_timer_take(struct thread *td, struct six_timer_take_args *uap)
+{
+
+	if (uap->size != sizeof(struct six_timer_info))
+		return (EINVAL);
+	return (six_timer_operate(td, uap->timer, NULL, uap->info));
+}
+
+static int
+six_clock_random_create(struct thread *td, uint32_t type, uint32_t kind,
+    uint64_t rights, struct six_handle *user_handle, uint32_t size)
+{
+	struct six_handle_table *table;
+	struct six_domain_charge *handle_charge, *memory_charge;
+	struct six_domain_effect domain_effect;
+	struct mac_six_effect_guard effect;
+	struct six_object *object;
+	struct six_grant *grant;
+	struct six_handle handle;
+	uint64_t allowed;
+	int error;
+
+	allowed = type == SIX_OBJECT_CLOCK ? SIX_RIGHTS_CLOCK : SIX_RIGHTS_RANDOM;
+	if (size != sizeof(handle) || rights == 0 ||
+	    !six_rights_subset(rights, allowed))
+		return (EINVAL);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	if (!table->sht_kernel_launch_root ||
+	    !table->sht_domain_controller_held) {
+		error = ENOTCAPABLE;
+		goto out_table;
+	}
+	error = six_domain_controller_check(&table->sht_domain_controller,
+	    SIX_DOMAIN_RIGHT_POLICY_EPOCH);
+	if (error != 0)
+		goto out_table;
+	error = six_domain_effect_enter(table->sht_domain_control,
+	    table->sht_domain_generation, table->sht_policy_epoch, &domain_effect);
+	if (error != 0)
+		goto out_table;
+	error = mac_six_effect_guard_enter(table->sht_grant_set,
+	    table->sht_domain_generation, table->sht_policy_epoch, &effect);
+	if (error != 0)
+		goto out_domain;
+	error = six_domain_charge_acquire(table->sht_domain_control,
+	    SIX_DOMAIN_CHARGE_HANDLE, 1, table->sht_domain_generation,
+	    &handle_charge);
+	if (error != 0)
+		goto out_effect;
+	error = six_domain_charge_acquire(table->sht_domain_control,
+	    SIX_DOMAIN_CHARGE_MEMORY, sizeof(*object) + sizeof(*grant) +
+	    sizeof(struct six_authority), table->sht_domain_generation,
+	    &memory_charge);
+	if (error != 0) {
+		six_domain_charge_release(handle_charge);
+		goto out_effect;
+	}
+	object = malloc(sizeof(*object), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	refcount_init(&object->so_refs, 1);
+	object->so_id = six_random_id();
+	object->so_type = type;
+	object->so_clock_kind = kind;
+	mtx_init(&object->so_lock, "six clock/random", NULL, MTX_DEF);
+	grant = six_grant_alloc_root(object, rights);
+	grant->sg_handle_charge = handle_charge;
+	grant->sg_memory_charge = memory_charge;
+	mtx_lock(&table->sht_lock);
+	error = six_handle_install_locked(table, grant, rights, &handle);
+	mtx_unlock(&table->sht_lock);
+	if (error != 0)
+		six_grant_drop(grant);
+	else {
+		error = copyout(&handle, user_handle, sizeof(handle));
+		if (error != 0)
+			(void)six_handle_close_value(table, &handle);
+	}
+out_effect:
+	mac_six_effect_guard_exit(&effect);
+out_domain:
+	six_domain_effect_exit(&domain_effect);
+out_table:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_clock_create(struct thread *td, struct six_clock_create_args *uap)
+{
+
+	if (uap->kind != SIX_CLOCK_MONOTONIC && uap->kind != SIX_CLOCK_CIVIL)
+		return (EINVAL);
+	return (six_clock_random_create(td, SIX_OBJECT_CLOCK, uap->kind,
+	    uap->rights, uap->clock, uap->size));
+}
+
+int
+sys_six_clock_read(struct thread *td, struct six_clock_read_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_consumed_handle consumed;
+	struct six_clock_info info;
+	struct six_handle handle;
+	struct timespec ts;
+	int error;
+
+	if (uap->size != sizeof(info))
+		return (EINVAL);
+	error = six_handle_copyin(uap->clock, &handle);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_handle_consume(table, &handle, SIX_RIGHT_CLOCK_READ,
+	    SIX_OBJECT_CLOCK, &consumed);
+	if (error == 0) {
+		memset(&info, 0, sizeof(info));
+		info.sci_size = sizeof(info);
+		info.sci_kind = consumed.sch_object->so_clock_kind;
+		if (info.sci_kind == SIX_CLOCK_MONOTONIC)
+			nanouptime(&ts);
+		else
+			nanotime(&ts);
+		info.sci_seconds = ts.tv_sec;
+		info.sci_nanoseconds = ts.tv_nsec;
+		error = copyout(&info, uap->info, sizeof(info));
+		six_handle_release(&consumed);
+	}
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_random_create(struct thread *td, struct six_random_create_args *uap)
+{
+
+	return (six_clock_random_create(td, SIX_OBJECT_RANDOM, 0, uap->rights,
+	    uap->random, uap->size));
+}
+
+int
+sys_six_random_read(struct thread *td, struct six_random_read_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_consumed_handle consumed;
+	struct six_handle handle;
+	struct iovec iov;
+	struct uio uio;
+	uint8_t buffer[SIX_RANDOM_SIZE_MAX];
+	int error;
+
+	if (uap->size == 0 || uap->size > sizeof(buffer))
+		return (EINVAL);
+	error = six_handle_copyin(uap->random, &handle);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_handle_consume(table, &handle, SIX_RIGHT_RANDOM_READ,
+	    SIX_OBJECT_RANDOM, &consumed);
+	if (error == 0) {
+		memset(&uio, 0, sizeof(uio));
+		iov.iov_base = buffer;
+		iov.iov_len = uap->size;
+		uio.uio_iov = &iov;
+		uio.uio_iovcnt = 1;
+		uio.uio_resid = uap->size;
+		uio.uio_segflg = UIO_SYSSPACE;
+		uio.uio_rw = UIO_READ;
+		uio.uio_td = td;
+		error = read_random_uio(&uio, true);
+		if (error == 0 && uio.uio_resid != 0)
+			error = EIO;
+		if (error == 0)
+			error = copyout(buffer, uap->buffer, uap->size);
+		explicit_bzero(buffer, sizeof(buffer));
+		six_handle_release(&consumed);
+	}
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_handle_send(struct thread *td, struct six_handle_send_args *uap)
+{
+	struct six_handle_table *table, *receiver;
+	struct six_task_target target;
+	struct six_consumed_handle source;
+	struct six_handle_message_desc desc;
+	struct six_handle_message *message;
+	struct six_domain_charge *ipc_charge, *memory_charge;
+	struct six_domain_charge *handle_charge, *grant_memory_charge;
+	struct mac_six_effect_guard effect;
+	struct six_handle task;
+	int error;
+
+	if (uap->size != sizeof(desc))
+		return (EINVAL);
+	error = copyin(uap->message, &desc, sizeof(desc));
+	if (error != 0)
+		return (error);
+	if (desc.sms_size != sizeof(desc) || desc.sms_rights == 0 ||
+	    desc.sms_data_size > sizeof(desc.sms_data))
+		return (EINVAL);
+	error = six_handle_copyin(uap->task, &task);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_task_target_acquire(td, table, &task, SIX_RIGHT_TASK_SEND,
+	    MAC_SIX_PROCDESC_OBSERVE, &target);
+	if (error != 0)
+		goto out_table;
+	error = six_handle_table_get(target.stt_proc, &receiver);
+	if (error != 0)
+		goto out_target;
+	error = six_handle_consume(table, &desc.sms_handle, SIX_RIGHT_DERIVE,
+	    0, &source);
+	if (error != 0)
+		goto out_receiver;
+	if (!six_rights_subset(desc.sms_rights, source.sch_rights)) {
+		error = ENOTCAPABLE;
+		goto out_source;
+	}
+	if (source.sch_grant->sg_depth >= SIX_GRANT_MAX_DEPTH) {
+		error = ELOOP;
+		goto out_source;
+	}
+	error = mac_six_effect_guard_enter(receiver->sht_grant_set,
+	    receiver->sht_domain_generation, receiver->sht_policy_epoch, &effect);
+	if (error != 0)
+		goto out_source;
+	error = six_domain_charge_acquire(receiver->sht_domain_control,
+	    SIX_DOMAIN_CHARGE_IPC, 1, receiver->sht_domain_generation, &ipc_charge);
+	if (error != 0)
+		goto out_effect;
+	error = six_domain_charge_acquire(receiver->sht_domain_control,
+	    SIX_DOMAIN_CHARGE_MEMORY, sizeof(*message),
+	    receiver->sht_domain_generation, &memory_charge);
+	if (error != 0) {
+		six_domain_charge_release(ipc_charge);
+		goto out_effect;
+	}
+	error = six_domain_charge_acquire(receiver->sht_domain_control,
+	    SIX_DOMAIN_CHARGE_HANDLE, 1, receiver->sht_domain_generation,
+	    &handle_charge);
+	if (error != 0)
+		goto out_message_charges;
+	error = six_domain_charge_acquire(receiver->sht_domain_control,
+	    SIX_DOMAIN_CHARGE_MEMORY, sizeof(struct six_grant),
+	    receiver->sht_domain_generation, &grant_memory_charge);
+	if (error != 0) {
+		six_domain_charge_release(handle_charge);
+		goto out_message_charges;
+	}
+	message = malloc(sizeof(*message), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	message->shm_grant = six_grant_alloc_child(source.sch_grant,
+	    desc.sms_rights);
+	message->shm_grant->sg_handle_charge = handle_charge;
+	message->shm_grant->sg_memory_charge = grant_memory_charge;
+	message->shm_ipc_charge = ipc_charge;
+	message->shm_memory_charge = memory_charge;
+	message->shm_sender = table->sht_grant_set;
+	mac_six_grant_set_hold(message->shm_sender);
+	message->shm_info.smi_size = sizeof(message->shm_info);
+	message->shm_info.smi_data_size = desc.sms_data_size;
+	message->shm_info.smi_tag = desc.sms_tag;
+	message->shm_info.smi_principal_id = table->sht_principal_object->so_id;
+	message->shm_info.smi_domain_id = table->sht_domain_object->so_id;
+	message->shm_info.smi_domain_generation = table->sht_domain_generation;
+	message->shm_info.smi_policy_epoch = table->sht_policy_epoch;
+	message->shm_info.smi_task_generation = table->sht_task_generation;
+	message->shm_info.smi_table_id = table->sht_id;
+	memcpy(message->shm_info.smi_data, desc.sms_data, desc.sms_data_size);
+	PROC_LOCK(target.stt_proc);
+	mtx_lock(&receiver->sht_lock);
+	if (target.stt_proc->p_six_handles != receiver ||
+	    (target.stt_proc->p_flag & (P_WEXIT | P_SIX_TRANSITION)) != 0 ||
+	    receiver->sht_mailbox_closed)
+		error = ESTALE;
+	else if (receiver->sht_message_count >= SIX_HANDLE_MESSAGE_LIMIT)
+		error = EAGAIN;
+	else {
+		TAILQ_INSERT_TAIL(&receiver->sht_messages, message, shm_link);
+		receiver->sht_message_count++;
+		wakeup(&receiver->sht_messages);
+		message = NULL;
+	}
+	mtx_unlock(&receiver->sht_lock);
+	PROC_UNLOCK(target.stt_proc);
+	if (message != NULL)
+		six_handle_message_drop(message);
+	goto out_effect;
+out_message_charges:
+	six_domain_charge_release(memory_charge);
+	six_domain_charge_release(ipc_charge);
+out_effect:
+	mac_six_effect_guard_exit(&effect);
+out_source:
+	six_handle_release(&source);
+out_receiver:
+	six_handle_table_drop(receiver);
+out_target:
+	six_task_target_release(&target);
+out_table:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_handle_receive(struct thread *td, struct six_handle_receive_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_handle_message *message;
+	struct six_handle_message_info info;
+	struct six_authority *authority;
+	struct mac_six_effect_guard receiver_effect, sender_effect;
+	bool installed;
+	int error;
+
+	if (uap->size != sizeof(info))
+		return (EINVAL);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = mac_six_effect_guard_enter(table->sht_grant_set,
+	    table->sht_domain_generation, table->sht_policy_epoch, &receiver_effect);
+	if (error != 0)
+		goto out_table;
+	mtx_lock(&table->sht_lock);
+	message = TAILQ_FIRST(&table->sht_messages);
+	if (table->sht_mailbox_closed)
+		error = ECANCELED;
+	else if (message == NULL)
+		error = EAGAIN;
+	else
+		TAILQ_REMOVE(&table->sht_messages, message, shm_link);
+	mtx_unlock(&table->sht_lock);
+	if (error != 0)
+		goto out_receiver;
+	installed = false;
+	error = mac_six_effect_guard_enter(message->shm_sender,
+	    message->shm_info.smi_domain_generation,
+	    message->shm_info.smi_policy_epoch, &sender_effect);
+	if (error == 0) {
+		authority = message->shm_grant->sg_authority;
+		sx_xlock(&authority->sa_lock);
+		mtx_lock(&table->sht_lock);
+		if (table->sht_mailbox_closed ||
+		    !six_grant_lineage_live(message->shm_grant))
+			error = ECANCELED;
+		else {
+			info = message->shm_info;
+			error = six_handle_install_locked(table, message->shm_grant,
+			    message->shm_grant->sg_rights, &info.smi_handle);
+			if (error == 0) {
+				message->shm_grant = NULL;
+				installed = true;
+			}
+		}
+		mtx_unlock(&table->sht_lock);
+		sx_xunlock(&authority->sa_lock);
+		mac_six_effect_guard_exit(&sender_effect);
+	}
+	mtx_lock(&table->sht_lock);
+	if ((error == EMFILE || error == ENOMEM) && !table->sht_mailbox_closed) {
+		TAILQ_INSERT_HEAD(&table->sht_messages, message, shm_link);
+		message = NULL;
+	} else
+		table->sht_message_count--;
+	mtx_unlock(&table->sht_lock);
+	if (message != NULL)
+		six_handle_message_drop(message);
+	if (installed) {
+		error = copyout(&info, uap->message, sizeof(info));
+		if (error != 0)
+			(void)six_handle_close_value(table, &info.smi_handle);
+	}
+out_receiver:
+	mac_six_effect_guard_exit(&receiver_effect);
+out_table:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+static int
+six_portal_broker_register_value(struct six_handle_table *controller,
+    struct proc *target, uint64_t seat, uint64_t session_id)
+{
+	struct six_handle_table *table;
+	struct six_portal_session *session;
+	struct ucred *cred;
+	int error;
+
+	error = six_handle_table_get(target, &table);
+	if (error != 0)
+		return (error);
+	if (!table->sht_sxi_launch ||
+	    table->sht_personality != SIX_PERSONALITY_NATIVE) {
+		error = ENOTCAPABLE;
+		goto out_table;
+	}
+	PROC_LOCK(target);
+	cred = crhold(target->p_ucred);
+	PROC_UNLOCK(target);
+	error = six_handle_context_verify(table, cred);
+	if (error == 0)
+		error = six_portal_session_create(&controller->sht_domain_controller,
+		    cred, table->sht_id, table->sht_task_generation, seat,
+		    session_id, &session);
+	crfree(cred);
+	if (error != 0)
+		goto out_table;
+	PROC_LOCK(target);
+	if (target->p_six_handles != table ||
+	    (target->p_flag & (P_WEXIT | P_SIX_TRANSITION)) != 0)
+		error = ESTALE;
+	else {
+		mtx_lock(&table->sht_lock);
+		if (table->sht_portal_session != NULL)
+			error = EALREADY;
+		else {
+			table->sht_portal_session = session;
+			session = NULL;
+		}
+		mtx_unlock(&table->sht_lock);
+	}
+	PROC_UNLOCK(target);
+	if (session != NULL)
+		six_portal_session_drop(session);
+out_table:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_portal_broker_register(struct thread *td,
+    struct six_portal_broker_register_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_task_target target;
+	struct six_handle task;
+	int error;
+
+	if (uap->seat == 0 || uap->session == 0)
+		return (EINVAL);
+	error = six_handle_copyin(uap->task, &task);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	if (!table->sht_kernel_launch_root ||
+	    !table->sht_domain_controller_held) {
+		error = ENOTCAPABLE;
+		goto out_table;
+	}
+	error = six_task_target_acquire(td, table, &task, SIX_RIGHT_REVOKE,
+	    MAC_SIX_PROCDESC_CONTROL, &target);
+	if (error == 0) {
+		error = six_portal_broker_register_value(table, target.stt_proc,
+		    uap->seat, uap->session);
+		six_task_target_release(&target);
+	}
+out_table:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_portal_session_update(struct thread *td,
+    struct six_portal_session_update_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_portal_session *session;
+	int error;
+
+	if ((uap->flags & ~SIX_PORTAL_SESSION_LOCKED) != 0)
+		return (EINVAL);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	mtx_lock(&table->sht_lock);
+	session = table->sht_portal_session;
+	if (session != NULL)
+		six_portal_session_hold(session);
+	mtx_unlock(&table->sht_lock);
+	if (session == NULL)
+		error = ENOTCAPABLE;
+	else {
+		error = six_portal_session_update(session, td->td_ucred,
+		    table->sht_id, table->sht_task_generation, uap->focus,
+		    (uap->flags & SIX_PORTAL_SESSION_LOCKED) != 0);
+		six_portal_session_drop(session);
+	}
+	six_handle_table_drop(table);
+	return (error);
+}
+
+static void
+six_portal_prompt_snapshot(struct six_object *request,
+    struct six_portal_prompt_info *info)
+{
+	struct six_portal_response_info *identity;
+
+	mtx_assert(&request->so_lock, MA_OWNED);
+	memset(info, 0, sizeof(*info));
+	info->spp_size = sizeof(*info);
+	identity = &info->spp_request;
+	identity->spi_size = sizeof(*identity);
+	identity->spi_operation = request->so_portal_operation;
+	identity->spi_requested_rights = request->so_portal_requested_rights;
+	identity->spi_nonce = request->so_portal_nonce;
+	identity->spi_principal_id = request->so_portal_principal_id;
+	identity->spi_domain_id = request->so_portal_domain_id;
+	identity->spi_domain_generation = request->so_portal_domain_generation;
+	identity->spi_policy_epoch = request->so_portal_policy_epoch;
+	memcpy(identity->spi_scope_hash, request->so_portal_scope_hash,
+	    sizeof(identity->spi_scope_hash));
+	info->spp_seat = request->so_portal_context.spc_seat;
+	info->spp_session = request->so_portal_context.spc_session;
+	info->spp_focus = request->so_portal_context.spc_focus;
+	info->spp_generation = request->so_portal_context.spc_generation;
+}
+
+static bool
+six_portal_scope_present(const uint8_t *scope)
+{
+	uint8_t value;
+	u_int i;
+
+	value = 0;
+	for (i = 0; i < SIX_PORTAL_SCOPE_HASH_SIZE; i++)
+		value |= scope[i];
+	return (value != 0);
+}
+
+static bool
+six_portal_operation_valid(uint32_t operation)
+{
+
+	return (operation >= SIX_PORTAL_OPERATION_FILE_SELECT &&
+	    operation <= SIX_PORTAL_OPERATION_DEVICE);
+}
+
+static struct six_object *
+six_portal_response_alloc(const struct six_object *request,
+    uint32_t decision, uint64_t granted_rights)
+{
+	struct six_object *response;
+
+	response = malloc(sizeof(*response), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	refcount_init(&response->so_refs, 1);
+	response->so_id = six_random_id();
+	response->so_type = SIX_OBJECT_PORTAL_RESPONSE;
+	response->so_portal_principal_id = request->so_portal_principal_id;
+	response->so_portal_domain_id = request->so_portal_domain_id;
+	response->so_portal_domain_generation =
+	    request->so_portal_domain_generation;
+	response->so_portal_policy_epoch = request->so_portal_policy_epoch;
+	response->so_portal_requested_rights =
+	    request->so_portal_requested_rights;
+	response->so_portal_granted_rights = granted_rights;
+	response->so_portal_nonce = request->so_portal_nonce;
+	response->so_portal_operation = request->so_portal_operation;
+	response->so_portal_decision = decision;
+	response->so_portal_session = request->so_portal_session;
+	response->so_portal_context = request->so_portal_context;
+#ifdef SIX_DEVELOPMENT_NATIVE
+	response->so_portal_test_unbound = request->so_portal_test_unbound;
+#endif
+	if (response->so_portal_session != NULL)
+		six_portal_session_hold(response->so_portal_session);
+	memcpy(response->so_portal_scope_hash, request->so_portal_scope_hash,
+	    sizeof(response->so_portal_scope_hash));
+	mtx_init(&response->so_lock, "six portal response", NULL, MTX_DEF);
+	return (response);
+}
+
+static int
+six_portal_complete_table(struct six_handle_table *table,
+    const struct six_handle *request_handle, uint64_t nonce,
+    uint32_t decision, uint64_t granted_rights)
+{
+	struct six_consumed_handle consumed;
+	struct six_object *request, *response;
+	struct six_domain *domain;
+	int error;
+
+	if (table == NULL || request_handle == NULL ||
+	    nonce == 0 ||
+	    (decision != SIX_PORTAL_DECISION_ALLOW &&
+	    decision != SIX_PORTAL_DECISION_DENY) ||
+	    (decision == SIX_PORTAL_DECISION_DENY && granted_rights != 0))
+		return (EINVAL);
+	error = six_handle_consume(table, request_handle, 0,
+	    SIX_OBJECT_PORTAL_REQUEST, &consumed);
+	if (error != 0)
+		return (error);
+	request = consumed.sch_object;
+	/* The pinned request metadata is immutable; allocation may sleep. */
+	response = six_portal_response_alloc(request, decision,
+	    granted_rights);
+	mtx_lock(&request->so_lock);
+	if (request->so_portal_completed ||
+	    request->so_portal_request.sdr_domain == NULL)
+		error = EALREADY;
+	else if (request->so_portal_nonce != nonce)
+		error = ESTALE;
+	else if (!six_rights_subset(granted_rights,
+	    request->so_portal_requested_rights))
+		error = ENOTCAPABLE;
+	else if (request->so_portal_domain_generation !=
+	    table->sht_domain_generation || request->so_portal_policy_epoch !=
+	    table->sht_policy_epoch)
+		error = ESTALE;
+	else
+		error = 0;
+	if (error != 0)
+		goto out_request;
+	domain = request->so_portal_request.sdr_domain;
+	error = six_domain_request_complete(domain,
+	    &request->so_portal_request);
+	if (error != 0)
+		goto out_request;
+	request->so_portal_completed = true;
+	request->so_portal_response = response;
+	six_wait_notify(request);
+	response = NULL;
+	printf("SIX_PORTAL_AUDIT class=portal operation=%u decision=%u "
+	    "epoch=%ju subject=%016jx domain=%016jx\n",
+	    request->so_portal_operation, decision,
+	    (uintmax_t)request->so_portal_policy_epoch,
+	    (uintmax_t)request->so_portal_principal_id,
+	    (uintmax_t)request->so_portal_domain_id);
+out_request:
+	mtx_unlock(&request->so_lock);
+	if (response != NULL)
+		six_object_drop(response);
+	six_handle_release(&consumed);
+	return (error);
+}
+
+int
+six_portal_complete(struct proc *requester,
+    const struct six_handle *request_handle,
+    const struct six_portal_decision_desc *decision)
+{
+	struct six_handle_table *table, *broker;
+	struct six_consumed_handle consumed;
+	struct six_portal_session *session;
+	struct six_portal_context context;
+	struct six_portal_guard guard;
+	struct six_portal_prompt_info shown;
+	int error;
+
+	if (requester == NULL || decision == NULL || decision->spd_reserved != 0)
+		return (EINVAL);
+	error = six_handle_table_get(requester, &table);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(curthread->td_proc, &broker);
+	if (error != 0)
+		goto out_table;
+	error = six_handle_consume(table, request_handle, 0,
+	    SIX_OBJECT_PORTAL_REQUEST, &consumed);
+	if (error != 0)
+		goto out_broker;
+	mtx_lock(&consumed.sch_object->so_lock);
+	session = consumed.sch_object->so_portal_session;
+	context = consumed.sch_object->so_portal_context;
+	six_portal_prompt_snapshot(consumed.sch_object, &shown);
+	if (session != NULL)
+		six_portal_session_hold(session);
+	mtx_unlock(&consumed.sch_object->so_lock);
+	six_handle_release(&consumed);
+	if (session == NULL) {
+		error = ENOTCAPABLE;
+		goto out_broker;
+	}
+	if (memcmp(&shown, &decision->spd_prompt, sizeof(shown)) != 0) {
+		error = ESTALE;
+		goto out_session;
+	}
+	error = six_portal_broker_enter(session, curthread->td_ucred,
+	    broker->sht_id, broker->sht_task_generation, &context, &guard);
+	if (error == 0) {
+		error = six_portal_complete_table(table, request_handle,
+		    shown.spp_request.spi_nonce, decision->spd_decision,
+		    decision->spd_granted_rights);
+		six_portal_session_exit(&guard);
+	}
+out_session:
+	six_portal_session_drop(session);
+out_broker:
+	six_handle_table_drop(broker);
+out_table:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+six_portal_request_bind(struct thread *td, struct proc *requester,
+    const struct six_handle *request_handle, struct six_portal_session *session,
+    struct six_portal_context *context)
+{
+	struct six_handle_table *controller, *table;
+	struct six_consumed_handle consumed;
+	struct six_portal_guard guard;
+	struct six_domain_effect effect;
+	struct six_portal_context snapshot;
+	struct ucred *cred;
+	int error;
+
+	if (requester == NULL || request_handle == NULL || session == NULL ||
+	    context == NULL)
+		return (EINVAL);
+	error = six_handle_table_get(td->td_proc, &controller);
+	if (error != 0)
+		return (error);
+	if (!controller->sht_kernel_launch_root ||
+	    !controller->sht_domain_controller_held) {
+		error = ENOTCAPABLE;
+		goto out_controller;
+	}
+	error = six_domain_controller_check(&controller->sht_domain_controller,
+	    SIX_DOMAIN_RIGHT_POLICY_EPOCH);
+	if (error != 0)
+		goto out_controller;
+	error = six_domain_effect_enter(controller->sht_domain_control,
+	    controller->sht_domain_generation, controller->sht_policy_epoch,
+	    &effect);
+	if (error != 0)
+		goto out_controller;
+	error = six_handle_table_get(requester, &table);
+	if (error != 0)
+		goto out_effect;
+	PROC_LOCK(requester);
+	cred = crhold(requester->p_ucred);
+	PROC_UNLOCK(requester);
+	error = six_handle_context_verify(table, cred);
+	if (error == 0)
+		error = six_portal_session_requester_check(session, cred);
+	crfree(cred);
+	if (error != 0)
+		goto out_table;
+	error = six_portal_session_snapshot(session, &snapshot);
+	if (error != 0)
+		goto out_table;
+	error = six_portal_session_enter(session, &snapshot, &guard);
+	if (error != 0)
+		goto out_table;
+	error = six_handle_consume(table, request_handle, 0,
+	    SIX_OBJECT_PORTAL_REQUEST, &consumed);
+	if (error == 0) {
+		mtx_lock(&consumed.sch_object->so_lock);
+		if (consumed.sch_object->so_portal_session != NULL ||
+		    consumed.sch_object->so_portal_completed)
+			error = EALREADY;
+		else {
+			six_portal_session_hold(session);
+			consumed.sch_object->so_portal_session = session;
+			six_wait_notify(consumed.sch_object);
+			consumed.sch_object->so_portal_context = snapshot;
+			*context = snapshot;
+		}
+		mtx_unlock(&consumed.sch_object->so_lock);
+		six_handle_release(&consumed);
+	}
+	six_portal_session_exit(&guard);
+out_table:
+	six_handle_table_drop(table);
+out_effect:
+	six_domain_effect_exit(&effect);
+out_controller:
+	six_handle_table_drop(controller);
+	return (error);
+}
+
+int
+sys_six_portal_request_route(struct thread *td,
+    struct six_portal_request_route_args *uap)
+{
+	struct six_handle_table *table, *broker_table;
+	struct six_task_target requester, broker;
+	struct six_handle task, request, broker_task;
+	struct six_portal_session *session;
+	struct six_portal_context context;
+	int error;
+
+	error = six_handle_copyin(uap->task, &task);
+	if (error == 0)
+		error = six_handle_copyin(uap->request, &request);
+	if (error == 0)
+		error = six_handle_copyin(uap->broker, &broker_task);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	if (!table->sht_kernel_launch_root ||
+	    !table->sht_domain_controller_held) {
+		error = ENOTCAPABLE;
+		goto out_table;
+	}
+	error = six_task_target_acquire(td, table, &task, SIX_RIGHT_REVOKE,
+	    MAC_SIX_PROCDESC_CONTROL, &requester);
+	if (error != 0)
+		goto out_table;
+	error = six_task_target_acquire(td, table, &broker_task,
+	    SIX_RIGHT_REVOKE, MAC_SIX_PROCDESC_CONTROL, &broker);
+	if (error != 0)
+		goto out_requester;
+	error = six_handle_table_get(broker.stt_proc, &broker_table);
+	if (error != 0)
+		goto out_broker;
+	mtx_lock(&broker_table->sht_lock);
+	session = broker_table->sht_portal_session;
+	if (session != NULL)
+		six_portal_session_hold(session);
+	mtx_unlock(&broker_table->sht_lock);
+	if (session == NULL)
+		error = ENOTCAPABLE;
+	else {
+		error = six_portal_request_bind(td, requester.stt_proc, &request,
+		    session, &context);
+		six_portal_session_drop(session);
+	}
+	six_handle_table_drop(broker_table);
+out_broker:
+	six_task_target_release(&broker);
+out_requester:
+	six_task_target_release(&requester);
+out_table:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_portal_prompt_read(struct thread *td,
+    struct six_portal_prompt_read_args *uap)
+{
+	struct six_handle_table *table, *requester_table;
+	struct six_task_target requester;
+	struct six_consumed_handle consumed;
+	struct six_portal_prompt_info info;
+	struct six_portal_context context;
+	struct six_portal_session *session;
+	struct six_portal_guard guard;
+	struct six_handle task, request;
+	int error;
+
+	if (uap->size != sizeof(info))
+		return (EINVAL);
+	error = six_handle_copyin(uap->task, &task);
+	if (error == 0)
+		error = six_handle_copyin(uap->request, &request);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_task_target_acquire(td, table, &task, SIX_RIGHT_TASK_PORTAL,
+	    MAC_SIX_PROCDESC_OBSERVE, &requester);
+	if (error != 0)
+		goto out_table;
+	error = six_handle_table_get(requester.stt_proc, &requester_table);
+	if (error != 0)
+		goto out_requester;
+	error = six_handle_consume(requester_table, &request, SIX_RIGHT_QUERY,
+	    SIX_OBJECT_PORTAL_REQUEST, &consumed);
+	if (error != 0)
+		goto out_requester_table;
+	mtx_lock(&consumed.sch_object->so_lock);
+	session = consumed.sch_object->so_portal_session;
+	context = consumed.sch_object->so_portal_context;
+	if (session != NULL)
+		six_portal_session_hold(session);
+	mtx_unlock(&consumed.sch_object->so_lock);
+	error = six_portal_broker_enter(session, td->td_ucred, table->sht_id,
+	    table->sht_task_generation, &context, &guard);
+	if (error == 0) {
+		mtx_lock(&consumed.sch_object->so_lock);
+		if (consumed.sch_object->so_portal_completed)
+			error = EALREADY;
+		else
+			six_portal_prompt_snapshot(consumed.sch_object, &info);
+		mtx_unlock(&consumed.sch_object->so_lock);
+		if (error == 0)
+			error = copyout(&info, uap->info, sizeof(info));
+		six_portal_session_exit(&guard);
+	}
+	if (session != NULL)
+		six_portal_session_drop(session);
+	six_handle_release(&consumed);
+out_requester_table:
+	six_handle_table_drop(requester_table);
+out_requester:
+	six_task_target_release(&requester);
+out_table:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_portal_prompt_resolve(struct thread *td,
+    struct six_portal_prompt_resolve_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_task_target requester;
+	struct six_portal_decision_desc decision;
+	struct six_handle task, request;
+	int error;
+
+	if (uap->size != sizeof(decision))
+		return (EINVAL);
+	error = copyin(uap->decision, &decision, sizeof(decision));
+	if (error != 0)
+		return (error);
+	if (decision.spd_reserved != 0 ||
+	    decision.spd_prompt.spp_size != sizeof(decision.spd_prompt) ||
+	    (decision.spd_decision != SIX_PORTAL_DECISION_ALLOW &&
+	    decision.spd_decision != SIX_PORTAL_DECISION_DENY))
+		return (EINVAL);
+	error = six_handle_copyin(uap->task, &task);
+	if (error == 0)
+		error = six_handle_copyin(uap->request, &request);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_task_target_acquire(td, table, &task, SIX_RIGHT_TASK_PORTAL,
+	    MAC_SIX_PROCDESC_OBSERVE, &requester);
+	if (error == 0) {
+		error = six_portal_complete(requester.stt_proc, &request, &decision);
+		six_task_target_release(&requester);
+	}
+	six_handle_table_drop(table);
+	return (error);
+}
+
+/*
+ * The session lock precedes the request lock, as it does during completion.
+ * Development fixtures may construct an unbound request inside the kernel.
+ */
+static int
+six_portal_object_enter(struct six_object *object,
+    struct six_portal_guard *guard)
+{
+	struct six_portal_session *session;
+	struct six_portal_context context;
+	int error;
+
+	mtx_lock(&object->so_lock);
+	session = object->so_portal_session;
+	context = object->so_portal_context;
+	if (session != NULL)
+		six_portal_session_hold(session);
+	mtx_unlock(&object->so_lock);
+	memset(guard, 0, sizeof(*guard));
+	if (session == NULL) {
+#ifdef SIX_DEVELOPMENT_NATIVE
+		if (object->so_portal_test_unbound)
+			return (0);
+#endif
+		return (ENOTCAPABLE);
+	}
+	error = six_portal_session_enter(session, &context, guard);
+	six_portal_session_drop(session);
+	return (error);
+}
+
+static int
+six_portal_collect_value(struct six_handle_table *table,
+    const struct six_handle *request_handle, struct six_handle *response_handle)
+{
+	struct six_consumed_handle consumed;
+	struct six_handle_entry *entry;
+	struct six_object *request, *response;
+	struct six_grant *entry_grant, *response_grant;
+	struct six_portal_guard guard;
+	int error;
+
+	memset(response_handle, 0, sizeof(*response_handle));
+	error = six_handle_consume(table, request_handle, SIX_RIGHT_PORTAL_COLLECT,
+	    SIX_OBJECT_PORTAL_REQUEST, &consumed);
+	if (error != 0)
+		return (error);
+	request = consumed.sch_object;
+	response = NULL;
+	mtx_lock(&request->so_lock);
+	if (request->so_portal_taken)
+		error = EALREADY;
+	else if (!request->so_portal_completed)
+		error = EAGAIN;
+	else {
+		response = request->so_portal_response;
+		six_object_hold(response);
+	}
+	mtx_unlock(&request->so_lock);
+	if (error != 0)
+		goto out_consumed;
+
+	error = six_portal_object_enter(response, &guard);
+	if (error != 0) {
+		six_object_drop(response);
+		goto out_consumed;
+	}
+	response_grant = six_grant_alloc_root(response,
+	    SIX_RIGHTS_PORTAL_RESPONSE);
+	entry_grant = NULL;
+	mtx_lock(&request->so_lock);
+	if (request->so_portal_taken)
+		error = EALREADY;
+	else if (request->so_portal_principal_id !=
+	    table->sht_principal_object->so_id ||
+	    request->so_portal_domain_id != table->sht_domain_object->so_id ||
+	    request->so_portal_domain_generation !=
+	    table->sht_domain_generation || request->so_portal_policy_epoch !=
+	    table->sht_policy_epoch)
+		error = ESTALE;
+	else {
+		mtx_lock(&table->sht_lock);
+		error = six_handle_validate_locked(table, request_handle, &entry);
+		if (error == 0 && entry->she_grant != consumed.sch_grant)
+			error = ESTALE;
+		if (error == 0) {
+			entry_grant = entry->she_grant;
+			entry->she_grant = response_grant;
+			entry->she_rights = SIX_RIGHTS_PORTAL_RESPONSE;
+			entry->she_generation++;
+			if (entry->she_generation == 0)
+				entry->she_generation++;
+			response_handle->sh_table = table->sht_id;
+			response_handle->sh_slot = request_handle->sh_slot;
+			response_handle->sh_generation = entry->she_generation;
+			response_grant = NULL;
+			request->so_portal_taken = true;
+			six_wait_notify(request);
+			six_wait_notify(table);
+		}
+		mtx_unlock(&table->sht_lock);
+	}
+	mtx_unlock(&request->so_lock);
+	if (response_grant != NULL)
+		six_grant_drop(response_grant);
+	if (entry_grant != NULL)
+		six_grant_drop(entry_grant);
+	six_portal_session_exit(&guard);
+out_consumed:
+	six_handle_release(&consumed);
+	return (error);
+}
+
+static uint64_t
+six_device_class_right(uint64_t device_class)
+{
+
+	switch (device_class) {
+	case SIX_DEVICE_CLASS_GPU_RENDER:
+		return (SIX_RIGHT_GPU_RENDER);
+	case SIX_DEVICE_CLASS_INPUT:
+		return (SIX_RIGHT_RAW_INPUT);
+	case SIX_DEVICE_CLASS_CAMERA:
+		return (SIX_RIGHT_CAMERA);
+	case SIX_DEVICE_CLASS_MICROPHONE:
+		return (SIX_RIGHT_MICROPHONE);
+	case SIX_DEVICE_CLASS_RAW_STORAGE:
+		return (SIX_RIGHT_RAW_STORAGE);
+	case SIX_DEVICE_CLASS_DISPLAY_CAPTURE:
+		return (SIX_RIGHT_DISPLAY_CAPTURE);
+	default:
+		return (0);
+	}
+}
+
+static uint32_t
+six_device_portal_operation(uint64_t device_class)
+{
+
+	switch (device_class) {
+	case SIX_DEVICE_CLASS_INPUT:
+		return (SIX_PORTAL_OPERATION_INPUT);
+	case SIX_DEVICE_CLASS_CAMERA:
+	case SIX_DEVICE_CLASS_DISPLAY_CAPTURE:
+		return (SIX_PORTAL_OPERATION_CAPTURE);
+	default:
+		return (SIX_PORTAL_OPERATION_DEVICE);
+	}
+}
+
+static int
+six_portal_authorize_value(struct six_handle_table *table,
+    const struct six_handle *response_handle, uint32_t operation,
+    uint64_t rights, const uint8_t *scope_hash,
+    struct six_portal_guard *guardp)
+{
+	struct six_consumed_handle consumed;
+	struct six_object *response;
+	struct six_portal_guard guard;
+	int error;
+
+	if (scope_hash == NULL || !six_portal_scope_present(scope_hash))
+		return (EINVAL);
+	error = six_handle_consume(table, response_handle,
+	    SIX_RIGHT_PORTAL_TAKE, SIX_OBJECT_PORTAL_RESPONSE, &consumed);
+	if (error != 0)
+		return (error);
+	response = consumed.sch_object;
+	error = six_portal_object_enter(response, &guard);
+	if (error != 0) {
+		six_handle_release(&consumed);
+		return (error);
+	}
+	mtx_lock(&response->so_lock);
+	if (response->so_portal_taken)
+		error = EALREADY;
+	else if (response->so_portal_decision != SIX_PORTAL_DECISION_ALLOW ||
+	    response->so_portal_operation != operation ||
+	    !six_rights_subset(rights, response->so_portal_granted_rights) ||
+	    memcmp(scope_hash, response->so_portal_scope_hash,
+	    SIX_PORTAL_SCOPE_HASH_SIZE) != 0)
+		error = ENOTCAPABLE;
+	else if (response->so_portal_principal_id !=
+	    table->sht_principal_object->so_id ||
+	    response->so_portal_domain_id != table->sht_domain_object->so_id ||
+	    response->so_portal_domain_generation !=
+	    table->sht_domain_generation || response->so_portal_policy_epoch !=
+	    table->sht_policy_epoch)
+		error = ESTALE;
+	else {
+		response->so_portal_taken = true;
+		error = 0;
+	}
+	mtx_unlock(&response->so_lock);
+	six_handle_release(&consumed);
+	if (error == 0)
+		(void)six_handle_close_value(table, response_handle);
+	if (error == 0 && guardp != NULL)
+		*guardp = guard;
+	else
+		six_portal_session_exit(&guard);
+	return (error);
+}
+
+int
+six_device_handle_import(struct proc *target, struct file *fp,
+    const struct six_handle *portal_response, const uint8_t *scope_hash,
+    uint64_t rights, struct six_handle *handle)
+{
+	struct six_device_backend *device_backend;
+	struct six_handle_table *table;
+	struct six_resource_grant *resource_grant;
+	struct six_resource_key key;
+	struct six_resource_tag *resource_tag;
+	struct six_object *object;
+	struct six_grant *grant;
+	struct six_portal_guard portal_guard;
+	struct ucred *cred;
+	uint64_t class_right, resource_rights;
+	uint32_t operation;
+	int error;
+
+	if (target == NULL || fp == NULL || portal_response == NULL ||
+	    scope_hash == NULL || handle == NULL || fp->f_type != DTYPE_VNODE ||
+	    fp->f_vnode == NULL || fp->f_vnode->v_type != VCHR ||
+	    !six_rights_subset(rights, SIX_RIGHTS_DEVICE) ||
+	    (rights & SIX_RIGHTS_DEVICE_OPERATIONS) == 0)
+		return (EINVAL);
+	resource_tag = NULL;
+	resource_grant = NULL;
+	device_backend = NULL;
+	memset(&portal_guard, 0, sizeof(portal_guard));
+	error = mac_six_vnode_resource_hold(fp->f_vnode, SIX_RESOURCE_DEVICE,
+	    &resource_tag);
+	if (error != 0)
+		error = mac_six_vnode_resource_hold(fp->f_vnode,
+		    SIX_RESOURCE_DISPLAY, &resource_tag);
+	if (error != 0)
+		return (error);
+	error = six_resource_tag_key(resource_tag, &key);
+	class_right = error == 0 ? six_device_class_right(key.srk_scope) : 0;
+	if (error != 0 || class_right == 0 ||
+	    (rights & SIX_RIGHTS_DEVICE_CLASSES) != class_right) {
+		six_resource_tag_drop(resource_tag);
+		return (EACCES);
+	}
+	if (!fhold(fp)) {
+		six_resource_tag_drop(resource_tag);
+		return (EBADF);
+	}
+	error = six_handle_table_get(target, &table);
+	if (error != 0)
+		goto fail_file;
+	operation = six_device_portal_operation(key.srk_scope);
+	error = six_portal_authorize_value(table, portal_response, operation,
+	    rights, scope_hash, &portal_guard);
+	if (error != 0)
+		goto fail_table;
+	if ((rights & SIX_RIGHT_DEVICE_DMA) != 0) {
+		error = six_device_backend_hold(fp->f_vnode->v_rdev,
+		    (uint32_t)key.srk_scope, &device_backend);
+		if (error == 0)
+			error = six_device_dma_context_begin(device_backend,
+			    table->sht_domain_control, table->sht_domain_generation);
+		if (error != 0) {
+			if (device_backend != NULL) {
+				six_device_backend_drop(device_backend);
+				device_backend = NULL;
+			}
+			goto fail_table;
+		}
+	}
+	PROC_LOCK(target);
+	cred = crhold(target->p_ucred);
+	PROC_UNLOCK(target);
+	resource_rights = rights & (SIX_RIGHTS_DEVICE_OPERATIONS |
+	    SIX_RIGHTS_DEVICE_CLASSES);
+	error = six_resource_grant_alloc(resource_tag, NULL, cred,
+	    resource_rights, &resource_grant);
+	crfree(cred);
+	if (error != 0)
+		goto fail_table;
+	object = malloc(sizeof(*object), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	refcount_init(&object->so_refs, 1);
+	object->so_id = six_random_id();
+	object->so_generation = table->sht_domain_generation;
+	object->so_type = key.srk_class == SIX_RESOURCE_DISPLAY ?
+	    SIX_OBJECT_DISPLAY : SIX_OBJECT_DEVICE;
+	object->so_resource_tag = resource_tag;
+	object->so_resource_grant = resource_grant;
+	object->so_device_file = fp;
+	object->so_device_backend = device_backend;
+	if (device_backend != NULL) {
+		object->so_device_domain = table->sht_domain_control;
+		six_domain_hold(object->so_device_domain);
+	}
+	mtx_init(&object->so_lock, "six device", NULL, MTX_DEF);
+	grant = six_grant_alloc_root(object, rights);
+	mtx_lock(&table->sht_lock);
+	error = six_handle_install_locked(table, grant, rights, handle);
+	mtx_unlock(&table->sht_lock);
+	six_portal_session_exit(&portal_guard);
+	if (error != 0)
+		six_grant_drop(grant);
+	six_handle_table_drop(table);
+	return (error);
+
+fail_table:
+	six_portal_session_exit(&portal_guard);
+	if (device_backend != NULL) {
+		(void)six_device_backend_revoke(device_backend,
+		    table->sht_domain_control, table->sht_domain_generation);
+		six_device_backend_drop(device_backend);
+	}
+	six_handle_table_drop(table);
+fail_file:
+	fdrop(fp, curthread);
+	six_resource_tag_drop(resource_tag);
+	return (error);
+}
+
+int
+sys_six_portal_request_create(struct thread *td,
+    struct six_portal_request_create_args *uap)
+{
+	const uint64_t grantable = SIX_RIGHTS_FILE_SEALED |
+	    SIX_RIGHTS_FILE_STATE | SIX_RIGHTS_CONNECTION |
+	    SIX_RIGHTS_LISTENER | SIX_RIGHTS_DEVICE;
+	struct mac_six_subject_token subject;
+	struct six_portal_request_desc desc;
+	struct six_handle_table *table;
+	struct six_object *object;
+	struct six_grant *grant;
+	struct six_handle request;
+	int error;
+
+	if (uap->size != sizeof(desc))
+		return (EINVAL);
+	error = copyin(uap->desc, &desc, sizeof(desc));
+	if (error != 0)
+		return (error);
+	if (desc.spr_size != sizeof(desc) || desc.spr_flags != 0 ||
+	    !six_portal_operation_valid(desc.spr_operation) ||
+	    desc.spr_reserved0 != 0 ||
+	    desc.spr_requested_rights == 0 ||
+	    !six_rights_subset(desc.spr_requested_rights, grantable) ||
+	    !six_portal_scope_present(desc.spr_scope_hash) ||
+	    desc.spr_reserved[0] != 0 || desc.spr_reserved[1] != 0 ||
+	    desc.spr_reserved[2] != 0)
+		return (EINVAL);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = mac_six_subject_token(td->td_ucred, &subject);
+	if (error != 0)
+		goto out_table;
+	if (table->sht_domain_control == NULL ||
+	    table->sht_principal_object == NULL ||
+	    table->sht_domain_object == NULL ||
+	    subject.mst_principal_id != table->sht_principal_object->so_id ||
+	    subject.mst_domain_id != table->sht_domain_object->so_id ||
+	    subject.mst_domain_generation != table->sht_domain_generation ||
+	    subject.mst_policy_epoch != table->sht_policy_epoch) {
+		error = EAUTH;
+		goto out_table;
+	}
+	object = malloc(sizeof(*object), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	refcount_init(&object->so_refs, 1);
+	object->so_id = six_random_id();
+	object->so_type = SIX_OBJECT_PORTAL_REQUEST;
+	object->so_portal_principal_id = subject.mst_principal_id;
+	object->so_portal_domain_id = subject.mst_domain_id;
+	object->so_portal_domain_generation = subject.mst_domain_generation;
+	object->so_portal_policy_epoch = subject.mst_policy_epoch;
+	object->so_portal_requested_rights = desc.spr_requested_rights;
+	object->so_portal_operation = desc.spr_operation;
+	memcpy(object->so_portal_scope_hash, desc.spr_scope_hash,
+	    sizeof(object->so_portal_scope_hash));
+	mtx_init(&object->so_lock, "six portal request", NULL, MTX_DEF);
+	error = six_domain_request_begin(table->sht_domain_control,
+	    table->sht_domain_generation, table->sht_policy_epoch,
+	    &object->so_portal_request);
+	if (error != 0) {
+		six_object_drop(object);
+		goto out_table;
+	}
+	object->so_portal_nonce = object->so_portal_request.sdr_nonce;
+	grant = six_grant_alloc_root(object, SIX_RIGHTS_PORTAL_REQUEST);
+	mtx_lock(&table->sht_lock);
+	error = six_handle_install_locked(table, grant,
+	    SIX_RIGHTS_PORTAL_REQUEST, &request);
+	mtx_unlock(&table->sht_lock);
+	if (error != 0)
+		six_grant_drop(grant);
+	else {
+		error = copyout(&request, uap->request, sizeof(request));
+		if (error != 0)
+			(void)six_handle_close_value(table, &request);
+	}
+out_table:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_portal_response_collect(struct thread *td,
+    struct six_portal_response_collect_args *uap)
+{
+	struct six_handle_table *table;
+	struct six_handle request, response;
+	int error;
+
+	if (uap->size != sizeof(response))
+		return (EINVAL);
+	error = six_handle_copyin(uap->request, &request);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_portal_collect_value(table, &request, &response);
+	if (error == 0) {
+		error = copyout(&response, uap->response, sizeof(response));
+		if (error != 0)
+			(void)six_handle_close_value(table, &response);
+	}
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_portal_response_take(struct thread *td,
+    struct six_portal_response_take_args *uap)
+{
+	struct mac_six_subject_token subject;
+	struct six_portal_response_info info;
+	struct six_consumed_handle consumed;
+	struct six_handle_table *table;
+	struct six_handle response;
+	struct six_object *object;
+	struct six_portal_guard guard;
+	int error;
+
+	if (uap->size != sizeof(info))
+		return (EINVAL);
+	error = six_handle_copyin(uap->response, &response);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	error = six_handle_consume(table, &response, SIX_RIGHT_PORTAL_TAKE,
+	    SIX_OBJECT_PORTAL_RESPONSE, &consumed);
+	if (error != 0)
+		goto out_table;
+	object = consumed.sch_object;
+	error = six_portal_object_enter(object, &guard);
+	if (error != 0)
+		goto out_consumed;
+	error = mac_six_subject_token(td->td_ucred, &subject);
+	mtx_lock(&object->so_lock);
+	if (error == 0 && (object->so_portal_taken ||
+	    subject.mst_principal_id != object->so_portal_principal_id ||
+	    subject.mst_domain_id != object->so_portal_domain_id ||
+	    subject.mst_domain_generation !=
+	    object->so_portal_domain_generation ||
+	    subject.mst_policy_epoch != object->so_portal_policy_epoch))
+		error = object->so_portal_taken ? EALREADY : ESTALE;
+	if (error == 0) {
+		object->so_portal_taken = true;
+		memset(&info, 0, sizeof(info));
+		info.spi_size = sizeof(info);
+		info.spi_decision = object->so_portal_decision;
+		info.spi_operation = object->so_portal_operation;
+		info.spi_requested_rights = object->so_portal_requested_rights;
+		info.spi_granted_rights = object->so_portal_granted_rights;
+		info.spi_nonce = object->so_portal_nonce;
+		info.spi_principal_id = object->so_portal_principal_id;
+		info.spi_domain_id = object->so_portal_domain_id;
+		info.spi_domain_generation =
+		    object->so_portal_domain_generation;
+		info.spi_policy_epoch = object->so_portal_policy_epoch;
+		memcpy(info.spi_scope_hash, object->so_portal_scope_hash,
+		    sizeof(info.spi_scope_hash));
+	}
+	mtx_unlock(&object->so_lock);
+	six_portal_session_exit(&guard);
+out_consumed:
+	six_handle_release(&consumed);
+	if (error == 0)
+		error = copyout(&info, uap->info, sizeof(info));
+	if (error == 0 || error == EFAULT)
+		(void)six_handle_close_value(table, &response);
+out_table:
 	six_handle_table_drop(table);
 	return (error);
 }
@@ -5174,6 +9151,140 @@ out:
 }
 
 static int
+six_portal_test_request(struct six_handle_table *table, uint32_t operation,
+    uint64_t rights, const uint8_t *scope_hash, struct six_handle *handle,
+    uint64_t *noncep)
+{
+	struct six_object *object;
+	struct six_grant *grant;
+	int error;
+
+	object = malloc(sizeof(*object), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	refcount_init(&object->so_refs, 1);
+	object->so_id = six_random_id();
+	object->so_type = SIX_OBJECT_PORTAL_REQUEST;
+	object->so_portal_principal_id = table->sht_principal_object->so_id;
+	object->so_portal_domain_id = table->sht_domain_object->so_id;
+	object->so_portal_domain_generation = table->sht_domain_generation;
+	object->so_portal_policy_epoch = table->sht_policy_epoch;
+	object->so_portal_requested_rights = rights;
+	object->so_portal_operation = operation;
+	memcpy(object->so_portal_scope_hash, scope_hash,
+	    SIX_PORTAL_SCOPE_HASH_SIZE);
+	mtx_init(&object->so_lock, "six portal test", NULL, MTX_DEF);
+	object->so_portal_test_unbound = true;
+	error = six_domain_request_begin(table->sht_domain_control,
+	    table->sht_domain_generation, table->sht_policy_epoch,
+	    &object->so_portal_request);
+	if (error != 0) {
+		six_object_drop(object);
+		return (error);
+	}
+	object->so_portal_nonce = object->so_portal_request.sdr_nonce;
+	*noncep = object->so_portal_nonce;
+	grant = six_grant_alloc_root(object, SIX_RIGHTS_PORTAL_REQUEST);
+	mtx_lock(&table->sht_lock);
+	error = six_handle_install_locked(table, grant,
+	    SIX_RIGHTS_PORTAL_REQUEST, handle);
+	mtx_unlock(&table->sht_lock);
+	if (error != 0)
+		six_grant_drop(grant);
+	return (error);
+}
+
+static int
+six_portal_kernel_tests(void)
+{
+	struct six_domain_config config;
+	struct six_handle request, response, stale_request;
+	struct six_handle_table *cross, *table;
+	struct six_domain *domain;
+	uint8_t scope[SIX_PORTAL_SCOPE_HASH_SIZE];
+	uint8_t wrong_scope[SIX_PORTAL_SCOPE_HASH_SIZE];
+	uint64_t nonce, stale_nonce;
+	uint64_t rights;
+	int error, replay_error;
+
+	table = six_handle_table_alloc();
+	cross = six_handle_table_alloc();
+	table->sht_principal_object =
+	    six_identity_alloc(SIX_OBJECT_PRINCIPAL, 1);
+	table->sht_domain_object = six_identity_alloc(SIX_OBJECT_DOMAIN,
+	    table->sht_domain_generation);
+	memset(&config, 0, sizeof(config));
+	config.sdc_id = table->sht_domain_object->so_id;
+	config.sdc_generation = table->sht_domain_generation;
+	config.sdc_policy_epoch = table->sht_policy_epoch;
+	config.sdc_image_id = six_random_id();
+	config.sdc_grant_set = table->sht_grant_set;
+	six_domain_limits_default(&config.sdc_limits);
+	domain = six_domain_alloc(&config);
+	if (domain == NULL) {
+		six_handle_table_drop(cross);
+		six_handle_table_drop(table);
+		return (ENOMEM);
+	}
+	table->sht_domain_control = domain;
+	memset(scope, 0x5a, sizeof(scope));
+	memset(wrong_scope, 0xa5, sizeof(wrong_scope));
+	rights = SIX_RIGHT_DEVICE_READ | SIX_RIGHT_DEVICE_IOCTL |
+	    SIX_RIGHT_RAW_INPUT | SIX_RIGHT_QUERY | SIX_RIGHT_REVOKE;
+	error = six_portal_test_request(table, SIX_PORTAL_OPERATION_INPUT,
+	    rights, scope, &request, &nonce);
+	if (error == 0 && six_portal_collect_value(table, &request,
+	    &response) != EAGAIN)
+		error = EIO;
+	if (error == 0 && six_portal_complete_table(table, &request, nonce + 1,
+	    SIX_PORTAL_DECISION_ALLOW, rights) != ESTALE)
+		error = EIO;
+	if (error == 0 && six_portal_complete_table(table, &request, nonce,
+	    SIX_PORTAL_DECISION_ALLOW, rights | SIX_RIGHT_DEVICE_WRITE) !=
+	    ENOTCAPABLE)
+		error = EIO;
+	if (error == 0)
+		error = six_portal_complete_table(table, &request, nonce,
+		    SIX_PORTAL_DECISION_ALLOW, rights);
+	if (error == 0 && six_portal_complete_table(table, &request, nonce,
+	    SIX_PORTAL_DECISION_ALLOW, rights) != EALREADY)
+		error = EIO;
+	if (error == 0)
+		error = six_portal_collect_value(table, &request, &response);
+	if (error == 0 && six_portal_complete_table(table, &request, nonce,
+	    SIX_PORTAL_DECISION_ALLOW, rights) != ESTALE)
+		error = EIO;
+	if (error == 0 && six_portal_authorize_value(cross, &response,
+	    SIX_PORTAL_OPERATION_INPUT, rights, scope, NULL) != EBADF)
+		error = EIO;
+	if (error == 0 && six_portal_authorize_value(table, &response,
+	    SIX_PORTAL_OPERATION_INPUT, rights, wrong_scope, NULL) != ENOTCAPABLE)
+		error = EIO;
+	if (error == 0)
+		error = six_portal_authorize_value(table, &response,
+		    SIX_PORTAL_OPERATION_INPUT, rights, scope, NULL);
+	if (error == 0) {
+		replay_error = six_portal_authorize_value(table, &response,
+		    SIX_PORTAL_OPERATION_INPUT, rights, scope, NULL);
+		if (replay_error != EBADF && replay_error != ESTALE)
+			error = EIO;
+	}
+	if (error == 0)
+		error = six_portal_test_request(table, SIX_PORTAL_OPERATION_DEVICE,
+		    SIX_RIGHT_DEVICE_READ | SIX_RIGHT_GPU_RENDER, scope,
+		    &stale_request, &stale_nonce);
+	if (error == 0) {
+		table->sht_policy_epoch++;
+		if (six_portal_complete_table(table, &stale_request, stale_nonce,
+		    SIX_PORTAL_DECISION_DENY, 0) != ESTALE)
+			error = EIO;
+		table->sht_policy_epoch--;
+		(void)six_handle_close_value(table, &stale_request);
+	}
+	six_handle_table_drop(cross);
+	six_handle_table_drop(table);
+	return (error);
+}
+
+static int
 six_handle_authority_race_tests(void)
 {
 	int error;
@@ -5206,6 +9317,14 @@ six_handle_authority_race_main(void)
 		printf("SIX_S2_DOMAIN_KERNEL_FAIL error=%d\n", error);
 		atomic_store_rel_int(&six_domain_control_status, 2);
 	}
+
+	error = six_portal_kernel_tests();
+	if (error == 0)
+		printf("SIX_S8_PORTAL_OK identity=kernel nonce=kernel one_shot=1 "
+		    "rights=subset scope=bound stale=denied cross_domain=denied "
+		    "audit=sanitized\n");
+	else
+		printf("SIX_S8_PORTAL_FAIL error=%d\n", error);
 
 	error = six_handle_authority_race_tests();
 	if (error == 0) {

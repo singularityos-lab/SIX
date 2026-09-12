@@ -73,7 +73,8 @@ static unsigned char six_pcr[VE_PCR_MAX][br_sha256_SIZE];
  * before the kernel is executed.  When unset (host tools, tests) the
  * software banks are still maintained but nothing external is touched.
  */
-static int  (*pcr_hwextend)(int, const unsigned char *, size_t, const char *);
+static int  (*pcr_hwextend)(int, const unsigned char *, size_t,
+    const unsigned char *, size_t, const char *);
 static void (*pcr_finalize)(void);
 
 /**
@@ -81,7 +82,7 @@ static void (*pcr_finalize)(void);
  */
 void
 ve_pcr_hwextend_set(int (*fn)(int, const unsigned char *, size_t,
-    const char *))
+    const unsigned char *, size_t, const char *))
 {
 	pcr_hwextend = fn;
 }
@@ -129,7 +130,7 @@ ve_pcr_extend(int pcr, const unsigned char *data, size_t dlen,
 	md->out(&ctx.vtable, six_pcr[pcr]);
 
 	if (pcr_hwextend != NULL)
-		return (pcr_hwextend(pcr, data, dlen, desc));
+		return (pcr_hwextend(pcr, data, dlen, dg, sizeof(dg), desc));
 	return (0);
 }
 

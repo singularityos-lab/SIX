@@ -135,3 +135,204 @@
 	    _In_ const struct six_handle *ticket
 	);
 }
+21	AUE_NULL	STD|CAPENABLED {
+	int six_sxi_image_admit(
+	    _In_z_ const char *admission_path,
+	    _Out_ struct six_handle *image,
+	    uint32_t size
+	);
+}
+22	AUE_NULL	STD|CAPENABLED {
+	int six_file_from_seal(
+	    _In_ const struct six_handle *seal,
+	    uint64_t rights,
+	    _Out_ struct six_handle *file,
+	    uint32_t size
+	);
+}
+23	AUE_NULL	STD|CAPENABLED {
+	int six_file_read(
+	    _In_ const struct six_handle *file,
+	    _Inout_ struct six_file_io_desc *io,
+	    uint32_t size
+	);
+}
+24	AUE_NULL	STD|CAPENABLED {
+	int six_state_admit(
+	    _In_z_ const char *path,
+	    uint64_t rights,
+	    _Out_ struct six_handle *state,
+	    uint32_t size
+	);
+}
+25	AUE_NULL	STD|CAPENABLED {
+	int six_file_write(
+	    _In_ const struct six_handle *state,
+	    _Inout_ struct six_file_io_desc *io,
+	    uint32_t size
+	);
+}
+26	AUE_NULL	STD|CAPENABLED {
+	int six_file_stat(
+	    _In_ const struct six_handle *file,
+	    _Out_ struct six_file_info *info,
+	    uint32_t size
+	);
+}
+27	AUE_NULL	STD|CAPENABLED {
+	int six_connection_send(
+	    _In_ const struct six_handle *connection,
+	    _Inout_ struct six_network_io_desc *io,
+	    uint32_t size
+	);
+}
+28	AUE_NULL	STD|CAPENABLED {
+	int six_connection_receive(
+	    _In_ const struct six_handle *connection,
+	    _Inout_ struct six_network_io_desc *io,
+	    uint32_t size
+	);
+}
+29	AUE_NULL	STD|CAPENABLED {
+	int six_network_endpoint_query(
+	    _In_ const struct six_handle *network,
+	    _Out_ struct six_endpoint_policy *endpoint,
+	    uint32_t size
+	);
+}
+30	AUE_NULL	STD|CAPENABLED {
+	int six_listener_accept(
+	    _In_ const struct six_handle *listener,
+	    _Out_ struct six_handle *connection,
+	    uint32_t size
+	);
+}
+31	AUE_NULL	STD|CAPENABLED {
+	int six_portal_request_create(
+	    _In_ const struct six_portal_request_desc *desc,
+	    _Out_ struct six_handle *request,
+	    uint32_t size
+	);
+}
+32	AUE_NULL	STD|CAPENABLED {
+	int six_portal_response_take(
+	    _In_ const struct six_handle *response,
+	    _Out_ struct six_portal_response_info *info,
+	    uint32_t size
+	);
+}
+33	AUE_NULL	STD|CAPENABLED {
+	int six_portal_response_collect(
+	    _In_ const struct six_handle *request,
+	    _Out_ struct six_handle *response,
+	    uint32_t size
+	);
+}
+34	AUE_NULL	STD|CAPENABLED {
+	int six_portal_broker_register(
+	    _In_ const struct six_handle *task,
+	    uint64_t seat,
+	    uint64_t session
+	);
+}
+35	AUE_NULL	STD|CAPENABLED {
+	int six_portal_session_update(
+	    uint64_t focus,
+	    uint32_t flags
+	);
+}
+36	AUE_NULL	STD|CAPENABLED {
+	int six_portal_request_route(
+	    _In_ const struct six_handle *task,
+	    _In_ const struct six_handle *request,
+	    _In_ const struct six_handle *broker
+	);
+}
+37	AUE_NULL	STD|CAPENABLED {
+	int six_portal_prompt_read(
+	    _In_ const struct six_handle *task,
+	    _In_ const struct six_handle *request,
+	    _Out_ struct six_portal_prompt_info *info,
+	    uint32_t size
+	);
+}
+38	AUE_NULL	STD|CAPENABLED {
+	int six_portal_prompt_resolve(
+	    _In_ const struct six_handle *task,
+	    _In_ const struct six_handle *request,
+	    _In_ const struct six_portal_decision_desc *decision,
+	    uint32_t size
+	);
+}
+39	AUE_NULL	STD|CAPENABLED {
+	int six_handle_send(
+	    _In_ const struct six_handle *task,
+	    _In_ const struct six_handle_message_desc *message,
+	    uint32_t size
+	);
+}
+40	AUE_NULL	STD|CAPENABLED {
+	int six_handle_receive(
+	    _Out_ struct six_handle_message_info *message,
+	    uint32_t size
+	);
+}
+41	AUE_NULL	STD|CAPENABLED {
+	int six_clock_create(
+	    uint32_t kind,
+	    uint64_t rights,
+	    _Out_ struct six_handle *clock,
+	    uint32_t size
+	);
+}
+42	AUE_NULL	STD|CAPENABLED {
+	int six_clock_read(
+	    _In_ const struct six_handle *clock,
+	    _Out_ struct six_clock_info *info,
+	    uint32_t size
+	);
+}
+43	AUE_NULL	STD|CAPENABLED {
+	int six_random_create(
+	    uint64_t rights,
+	    _Out_ struct six_handle *random,
+	    uint32_t size
+	);
+}
+44	AUE_NULL	STD|CAPENABLED {
+	int six_random_read(
+	    _In_ const struct six_handle *random,
+	    _Out_ void *buffer,
+	    uint32_t size
+	);
+}
+45	AUE_NULL	STD|CAPENABLED {
+	int six_timer_create(
+	    _In_ const struct six_handle *clock,
+	    uint64_t rights,
+	    _Out_ struct six_handle *timer,
+	    uint32_t size
+	);
+}
+46	AUE_NULL	STD|CAPENABLED {
+	int six_timer_arm(
+	    _In_ const struct six_handle *timer,
+	    _In_ const struct six_timer_arm_desc *desc,
+	    uint32_t size
+	);
+}
+47	AUE_NULL	STD|CAPENABLED {
+	int six_timer_take(
+	    _In_ const struct six_handle *timer,
+	    _Out_ struct six_timer_info *info,
+	    uint32_t size
+	);
+}
+48	AUE_NULL	STD|CAPENABLED {
+	int six_wait_many(
+	    _In_ const struct six_wait_entry *entries,
+	    uint32_t count,
+	    _In_opt_ const struct six_handle *cancel,
+	    _Out_ struct six_wait_result *result
+	);
+}

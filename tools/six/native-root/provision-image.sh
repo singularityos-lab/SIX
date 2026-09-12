@@ -21,6 +21,28 @@ if [ "$gate_mode" = compat-launch ]; then
 	test -f "$media/compat-image"
 	test -n "$compat_image_sha256"
 fi
+if [ "$gate_mode" = sxi-launch ]; then
+	for artifact in sxi-admission sxi-entry sxi-manifest sxi-publisher; do
+		test -f "$media/$artifact"
+	done
+	test -n "$sxi_admission_sha256"
+	test -n "$sxi_entry_sha256"
+	test -n "$sxi_manifest_sha256"
+	test -n "$sxi_publisher_sha256"
+	case "$sxi_entry_path" in
+	/usr/local/libexec/*)
+		sxi_entry_name=${sxi_entry_path#/usr/local/libexec/}
+		case "$sxi_entry_name" in
+		''|*/*|*[!A-Za-z0-9._-]*)
+			exit 1
+			;;
+		esac
+		;;
+	*)
+		exit 1
+		;;
+	esac
+fi
 
 verify_kernel_stage()
 {
@@ -104,16 +126,42 @@ test "$(/usr/sbin/diskinfo "/dev/$target" | \
 /sbin/mount -t ufs /dev/gpt/six-root "$root"
 /sbin/mount_msdosfs /dev/gpt/six-efi "$efi"
 
+/bin/mkdir -p "$root/.attribute/system"
+if [ ! -e "$root/.attribute/system/six" ]; then
+	/usr/sbin/extattrctl initattr 64 "$root/.attribute/system/six"
+fi
+/bin/chmod 0600 "$root/.attribute/system/six"
+
 /bin/rm -r "$root/boot"
 /bin/cp -Rp "$media/boot" "$root/boot"
 /bin/mkdir -p "$root/usr/local/libexec" "$efi/EFI/BOOT"
 /bin/cp -p "$media/root-image" \
     "$root/usr/local/libexec/six-native-root"
 /bin/chmod 0555 "$root/usr/local/libexec/six-native-root"
+if [ "$gate_mode" = atom ]; then
+	/bin/mkdir -p "$root/var/db"
+	: > "$root/var/db/six-state-test"
+	/bin/chmod 0600 "$root/var/db/six-state-test"
+fi
 if [ "$gate_mode" = compat-launch ]; then
 	/bin/cp -p "$media/compat-image" \
 	    "$root/usr/local/libexec/six-compat-target"
 	/bin/chmod 0555 "$root/usr/local/libexec/six-compat-target"
+fi
+if [ "$gate_mode" = sxi-launch ]; then
+	/bin/mkdir -p "$root/usr/local/share/six-sxi"
+	/bin/cp -p "$media/sxi-admission" \
+	    "$root/usr/local/libexec/six-sxi-admission"
+	/bin/cp -p "$media/sxi-entry" \
+	    "$root$sxi_entry_path"
+	/bin/cp -p "$media/sxi-manifest" \
+	    "$root/usr/local/share/six-sxi/Manifest.cose"
+	/bin/cp -p "$media/sxi-publisher" \
+	    "$root/usr/local/share/six-sxi/Publisher.certs"
+	/bin/chmod 0444 "$root/usr/local/libexec/six-sxi-admission" \
+	    "$root/usr/local/share/six-sxi/Manifest.cose" \
+	    "$root/usr/local/share/six-sxi/Publisher.certs"
+	/bin/chmod 0555 "$root$sxi_entry_path"
 fi
 /bin/cp -p "$media/six.manifest" "$media/six.manifest.sig" \
     "$media/six.manifest.certs" "$root/boot/"
@@ -143,6 +191,20 @@ if [ "$gate_mode" = compat-launch ]; then
 	test "$(/sbin/sha256 -q \
 	    "$root/usr/local/libexec/six-compat-target")" = \
 	    "$compat_image_sha256"
+fi
+if [ "$gate_mode" = sxi-launch ]; then
+	test "$(/sbin/sha256 -q \
+	    "$root/usr/local/libexec/six-sxi-admission")" = \
+	    "$sxi_admission_sha256"
+	test "$(/sbin/sha256 -q \
+	    "$root$sxi_entry_path")" = \
+	    "$sxi_entry_sha256"
+	test "$(/sbin/sha256 -q \
+	    "$root/usr/local/share/six-sxi/Manifest.cose")" = \
+	    "$sxi_manifest_sha256"
+	test "$(/sbin/sha256 -q \
+	    "$root/usr/local/share/six-sxi/Publisher.certs")" = \
+	    "$sxi_publisher_sha256"
 fi
 test "$(/sbin/sha256 -q "$root/boot/six.manifest")" = \
     "$manifest_sha256"

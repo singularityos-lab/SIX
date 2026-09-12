@@ -171,6 +171,8 @@ six_mts_migrate_object(vm_object_t object, int tier)
 		m = vm_page_lookup(object, pindex);
 		if (m == NULL)
 			continue;
+		if (vm_page_domain(m) == tier)
+			continue;
 		if (six_mts_migrate_page(object, m, tier) == 0)
 			migrated++;
 	}

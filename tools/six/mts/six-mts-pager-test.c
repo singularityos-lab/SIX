@@ -36,6 +36,7 @@
 SIX_MTS_RACED(six_mts_page_inserted, "P1b insert phase and mixed phase");
 SIX_MTS_RACED(six_mts_page_removed, "P1b remove phase and mixed phase");
 SIX_MTS_RACED(six_mts_charged, "P1b mixed phase concurrent reader");
+SIX_MTS_RACED(six_mts_page_reserve, "P1b insert phase and mixed phase");
 
 #define	N_THREADS	8
 #define	N_OPS		2000
@@ -72,6 +73,7 @@ test_p1a(void)
 
 	for (k = 0; k < pages; k++) {
 		m = six_mts_page_create(k);
+		(void)six_mts_page_reserve(object, k);
 		six_mts_page_inserted(object, m);
 		six_mts_page_destroy(m);
 	}
@@ -113,8 +115,10 @@ p1b_insert_worker(void *arg)
 	ctx = arg;
 	page.pindex = 0;
 	(void)pthread_barrier_wait(&ctx->barrier);
-	for (i = 0; i < ctx->ops; i++)
+	for (i = 0; i < ctx->ops; i++) {
+		(void)six_mts_page_reserve(ctx->object, page.pindex);
 		six_mts_page_inserted(ctx->object, &page);
+	}
 	return (NULL);
 }
 
@@ -146,6 +150,7 @@ p1b_mixed_worker(void *arg)
 	page.pindex = 0;
 	(void)pthread_barrier_wait(&ctx->barrier);
 	for (i = 0; i < ctx->ops; i++) {
+		(void)six_mts_page_reserve(ctx->object, page.pindex);
 		six_mts_page_inserted(ctx->object, &page);
 		(void)six_mts_charged(sc);
 		six_mts_page_removed(ctx->object, &page);
@@ -275,6 +280,8 @@ test_p2a(void)
 	for (k = 0; k < limit_pages; k++) {
 		if (!six_mts_can_alloc_page(object, k))
 			admitted = 0;
+		if (!six_mts_page_reserve(object, k))
+			admitted = 0;
 		m = six_mts_page_create(k);
 		six_mts_page_inserted(object, m);
 		six_mts_page_destroy(m);
@@ -330,6 +337,7 @@ test_p2b(void)
 	domain = six_mts_domain_create(5, 1, limit_pages * PAGE_SIZE);
 	object = six_mts_object_create(limit_pages + 1, domain, 1);
 	for (k = 0; k < limit_pages; k++) {
+		(void)six_mts_page_reserve(object, k);
 		m = six_mts_page_create(k);
 		six_mts_page_inserted(object, m);
 		six_mts_page_destroy(m);
@@ -367,11 +375,81 @@ test_p2c(void)
 	six_mts_object_set_backed(object, 0, 1);
 	before = six_mts_charged(sc);
 	page.pindex = 0;
+	(void)six_mts_page_reserve(object, page.pindex);
 	six_mts_page_inserted(object, &page);
 	CHECK(six_mts_charged(sc) == before,
 	    "P2c: inserting an already-backed page is not charged again");
 
 	six_mts_object_destroy(object);
+	six_mts_domain_destroy(domain);
+}
+
+/* ------------------------------------------------------------------ */
+/* P2d -- authoritative reservation and fail-closed bindings.          */
+/* ------------------------------------------------------------------ */
+static void
+test_p2d(void)
+{
+	struct six_domain *domain;
+	struct six_mts_softc *sc;
+	vm_object_t candidate, consumer, stale, missing, unmanaged;
+	struct six_mts_vm_page page;
+
+	domain = six_mts_domain_create(9, 1, PAGE_SIZE);
+	candidate = six_mts_object_create(2, domain, 1);
+	consumer = six_mts_object_create(1, domain, 1);
+
+	CHECK(six_mts_can_alloc_page(candidate, 0) == TRUE,
+	    "P2d: advisory check sees the final free page");
+	CHECK(six_mts_page_reserve(consumer, 0) == TRUE,
+	    "P2d: a competing object acquires the final page atomically");
+	page.pindex = 0;
+	six_mts_page_inserted(consumer, &page);
+	CHECK(six_mts_page_reserve(candidate, 0) == FALSE,
+	    "P2d: authoritative reserve closes the admission race");
+	sc = candidate->un_pager.swp.swp_priv;
+	CHECK(six_mts_charged(sc) == 0,
+	    "P2d: a refused reservation leaves no local charge");
+	CHECK(six_mts_can_alloc_page(candidate, 0) == FALSE,
+	    "P2d: advisory check observes the consumed budget");
+
+	six_mts_object_set_backed(consumer, 0, 1);
+	six_mts_domain_set_state(domain, SIX_DOMAIN_REVOKING);
+	CHECK(six_mts_can_alloc_page(consumer, 0) == FALSE,
+	    "P2d: a backed page is refused after domain revocation");
+	CHECK(six_mts_page_reserve(consumer, 0) == FALSE,
+	    "P2d: reserve fails closed after domain revocation");
+	six_mts_domain_set_state(domain, SIX_DOMAIN_ACTIVE);
+
+	stale = six_mts_object_create(1, domain, 2);
+	CHECK(six_mts_can_alloc_page(stale, 0) == FALSE,
+	    "P2d: advisory check rejects a stale generation");
+	CHECK(six_mts_page_reserve(stale, 0) == FALSE,
+	    "P2d: reserve rejects a stale generation");
+
+	missing = six_mts_object_create(1, NULL, 0);
+	sc = missing->un_pager.swp.swp_priv;
+	sc->sm_flags |= SIX_MTS_SOFTC_MANAGED;
+	CHECK(six_mts_can_alloc_page(missing, 0) == FALSE,
+	    "P2d: managed object without a domain fails closed");
+	CHECK(six_mts_page_reserve(missing, 0) == FALSE,
+	    "P2d: managed reservation without a domain fails closed");
+
+	unmanaged = six_mts_object_create(1, NULL, 0);
+	CHECK(six_mts_can_alloc_page(unmanaged, 0) == TRUE,
+	    "P2d: unmanaged object keeps the base pager behavior");
+	CHECK(six_mts_page_reserve(unmanaged, 0) == TRUE,
+	    "P2d: unmanaged object needs no domain reservation");
+	CHECK(six_mts_can_alloc_page(candidate, 2) == FALSE,
+	    "P2d: advisory check rejects an out-of-range pindex");
+	CHECK(six_mts_page_reserve(candidate, 2) == FALSE,
+	    "P2d: reserve rejects an out-of-range pindex");
+
+	six_mts_object_destroy(unmanaged);
+	six_mts_object_destroy(missing);
+	six_mts_object_destroy(stale);
+	six_mts_object_destroy(candidate);
+	six_mts_object_destroy(consumer);
 	six_mts_domain_destroy(domain);
 }
 
@@ -688,6 +766,7 @@ main(void)
 	test_p2a();
 	test_p2b();
 	test_p2c();
+	test_p2d();
 	test_p3a();
 	test_p3b();
 	test_p4a();
@@ -706,6 +785,7 @@ main(void)
 		return (1);
 	}
 	(void)printf("SIX_MTS_PAGER_OK checks=%d p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 "
-	    "p2c=1 p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0\n", six_mts_checks);
+	    "p2c=1 p2d=1 p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0\n",
+	    six_mts_checks);
 	return (0);
 }

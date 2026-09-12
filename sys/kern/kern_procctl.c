@@ -335,6 +335,10 @@ reap_kill_proc_locked(struct reap_kill_proc_work *w)
 
 	error = cr_cansignal(w->cr, w->target, w->rk->rk_sig);
 	if (error != 0) {
+#ifdef SIX
+		if (!reap_six_observable(w->target))
+			return;
+#endif
 		/*
 		 * Hide ESRCH errors to ensure that this function
 		 * cannot be used as an oracle for process visibility.
@@ -440,10 +444,17 @@ reap_kill_children(struct thread *td, struct proc *reaper,
 		if ((p2->p_flag2 & P2_WEXIT) == 0) {
 			error1 = p_cansignal(td, p2, rk->rk_sig);
 			if (error1 != 0) {
+#ifdef SIX
+				if (reap_six_observable(p2) && *error == ESRCH) {
+					rk->rk_fpid = p2->p_pid;
+					*error = error1;
+				}
+#else
 				if (*error == ESRCH) {
 					rk->rk_fpid = p2->p_pid;
 					*error = error1;
 				}
+#endif
 
 				/*
 				 * Do not end the loop on error,

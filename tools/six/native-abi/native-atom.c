@@ -15,9 +15,20 @@ static struct six_handle task_handle;
 static struct six_handle derived_task_handle;
 static struct six_handle restricted_image_handle;
 static struct six_handle revocable_image_handle;
+#ifdef SIX_SXI_RUNTIME_TEST
+static struct six_handle sxi_image_handle;
+#endif
 static struct six_handle seal_handle;
 static struct six_handle derived_seal_handle;
 static struct six_handle replacement_seal_handle;
+static struct six_handle file_handle;
+static struct six_handle derived_file_handle;
+static struct six_handle state_handle;
+static struct six_handle derived_state_handle;
+static struct six_file_io_desc file_io;
+static struct six_file_info file_info;
+static uint8_t file_buffer[16];
+static uint8_t state_buffer[16];
 
 #if defined(__amd64__)
 static uint32_t
@@ -125,14 +136,25 @@ six_handle_revoke(const struct six_handle *handle)
 }
 
 static uint32_t
-six_task_replace(void)
+six_task_replace(const struct six_handle *image)
 {
 
 	return (six_call4(SIX_SYS_six_task_replace,
-	    (uint64_t)(uintptr_t)&task_info.sti_image,
+	    (uint64_t)(uintptr_t)image,
 	    (uint64_t)(uintptr_t)&replace_desc, SIX_TASK_REPLACE_DESC_SIZE, 0,
 	    0));
 }
+
+#ifdef SIX_SXI_RUNTIME_TEST
+static uint32_t
+six_sxi_image_admit(const char *path, struct six_handle *image)
+{
+
+	return (six_call4(SIX_SYS_six_sxi_image_admit,
+	    (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)image,
+	    SIX_HANDLE_SIZE, 0, 0));
+}
+#endif
 
 static uint32_t
 six_task_clone(uint64_t *role)
@@ -169,6 +191,53 @@ six_seal_consume(const struct six_handle *seal, uint32_t size)
 
 	return (six_call4(SIX_SYS_six_seal_consume,
 	    (uint64_t)(uintptr_t)seal, (uint64_t)(uintptr_t)&seal_info, size,
+	    0, 0));
+}
+
+static uint32_t
+six_file_from_seal(const struct six_handle *seal, uint64_t rights,
+    struct six_handle *file, uint32_t size)
+{
+
+	return (six_call4(SIX_SYS_six_file_from_seal,
+	    (uint64_t)(uintptr_t)seal, rights, (uint64_t)(uintptr_t)file,
+	    size, 0));
+}
+
+static uint32_t
+six_file_read(const struct six_handle *file, uint32_t size)
+{
+
+	return (six_call4(SIX_SYS_six_file_read,
+	    (uint64_t)(uintptr_t)file, (uint64_t)(uintptr_t)&file_io, size,
+	    0, 0));
+}
+
+static uint32_t
+six_state_admit(const char *path, uint64_t rights, struct six_handle *state,
+    uint32_t size)
+{
+
+	return (six_call4(SIX_SYS_six_state_admit,
+	    (uint64_t)(uintptr_t)path, rights, (uint64_t)(uintptr_t)state,
+	    size, 0));
+}
+
+static uint32_t
+six_file_write(const struct six_handle *state, uint32_t size)
+{
+
+	return (six_call4(SIX_SYS_six_file_write,
+	    (uint64_t)(uintptr_t)state, (uint64_t)(uintptr_t)&file_io, size,
+	    0, 0));
+}
+
+static uint32_t
+six_file_stat(const struct six_handle *file, uint32_t size)
+{
+
+	return (six_call4(SIX_SYS_six_file_stat,
+	    (uint64_t)(uintptr_t)file, (uint64_t)(uintptr_t)&file_info, size,
 	    0, 0));
 }
 
@@ -275,6 +344,106 @@ six_atom_seal_test(uint64_t principal_id, uint64_t domain_id)
 	    SIX_SEAL_INFO_SIZE) != 0 ||
 	    six_handle_close(&replacement_seal_handle) != 0)
 		six_exit(123);
+	if (six_image_seal(&task_info.sti_image, &seal_handle,
+	    SIX_HANDLE_SIZE) != 0 ||
+	    six_file_from_seal(&task_info.sti_image, SIX_RIGHTS_FILE_SEALED,
+	    &file_handle, SIX_HANDLE_SIZE) != SIX_STATUS_WRONG_OBJECT ||
+	    six_file_from_seal(&seal_handle, SIX_RIGHT_FILE_WRITE,
+	    &file_handle, SIX_HANDLE_SIZE) != SIX_STATUS_INVALID_ARGUMENT ||
+	    six_file_from_seal(&seal_handle, SIX_RIGHTS_FILE_SEALED,
+	    &file_handle, SIX_HANDLE_SIZE - 1) !=
+	    SIX_STATUS_INVALID_ARGUMENT ||
+	    six_file_from_seal(&seal_handle, SIX_RIGHTS_FILE_SEALED,
+	    &file_handle, SIX_HANDLE_SIZE) != 0 ||
+	    six_handle_query(&file_handle) != 0 ||
+	    handle_info.shi_type != SIX_OBJECT_FILE ||
+	    handle_info.shi_rights != SIX_RIGHTS_FILE_SEALED)
+		six_exit(124);
+	file_io.sfi_size = SIX_FILE_IO_DESC_SIZE;
+	file_io.sfi_buffer = (uint64_t)(uintptr_t)file_buffer;
+	file_io.sfi_length = sizeof(file_buffer);
+	if (six_file_read(&file_handle, SIX_FILE_IO_DESC_SIZE - 1) !=
+	    SIX_STATUS_INVALID_ARGUMENT ||
+	    six_file_read(&file_handle, SIX_FILE_IO_DESC_SIZE) != 0 ||
+	    file_io.sfi_actual != sizeof(file_buffer) ||
+	    file_buffer[0] != 0x7f || file_buffer[1] != 'E' ||
+	    file_buffer[2] != 'L' || file_buffer[3] != 'F')
+		six_exit(125);
+	if (six_handle_derive(&file_handle, SIX_RIGHT_FILE_READ,
+	    &derived_file_handle) != 0 ||
+	    six_handle_query(&derived_file_handle) != SIX_STATUS_RIGHTS_DENIED ||
+	    six_handle_revoke(&file_handle) != 0)
+		six_exit(126);
+	file_io.sfi_actual = 0;
+	if (six_file_read(&derived_file_handle, SIX_FILE_IO_DESC_SIZE) !=
+	    SIX_STATUS_REVOKED ||
+	    six_handle_close(&derived_file_handle) != 0 ||
+	    six_handle_close(&file_handle) != 0 ||
+	    six_handle_close(&seal_handle) != 0)
+		six_exit(127);
+}
+
+static void
+six_atom_state_test(void)
+{
+	static const char path[] = "/var/db/six-state-test";
+	uint32_t i, status;
+
+	if (six_state_admit(path, SIX_RIGHT_FILE_EXEC, &state_handle,
+	    SIX_HANDLE_SIZE) != SIX_STATUS_INVALID_ARGUMENT ||
+	    six_state_admit(path, SIX_RIGHTS_FILE_STATE, &state_handle,
+	    SIX_HANDLE_SIZE - 1) != SIX_STATUS_INVALID_ARGUMENT)
+		six_exit(128);
+	status = six_state_admit(path, SIX_RIGHTS_FILE_STATE, &state_handle,
+	    SIX_HANDLE_SIZE);
+	if (status != 0)
+		six_exit(status);
+	if (six_handle_query(&state_handle) != 0 ||
+	    handle_info.shi_type != SIX_OBJECT_STATE ||
+	    handle_info.shi_rights != SIX_RIGHTS_FILE_STATE)
+		six_exit(135);
+	if (six_file_stat(&state_handle, SIX_FILE_INFO_SIZE - 1) !=
+	    SIX_STATUS_INVALID_ARGUMENT ||
+	    six_file_stat(&state_handle, SIX_FILE_INFO_SIZE) != 0 ||
+	    file_info.sfi_size != SIX_FILE_INFO_SIZE ||
+	    file_info.sfi_flags != SIX_FILE_INFO_STATE ||
+	    file_info.sfi_class != SIX_FILE_CLASS_STATE ||
+	    file_info.sfi_policy_epoch == 0 || file_info.sfi_reserved0 != 0 ||
+	    file_info.sfi_reserved != 0)
+		six_exit(129);
+	for (i = 0; i < sizeof(state_buffer); i++)
+		state_buffer[i] = (uint8_t)(0xa0 + i);
+	file_io.sfi_size = SIX_FILE_IO_DESC_SIZE;
+	file_io.sfi_offset = 0;
+	file_io.sfi_buffer = (uint64_t)(uintptr_t)state_buffer;
+	file_io.sfi_length = sizeof(state_buffer);
+	file_io.sfi_actual = 0;
+	if (six_file_write(&task_info.sti_image, SIX_FILE_IO_DESC_SIZE) !=
+	    SIX_STATUS_WRONG_OBJECT ||
+	    six_file_write(&state_handle, SIX_FILE_IO_DESC_SIZE) != 0 ||
+	    file_io.sfi_actual != sizeof(state_buffer))
+		six_exit(130);
+	for (i = 0; i < sizeof(state_buffer); i++)
+		state_buffer[i] = 0;
+	file_io.sfi_actual = 0;
+	if (six_file_read(&state_handle, SIX_FILE_IO_DESC_SIZE) != 0 ||
+	    file_io.sfi_actual != sizeof(state_buffer))
+		six_exit(131);
+	for (i = 0; i < sizeof(state_buffer); i++) {
+		if (state_buffer[i] != (uint8_t)(0xa0 + i))
+			six_exit(132);
+	}
+	if (six_handle_derive(&state_handle, SIX_RIGHT_FILE_READ |
+	    SIX_RIGHT_FILE_STAT, &derived_state_handle) != 0 ||
+	    six_handle_revoke(&state_handle) != 0)
+		six_exit(133);
+	file_io.sfi_actual = 0;
+	if (six_file_read(&derived_state_handle, SIX_FILE_IO_DESC_SIZE) !=
+	    SIX_STATUS_REVOKED || six_file_stat(&derived_state_handle,
+	    SIX_FILE_INFO_SIZE) != SIX_STATUS_REVOKED ||
+	    six_handle_close(&derived_state_handle) != 0 ||
+	    six_handle_close(&state_handle) != 0)
+		six_exit(134);
 }
 
 static __attribute__((noreturn)) void
@@ -282,6 +451,9 @@ six_atom_worker(uint64_t attempt, uint64_t image_id, uint64_t principal_id,
     uint64_t domain_id)
 {
 	uint64_t role;
+#ifdef SIX_SXI_RUNTIME_TEST
+	uint32_t status;
+#endif
 
 	if (six_task_query() != 0 || task_info.sti_generation != 1 ||
 	    task_info.sti_context[0] != SIX_TASK_CONTEXT_ATOM_WORKER ||
@@ -308,6 +480,42 @@ six_atom_worker(uint64_t attempt, uint64_t image_id, uint64_t principal_id,
 	clone_desc.stc_size = SIX_TASK_CLONE_DESC_SIZE;
 	if (six_task_clone(&role) != SIX_STATUS_RIGHTS_DENIED)
 		six_exit(103);
+#ifdef SIX_SXI_RUNTIME_TEST
+	if (attempt == 2) {
+		status = six_sxi_image_admit(
+		    "/usr/local/share/six-sxi/Manifest.cose",
+		    &sxi_image_handle);
+		if (status != SIX_STATUS_RIGHTS_DENIED)
+			six_exit(150);
+		status = six_sxi_image_admit(
+		    "/usr/local/libexec/six-sxi-admission", &sxi_image_handle);
+		if (status != 0)
+			six_exit(status);
+		status = six_handle_query(&sxi_image_handle);
+		if (status != 0)
+			six_exit(154);
+		if (handle_info.shi_type != SIX_OBJECT_SXI_IMAGE)
+			six_exit(151);
+		if (handle_info.shi_rights != SIX_RIGHTS_SXI_IMAGE)
+			six_exit(152);
+		status = six_handle_derive(&sxi_image_handle, SIX_RIGHT_QUERY,
+		    &restricted_image_handle);
+		if (status != 0)
+			six_exit(155);
+		replace_desc.str_size = SIX_TASK_REPLACE_DESC_SIZE;
+		replace_desc.str_expected_generation = 1;
+		status = six_task_replace(&restricted_image_handle);
+		if (status != SIX_STATUS_RIGHTS_DENIED ||
+		    six_handle_close(&restricted_image_handle) != 0)
+			six_exit(125);
+		replace_desc.str_context[0] = 0x5349585358493031ULL;
+		replace_desc.str_context[1] = principal_id;
+		replace_desc.str_context[2] = domain_id;
+		replace_desc.str_context[3] = image_id;
+		status = six_task_replace(&sxi_image_handle);
+		six_exit(status == 0 ? 126 : 127);
+	}
+#endif
 	six_exit(attempt == 1 ? 42 : 0);
 }
 
@@ -340,7 +548,13 @@ six_atom_parent(void)
 	    handle_info.shi_type != SIX_OBJECT_POWER ||
 	    handle_info.shi_rights != SIX_RIGHTS_POWER_ALL)
 		six_exit(104);
+#ifndef SIX_SXI_RUNTIME_TEST
 	six_atom_seal_test(principal_id, domain_id);
+	six_atom_state_test();
+#else
+	(void)six_atom_seal_test;
+	(void)six_atom_state_test;
+#endif
 
 	for (attempt = 1; attempt <= 2; attempt++) {
 		clone_desc.stc_size = SIX_TASK_CLONE_DESC_SIZE;
@@ -370,18 +584,26 @@ six_atom_parent(void)
 		    six_handle_close(&derived_task_handle) != 0)
 			six_exit(107);
 		if (six_task_wait(&task_handle, SIX_TASK_WAIT_INFO_SIZE - 1) !=
-		    SIX_STATUS_INVALID_ARGUMENT ||
-		    six_task_wait(&task_handle, SIX_TASK_WAIT_INFO_SIZE) != 0 ||
-		    wait_info.swi_size != SIX_TASK_WAIT_INFO_SIZE ||
-		    wait_info.swi_flags != 0 ||
-		    wait_info.swi_reason != SIX_TASK_WAIT_EXITED ||
-		    wait_info.swi_status != (attempt == 1 ? 42 : 0) ||
-		    wait_info.swi_reserved[0] != 0 ||
-		    wait_info.swi_reserved[1] != 0 ||
-		    six_task_wait(&task_handle, SIX_TASK_WAIT_INFO_SIZE) !=
-		    SIX_STATUS_STALE_HANDLE ||
-		    six_handle_close(&task_handle) != 0)
-			six_exit(108);
+		    SIX_STATUS_INVALID_ARGUMENT)
+			six_exit(140);
+		if (six_task_wait(&task_handle, SIX_TASK_WAIT_INFO_SIZE) != 0)
+			six_exit(141);
+		if (wait_info.swi_size != SIX_TASK_WAIT_INFO_SIZE)
+			six_exit(142);
+		if (wait_info.swi_flags != 0)
+			six_exit(143);
+		if (wait_info.swi_reason != SIX_TASK_WAIT_EXITED)
+			six_exit(144);
+		if (wait_info.swi_status != (attempt == 1 ? 42 : 0))
+			six_exit(attempt == 1 ? 145 : wait_info.swi_status);
+		if (wait_info.swi_reserved[0] != 0 ||
+		    wait_info.swi_reserved[1] != 0)
+			six_exit(147);
+		if (six_task_wait(&task_handle, SIX_TASK_WAIT_INFO_SIZE) !=
+		    SIX_STATUS_STALE_HANDLE)
+			six_exit(148);
+		if (six_handle_close(&task_handle) != 0)
+			six_exit(149);
 	}
 	if (six_system_poweroff() != 0)
 		six_exit(109);
@@ -400,7 +622,7 @@ _start(void)
 		replace_desc.str_context[0] = SIX_TASK_CONTEXT_ATOM_MAGIC;
 		replace_desc.str_context[1] = SIX_TASK_CONTEXT_ATOM_SERVICES;
 		replace_desc.str_context[2] = SIX_TASK_CONTEXT_ATOM_RESTARTS;
-		if (six_task_replace() != 0)
+		if (six_task_replace(&task_info.sti_image) != 0)
 			six_exit(112);
 		six_exit(113);
 	}

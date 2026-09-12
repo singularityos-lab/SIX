@@ -18,9 +18,9 @@ case "$repeats" in
 		;;
 esac
 
-expected='SIX_S2_DOMAIN_OK checks=3855 control=1 stale=1 '
+expected='SIX_S2_DOMAIN_OK checks=3894 control=1 stale=1 '
 expected="${expected}epoch_precheck=1 epoch=1 "
-expected="${expected}request_race=1 budget=1 release_races=1 teardown=1 "
+expected="${expected}request_race=1 budget=1 release_races=1 bidirectional_churn=1 teardown=1 "
 expected="${expected}rollback=1 reuse=1 "
 expected="${expected}successor_single_use=1 "
 expected="${expected}successor_race=1 leaked=0"
@@ -62,20 +62,44 @@ import pathlib
 import sys
 
 source = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
-old = """\tif (atomic_cmpset_acq_int(&request->sdr_state,
-\t    SIX_DOMAIN_REQUEST_PENDING, SIX_DOMAIN_REQUEST_RETIRING))
-\t\treturn (0);
+old = """\tmtx_assert(&domain->sdm_lock, MA_OWNED);
+\tstate = atomic_load_acq_int(&request->sdr_state);
+\tif (state != SIX_DOMAIN_REQUEST_PENDING)
+\t\treturn (state == SIX_DOMAIN_REQUEST_RETIRING ||
+\t\t    state == SIX_DOMAIN_REQUEST_RETIRED ? EALREADY : EINVAL);
+\tif (request->sdr_domain != domain)
+\t\treturn (EINVAL);
+\tatomic_store_rel_int(&request->sdr_state,
+\t    SIX_DOMAIN_REQUEST_RETIRING);
+\treturn (0);
 """
-new = """\tif (atomic_load_acq_int(&request->sdr_state) ==
-\t    SIX_DOMAIN_REQUEST_PENDING) {
+new = """\t(void)domain;
+\tif (atomic_cmpset_acq_int(&request->sdr_state,
+\t    SIX_DOMAIN_REQUEST_PENDING, SIX_DOMAIN_REQUEST_RETIRING)) {
 \t\tusleep(1000);
-\t\tatomic_store_rel_int(&request->sdr_state,
-\t\t    SIX_DOMAIN_REQUEST_RETIRING);
 \t\treturn (0);
 \t}
+\tstate = atomic_load_acq_int(&request->sdr_state);
+\treturn (state == SIX_DOMAIN_REQUEST_RETIRING ||
+\t    state == SIX_DOMAIN_REQUEST_RETIRED ? EALREADY : EINVAL);
 """
 if source.count(old) != 1:
     raise SystemExit("request claim mutation anchor mismatch")
+source = source.replace(old, new)
+old = """\tmtx_lock(&domain->sdm_lock);
+\terror = six_domain_request_claim(domain, request);
+\tif (error != 0) {
+\t\tmtx_unlock(&domain->sdm_lock);
+\t\treturn (error);
+\t}
+"""
+new = """\terror = six_domain_request_claim(domain, request);
+\tif (error != 0)
+\t\treturn (error);
+\tmtx_lock(&domain->sdm_lock);
+"""
+if source.count(old) != 2:
+    raise SystemExit("request caller mutation anchor mismatch")
 pathlib.Path(sys.argv[2]).write_text(source.replace(old, new), encoding="ascii")
 PY
 SIX_MTS_DOMAIN_SOURCE=$mutant "$root/tools/six/build-mts-domain-tests.sh" \
@@ -197,6 +221,9 @@ done
 # Bring the six_handle.c integration under the object gate for both targets, so
 # the integration is compile-covered by the S2 gate itself rather than only
 # out-of-band.
-for machine in amd64 arm64; do
-	"$root/tools/six/build-kernel-objects.sh" "$machine" "$handle_source"
-done
+if [ "${SIX_MTS_HOST_ONLY:-0}" != 1 ]; then
+	for machine in amd64 arm64; do
+		"$root/tools/six/build-kernel-objects.sh" "$machine" \
+		    "$handle_source"
+	done
+fi

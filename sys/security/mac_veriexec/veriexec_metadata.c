@@ -503,7 +503,7 @@ mac_veriexec_metadata_get_executable_flags(struct ucred *cred, struct proc *p,
  */
 int
 mac_veriexec_metadata_fetch_fingerprint_status(struct vnode *vp,
-    struct vattr *vap, struct thread *td, int check_files)
+    struct vattr *vap, struct thread *td, int check_files, int ioflags)
 {
 	unsigned char digest[MAXFINGERPRINTLEN];
 	struct mac_veriexec_file_info *ip;
@@ -530,7 +530,7 @@ mac_veriexec_metadata_fetch_fingerprint_status(struct vnode *vp,
 			 * evaluate and compare fingerprint
 			 */
 			error = mac_veriexec_fingerprint_check_vnode(vp, ip,
-			    td, vap->va_size, digest);
+			    td, vap->va_size, digest, ioflags);
 			switch (error) {
 			case 0:
 				/* Process flags */

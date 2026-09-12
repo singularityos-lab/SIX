@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MPL-2.0
+#
+# SIX-DEV -- Sinty kernel configuration for arm64 development
+#
+
+include		GENERIC
+
+ident		SIX-DEV
+
+options		SIX
+options		SIX_MTS
+options		MAC_SIX
+options		MAC_VERIEXEC
+options		MAC_VERIEXEC_SHA256
+options		GEOM_VERITY
+options		SIX_TPM
+options		UFS_EXTATTR
+options		UFS_EXTATTR_AUTOSTART
+options		SIX_DEVELOPMENT_NATIVE
+device		mac_veriexec_parser
+device		tpm
+
+makeoptions	NEWVERS_ARGS+="TYPE=SIX REVISION=0.1 BRANCH=DEVELOPMENT"

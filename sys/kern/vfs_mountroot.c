@@ -39,6 +39,7 @@
 
 #include "opt_geom.h"
 #include "opt_rootdevname.h"
+#include "opt_six.h"
 
 #include <sys/param.h>
 #include <sys/conf.h>
@@ -797,7 +798,14 @@ parse_mount(char **conf)
 		ma = mount_arg(ma, "fspath", "/", -1);
 		ma = mount_arg(ma, "from", dev, -1);
 		ma = mount_arg(ma, "errmsg", errmsg, ERRMSGL);
-		ma = mount_arg(ma, "ro", NULL, 0);
+#ifdef SIX_DEVELOPMENT_NATIVE
+		if (!getenv_is_true("vfs.six.development_root_rw")
+#ifdef GEOM_VERITY
+		    || six_root_anchor_configured()
+#endif
+		    )
+#endif
+			ma = mount_arg(ma, "ro", NULL, 0);
 		ma = parse_mountroot_options(ma, opts);
 
 		error = kernel_mount(ma, MNT_ROOTFS);
@@ -1131,6 +1139,8 @@ vfs_mountroot(void)
 			    "provider; refusing to continue", rootdev);
 		printf("mountroot: root %s verified against the compiled "
 		    "anchor\n", rootdev);
+		printf("SIX_ROOT_VERITY_OK provider=%s sequence=%ju\n", rootdev,
+		    (uintmax_t)six_root_anchor.sra_sequence);
 
 		/*
 		 * Anti-rollback (K/R9).  The root is authentic, but a signed-

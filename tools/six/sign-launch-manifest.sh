@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: MPL-2.0
 set -eu
 
-if [ "$#" -ne 6 ] && [ "$#" -ne 8 ]; then
-	echo "usage: $0 native-root image-path signing-key signer-certs output-dir mode [compat-image compat-path]" >&2
+if [ "$#" -ne 6 ] && [ "$#" -ne 8 ] && [ "$#" -ne 14 ]; then
+	echo "usage: $0 native-root image-path signing-key signer-certs" \
+	    "output-dir mode [compat-image compat-path | sxi-admission" \
+	    "admission-path sxi-entry entry-path sxi-manifest manifest-path" \
+	    "sxi-publisher publisher-path]" >&2
 	exit 2
 fi
 
@@ -15,9 +18,27 @@ output_dir=$5
 mode=$6
 compat_image=
 compat_path=
+sxi_admission=
+sxi_admission_path=
+sxi_entry=
+sxi_entry_path=
+sxi_manifest=
+sxi_manifest_path=
+sxi_publisher=
+sxi_publisher_path=
 if [ "$#" -eq 8 ]; then
 	compat_image=$7
 	compat_path=$8
+fi
+if [ "$#" -eq 14 ]; then
+	sxi_admission=$7
+	sxi_admission_path=$8
+	sxi_entry=$9
+	sxi_entry_path=${10}
+	sxi_manifest=${11}
+	sxi_manifest_path=${12}
+	sxi_publisher=${13}
+	sxi_publisher_path=${14}
 fi
 
 case "$mode" in
@@ -34,6 +55,17 @@ case "$mode" in
 	compat-image)
 		manifest_flags=' six_compat_image'
 		;;
+	sxi-launch)
+		manifest_flags=' six_launch_root'
+		[ -n "$sxi_admission" ] && [ -n "$sxi_admission_path" ] &&
+		    [ -n "$sxi_entry" ] && [ -n "$sxi_entry_path" ] &&
+		    [ -n "$sxi_manifest" ] && [ -n "$sxi_manifest_path" ] &&
+		    [ -n "$sxi_publisher" ] && [ -n "$sxi_publisher_path" ] || {
+			echo "sxi-launch mode requires admission, entry, manifest" \
+			    "and publisher inputs" >&2
+			exit 2
+		}
+		;;
 	fingerprint-only)
 		manifest_flags=
 		;;
@@ -45,10 +77,29 @@ case "$mode" in
 		exit 2
 		;;
 esac
-if [ "$mode" != compat-launch ] && [ "$#" -ne 6 ]; then
+if [ "$mode" != compat-launch ] && [ "$mode" != sxi-launch ] &&
+    [ "$#" -ne 6 ]; then
 	echo "extra compatibility image arguments require compat-launch mode" >&2
 	exit 2
 fi
+for sxi_path in "$sxi_admission_path" "$sxi_entry_path" "$sxi_manifest_path" \
+    "$sxi_publisher_path"; do
+	[ -z "$sxi_path" ] && continue
+	case "$sxi_path" in
+		/*)
+			;;
+		*)
+			echo "the SIX SXI path must be absolute" >&2
+			exit 2
+			;;
+	esac
+	case "$sxi_path" in
+		*[!A-Za-z0-9_./-]*)
+			echo "the SIX SXI path contains unsupported characters" >&2
+			exit 2
+			;;
+	esac
+done
 
 case "$image_path" in
 	/*)
@@ -84,6 +135,14 @@ fi
 for input in "$native_root" "$signing_key" "$signer_certs"; do
 	if [ ! -f "$input" ]; then
 		echo "missing SIX manifest input: $input" >&2
+		exit 1
+	fi
+done
+for input in "$sxi_admission" "$sxi_entry" "$sxi_manifest" \
+    "$sxi_publisher"; do
+	[ -z "$input" ] && continue
+	if [ ! -f "$input" ]; then
+		echo "missing SIX SXI manifest input: $input" >&2
 		exit 1
 	fi
 done
@@ -176,6 +235,16 @@ compat_sha256=
 if [ -n "$compat_image" ]; then
 	compat_sha256=$(sha256sum "$compat_image" | awk '{ print $1 }')
 fi
+sxi_admission_sha256=
+sxi_entry_sha256=
+sxi_manifest_sha256=
+sxi_publisher_sha256=
+if [ -n "$sxi_entry" ]; then
+	sxi_admission_sha256=$(sha256sum "$sxi_admission" | awk '{ print $1 }')
+	sxi_entry_sha256=$(sha256sum "$sxi_entry" | awk '{ print $1 }')
+	sxi_manifest_sha256=$(sha256sum "$sxi_manifest" | awk '{ print $1 }')
+	sxi_publisher_sha256=$(sha256sum "$sxi_publisher" | awk '{ print $1 }')
+fi
 manifest=$staging/six.manifest
 signature=$staging/six.manifest.sig
 certificates=$staging/six.manifest.certs
@@ -187,6 +256,18 @@ printf '%s sha256=%s%s\n' "$image_path" "$native_sha256" \
 if [ -n "$compat_image" ]; then
 	printf '%s sha256=%s six_compat_image\n' "$compat_path" \
 	    "$compat_sha256" >> "$manifest"
+fi
+if [ -n "$sxi_entry" ]; then
+	{
+		printf '%s sha256=%s six_sxi_admission\n' \
+		    "$sxi_admission_path" "$sxi_admission_sha256"
+		printf '%s sha256=%s six_launch_sxi\n' "$sxi_entry_path" \
+		    "$sxi_entry_sha256"
+		printf '%s sha256=%s six_sxi_manifest\n' \
+		    "$sxi_manifest_path" "$sxi_manifest_sha256"
+		printf '%s sha256=%s six_sxi_publisher\n' \
+		    "$sxi_publisher_path" "$sxi_publisher_sha256"
+	} >> "$manifest"
 fi
 openssl dgst -sha256 -sign "$signing_key" -out "$raw_signature" \
     "$manifest"
@@ -207,6 +288,16 @@ openssl dgst -sha256 -verify "$cert_public_pem" \
 	if [ -n "$compat_image" ]; then
 		printf 'compat_image_sha256=%s\n' "$compat_sha256"
 		printf 'compat_image_path=%s\n' "$compat_path"
+	fi
+	if [ -n "$sxi_entry" ]; then
+		printf 'sxi_admission_sha256=%s\n' "$sxi_admission_sha256"
+		printf 'sxi_admission_path=%s\n' "$sxi_admission_path"
+		printf 'sxi_entry_sha256=%s\n' "$sxi_entry_sha256"
+		printf 'sxi_entry_path=%s\n' "$sxi_entry_path"
+		printf 'sxi_manifest_sha256=%s\n' "$sxi_manifest_sha256"
+		printf 'sxi_manifest_path=%s\n' "$sxi_manifest_path"
+		printf 'sxi_publisher_sha256=%s\n' "$sxi_publisher_sha256"
+		printf 'sxi_publisher_path=%s\n' "$sxi_publisher_path"
 	fi
 	printf 'manifest_sha256=%s\n' \
 	    "$(sha256sum "$manifest" | awk '{ print $1 }')"

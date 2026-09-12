@@ -138,9 +138,11 @@ identify_error (struct image_params *imgp, struct thread *td, const char *msg)
  */
 static int
 evaluate_fingerprint(struct vnode *vp, struct mac_veriexec_file_info *ip,
-    struct thread *td, off_t file_size, unsigned char *fingerprint)
+    struct thread *td, off_t file_size, unsigned char *fingerprint,
+    int ioflags)
 {
 	uint8_t *filebuf;
+	struct ucred *active_cred;
 	void *ctx;
 	off_t offset;
 	size_t count, nread, resid;
@@ -150,6 +152,7 @@ evaluate_fingerprint(struct vnode *vp, struct mac_veriexec_file_info *ip,
 	ctx = malloc(ip->ops->context_size, M_VERIEXEC, M_WAITOK);
 
 	(ip->ops->init)(ctx);
+	active_cred = (ioflags & IO_NOMACCHECK) != 0 ? NOCRED : td->td_ucred;
 	for (offset = 0; offset < file_size; offset += nread) {
 		if ((offset + PAGE_SIZE) > file_size)
 			count = file_size - offset;
@@ -157,8 +160,8 @@ evaluate_fingerprint(struct vnode *vp, struct mac_veriexec_file_info *ip,
 			count = PAGE_SIZE;
 
 		error = vn_rdwr_inchunks(UIO_READ, vp, filebuf, count, offset,
-		    UIO_SYSSPACE, IO_NODELOCKED, td->td_ucred, NOCRED, &resid,
-		    td);
+		    UIO_SYSSPACE, IO_NODELOCKED | ioflags, active_cred,
+		    NOCRED, &resid, td);
 		if (error)
 			goto failed;
 
@@ -213,7 +216,7 @@ fingerprintcmp(struct mac_veriexec_file_info *ip, unsigned char *digest)
 int
 mac_veriexec_fingerprint_check_vnode(struct vnode *vp,
     struct mac_veriexec_file_info *ip, struct thread *td, off_t file_size,
-    unsigned char *fingerprint)
+    unsigned char *fingerprint, int ioflags)
 {
 	int error;
 
@@ -233,7 +236,7 @@ mac_veriexec_fingerprint_check_vnode(struct vnode *vp,
 		return (0);
 	}
 
-	error = evaluate_fingerprint(vp, ip, td, file_size, fingerprint);
+	error = evaluate_fingerprint(vp, ip, td, file_size, fingerprint, ioflags);
 	if (error)
 		return (error);
 
@@ -267,7 +270,7 @@ mac_veriexec_fingerprint_check_image(struct image_params *imgp,
 		return 0;
 
 	error = mac_veriexec_metadata_fetch_fingerprint_status(vp, imgp->attr,
-	    td, check_files);
+	    td, check_files, 0);
 	if (error && error != EAUTH)
 		return (error);
 

@@ -36,9 +36,6 @@ six_trans_abi(const Elf_Note *note, int32_t *osrel)
 	const struct six_abi_note *desc;
 	uintptr_t p;
 
-#ifndef SIX_DEVELOPMENT_NATIVE
-	return (false);
-#endif
 	if (note->n_descsz != sizeof(*desc))
 		return (false);
 	p = (uintptr_t)(note + 1);

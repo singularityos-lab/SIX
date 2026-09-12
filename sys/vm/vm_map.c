@@ -62,6 +62,8 @@
  *	Virtual memory mapping module.
  */
 
+#include "opt_six.h"
+
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/elf.h>
@@ -80,6 +82,10 @@
 #include <sys/sysctl.h>
 #include <sys/sysent.h>
 #include <sys/shm.h>
+
+#ifdef SIX
+#include <security/mac_six/six_resource.h>
+#endif
 
 #include <vm/vm.h>
 #include <vm/vm_param.h>
@@ -925,6 +931,12 @@ vm_map_init_system(vm_map_t map, pmap_t pmap, vm_offset_t min, vm_offset_t max)
 static void
 vm_map_entry_dispose(vm_map_t map, vm_map_entry_t entry)
 {
+#ifdef SIX
+	if (entry->six_resource_grant != NULL) {
+		six_resource_grant_drop(entry->six_resource_grant);
+		entry->six_resource_grant = NULL;
+	}
+#endif
 	uma_zfree(vm_map_is_system(map) ? kmapentzone : mapentzone, entry);
 }
 
@@ -966,6 +978,7 @@ vm_map_entry_create(vm_map_t map)
 	}
 	KASSERT(new_entry != NULL,
 	    ("vm_map_entry_create: kernel resources exhausted"));
+	new_entry->six_resource_grant = NULL;
 	return (new_entry);
 }
 
@@ -1676,6 +1689,8 @@ vm_map_insert1(vm_map_t map, vm_object_t object, vm_ooffset_t offset,
 		protoeflags |= MAP_ENTRY_WRITECNT;
 	if (cow & MAP_VN_EXEC)
 		protoeflags |= MAP_ENTRY_VN_EXEC;
+	if (cow & MAP_SIX_RESOURCE)
+		protoeflags |= MAP_ENTRY_SIX_RESOURCE;
 	if ((cow & MAP_CREATE_GUARD) != 0)
 		protoeflags |= MAP_ENTRY_GUARD;
 	if ((cow & MAP_CREATE_STACK_GAP) != 0)
@@ -2144,6 +2159,38 @@ vm_map_find(vm_map_t map, vm_object_t object, vm_ooffset_t offset,
 	return (rv);
 }
 
+#ifdef SIX
+int
+vm_map_find_six(vm_map_t map, vm_object_t object, vm_ooffset_t offset,
+    vm_offset_t *addr, vm_size_t length, vm_offset_t max_addr,
+    int find_space, vm_prot_t prot, vm_prot_t max, int cow,
+    struct six_resource_grant *grant)
+{
+	vm_map_entry_t entry;
+	int rv;
+
+	if (grant == NULL)
+		return (KERN_INVALID_ARGUMENT);
+	vm_map_lock(map);
+	rv = vm_map_find_locked(map, object, offset, addr, length, max_addr,
+	    find_space, prot, max, cow | MAP_SIX_RESOURCE);
+	if (rv == KERN_SUCCESS) {
+		if (!vm_map_lookup_entry(map, *addr, &entry) ||
+		    entry->start != *addr || entry->end != *addr + length ||
+		    (entry->eflags & MAP_ENTRY_SIX_RESOURCE) == 0 ||
+		    entry->six_resource_grant != NULL) {
+			(void)vm_map_delete(map, *addr, *addr + length);
+			rv = KERN_FAILURE;
+		} else {
+			six_resource_grant_hold(grant);
+			entry->six_resource_grant = grant;
+		}
+	}
+	vm_map_unlock(map);
+	return (rv);
+}
+#endif
+
 int
 vm_map_find_locked(vm_map_t map, vm_object_t object, vm_ooffset_t offset,
     vm_offset_t *addr,	/* IN/OUT */
@@ -2339,13 +2386,38 @@ vm_map_find_min(vm_map_t map, vm_object_t object, vm_ooffset_t offset,
 	}
 }
 
+#ifdef SIX
+int
+vm_map_find_min_six(vm_map_t map, vm_object_t object, vm_ooffset_t offset,
+    vm_offset_t *addr, vm_size_t length, vm_offset_t default_addr,
+    vm_offset_t max_addr, int find_space, vm_prot_t prot, vm_prot_t max,
+    int cow, struct six_resource_grant *grant)
+{
+	vm_offset_t hint;
+	int rv;
+
+	hint = *addr;
+	if (hint == 0) {
+		cow |= MAP_NO_HINT;
+		*addr = hint = default_addr;
+	}
+	for (;;) {
+		rv = vm_map_find_six(map, object, offset, addr, length,
+		    max_addr, find_space, prot, max, cow, grant);
+		if (rv == KERN_SUCCESS || default_addr >= hint)
+			return (rv);
+		*addr = hint = default_addr;
+	}
+}
+#endif
+
 /*
  * A map entry with any of the following flags set must not be merged with
  * another entry.
  */
 #define	MAP_ENTRY_NOMERGE_MASK	(MAP_ENTRY_GROWS_DOWN | \
     MAP_ENTRY_IN_TRANSITION | MAP_ENTRY_IS_SUB_MAP | MAP_ENTRY_VN_EXEC | \
-    MAP_ENTRY_STACK_GAP)
+    MAP_ENTRY_STACK_GAP | MAP_ENTRY_SIX_RESOURCE)
 
 static bool
 vm_map_mergeable_neighbors(vm_map_entry_t prev, vm_map_entry_t entry)
@@ -2491,6 +2563,10 @@ vm_map_entry_clone(vm_map_t map, vm_map_entry_t entry)
 	*new_entry = *entry;
 	if (new_entry->cred != NULL)
 		crhold(entry->cred);
+#ifdef SIX
+	if (new_entry->six_resource_grant != NULL)
+		six_resource_grant_hold(new_entry->six_resource_grant);
+#endif
 	if ((entry->eflags & MAP_ENTRY_IS_SUB_MAP) == 0) {
 		vm_object_reference(new_entry->object.vm_object);
 		vm_map_entry_set_vnode_text(new_entry, true);
@@ -3932,6 +4008,12 @@ static void
 vm_map_entry_deallocate(vm_map_entry_t entry, boolean_t system_map)
 {
 
+	if (entry->six_resource_grant != NULL) {
+#ifdef SIX
+		six_resource_grant_drop(entry->six_resource_grant);
+#endif
+		entry->six_resource_grant = NULL;
+	}
 	if ((entry->eflags & MAP_ENTRY_IS_SUB_MAP) == 0)
 		vm_object_deallocate(entry->object.vm_object);
 	uma_zfree(system_map ? kmapentzone : mapentzone, entry);
@@ -4118,6 +4200,57 @@ vm_map_remove(vm_map_t map, vm_offset_t start, vm_offset_t end)
 	vm_map_unlock(map);
 	return (result);
 }
+
+#ifdef SIX
+void
+six_resource_grant_revoke_mappings(struct six_resource_grant *grant)
+{
+	struct vmspace **spaces, *vm;
+	vm_map_entry_t entry;
+	vm_map_t map;
+	struct proc *p;
+	vm_offset_t end, start;
+	int count, i;
+	bool found;
+
+	if (grant == NULL)
+		return;
+	spaces = mallocarray(maxproc, sizeof(*spaces), M_TEMP,
+	    M_WAITOK | M_ZERO);
+	count = 0;
+	sx_slock(&allproc_lock);
+	FOREACH_PROC_IN_SYSTEM(p) {
+		if (count == maxproc)
+			break;
+		vm = vmspace_acquire_ref(p);
+		if (vm != NULL)
+			spaces[count++] = vm;
+	}
+	sx_sunlock(&allproc_lock);
+
+	for (i = 0; i < count; i++) {
+		map = &spaces[i]->vm_map;
+		vm_map_lock(map);
+		do {
+			found = false;
+			VM_MAP_ENTRY_FOREACH(entry, map) {
+				if (entry->six_resource_grant == NULL ||
+				    !six_resource_grant_descends(
+				    entry->six_resource_grant, grant))
+					continue;
+				start = entry->start;
+				end = entry->end;
+				(void)vm_map_delete(map, start, end);
+				found = true;
+				break;
+			}
+		} while (found);
+		vm_map_unlock(map);
+		vmspace_free(spaces[i]);
+	}
+	free(spaces, M_TEMP);
+}
+#endif
 
 /*
  *	vm_map_check_protection:
@@ -4517,6 +4650,11 @@ vmspace_fork(struct vmspace *vm1, vm_ooffset_t *fork_charge)
 			 */
 			new_entry = vm_map_entry_create(new_map);
 			*new_entry = *old_entry;
+#ifdef SIX
+			if (new_entry->six_resource_grant != NULL)
+				six_resource_grant_hold(
+				    new_entry->six_resource_grant);
+#endif
 			new_entry->eflags &= ~(MAP_ENTRY_USER_WIRED |
 			    MAP_ENTRY_IN_TRANSITION);
 			new_entry->wiring_thread = NULL;
@@ -4549,6 +4687,11 @@ vmspace_fork(struct vmspace *vm1, vm_ooffset_t *fork_charge)
 			 */
 			new_entry = vm_map_entry_create(new_map);
 			*new_entry = *old_entry;
+#ifdef SIX
+			if (new_entry->six_resource_grant != NULL)
+				six_resource_grant_hold(
+				    new_entry->six_resource_grant);
+#endif
 			/*
 			 * Copied entry is COW over the old object.
 			 */

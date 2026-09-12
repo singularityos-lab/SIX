@@ -84,6 +84,36 @@ MUTATIONS = (
         "(proc->p_flag & P_SIX_TRANSITION) != 0 ||",
         "(proc->p_flag & P_SIX_TRANSITION) == 0 ||",
     ),
+    (
+        "sys/kern/kern_prot.c",
+        "if (signum == SIGCONT && td->td_proc->p_session == p->p_session) {\n"
+        "#ifdef MAC\n"
+        "\t\treturn (mac_proc_check_signal(td->td_ucred, p, signum));",
+        "if (signum == SIGCONT && td->td_proc->p_session == p->p_session) {\n"
+        "#ifdef MAC\n"
+        "\t\treturn (0);",
+    ),
+    (
+        "sys/kern/kern_prot.c",
+        "signum < SIGTHR + 4 && td->td_proc->p_leader == p->p_leader) {\n"
+        "#ifdef MAC\n"
+        "\t\treturn (mac_proc_check_signal(td->td_ucred, p, signum));",
+        "signum < SIGTHR + 4 && td->td_proc->p_leader == p->p_leader) {\n"
+        "#ifdef MAC\n"
+        "\t\treturn (0);",
+    ),
+    (
+        "sys/kern/kern_procctl.c",
+        "if (!reap_six_observable(w->target))\n"
+        "\t\t\treturn;",
+        "if (false)\n"
+        "\t\t\treturn;",
+    ),
+    (
+        "sys/kern/kern_procctl.c",
+        "if (reap_six_observable(p2) && *error == ESRCH) {",
+        "if (*error == ESRCH) {",
+    ),
 )
 
 

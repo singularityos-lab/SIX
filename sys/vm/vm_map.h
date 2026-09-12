@@ -68,6 +68,8 @@
 #include <sys/sx.h>
 #include <sys/_mutex.h>
 
+struct six_resource_grant;
+
 /*
  *	Types defined:
  *
@@ -114,6 +116,7 @@ struct vm_map_entry {
 	int wired_count;		/* can be paged if = 0 */
 	struct ucred *cred;		/* tmp storage for creator ref */
 	struct thread *wiring_thread;
+	struct six_resource_grant *six_resource_grant;
 };
 
 #define	MAP_ENTRY_NOSYNC		0x00000001
@@ -138,7 +141,7 @@ struct vm_map_entry {
 							   a core */
 #define	MAP_ENTRY_VN_EXEC		0x00000800	/* text vnode mapping */
 #define	MAP_ENTRY_GROWS_DOWN		0x00001000	/* top-down stacks */
-#define	MAP_ENTRY_UNUSED0		0x00002000
+#define	MAP_ENTRY_SIX_RESOURCE		0x00002000
 
 #define	MAP_ENTRY_WIRE_SKIPPED		0x00004000
 #define	MAP_ENTRY_WRITECNT		0x00008000	/* tracked writeable
@@ -387,7 +390,7 @@ long vmspace_resident_count(struct vmspace *vmspace);
 #define	MAP_WRITECOUNT		0x00000400
 #define	MAP_REMAP		0x00000800
 #define	MAP_STACK_AREA		0x00001000
-#define	MAP_COW_UNUSED0		0x00002000
+#define	MAP_SIX_RESOURCE	0x00002000
 #define	MAP_ACC_CHARGED		0x00004000
 #define	MAP_ACC_NO_CHARGE	0x00008000
 #define	MAP_COW_UNUSED1		0x00010000
@@ -488,6 +491,14 @@ int vm_map_find_locked(vm_map_t, vm_object_t, vm_ooffset_t, vm_offset_t *,
     vm_size_t, vm_offset_t, int, vm_prot_t, vm_prot_t, int);
 int vm_map_find_min(vm_map_t, vm_object_t, vm_ooffset_t, vm_offset_t *,
     vm_size_t, vm_offset_t, vm_offset_t, int, vm_prot_t, vm_prot_t, int);
+#ifdef SIX
+int vm_map_find_six(vm_map_t, vm_object_t, vm_ooffset_t, vm_offset_t *,
+    vm_size_t, vm_offset_t, int, vm_prot_t, vm_prot_t, int,
+    struct six_resource_grant *);
+int vm_map_find_min_six(vm_map_t, vm_object_t, vm_ooffset_t, vm_offset_t *,
+    vm_size_t, vm_offset_t, vm_offset_t, int, vm_prot_t, vm_prot_t, int,
+    struct six_resource_grant *);
+#endif
 int vm_map_find_aligned(vm_map_t map, vm_offset_t *addr, vm_size_t length,
     vm_offset_t max_addr, vm_offset_t alignment);
 int vm_map_fixed(vm_map_t, vm_object_t, vm_ooffset_t, vm_offset_t, vm_size_t,

@@ -75,7 +75,11 @@ case "$SALT_HEX" in *[!0-9a-fA-F]*) die "salt is not hex";; esac
 case "$SEQUENCE" in ''|*[!0-9]*) die "sequence must be a non-negative integer";; esac
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/mkanchor.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
+OUT_TMP="$OUT.tmp.$$"
+trap 'rm -rf "$WORK"; rm -f "$OUT_TMP"' EXIT HUP INT TERM
+
+[ ! -e "$OUT" ] || die "output already exists: $OUT"
+[ ! -e "$OUT_TMP" ] || die "temporary output already exists: $OUT_TMP"
 
 # ---------------------------------------------------------------------------
 # 1. Obtain the UFS data image.
@@ -83,7 +87,7 @@ trap 'rm -rf "$WORK"' EXIT
 DATA="$WORK/data.img"
 if [ "$DATA_IS_IMAGE" -eq 1 ]; then
 	[ -f "$SRC" ] || die "data image $SRC not found"
-	cp "$SRC" "$DATA"
+	DATA=$(realpath "$SRC")
 else
 	[ -d "$SRC" ] || die "source directory $SRC not found"
 	"$MAKEFS" -t ffs -s "$SIZE" -o version=2 "$DATA" "$SRC" >/dev/null \
@@ -154,7 +158,9 @@ dd if=/dev/zero bs=1 count=$((FOOTER_SECTOR - FLEN)) >> "$FOOTER" 2>/dev/null
 # ---------------------------------------------------------------------------
 # 4. Concatenate: data | hash | footer.
 # ---------------------------------------------------------------------------
-cat "$DATA" "$HASH" "$FOOTER" > "$OUT"
+cp --reflink=auto --sparse=always "$DATA" "$OUT_TMP"
+cat "$HASH" "$FOOTER" >> "$OUT_TMP"
+mv "$OUT_TMP" "$OUT"
 TOTAL=$(wc -c < "$OUT")
 
 echo "make-root-anchor: wrote $OUT"

@@ -22,7 +22,7 @@ require_fixed()
 	grep -F "$1" "$2" >/dev/null
 }
 
-require_fixed '#define	SIX_ABI_KERNEL_BUILD_ID		9' "$abi"
+require_fixed '#define	SIX_ABI_KERNEL_BUILD_ID		13' "$abi"
 require_fixed \
     '#define	SIX_ABI_FEATURE_COMPAT_LAUNCH	0x0000000000000040' "$abi"
 require_fixed '#define	SIX_OBJECT_COMPAT_TICKET	8' "$abi"
@@ -109,7 +109,7 @@ require_fixed 'imgp->vp != NULL && imgp->textset &&' "$handle"
 require_fixed \
     '(text_active ? vp->v_writecount >= 0 : vp->v_writecount != 0)' \
     "$handle"
-test "$(grep -Fc 'vp->v_writecount != 0' "$handle")" = 3
+test "$(grep -Fc 'vp->v_writecount != 0' "$handle")" = 1
 test "$(grep -Fc '&attr, false);' "$handle")" = 2
 test "$(grep -Fc '&attr, true) == 0' "$handle")" = 1
 require_fixed 'personality != transition->stt_personality' "$handle"
@@ -119,7 +119,7 @@ require_fixed 'imgp->interpreted' "$handle"
 require_fixed 'six_handle_context_verify(transition->stt_previous,' "$handle"
 require_fixed 'six_handle_compat_onexec_pre(struct proc *p,' "$handle"
 require_fixed 'table->sht_authority_ceiling = 0;' "$handle"
-require_fixed 'SIX_RIGHT_TASK_CLONE | SIX_RIGHT_COMPAT_LAUNCH;' "$handle"
+require_fixed 'SIX_RIGHT_TASK_CLONE | SIX_RIGHT_COMPAT_LAUNCH |' "$handle"
 require_fixed 'imgp->close_all_fds = true;' "$handle"
 require_fixed 'six_handle_fork_check(struct thread *td)' "$handle"
 require_fixed 'SIX_S3_COMPAT_NEGATIVE_OK replay=1 stale=10' "$handle"

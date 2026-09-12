@@ -225,7 +225,7 @@ static int
 g_verity_load_tree(struct g_verity_softc *sc)
 {
 	uint8_t digest[G_VERITY_DIGEST_LEN];
-	uint8_t *upper, *child, *parent;
+	uint8_t *upper, *child, *parent, *top;
 	off_t upper_blocks, need;
 	size_t upper_len;
 	u_int i;
@@ -260,7 +260,9 @@ g_verity_load_tree(struct g_verity_softc *sc)
 	}
 
 	sc->sc_leaves = malloc(sc->sc_leaves_len, M_VERITY, M_WAITOK);
-	upper = malloc(upper_len, M_VERITY, M_WAITOK);
+	upper = NULL;
+	if (upper_len != 0)
+		upper = malloc(upper_len, M_VERITY, M_WAITOK);
 
 	error = g_verity_read_chunked(sc->sc_hash,
 	    sc->sc_hash_base + sc->sc_level_start[0] * G_VERITY_BLOCK_SIZE,
@@ -284,7 +286,9 @@ g_verity_load_tree(struct g_verity_softc *sc)
 	    sc->sc_level_start[sc->sc_levels - 1]) * G_VERITY_BLOCK_SIZE))
 
 	/* The top level is a single block whose digest is the root hash. */
-	g_verity_digest(sc, UPPER_AT(sc->sc_levels - 1), digest);
+	top = sc->sc_levels == 1 ? sc->sc_leaves :
+	    UPPER_AT(sc->sc_levels - 1);
+	g_verity_digest(sc, top, digest);
 	if (memcmp(digest, sc->sc_root, G_VERITY_DIGEST_LEN) != 0) {
 		G_VERITY_DEBUG(0, "root hash mismatch, refusing to attach");
 		error = EINTEGRITY;

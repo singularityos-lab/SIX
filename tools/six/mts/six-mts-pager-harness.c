@@ -137,6 +137,15 @@ six_mts_domain_destroy(struct six_domain *domain)
 	six_mts_free(domain);
 }
 
+void
+six_mts_domain_set_state(struct six_domain *domain, int state)
+{
+
+	(void)pthread_mutex_lock(&domain->sdm_lock);
+	domain->sdm_state = state;
+	(void)pthread_mutex_unlock(&domain->sdm_lock);
+}
+
 uint64_t
 six_mts_domain_used_memory(struct six_domain *domain)
 {
@@ -159,6 +168,7 @@ six_domain_charge_acquire(struct six_domain *domain,
 	if (chargep == NULL || amount == 0 ||
 	    (u_int)class >= SIX_DOMAIN_CHARGE_COUNT)
 		return (EINVAL);
+	*chargep = NULL;
 	charge = six_mts_malloc(sizeof(*charge), M_ZERO);
 	(void)pthread_mutex_lock(&domain->sdm_lock);
 	if (domain->sdm_state != 1)
@@ -184,6 +194,16 @@ six_domain_charge_acquire(struct six_domain *domain,
 	return (0);
 }
 
+int
+six_domain_charge_try_acquire(struct six_domain *domain,
+    enum six_domain_charge_class class, uint64_t amount, uint64_t generation,
+    struct six_domain_charge **chargep)
+{
+
+	return (six_domain_charge_acquire(domain, class, amount, generation,
+	    chargep));
+}
+
 void
 six_domain_charge_release(struct six_domain_charge *charge)
 {
@@ -207,6 +227,7 @@ six_domain_snapshot(struct six_domain *domain, struct six_domain_status *status)
 	(void)pthread_mutex_lock(&domain->sdm_lock);
 	status->sds_id = domain->sdm_id;
 	status->sds_generation = domain->sdm_generation;
+	status->sds_state = domain->sdm_state;
 	for (class = 0; class < SIX_DOMAIN_CHARGE_COUNT; class++) {
 		status->sds_used[class] = domain->sdm_used[class];
 		status->sds_limit[class] = domain->sdm_limit[class];
@@ -242,6 +263,7 @@ six_mts_object_create(vm_pindex_t size, struct six_domain *domain,
 	sc->sm_object = object;
 	sc->sm_size = size;
 	sc->sm_domain = domain;
+	sc->sm_flags = domain != NULL ? SIX_MTS_SOFTC_MANAGED : 0;
 	sc->sm_generation = generation;
 	sc->sm_tier = -1;
 	mtx_init(&sc->sm_lock, "six mts", NULL, MTX_DEF);
@@ -258,6 +280,9 @@ six_mts_object_destroy(vm_object_t object)
 
 	sc = object->un_pager.swp.swp_priv;
 	if (sc != NULL) {
+		KASSERT(sc->sm_reserved == 0,
+		    ("six mts harness: object destroyed with %u reservations",
+		    sc->sm_reserved));
 		six_mts_uncharge(sc, SIX_MTS_UNCHARGE_ALL);
 		mtx_destroy(&sc->sm_lock);
 		six_mts_free(sc);
@@ -470,6 +495,7 @@ six_mts_migrate_object_create(vm_pindex_t size, struct six_domain *domain,
 	sc->sm_object = object;
 	sc->sm_size = size;
 	sc->sm_domain = domain;
+	sc->sm_flags = domain != NULL ? SIX_MTS_SOFTC_MANAGED : 0;
 	sc->sm_generation = generation;
 	sc->sm_tier = -1;
 	mtx_init(&sc->sm_lock, "six mts", NULL, MTX_DEF);

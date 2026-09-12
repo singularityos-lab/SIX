@@ -89,7 +89,7 @@ char * ve_pcr_hashed_get(int);
 int ve_pcr_extend(int, const unsigned char *, size_t, const char *);
 ssize_t ve_pcr_bank_get(int, unsigned char *, size_t);
 void ve_pcr_hwextend_set(int (*)(int, const unsigned char *, size_t,
-    const char *));
+    const unsigned char *, size_t, const char *));
 void ve_pcr_finalize_set(void (*)(void));
 void ve_pcr_finalize(void);
 

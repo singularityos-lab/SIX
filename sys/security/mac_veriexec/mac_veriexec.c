@@ -374,7 +374,7 @@ mac_veriexec_kld_check_load(struct ucred *cred, struct vnode *vp,
 	 * (starting with files first)
 	 */
 	error = mac_veriexec_metadata_fetch_fingerprint_status(vp, &va, td,
-	    VERIEXEC_FILES_FIRST);
+	    VERIEXEC_FILES_FIRST, 0);
 	if (error && error != EAUTH)
 		return (error);
 
@@ -531,7 +531,7 @@ mac_veriexec_check_vp(struct ucred *cred, struct vnode *vp, accmode_t accmode)
 
 	/* Get the fingerprint status for the file */
 	error = mac_veriexec_metadata_fetch_fingerprint_status(vp, &va, td,
-	    VERIEXEC_FILES_FIRST);
+	    VERIEXEC_FILES_FIRST, 0);
 	if (error && error != EAUTH)
 		return (error);
 
@@ -810,7 +810,7 @@ struct mac_veriexec_syscall_params32  {
 	unsigned char fingerprint[MAXFINGERPRINTLEN];
 	char label[MAXLABELLEN];
 	uint32_t labellen;
-	unsigned char flags;
+	uint32_t flags;
 };
 
 struct mac_veriexec_syscall_params_args32 {

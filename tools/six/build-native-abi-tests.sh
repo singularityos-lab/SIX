@@ -8,6 +8,7 @@ object_source_root=${SIX_OBJECT_SOURCE_ROOT:-$root}
 machine=${1:-all}
 run_id=${2:-}
 world_run=${SIX_WORLD_RUN:-repro1}
+kernconf=${SIX_KERNCONF:-SIX}
 cc=${SIX_HOST_CC:-/usr/bin/clang}
 readelf=${SIX_READELF:-/usr/bin/readelf}
 llvm_bindir=$(dirname "$(readlink -f "$cc")")
@@ -41,6 +42,12 @@ case "$allow_dirty" in
 		;;
 	*)
 		echo "SIX_ALLOW_DIRTY must be 0 or 1" >&2
+		exit 2
+		;;
+esac
+case "$kernconf" in
+	''|*[!A-Za-z0-9_-]*)
+		echo "invalid SIX_KERNCONF: $kernconf" >&2
 		exit 2
 		;;
 esac
@@ -131,7 +138,7 @@ build_machine()
 	object_run_root=$obj_root/$arch/$kernel_run$object_source_root
 	toolbin=$object_run_root/$arch.$target_arch/tmp/usr/bin
 	toolsysroot=${toolbin%/usr/bin}
-	kernel_obj=$object_run_root/$arch.$target_arch/sys/SIX
+	kernel_obj=$object_run_root/$arch.$target_arch/sys/$kernconf
 	authority_source=$root/tools/six/native-abi/authority.c
 	context_fault_source=$root/tools/six/native-abi/context-fault.c
 	task_source=$root/tools/six/native-abi/task-replace.c
@@ -143,10 +150,12 @@ build_machine()
 	sdk_syscall_source=$sdk_dir/syscall.S
 	compat_launch_source=$root/tools/six/native-abi/compat-launch.c
 	compat_target_source=$root/tools/six/native-abi/compat-freebsd.S
+	sxi_entry_source=$root/tools/six/native-abi/sxi-entry.c
 
 	for artifact in "$source" "$authority_source" "$context_fault_source" \
 	    "$task_source" "$atom_source" "$compat_launch_source" \
-	    "$compat_target_source" "$sdk_source" "$sdk_internal" \
+	    "$compat_target_source" "$sxi_entry_source" "$sdk_source" \
+	    "$sdk_internal" \
 	    "$sdk_syscall_source" "$sdk_include/six/six.h" \
 	    "$toolbin/ld"; do
 		if [ ! -e "$artifact" ]; then
@@ -243,9 +252,14 @@ build_machine()
 	    -fno-stack-protector -Wall -Wextra -Werror "$task_source"
 	build_native native-atom -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$atom_source"
+	build_native native-sxi-launch -DSIX_AUTHORITY_START \
+	    -DSIX_SXI_RUNTIME_TEST -ffreestanding -fno-stack-protector \
+	    -Wall -Wextra -Werror "$atom_source"
 	build_native native-compat-launch -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror \
 	    "$compat_launch_source"
+	build_native native-sxi-entry -DSIX_AUTHORITY_START -ffreestanding \
+	    -fno-stack-protector -Wall -Wextra -Werror "$sxi_entry_source"
 	"$cc" --target="$target" --sysroot="$toolsysroot" -B"$toolbin" \
 	    -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
 	    "$compat_target_source" -o "$out/compat-freebsd-target"
@@ -321,7 +335,9 @@ build_machine()
 	"$readelf" -l "$out/native-root" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-authority" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-atom" | grep -q ' NOTE '
+	"$readelf" -l "$out/native-sxi-launch" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-compat-launch" | grep -q ' NOTE '
+	"$readelf" -l "$out/native-sxi-entry" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-context-fault" | grep -q ' NOTE '
 	if "$readelf" -l "$out/native-authority" | grep -q ' INTERP '; then
 		echo "$arch native authority test contains an ELF interpreter" >&2
@@ -335,8 +351,16 @@ build_machine()
 		echo "$arch native Atom contains an ELF interpreter" >&2
 		exit 1
 	fi
+	if "$readelf" -l "$out/native-sxi-launch" | grep -q ' INTERP '; then
+		echo "$arch native SXI launcher contains an ELF interpreter" >&2
+		exit 1
+	fi
 	if "$readelf" -l "$out/native-compat-launch" | grep -q ' INTERP '; then
 		echo "$arch compatibility launch root contains an ELF interpreter" >&2
+		exit 1
+	fi
+	if "$readelf" -l "$out/native-sxi-entry" | grep -q ' INTERP '; then
+		echo "$arch SXI entry contains an ELF interpreter" >&2
 		exit 1
 	fi
 	if "$readelf" -l "$out/compat-freebsd-target" | grep -q ' INTERP '; then
@@ -347,7 +371,8 @@ build_machine()
 		echo "$arch context-fault launch root contains an ELF interpreter" >&2
 		exit 1
 	fi
-	for sdk_binary in native-authority native-context-fault; do
+	for sdk_binary in native-authority native-context-fault \
+	    native-sxi-entry; do
 		if "$readelf" -d "$out/$sdk_binary" | grep -q '(NEEDED)'; then
 			echo "$arch $sdk_binary has a dynamic dependency" >&2
 			exit 1
@@ -384,6 +409,7 @@ build_machine()
 		printf 'machine=%s\n' "$arch"
 		printf 'run_id=%s\n' "$run_id"
 		printf 'kernel_run=%s\n' "$kernel_run"
+		printf 'kernel_config=%s\n' "$kernconf"
 		printf 'world_run=%s\n' "$world_run"
 		printf 'artifact_count=%s\n' "$artifact_count"
 		printf 'libsix_sha256=%s\n' \
@@ -392,8 +418,12 @@ build_machine()
 		    "$(sha256sum "$out/native-root" | awk '{ print $1 }')"
 		printf 'native_atom_sha256=%s\n' \
 		    "$(sha256sum "$out/native-atom" | awk '{ print $1 }')"
+		printf 'native_sxi_launch_sha256=%s\n' \
+		    "$(sha256sum "$out/native-sxi-launch" | awk '{ print $1 }')"
 		printf 'native_compat_launch_sha256=%s\n' \
 		    "$(sha256sum "$out/native-compat-launch" | awk '{ print $1 }')"
+		printf 'native_sxi_entry_sha256=%s\n' \
+		    "$(sha256sum "$out/native-sxi-entry" | awk '{ print $1 }')"
 		printf 'compat_freebsd_target_sha256=%s\n' \
 		    "$(sha256sum "$out/compat-freebsd-target" | awk '{ print $1 }')"
 		printf 'native_context_fault_sha256=%s\n' \

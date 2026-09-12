@@ -7,12 +7,29 @@
 
 struct image_params;
 struct image_args;
+struct file;
 struct proc;
+struct six_endpoint_policy;
+struct six_handle;
+struct six_portal_response_info;
+struct six_portal_session;
+struct six_portal_context;
+struct six_portal_decision_desc;
 struct six_domain;
 struct sysentvec;
 struct thread;
 
 struct six_domain *six_handle_domain_borrow(struct proc *, uint64_t *);
+int	six_network_handle_import(struct proc *, struct file *,
+	    const struct six_endpoint_policy *, bool, struct six_handle *);
+int	six_portal_complete(struct proc *, const struct six_handle *,
+	    const struct six_portal_decision_desc *);
+int	six_portal_request_bind(struct thread *, struct proc *,
+	    const struct six_handle *, struct six_portal_session *,
+	    struct six_portal_context *);
+int	six_device_handle_import(struct proc *, struct file *,
+	    const struct six_handle *, const uint8_t *, uint64_t,
+	    struct six_handle *);
 
 int	six_handle_bootstrap_args(struct thread *, struct image_args *);
 int	six_handle_exec_activate(struct image_params *,

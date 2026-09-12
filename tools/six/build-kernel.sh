@@ -33,6 +33,21 @@ obj_dir=$obj_base/$machine/$run_id
 incremental=${SIX_INCREMENTAL:-0}
 stage=${SIX_STAGE:-0}
 allow_dirty=${SIX_ALLOW_DIRTY:-0}
+reuse_kernel_toolchain=${SIX_REUSE_KERNEL_TOOLCHAIN:-0}
+kernconf=${SIX_KERNCONF:-SIX}
+root_anchor_json=${SIX_ROOT_ANCHOR_JSON:-}
+root_payload=${SIX_ROOT_PAYLOAD:-}
+obsolete_root_anchor_c=${SIX_ROOT_ANCHOR_C:-}
+case "$kernconf" in
+	''|.|..|*[!A-Za-z0-9._-]*)
+		echo "invalid kernel configuration: $kernconf" >&2
+		exit 2
+		;;
+esac
+if [ ! -f "$root/sys/$target/conf/$kernconf" ]; then
+	echo "missing kernel configuration: sys/$target/conf/$kernconf" >&2
+	exit 1
+fi
 case "$incremental" in
 	0|1)
 		;;
@@ -41,16 +56,20 @@ case "$incremental" in
 		exit 2
 		;;
 esac
-for setting in "$stage" "$allow_dirty"; do
+for setting in "$stage" "$allow_dirty" "$reuse_kernel_toolchain"; do
 	case "$setting" in
 		0|1)
 			;;
 		*)
-			echo "SIX_STAGE and SIX_ALLOW_DIRTY must be 0 or 1" >&2
+			echo "SIX_STAGE, SIX_ALLOW_DIRTY, and SIX_REUSE_KERNEL_TOOLCHAIN must be 0 or 1" >&2
 			exit 2
 			;;
 	esac
 done
+if [ "$reuse_kernel_toolchain" -eq 1 ] && [ "$incremental" -ne 1 ]; then
+	echo "SIX_REUSE_KERNEL_TOOLCHAIN requires SIX_INCREMENTAL=1" >&2
+	exit 2
+fi
 
 source_dirty=0
 if [ -n "$(git -C "$root" status --porcelain --untracked-files=normal)" ]; then
@@ -70,10 +89,86 @@ if [ "$incremental" -eq 0 ] &&
 	exit 1
 fi
 stage_dir=$obj_dir/stage
+refresh_stage=0
+if [ -L "$stage_dir" ]; then
+	echo "stage directory must not be a symbolic link: $stage_dir" >&2
+	exit 1
+fi
 if [ "$stage" -eq 1 ] && [ -d "$stage_dir" ] &&
     find "$stage_dir" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
-	echo "stage directory is not empty: $stage_dir" >&2
-	exit 1
+	if [ "$incremental" -eq 0 ]; then
+		echo "stage directory is not empty: $stage_dir" >&2
+		exit 1
+	fi
+	refresh_stage=1
+fi
+
+root_anchor_enabled=0
+root_anchor_sha256=none
+root_anchor_json_sha256=none
+root_payload_sha256=none
+kernel_conf_cflags=
+anchor_input_count=0
+for anchor_input in "$root_anchor_json" "$root_payload"; do
+	if [ -n "$anchor_input" ]; then
+		anchor_input_count=$((anchor_input_count + 1))
+	fi
+done
+if [ -n "$obsolete_root_anchor_c" ]; then
+	echo "SIX_ROOT_ANCHOR_C is obsolete; the build generates it from verified JSON" >&2
+	exit 2
+fi
+if [ "$anchor_input_count" -ne 0 ] && [ "$anchor_input_count" -ne 2 ]; then
+	echo "SIX_ROOT_ANCHOR_JSON and SIX_ROOT_PAYLOAD must be supplied together" >&2
+	exit 2
+fi
+if [ "$anchor_input_count" -eq 2 ]; then
+	if [ "$kernconf" != SIX ]; then
+		echo "a production root anchor requires KERNCONF=SIX" >&2
+		exit 2
+	fi
+	for anchor_input in "$root_anchor_json" "$root_payload"; do
+	case "$anchor_input" in
+		*[![:graph:]]*)
+			echo "root trust input paths must not contain whitespace" >&2
+			exit 2
+			;;
+	esac
+		if [ ! -f "$anchor_input" ] || [ -L "$anchor_input" ]; then
+			echo "root trust inputs must be regular non-symlink files" >&2
+			exit 1
+		fi
+	done
+	root_anchor_json=$(realpath "$root_anchor_json")
+	root_payload=$(realpath "$root_payload")
+	input_dir=$obj_dir/inputs
+	staged_root_anchor=$input_dir/six_root_anchor_generated.h
+	staged_root_anchor_json=$input_dir/six_root_anchor.json
+	mkdir -p "$input_dir"
+	if [ ! -f "$staged_root_anchor_json" ] ||
+	    ! cmp -s "$root_anchor_json" "$staged_root_anchor_json"; then
+		staged_root_anchor_json_tmp=$input_dir/.six_root_anchor.json.$$
+		cp "$root_anchor_json" "$staged_root_anchor_json_tmp"
+		chmod 0444 "$staged_root_anchor_json_tmp"
+		mv -f "$staged_root_anchor_json_tmp" "$staged_root_anchor_json"
+	fi
+	staged_root_anchor_tmp=$input_dir/.six_root_anchor_generated.h.$$
+	python3 "$root/tools/six/atom-loops/verify-root-anchor.py" \
+	    --anchor "$staged_root_anchor_json" \
+	    --emit-anchor-c "$staged_root_anchor_tmp" \
+	    "$root_payload" build-input >/dev/null
+	chmod 0444 "$staged_root_anchor_tmp"
+	mv -f "$staged_root_anchor_tmp" "$staged_root_anchor"
+	root_anchor_enabled=1
+	root_anchor_sha256=$(sha256sum "$staged_root_anchor" | awk '{ print $1 }')
+	root_anchor_json_sha256=$(sha256sum "$staged_root_anchor_json" |
+	    awk '{ print $1 }')
+	root_payload_sha256=$(sha256sum "$root_payload" | awk '{ print $1 }')
+	root_anchor_identity=$(stat -Lc '%d:%i:%s:%Y' "$staged_root_anchor")
+	root_anchor_json_identity=$(stat -Lc '%d:%i:%s:%Y' \
+	    "$staged_root_anchor_json")
+	root_payload_identity=$(stat -Lc '%d:%i:%s:%Y' "$root_payload")
+	kernel_conf_cflags="-DSIX_PRODUCTION_ROOT_ANCHOR -I$input_dir"
 fi
 
 minimum_kb=$((20 * 1024 * 1024))
@@ -144,6 +239,42 @@ for host_tool in "$CC" "$CXX" "$CPP" "$XAR" "$XRANLIB"; do
 done
 
 manifest=$obj_dir/six-kernel-build.manifest
+parent_manifest_sha256=none
+parent_source_commit=none
+parent_candidate=
+if [ "$incremental" -eq 1 ]; then
+	if [ -f "$manifest" ]; then
+		parent_candidate=$manifest
+	elif [ -f "$manifest.tmp" ]; then
+		parent_candidate=$manifest.tmp
+	fi
+fi
+if [ -n "$parent_candidate" ]; then
+	parent_manifest_sha256=$(sha256sum "$parent_candidate" | awk '{ print $1 }')
+	parent_source_commit=$(sed -n 's/^source_commit=//p' "$parent_candidate")
+	test -n "$parent_source_commit" || {
+		echo "missing source_commit in incremental parent manifest" >&2
+		exit 1
+	}
+	parent_dir=$obj_dir/manifests
+	parent_copy=$parent_dir/$parent_manifest_sha256.manifest
+	mkdir -p "$parent_dir"
+	if [ -f "$parent_copy" ]; then
+		if [ "$(sha256sum "$parent_copy" | awk '{ print $1 }')" != \
+		    "$parent_manifest_sha256" ]; then
+			echo "incremental parent manifest archive is corrupt" >&2
+			exit 1
+		fi
+	else
+		cp "$parent_candidate" "$parent_copy"
+		chmod 0444 "$parent_copy"
+	fi
+elif [ "$incremental" -eq 1 ] &&
+    find "$obj_dir" -mindepth 1 -maxdepth 1 ! -name stage -print -quit |
+    grep -q .; then
+	echo "incremental object tree has no build manifest: $obj_dir" >&2
+	exit 1
+fi
 {
 	printf 'source_commit=%s\n' "$source_commit"
 	printf 'source_tree=%s\n' "$source_tree"
@@ -152,9 +283,25 @@ manifest=$obj_dir/six-kernel-build.manifest
 	printf 'machine=%s\n' "$machine"
 	printf 'target=%s\n' "$target"
 	printf 'target_arch=%s\n' "$target_arch"
+	printf 'kernconf=%s\n' "$kernconf"
+	printf 'root_anchor_enabled=%s\n' "$root_anchor_enabled"
+	printf 'root_anchor_sha256=%s\n' "$root_anchor_sha256"
+	printf 'root_anchor_json_sha256=%s\n' "$root_anchor_json_sha256"
+	printf 'root_payload_sha256=%s\n' "$root_payload_sha256"
 	printf 'jobs=%s\n' "$jobs"
 	printf 'stage=%s\n' "$stage"
 	printf 'incremental=%s\n' "$incremental"
+	printf 'reuse_kernel_toolchain=%s\n' "$reuse_kernel_toolchain"
+	printf 'incremental_parent_manifest_sha256=%s\n' \
+	    "$parent_manifest_sha256"
+	printf 'incremental_parent_source_commit=%s\n' \
+	    "$parent_source_commit"
+	if [ "$parent_candidate" = "$manifest.tmp" ]; then
+		printf '%s\n' 'incremental_parent_incomplete=1'
+	else
+		printf '%s\n' 'incremental_parent_incomplete=0'
+	fi
+	printf 'stage_refreshed=%s\n' "$refresh_stage"
 	printf 'build_budget_gib=%s\n' "$build_budget_gib"
 	printf 'cc=%s\n' "$(LC_ALL=C "$CC" --version | sed -n '1p')"
 	printf 'cc_sha256=%s\n' \
@@ -170,23 +317,47 @@ manifest=$obj_dir/six-kernel-build.manifest
 	    "$(sha256sum "$(readlink -f "$XRANLIB")" | awk '{ print $1 }')"
 } > "$manifest.tmp"
 
+# A failed incremental build must not leave an old manifest beside mutated
+# objects. Its archived parent remains available for provenance inspection.
+rm -f "$manifest"
+
 export MAKEOBJDIRPREFIX="$obj_dir"
 export SOURCE_DATE_EPOCH="$source_epoch"
 export USER HOSTNAME CC CXX CPP XAR XRANLIB
 
-"$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
-	-j"$jobs" kernel-toolchain \
-	TARGET="$target" TARGET_ARCH="$target_arch" \
-	-DWITH_REPRODUCIBLE_BUILD
+run_kernel_make()
+{
+	if [ "$root_anchor_enabled" -eq 1 ]; then
+		"$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
+		    -j"$jobs" "$@" TARGET="$target" TARGET_ARCH="$target_arch" \
+		    KERNCONF="$kernconf" CONF_CFLAGS="$kernel_conf_cflags" \
+		    -DWITH_REPRODUCIBLE_BUILD
+	else
+		"$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
+		    -j"$jobs" "$@" TARGET="$target" TARGET_ARCH="$target_arch" \
+		    KERNCONF="$kernconf" -DWITH_REPRODUCIBLE_BUILD
+	fi
+}
+
+if [ "$reuse_kernel_toolchain" -eq 1 ]; then
+	source_path=${root#/}
+	tool_root=$obj_dir/$source_path/$target.$target_arch/tmp/usr/bin
+	for tool in "$obj_dir/bmake-install/bin/bmake" "$tool_root/ld"; do
+		if [ ! -x "$tool" ]; then
+			echo "missing reusable kernel toolchain input: $tool" >&2
+			exit 1
+		fi
+	done
+else
+	run_kernel_make kernel-toolchain
+fi
 
 require_build_capacity
 
-"$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
-	-j"$jobs" buildkernel TARGET="$target" TARGET_ARCH="$target_arch" \
-	KERNCONF=SIX -DWITH_REPRODUCIBLE_BUILD
+run_kernel_make buildkernel
 
 source_path=${root#/}
-kernel_obj=$obj_dir/$source_path/$target.$target_arch/sys/SIX
+kernel_obj=$obj_dir/$source_path/$target.$target_arch/sys/$kernconf
 for artifact in kernel kernel.full kernel.debug vers.c; do
 	if [ ! -f "$kernel_obj/$artifact" ]; then
 		echo "missing kernel build artifact: $kernel_obj/$artifact" >&2
@@ -205,18 +376,18 @@ if [ "$module_count" -eq 0 ]; then
 fi
 
 if [ "$stage" -eq 1 ]; then
+	if [ "$refresh_stage" -eq 1 ]; then
+		find "$stage_dir" -mindepth 1 -delete
+	fi
 	mkdir -p "$stage_dir"
-	"$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
-		-j"$jobs" installkernel TARGET="$target" \
-		TARGET_ARCH="$target_arch" KERNCONF=SIX \
-		DESTDIR="$stage_dir" KODIR=/boot/SIX -DNO_ROOT \
-		-DWITH_REPRODUCIBLE_BUILD
-	stage_kernel=$stage_dir/boot/SIX/kernel
+	run_kernel_make installkernel DESTDIR="$stage_dir" \
+	    KODIR="/boot/$kernconf" -DNO_ROOT
+	stage_kernel=$stage_dir/boot/$kernconf/kernel
 	if [ ! -f "$stage_kernel" ]; then
 		echo "missing staged SIX kernel: $stage_kernel" >&2
 		exit 1
 	fi
-	stage_module_count=$(find "$stage_dir/boot/SIX" -type f \
+	stage_module_count=$(find "$stage_dir/boot/$kernconf" -type f \
 	    -name '*.ko' | wc -l | tr -d ' ')
 	if [ "$stage_module_count" -ne "$module_count" ]; then
 		echo "staged SIX module inventory is incomplete" >&2
@@ -224,7 +395,7 @@ if [ "$stage" -eq 1 ]; then
 	fi
 	stage_files=$obj_dir/six-kernel-stage.sha256
 	(
-		cd "$stage_dir/boot/SIX"
+		cd "$stage_dir/boot/$kernconf"
 		find . -type f -printf '%P\n' | LC_ALL=C sort |
 		while IFS= read -r relative; do
 			sha256sum "$relative"
@@ -232,7 +403,7 @@ if [ "$stage" -eq 1 ]; then
 	) > "$stage_files"
 	stage_links=$obj_dir/six-kernel-stage.links
 	(
-		cd "$stage_dir/boot/SIX"
+		cd "$stage_dir/boot/$kernconf"
 		find . -type l -printf '%P\t%l\n' | LC_ALL=C sort
 	) > "$stage_links"
 	require_build_capacity
@@ -247,6 +418,29 @@ if [ "$final_commit" != "$source_commit" ] ||
     { [ "$source_dirty" -eq 0 ] && [ -n "$final_status" ]; }; then
 	echo "the SIX source tree changed during the kernel build" >&2
 	exit 1
+fi
+if [ "$root_anchor_enabled" -eq 1 ]; then
+	if [ "$(stat -Lc '%d:%i:%s:%Y' "$staged_root_anchor")" != \
+	    "$root_anchor_identity" ] ||
+	    [ "$(sha256sum "$staged_root_anchor" | awk '{ print $1 }')" != \
+	    "$root_anchor_sha256" ]; then
+		echo "the generated SIX root anchor changed during the kernel build" >&2
+		exit 1
+	fi
+	if [ "$(stat -Lc '%d:%i:%s:%Y' "$staged_root_anchor_json")" != \
+	    "$root_anchor_json_identity" ] ||
+	    [ "$(sha256sum "$staged_root_anchor_json" | awk '{ print $1 }')" != \
+	    "$root_anchor_json_sha256" ]; then
+		echo "the SIX root anchor JSON changed during the kernel build" >&2
+		exit 1
+	fi
+	if [ "$(stat -Lc '%d:%i:%s:%Y' "$root_payload")" != \
+	    "$root_payload_identity" ] ||
+	    [ "$(sha256sum "$root_payload" | awk '{ print $1 }')" != \
+	    "$root_payload_sha256" ]; then
+		echo "the SIX root payload changed during the kernel build" >&2
+		exit 1
+	fi
 fi
 {
 	printf 'kernel_sha256=%s\n' \

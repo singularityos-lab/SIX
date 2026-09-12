@@ -33,7 +33,10 @@
 #include "six_evlog.h"
 
 static struct six_evlog_entry six_evlog[SIX_EVLOG_MAX];
+static uint8_t six_evlog_initial[SIX_EVLOG_INITIAL_COUNT]
+    [SIX_EVLOG_DIGEST_LEN];
 static uint32_t six_evlog_count;
+static int six_evlog_initial_ready;
 static int six_evlog_ready;
 
 void
@@ -44,14 +47,24 @@ six_evlog_init(void)
 		return;
 	six_evlog_count = 0;
 	memset(six_evlog, 0, sizeof(six_evlog));
+	memset(six_evlog_initial, 0, sizeof(six_evlog_initial));
+	six_evlog_initial_ready = 0;
 	six_evlog_ready = 1;
 }
 
+void
+six_evlog_set_initial(const unsigned char initial
+    [SIX_EVLOG_INITIAL_COUNT][SIX_EVLOG_DIGEST_LEN])
+{
+
+	six_evlog_init();
+	memcpy(six_evlog_initial, initial, sizeof(six_evlog_initial));
+	six_evlog_initial_ready = 1;
+}
+
 /*
- * Record one measured-boot event.  digest may be NULL (the loader records
- * the event data by reference in the firmware event log; here we keep the
- * PCR index, event type and a human description, plus the digest when the
- * caller has it).
+ * Record one measured-boot event.  The EFI hook supplies the exact digest
+ * extended into the SHA-256 bank so the kernel can replay the transcript.
  */
 void
 six_evlog_record(uint32_t pcr, uint32_t evtype, const unsigned char *digest,
@@ -94,7 +107,8 @@ six_evlog_export(void)
 	char name[32];
 	char val[96];
 
-	if (!six_evlog_ready || six_evlog_count == 0)
+	if (!six_evlog_ready || !six_evlog_initial_ready ||
+	    six_evlog_count == 0)
 		return;
 
 	blobsz = sizeof(struct six_evlog_hdr) +
@@ -104,8 +118,14 @@ six_evlog_export(void)
 		hdr = (struct six_evlog_hdr *)blob;
 		hdr->sh_magic = SIX_EVLOG_MAGIC;
 		hdr->sh_version = SIX_EVLOG_VERSION;
+		hdr->sh_header_size = sizeof(*hdr);
+		hdr->sh_entry_size = sizeof(struct six_evlog_entry);
+		hdr->sh_total_size = blobsz;
 		hdr->sh_count = six_evlog_count;
+		hdr->sh_flags = SIX_EVLOG_F_INITIAL;
 		hdr->sh_reserved = 0;
+		memcpy(hdr->sh_initial, six_evlog_initial,
+		    sizeof(hdr->sh_initial));
 		memcpy(blob + sizeof(*hdr), six_evlog,
 		    (size_t)six_evlog_count * sizeof(struct six_evlog_entry));
 

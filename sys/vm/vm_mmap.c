@@ -42,6 +42,7 @@
 
 #include "opt_hwpmc_hooks.h"
 #include "opt_hwt_hooks.h"
+#include "opt_six.h"
 #include "opt_vm.h"
 
 #define	EXTERR_CATEGORY	EXTERR_CAT_MMAP
@@ -78,6 +79,10 @@
 #endif
 
 #include <security/audit/audit.h>
+#ifdef SIX
+#include <security/mac_six/mac_six.h>
+#include <security/mac_six/six_resource.h>
+#endif
 #include <security/mac/mac_framework.h>
 
 #include <vm/vm.h>
@@ -1468,6 +1473,12 @@ vm_mmap_cdev(struct thread *td, vm_size_t objsize, vm_prot_t prot,
 	return (0);
 }
 
+struct six_resource_grant;
+
+static int vm_mmap_object_impl(vm_map_t, vm_offset_t *, vm_size_t,
+    vm_prot_t, vm_prot_t, int, vm_object_t, vm_ooffset_t, boolean_t,
+    struct thread *, struct six_resource_grant *);
+
 int
 vm_mmap(vm_map_t map, vm_offset_t *addr, vm_size_t size, vm_prot_t prot,
 	vm_prot_t maxprot, int flags,
@@ -1476,6 +1487,9 @@ vm_mmap(vm_map_t map, vm_offset_t *addr, vm_size_t size, vm_prot_t prot,
 {
 	vm_object_t object;
 	struct thread *td = curthread;
+#ifdef SIX
+	struct six_resource_guard resource_guard;
+#endif
 	int error;
 	boolean_t writecounted;
 
@@ -1486,6 +1500,9 @@ vm_mmap(vm_map_t map, vm_offset_t *addr, vm_size_t size, vm_prot_t prot,
 	size = round_page(size);
 	object = NULL;
 	writecounted = FALSE;
+#ifdef SIX
+	memset(&resource_guard, 0, sizeof(resource_guard));
+#endif
 
 	switch (handle_type) {
 	case OBJT_DEVICE: {
@@ -1505,17 +1522,37 @@ vm_mmap(vm_map_t map, vm_offset_t *addr, vm_size_t size, vm_prot_t prot,
 	case OBJT_VNODE:
 		error = vm_mmap_vnode(td, size, prot, &maxprot, &flags,
 		    handle, &foff, &object, &writecounted);
+#ifdef SIX
+		if (error == 0)
+			error = mac_six_vnode_mapping_enter(td->td_ucred, handle,
+			    prot, flags, &resource_guard);
+#endif
 		break;
 	default:
 		error = EXTERROR(EINVAL, "unsupported backing obj type %jd",
 		    handle_type);
 		break;
 	}
-	if (error)
+	if (error) {
+		if (object != NULL) {
+			if (writecounted)
+				vm_pager_release_writecount(object, 0, size);
+			vm_object_deallocate(object);
+		}
 		return (error);
+	}
 
-	error = vm_mmap_object(map, addr, size, prot, maxprot, flags, object,
-	    foff, writecounted, td);
+	error = vm_mmap_object_impl(map, addr, size, prot, maxprot, flags,
+	    object, foff, writecounted, td,
+#ifdef SIX
+	    resource_guard.srg_active ? resource_guard.srg_grant : NULL
+#else
+	    NULL
+#endif
+	    );
+#ifdef SIX
+	six_resource_guard_exit(&resource_guard);
+#endif
 	if (error != 0 && object != NULL) {
 		/*
 		 * If this mapping was accounted for in the vnode's
@@ -1565,10 +1602,12 @@ kern_mmap_racct_check(struct thread *td, vm_map_t map, vm_size_t size)
  * Internal version of mmap that maps a specific VM object into an
  * map.  Called by mmap for MAP_ANON, vm_mmap, shm_mmap, and vn_mmap.
  */
-int
-vm_mmap_object(vm_map_t map, vm_offset_t *addr, vm_size_t size, vm_prot_t prot,
+static int
+vm_mmap_object_impl(vm_map_t map, vm_offset_t *addr, vm_size_t size,
+    vm_prot_t prot,
     vm_prot_t maxprot, int flags, vm_object_t object, vm_ooffset_t foff,
-    boolean_t writecounted, struct thread *td)
+    boolean_t writecounted, struct thread *td,
+    struct six_resource_grant *resource_grant)
 {
 	vm_offset_t default_addr, max_addr;
 	int docow, error, findspace, rv;
@@ -1660,14 +1699,36 @@ vm_mmap_object(vm_map_t map, vm_offset_t *addr, vm_size_t size, vm_prot_t prot,
 			    vm_daddr + lim_max(td, RLIMIT_DATA));
 			if ((flags & MAP_32BIT) != 0)
 				default_addr = 0;
-			rv = vm_map_find_min(map, object, foff, addr, size,
-			    default_addr, max_addr, findspace, prot, maxprot,
-			    docow);
+			if (resource_grant != NULL) {
+#ifdef SIX
+				rv = vm_map_find_min_six(map, object, foff, addr,
+				    size, default_addr, max_addr, findspace, prot,
+				    maxprot, docow, resource_grant);
+#else
+				rv = KERN_FAILURE;
+#endif
+			} else {
+				rv = vm_map_find_min(map, object, foff, addr, size,
+				    default_addr, max_addr, findspace, prot,
+				    maxprot, docow);
+			}
 		} else {
-			rv = vm_map_find(map, object, foff, addr, size,
-			    max_addr, findspace, prot, maxprot, docow);
+			if (resource_grant != NULL) {
+#ifdef SIX
+				rv = vm_map_find_six(map, object, foff, addr, size,
+				    max_addr, findspace, prot, maxprot, docow,
+				    resource_grant);
+#else
+				rv = KERN_FAILURE;
+#endif
+			} else {
+				rv = vm_map_find(map, object, foff, addr, size,
+				    max_addr, findspace, prot, maxprot, docow);
+			}
 		}
 	} else {
+		KASSERT(resource_grant == NULL,
+		    ("fixed SIX resource mapping escaped policy"));
 		rv = vm_map_fixed(map, object, foff, *addr, size,
 		    prot, maxprot, docow);
 	}
@@ -1689,6 +1750,29 @@ vm_mmap_object(vm_map_t map, vm_offset_t *addr, vm_size_t size, vm_prot_t prot,
 	}
 	return (vm_mmap_to_errno(rv));
 }
+
+int
+vm_mmap_object(vm_map_t map, vm_offset_t *addr, vm_size_t size,
+    vm_prot_t prot, vm_prot_t maxprot, int flags, vm_object_t object,
+    vm_ooffset_t foff, boolean_t writecounted, struct thread *td)
+{
+
+	return (vm_mmap_object_impl(map, addr, size, prot, maxprot, flags,
+	    object, foff, writecounted, td, NULL));
+}
+
+#ifdef SIX
+int
+vm_mmap_object_six(vm_map_t map, vm_offset_t *addr, vm_size_t size,
+    vm_prot_t prot, vm_prot_t maxprot, int flags, vm_object_t object,
+    vm_ooffset_t foff, boolean_t writecounted, struct thread *td,
+    struct six_resource_grant *resource_grant)
+{
+
+	return (vm_mmap_object_impl(map, addr, size, prot, maxprot, flags,
+	    object, foff, writecounted, td, resource_grant));
+}
+#endif
 
 /*
  * Translate a Mach VM return code to zero on success or the appropriate errno

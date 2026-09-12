@@ -11,6 +11,8 @@
 #include <sys/types.h>
 #endif
 
+#include <sys/queue.h>
+
 /*
  * MTS domain control rights.
  *
@@ -99,12 +101,12 @@ enum six_domain_request_state {
 
 /*
  * A PENDING request holds one domain reference until exactly one completion
- * or cancellation retires it.  Callers may race those operations, but the
- * token storage must outlive every concurrent call, including callers that
- * return EALREADY.  After all calls have joined, RETIRED and a NULL domain
- * pointer prove that the token no longer owns or accesses external state.
+ * or cancellation retires it.  Callers pass a held domain reference and may
+ * race those operations.  Exactly one retires the token under the domain lock;
+ * EALREADY means it is settled, RETIRED, and no caller still accesses it.
  */
 struct six_domain_request {
+	TAILQ_ENTRY(six_domain_request) sdr_link;
 	struct six_domain *sdr_domain;
 	uint64_t	sdr_generation;
 	uint64_t	sdr_policy_epoch;
@@ -161,10 +163,14 @@ int	six_domain_epoch_precheck(const struct six_domain_controller *,
 int	six_domain_set_limit(const struct six_domain_controller *,
 	    enum six_domain_charge_class, uint64_t);
 int	six_domain_teardown(const struct six_domain_controller *);
+void	six_domain_quarantine(struct six_domain *);
 int	six_domain_successor(const struct six_domain_controller *,
 	    const struct six_domain_config *, struct six_domain **);
 
 int	six_domain_charge_acquire(struct six_domain *,
+	    enum six_domain_charge_class, uint64_t, uint64_t,
+	    struct six_domain_charge **);
+int	six_domain_charge_try_acquire(struct six_domain *,
 	    enum six_domain_charge_class, uint64_t, uint64_t,
 	    struct six_domain_charge **);
 void	six_domain_charge_ref(struct six_domain_charge *);
@@ -179,8 +185,10 @@ void	six_domain_effect_exit(struct six_domain_effect *);
 
 int	six_domain_request_begin(struct six_domain *, uint64_t, uint64_t,
 	    struct six_domain_request *);
-int	six_domain_request_complete(struct six_domain_request *);
-int	six_domain_request_cancel(struct six_domain_request *);
+int	six_domain_request_complete(struct six_domain *,
+	    struct six_domain_request *);
+int	six_domain_request_cancel(struct six_domain *,
+	    struct six_domain_request *);
 
 int	six_domain_decision_admit(struct six_domain *,
 	    const struct six_domain_decision *);

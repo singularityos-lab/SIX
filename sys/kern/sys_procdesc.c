@@ -88,6 +88,7 @@
 
 #ifdef SIX
 #include <security/mac_six/mac_six.h>
+#include <six/six_wait.h>
 #endif
 
 #include <vm/uma.h>
@@ -423,6 +424,9 @@ procdesc_exit(struct proc *p)
 
 	pd->pd_flags |= PDF_EXITED;
 	pd->pd_xstat = KW_EXITCODE(p->p_xexit, p->p_xsig);
+#ifdef SIX
+	six_wait_notify(pd);
+#endif
 
 	/*
 	 * If the process descriptor has been closed, then we have nothing

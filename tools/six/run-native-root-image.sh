@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname "$0")/../.." && pwd)
 run_id=${1:-native-root1}
 
 case "$run_id" in
@@ -39,16 +39,38 @@ native_dir=$root/tools/six/native-root
 run_root=${SIX_IMAGE_ROOT:-$obj_root/images/amd64}
 run_dir=$run_root/$run_id
 minimum_kb=$((20 * 1024 * 1024))
-run_budget_kb=$((6 * 1024 * 1024))
+run_budget_gib=${SIX_RUN_BUDGET_GIB:-6}
+case "$run_budget_gib" in
+	''|0|*[!0-9]*)
+		echo "SIX_RUN_BUDGET_GIB must be a positive integer" >&2
+		exit 2
+		;;
+esac
+run_budget_kb=$((run_budget_gib * 1024 * 1024))
 overlay_limit_bytes=2684354560
 log_limit_bytes=67108864
 allow_tcg=${SIX_ALLOW_TCG:-0}
+compact_evidence=${SIX_EVIDENCE_COMPACT:-0}
+diagnostic=${SIX_GATE_DIAGNOSTIC:-0}
+gate_scope=${SIX_GATE_SCOPE:-full}
+measured_boot=$root/tools/six/tpm/measured-boot-positive.sh
 
-case "$allow_tcg" in
-	0|1)
+for setting in "$allow_tcg" "$compact_evidence" "$diagnostic"; do
+	case "$setting" in
+		0|1)
+			;;
+		*)
+			echo "SIX_ALLOW_TCG, SIX_EVIDENCE_COMPACT, and SIX_GATE_DIAGNOSTIC must be 0 or 1" >&2
+			exit 2
+			;;
+	esac
+done
+
+case "$gate_scope" in
+	full|s4|s5s6|sxi|sxi-demo|mts)
 		;;
 	*)
-		echo "SIX_ALLOW_TCG must be 0 or 1" >&2
+		echo "SIX_GATE_SCOPE must be full, s4, s5s6, sxi, sxi-demo, or mts" >&2
 		exit 2
 		;;
 esac
@@ -73,15 +95,39 @@ case "$provenance" in
 		exit 2
 		;;
 esac
+if [ "$diagnostic" -eq 1 ] && [ "$provenance" != candidate ]; then
+	echo "diagnostic mode requires candidate provenance" >&2
+	exit 2
+fi
+case "$gate_scope" in
+s4|s5s6|sxi|sxi-demo|mts)
+	if [ "$provenance" != candidate ]; then
+		echo "the focused $gate_scope gate requires candidate provenance" >&2
+		exit 2
+	fi
+	if [ "$diagnostic" -eq 1 ]; then
+		echo "SIX_GATE_SCOPE=$gate_scope is already a focused candidate gate" >&2
+		exit 2
+	fi
+	;;
+esac
 
 for command_name in awk chmod cloud-localds cmp cp df du find genisoimage git \
-    grep mkdir openssl prlimit qemu-img qemu-system-x86_64 readelf \
+    grep mkdir openssl prlimit python3 qemu-img qemu-system-x86_64 readelf \
     realpath rm sbsign sbverify sed sha256sum sort stat tail tee timeout tr wc; do
 	command -v "$command_name" >/dev/null 2>&1 || {
 		echo "missing command: $command_name" >&2
 		exit 1
 	}
 done
+case "$gate_scope" in
+s4|s5s6|mts|sxi)
+	test -x "$measured_boot" || {
+		echo "missing measured-boot harness: $measured_boot" >&2
+		exit 1
+	}
+	;;
+esac
 
 lab_root=$(realpath "$lab_root")
 obj_root=$lab_root/six-obj
@@ -92,6 +138,42 @@ kernel_build=$(realpath "$kernel_build")
 world_stage=$(realpath "$world_stage")
 world_build=$(realpath "$world_build")
 native_artifacts=$(realpath "$native_artifacts")
+sxi_entry_source=${SIX_SXI_ENTRY_SOURCE:-$native_artifacts/native-sxi-entry}
+sxi_entry_guest_path=${SIX_SXI_ENTRY_GUEST_PATH:-/usr/local/libexec/six-sxi-entry}
+sxi_personality=${SIX_SXI_PERSONALITY:-native}
+sxi_visible_console=${SIX_SXI_VISIBLE_CONSOLE:-0}
+sxi_entry_source=$(realpath "$sxi_entry_source")
+case "$sxi_entry_guest_path" in
+/usr/local/libexec/*)
+	sxi_entry_name=${sxi_entry_guest_path#/usr/local/libexec/}
+	case "$sxi_entry_name" in
+	''|*/*|*[!A-Za-z0-9._-]*)
+		echo "invalid SIX SXI entry guest path" >&2
+		exit 2
+		;;
+	esac
+	;;
+*)
+	echo "SIX_SXI_ENTRY_GUEST_PATH must name one file under /usr/local/libexec" >&2
+	exit 2
+	;;
+esac
+case "$sxi_personality" in
+native|bsd|linux)
+	;;
+*)
+	echo "SIX_SXI_PERSONALITY must be native, bsd, or linux" >&2
+	exit 2
+	;;
+esac
+case "$sxi_visible_console" in
+0|1)
+	;;
+*)
+	echo "SIX_SXI_VISIBLE_CONSOLE must be 0 or 1" >&2
+	exit 2
+	;;
+esac
 target_base=$(realpath "$target_base")
 target_inputs=$(realpath "$target_inputs")
 prepared_base=$(realpath "$prepared_base")
@@ -132,6 +214,8 @@ for artifact in "$kernel_stage/kernel" "$kernel_build" \
 	"$world_stage/boot/loader.efi" "$world_build" \
 	"$native_artifacts/native-root" \
 	"$native_artifacts/native-atom" \
+	"$native_artifacts/native-sxi-launch" \
+	"$native_artifacts/native-sxi-entry" \
 	"$native_artifacts/native-compat-launch" \
 	"$native_artifacts/compat-freebsd-target" \
 	"$native_artifacts/native-context-fault" \
@@ -150,6 +234,7 @@ for artifact in "$kernel_stage/kernel" "$kernel_build" \
 	"$native_dir/provision-image.sh" "$native_dir/loader.conf" \
 	"$native_dir/loader.conf.local" "$native_dir/loader.ve.strict" \
 	"$root/tools/six/sign-launch-manifest.sh" \
+	"$root/tools/six/sxi/build-admission.py" \
 	"$root/tools/six/sign-boot-manifest.sh" \
 	"$root/tools/six/sign-efi-loader.sh"; do
 	test -e "$artifact" || {
@@ -159,10 +244,17 @@ for artifact in "$kernel_stage/kernel" "$kernel_build" \
 done
 
 source_status=$(git -C "$root" status --porcelain --untracked-files=normal)
-test -z "$source_status" || {
+source_status_sha256=$(printf '%s' "$source_status" | sha256sum | awk '{ print $1 }')
+if [ -z "$source_status" ]; then
+	source_state=clean
+else
+	source_state=dirty
+fi
+if [ "$diagnostic" -eq 0 ] && [ "$gate_scope" = full ] &&
+    [ -n "$source_status" ]; then
 	echo "the SIX source tree is not clean" >&2
 	exit 1
-}
+fi
 source_commit=$(git -C "$root" rev-parse HEAD)
 source_tree=$(git -C "$root" rev-parse 'HEAD^{tree}')
 source_branch=$(git -C "$root" rev-parse --abbrev-ref HEAD)
@@ -187,6 +279,12 @@ manifest_value()
 {
 	manifest_file=$1
 	manifest_key=$2
+	manifest_count=$(awk -F= -v key="$manifest_key" \
+	    '$1 == key { count++ } END { print count + 0 }' "$manifest_file")
+	test "$manifest_count" -eq 1 || {
+		echo "expected one $manifest_key in $manifest_file" >&2
+		exit 1
+	}
 	manifest_result=$(sed -n "s/^${manifest_key}=//p" "$manifest_file")
 	test -n "$manifest_result" || {
 		echo "missing $manifest_key in $manifest_file" >&2
@@ -195,18 +293,83 @@ manifest_value()
 	printf '%s\n' "$manifest_result"
 }
 
-test "$(manifest_value "$kernel_build" source_commit)" = "$source_commit"
-test "$(manifest_value "$kernel_build" source_tree)" = "$source_tree"
-test "$(manifest_value "$kernel_build" source_dirty)" = 0
+kernel_source_commit=$(manifest_value "$kernel_build" source_commit)
+kernel_source_tree=$(manifest_value "$kernel_build" source_tree)
+kernel_source_dirty=$(manifest_value "$kernel_build" source_dirty)
+case "$kernel_source_dirty" in
+	0|1)
+		;;
+	*)
+		echo "invalid kernel source provenance" >&2
+		exit 1
+		;;
+esac
+if [ "$diagnostic" -eq 0 ] && [ "$gate_scope" = full ]; then
+	test "$kernel_source_commit" = "$source_commit"
+	test "$kernel_source_tree" = "$source_tree"
+	test "$kernel_source_dirty" = 0
+fi
 test "$(manifest_value "$kernel_build" machine)" = amd64
 test "$(manifest_value "$kernel_build" stage)" = 1
-test "$(manifest_value "$kernel_build" incremental)" = 0
-test "$(manifest_value "$world_build" source_commit)" = "$source_commit"
-test "$(manifest_value "$world_build" source_tree)" = "$source_tree"
-test "$(manifest_value "$world_build" source_dirty)" = 0
+kernel_kernconf=$(manifest_value "$kernel_build" kernconf)
+if [ "$diagnostic" -eq 1 ] || [ "$gate_scope" = s4 ] ||
+    [ "$gate_scope" = s5s6 ] ||
+    [ "$gate_scope" = mts ] ||
+    [ "$gate_scope" = sxi ] || [ "$gate_scope" = sxi-demo ]; then
+	test "$kernel_kernconf" = SIX-DEV
+else
+	test "$kernel_kernconf" = SIX
+fi
+test "$(manifest_value "$kernel_build" root_anchor_enabled)" = 0
+test "$(manifest_value "$kernel_build" root_anchor_sha256)" = none
+test "$(manifest_value "$kernel_build" root_anchor_json_sha256)" = none
+test "$(manifest_value "$kernel_build" root_payload_sha256)" = none
+expected_kernel_stage=$(realpath "$(dirname "$kernel_build")/stage/boot/$kernel_kernconf")
+test "$kernel_stage" = "$expected_kernel_stage" || {
+	echo "kernel stage does not belong to its build manifest" >&2
+	exit 1
+}
+kernel_incremental=$(manifest_value "$kernel_build" incremental)
+case "$kernel_incremental" in
+	0|1)
+		;;
+	*)
+		echo "invalid kernel incremental provenance" >&2
+		exit 1
+		;;
+esac
+world_source_commit=$(manifest_value "$world_build" source_commit)
+world_source_tree=$(manifest_value "$world_build" source_tree)
+world_source_dirty=$(manifest_value "$world_build" source_dirty)
+case "$world_source_dirty" in
+	0|1)
+		;;
+	*)
+		echo "invalid world source provenance" >&2
+		exit 1
+		;;
+esac
+if [ "$diagnostic" -eq 0 ] && [ "$gate_scope" = full ]; then
+	test "$world_source_commit" = "$source_commit"
+	test "$world_source_tree" = "$source_tree"
+	test "$world_source_dirty" = 0
+fi
 test "$(manifest_value "$world_build" machine)" = amd64
 test "$(manifest_value "$world_build" stage)" = 1
-test "$(manifest_value "$world_build" incremental)" = 0
+world_incremental=$(manifest_value "$world_build" incremental)
+case "$world_incremental" in
+	0|1)
+		;;
+	*)
+		echo "invalid world incremental provenance" >&2
+		exit 1
+		;;
+esac
+if [ "$provenance" = main ] &&
+    { [ "$kernel_incremental" -ne 0 ] || [ "$world_incremental" -ne 0 ]; }; then
+	echo "main-line certification requires clean kernel and world builds" >&2
+	exit 1
+fi
 test "$(manifest_value "$world_build" loader_veriexec)" = 1
 test "$(manifest_value "$world_build" loader_efi_secureboot)" = 1
 test "$(manifest_value "$world_build" loader_veriexec_vectx)" = 1
@@ -220,10 +383,22 @@ test "$(manifest_value "$world_build" loader_generated_trust_anchor_sha256)" = \
     "$trust_anchor_sha256"
 test "$(manifest_value "$world_build" loader_embedded_trust_anchor_sha256)" = \
     "$trust_anchor_sha256"
-grep -Fx "source_commit=$source_commit" \
-    "$native_artifacts/build.manifest" >/dev/null
-grep -Fx "source_tree=$source_tree" \
-    "$native_artifacts/build.manifest" >/dev/null
+native_source_commit=$(manifest_value "$native_artifacts/build.manifest" source_commit)
+native_source_tree=$(manifest_value "$native_artifacts/build.manifest" source_tree)
+native_source_dirty=$(manifest_value "$native_artifacts/build.manifest" source_dirty)
+case "$native_source_dirty" in
+	0|1)
+		;;
+	*)
+		echo "invalid native ABI source provenance" >&2
+		exit 1
+		;;
+esac
+if [ "$diagnostic" -eq 0 ] && [ "$gate_scope" = full ]; then
+	test "$native_source_commit" = "$source_commit"
+	test "$native_source_tree" = "$source_tree"
+	test "$native_source_dirty" = 0
+fi
 grep -Fx 'machine=amd64' "$native_artifacts/build.manifest" >/dev/null
 (cd "$native_artifacts" && sha256sum -c artifacts.sha256)
 
@@ -238,6 +413,13 @@ if readelf -l "$native_artifacts/native-atom" | grep -q ' INTERP '; then
 	exit 1
 fi
 readelf -n "$native_artifacts/native-atom" | grep -q 'SIX'
+for sxi_binary in native-sxi-launch native-sxi-entry; do
+	if readelf -l "$native_artifacts/$sxi_binary" | grep -q ' INTERP '; then
+		echo "$sxi_binary contains an ELF interpreter" >&2
+		exit 1
+	fi
+	readelf -n "$native_artifacts/$sxi_binary" | grep -q 'SIX'
+done
 if readelf -l "$native_artifacts/native-compat-launch" | \
     grep -q ' INTERP '; then
 	echo "the compatibility launch root contains an ELF interpreter" >&2
@@ -276,7 +458,7 @@ require_free_floor()
 	if [ -d "$run_dir" ]; then
 		used_kb=$(du -sk "$run_dir" | awk '{ print $1 }')
 		if [ "$used_kb" -gt "$run_budget_kb" ]; then
-			echo "native-root gate exceeds the 6 GiB capacity budget" >&2
+			echo "native-root gate exceeds the $run_budget_gib GiB capacity budget" >&2
 			exit 1
 		fi
 	fi
@@ -319,6 +501,8 @@ cp "$kernel_build" "$inputs/six-kernel-build.manifest"
 cp "$world_build" "$inputs/six-world-build.manifest"
 cp "$native_artifacts/native-root" "$inputs/native-root"
 cp "$native_artifacts/native-atom" "$inputs/native-atom"
+cp "$native_artifacts/native-sxi-launch" "$inputs/native-sxi-launch"
+cp "$sxi_entry_source" "$inputs/native-sxi-entry"
 cp "$native_artifacts/native-compat-launch" \
     "$inputs/native-compat-launch"
 cp "$native_artifacts/compat-freebsd-target" \
@@ -339,6 +523,19 @@ cp "$signer_certs" "$inputs/signer.certs"
 cp "$efi_signing_cert" "$inputs/efi-signer.pem"
 chmod 0444 "$inputs/ta_sig.pem" "$inputs/signer.certs" \
     "$inputs/efi-signer.pem"
+printf '%s\n' 'SIX SXI runtime manifest evidence' > "$inputs/sxi-manifest"
+printf '%s\n' 'SIX SXI runtime publisher evidence' > "$inputs/sxi-publisher"
+sxi_release_id=$(sha256sum "$inputs/native-sxi-entry" | awk '{ print $1 }')
+SIX_SXI_PERSONALITY=$sxi_personality \
+python3 -B "$root/tools/six/sxi/build-admission.py" \
+    "$inputs/sxi-admission" org.singularity.runtime 1 1 1 amd64 \
+    "$sxi_entry_guest_path" \
+    /usr/local/share/six-sxi/Manifest.cose \
+    /usr/local/share/six-sxi/Publisher.certs \
+    "$inputs/native-sxi-entry" "$inputs/sxi-manifest" \
+    "$inputs/sxi-publisher" "$sxi_release_id" >/dev/null
+chmod 0444 "$inputs/sxi-admission" "$inputs/sxi-manifest" \
+    "$inputs/sxi-publisher"
 
 signed_efi=$run_dir/signed-efi
 "$root/tools/six/sign-efi-loader.sh" \
@@ -353,6 +550,10 @@ cp -Rp "$kernel_stage" "$inputs/boot/SIX"
 cp "$signed_efi/loader.efi" "$inputs/boot/loader.efi"
 cp "$native_dir/loader.conf" "$inputs/boot/loader.conf"
 cp "$native_dir/loader.conf.local" "$inputs/boot/loader.conf.local"
+if [ "$sxi_visible_console" -eq 1 ]; then
+	sed -i 's/^console="comconsole"$/console="comconsole,efi"/' \
+	    "$inputs/boot/loader.conf.local"
+fi
 cp "$native_dir/loader.ve.strict" "$inputs/boot/loader.ve.strict"
 rm -f "$inputs/boot/manifest" "$inputs/boot/manifest.sig" \
     "$inputs/boot/manifest.certs" "$inputs/boot/six.manifest" \
@@ -400,6 +601,13 @@ signed_loader_sha256=$(sha256sum "$inputs/boot/loader.efi" | \
     awk '{ print $1 }')
 native_root_sha256=$(sha256sum "$inputs/native-root" | awk '{ print $1 }')
 native_atom_sha256=$(sha256sum "$inputs/native-atom" | awk '{ print $1 }')
+native_sxi_launch_sha256=$(sha256sum "$inputs/native-sxi-launch" | \
+    awk '{ print $1 }')
+native_sxi_entry_sha256=$(sha256sum "$inputs/native-sxi-entry" | \
+    awk '{ print $1 }')
+sxi_admission_sha256=$(sha256sum "$inputs/sxi-admission" | awk '{ print $1 }')
+sxi_manifest_sha256=$(sha256sum "$inputs/sxi-manifest" | awk '{ print $1 }')
+sxi_publisher_sha256=$(sha256sum "$inputs/sxi-publisher" | awk '{ print $1 }')
 native_compat_launch_sha256=$(sha256sum \
     "$inputs/native-compat-launch" | awk '{ print $1 }')
 compat_freebsd_target_sha256=$(sha256sum \
@@ -441,6 +649,12 @@ test "$(manifest_value "$native_artifacts/build.manifest" \
 test "$(manifest_value "$native_artifacts/build.manifest" \
     native_atom_sha256)" = "$native_atom_sha256"
 test "$(manifest_value "$native_artifacts/build.manifest" \
+    native_sxi_launch_sha256)" = "$native_sxi_launch_sha256"
+if [ "$sxi_entry_source" = "$native_artifacts/native-sxi-entry" ]; then
+	test "$(manifest_value "$native_artifacts/build.manifest" \
+	    native_sxi_entry_sha256)" = "$native_sxi_entry_sha256"
+fi
+test "$(manifest_value "$native_artifacts/build.manifest" \
     native_compat_launch_sha256)" = "$native_compat_launch_sha256"
 test "$(manifest_value "$native_artifacts/build.manifest" \
     compat_freebsd_target_sha256)" = "$compat_freebsd_target_sha256"
@@ -460,6 +674,10 @@ test "$(manifest_value "$native_artifacts/build.manifest" \
 
 readelf -h -l -n "$inputs/native-root" > "$run_dir/native-root.readelf"
 readelf -h -l -n "$inputs/native-atom" > "$run_dir/native-atom.readelf"
+readelf -h -l -n "$inputs/native-sxi-launch" > \
+    "$run_dir/native-sxi-launch.readelf"
+readelf -h -l -n "$inputs/native-sxi-entry" > \
+    "$run_dir/native-sxi-entry.readelf"
 readelf -h -l -n "$inputs/native-compat-launch" > \
     "$run_dir/native-compat-launch.readelf"
 readelf -h -l "$inputs/compat-freebsd-target" > \
@@ -483,6 +701,7 @@ qemu-img check "$prepared_base" > "$run_dir/prepared-base-check.log"
 
 positive_signed=$run_dir/signed-launch-root
 atom_signed=$run_dir/signed-atom
+sxi_signed=$run_dir/signed-sxi-launch
 compat_launch_signed=$run_dir/signed-compat-launch
 context_fault_signed=$run_dir/signed-context-fault
 lookalike_signed=$run_dir/signed-lookalike
@@ -496,6 +715,13 @@ closed_signed=$run_dir/signed-power-closed
 "$root/tools/six/sign-launch-manifest.sh" "$inputs/native-atom" \
     /usr/local/libexec/six-native-root "$signing_key" \
     "$inputs/signer.certs" "$atom_signed" launch-root
+"$root/tools/six/sign-launch-manifest.sh" "$inputs/native-sxi-launch" \
+    /usr/local/libexec/six-native-root "$signing_key" \
+    "$inputs/signer.certs" "$sxi_signed" sxi-launch \
+    "$inputs/sxi-admission" /usr/local/libexec/six-sxi-admission \
+    "$inputs/native-sxi-entry" "$sxi_entry_guest_path" \
+    "$inputs/sxi-manifest" /usr/local/share/six-sxi/Manifest.cose \
+    "$inputs/sxi-publisher" /usr/local/share/six-sxi/Publisher.certs
 "$root/tools/six/sign-launch-manifest.sh" \
     "$inputs/native-compat-launch" \
     /usr/local/libexec/six-native-root "$signing_key" \
@@ -527,6 +753,16 @@ grep -Fx "/usr/local/libexec/six-native-root sha256=$native_root_sha256 six_laun
     "$positive_signed/six.manifest" >/dev/null
 grep -Fx "/usr/local/libexec/six-native-root sha256=$native_atom_sha256 six_launch_root" \
     "$atom_signed/six.manifest" >/dev/null
+grep -Fx "/usr/local/libexec/six-native-root sha256=$native_sxi_launch_sha256 six_launch_root" \
+    "$sxi_signed/six.manifest" >/dev/null
+grep -Fx "/usr/local/libexec/six-sxi-admission sha256=$sxi_admission_sha256 six_sxi_admission" \
+    "$sxi_signed/six.manifest" >/dev/null
+grep -Fx "$sxi_entry_guest_path sha256=$native_sxi_entry_sha256 six_launch_sxi" \
+    "$sxi_signed/six.manifest" >/dev/null
+grep -Fx "/usr/local/share/six-sxi/Manifest.cose sha256=$sxi_manifest_sha256 six_sxi_manifest" \
+    "$sxi_signed/six.manifest" >/dev/null
+grep -Fx "/usr/local/share/six-sxi/Publisher.certs sha256=$sxi_publisher_sha256 six_sxi_publisher" \
+    "$sxi_signed/six.manifest" >/dev/null
 grep -Fx "/usr/local/libexec/six-native-root sha256=$native_compat_launch_sha256 six_launch_root" \
     "$compat_launch_signed/six.manifest" >/dev/null
 grep -Fx "/usr/local/libexec/six-compat-target sha256=$compat_freebsd_target_sha256 six_compat_image" \
@@ -606,6 +842,13 @@ write_mode_inputs()
 			printf 'compat_image_sha256=%s\n' \
 			    "$compat_freebsd_target_sha256"
 		fi
+		if [ "$mode" = sxi-launch ]; then
+			printf 'sxi_admission_sha256=%s\n' "$sxi_admission_sha256"
+			printf 'sxi_entry_sha256=%s\n' "$native_sxi_entry_sha256"
+			printf 'sxi_entry_path=%s\n' "$sxi_entry_guest_path"
+			printf 'sxi_manifest_sha256=%s\n' "$sxi_manifest_sha256"
+			printf 'sxi_publisher_sha256=%s\n' "$sxi_publisher_sha256"
+		fi
 		printf 'manifest_sha256=%s\n' \
 		    "$(sha256sum "$signed/six.manifest" | awk '{ print $1 }')"
 		printf 'manifest_signature_sha256=%s\n' \
@@ -625,11 +868,20 @@ build_payload()
 	mode_dir=$run_dir/$mode
 	mode_inputs=$mode_dir/image-inputs
 	compat_graft=
+	sxi_grafts=
 	if [ "$mode" = compat-launch ]; then
 		compat_graft="compat-image=$inputs/compat-freebsd-target"
 	fi
+	if [ "$mode" = sxi-launch ]; then
+		sxi_grafts="sxi-admission=$inputs/sxi-admission"
+		sxi_grafts="$sxi_grafts sxi-entry=$inputs/native-sxi-entry"
+		sxi_grafts="$sxi_grafts sxi-manifest=$inputs/sxi-manifest"
+		sxi_grafts="$sxi_grafts sxi-publisher=$inputs/sxi-publisher"
+	fi
 	mkdir "$mode_dir"
 	write_mode_inputs "$mode" "$signed" "$root_image" "$mode_inputs"
+	# Both graft variables intentionally expand to zero or several path specs.
+	# shellcheck disable=SC2086
 	genisoimage -quiet -R -J -uid 0 -gid 0 -graft-points \
 	    -o "$mode_dir/payload.iso" \
 	    "boot=$inputs/boot" \
@@ -639,6 +891,7 @@ build_payload()
 	    "boot-tree.links=$boot_links" \
 	    "root-image=$root_image" \
 	    $compat_graft \
+	    $sxi_grafts \
 	    "unsigned-loader.efi=$world_stage/boot/loader.efi" \
 	    "six.manifest=$signed/six.manifest" \
 	    "six.manifest.sig=$signed/six.manifest.sig" \
@@ -650,20 +903,27 @@ build_payload()
 }
 
 build_payload launch-root "$positive_signed" "$inputs/native-root"
-build_payload atom "$atom_signed" "$inputs/native-atom"
-build_payload compat-launch "$compat_launch_signed" \
-    "$inputs/native-compat-launch"
-build_payload context-fault "$context_fault_signed" \
-    "$inputs/native-context-fault"
-build_payload lookalike "$lookalike_signed" "$inputs/native-root"
-build_payload compatibility "$compat_signed" "$inputs/compat-root"
-build_payload power-restricted "$restricted_signed" \
-    "$inputs/native-root-power-restricted"
-build_payload power-revoked "$revoked_signed" \
-    "$inputs/native-root-power-revoked"
-build_payload power-closed "$closed_signed" \
-    "$inputs/native-root-power-closed"
-build_payload firmware-reject "$positive_signed" "$inputs/native-root"
+if [ "$diagnostic" -eq 0 ] && [ "$gate_scope" = full ]; then
+	build_payload atom "$atom_signed" "$inputs/native-atom"
+	build_payload sxi-launch "$sxi_signed" "$inputs/native-sxi-launch"
+	build_payload compat-launch "$compat_launch_signed" \
+	    "$inputs/native-compat-launch"
+	build_payload context-fault "$context_fault_signed" \
+	    "$inputs/native-context-fault"
+	build_payload lookalike "$lookalike_signed" "$inputs/native-root"
+	build_payload compatibility "$compat_signed" "$inputs/compat-root"
+	build_payload power-restricted "$restricted_signed" \
+	    "$inputs/native-root-power-restricted"
+	build_payload power-revoked "$revoked_signed" \
+	    "$inputs/native-root-power-revoked"
+	build_payload power-closed "$closed_signed" \
+	    "$inputs/native-root-power-closed"
+	build_payload firmware-reject "$positive_signed" "$inputs/native-root"
+elif [ "$gate_scope" = sxi ] || [ "$gate_scope" = sxi-demo ]; then
+	build_payload sxi-launch "$sxi_signed" "$inputs/native-sxi-launch"
+elif [ "$gate_scope" = s4 ] || [ "$gate_scope" = s5s6 ]; then
+	build_payload atom "$atom_signed" "$inputs/native-atom"
+fi
 require_free_floor
 
 run_vm()
@@ -740,6 +1000,11 @@ run_mode()
 	    "$mode_dir/provision.normalized.log" >/dev/null
 	require_overlay_limits "$builder" "$target"
 	require_free_floor
+	if [ "$gate_scope" = s4 ] || [ "$gate_scope" = s5s6 ] ||
+	    [ "$gate_scope" = mts ] ||
+	    [ "$gate_scope" = sxi ] || [ "$gate_scope" = sxi-demo ]; then
+		return
+	fi
 
 	cp "$run_dir/OVMF_VARS_4M.secboot.template.fd" "$secure_vars"
 	boot_limit=180
@@ -760,19 +1025,125 @@ run_mode()
 	require_free_floor
 }
 
-run_mode launch-root
-run_mode atom
-run_mode compat-launch
-run_mode context-fault
-run_mode lookalike
-run_mode compatibility
-run_mode power-restricted
-run_mode power-revoked
-run_mode power-closed
-run_mode firmware-reject
+case "$gate_scope" in
+s4|s5s6)
+	run_mode atom
+	;;
+sxi|sxi-demo)
+	run_mode sxi-launch
+	;;
+*)
+	run_mode launch-root
+	;;
+esac
+if [ "$gate_scope" = s4 ] || [ "$gate_scope" = s5s6 ]; then
+	SIX_ALLOW_TCG=$allow_tcg SIX_TPM_TARGET_MODE=atom \
+	    SIX_TPM_SUCCESS_MARKER='SIX_NATIVE_ATOM_OK generation=2 clones=2 waits=2 failures=1 power=capability personality=six_sysent' \
+	    "$measured_boot" "$run_dir" "$run_dir/measured-boot-s4"
+elif [ "$gate_scope" = mts ]; then
+	SIX_ALLOW_TCG=$allow_tcg SIX_TPM_TARGET_MODE=launch-root \
+	    "$measured_boot" "$run_dir" "$run_dir/measured-boot-mts"
+elif [ "$gate_scope" = sxi ]; then
+	SIX_ALLOW_TCG=$allow_tcg SIX_TPM_TARGET_MODE=sxi-launch \
+	    SIX_TPM_SUCCESS_MARKER='SIX_SXI_LAUNCH_OK generation=2 authority=none confinement=managed-native-sxi image=admitted' \
+	    "$measured_boot" "$run_dir" "$run_dir/measured-boot-sxi"
+fi
+if [ "$gate_scope" = sxi-demo ]; then
+	qemu-img check "$run_dir/sxi-launch/target.qcow2" > \
+	    "$run_dir/sxi-launch/target-check.log"
+	printf 'SIX SXI demo image prepared: %s\n' \
+	    "$run_dir/sxi-launch/target.qcow2"
+	exit 0
+fi
+if [ "$diagnostic" -eq 1 ]; then
+	final_commit=$(git -C "$root" rev-parse HEAD)
+	final_tree=$(git -C "$root" rev-parse 'HEAD^{tree}')
+	final_status=$(git -C "$root" status --porcelain --untracked-files=normal)
+	test "$final_commit" = "$source_commit"
+	test "$final_tree" = "$source_tree"
+	test "$final_status" = "$source_status"
+	diagnostic_target=$run_dir/launch-root/target.qcow2
+	diagnostic_evidence=$run_dir/evidence.manifest
+	{
+		printf '%s\n' 'certification=none'
+		printf '%s\n' 'certification_scope=measured-boot-diagnostic'
+		printf '%s\n' 'purpose=measured-boot-diagnostic'
+		printf '%s\n' 'run_mode=launch-root-only'
+		printf 'provenance_mode=%s\n' "$provenance"
+		printf 'provenance_branch=%s\n' "$source_branch"
+		printf 'source_commit=%s\n' "$source_commit"
+		printf 'source_tree=%s\n' "$source_tree"
+		printf 'source_status=%s\n' "$source_state"
+		printf 'source_status_sha256=%s\n' "$source_status_sha256"
+		printf 'kernel_manifest_sha256=%s\n' \
+		    "$(sha256sum "$kernel_build" | awk '{ print $1 }')"
+		printf 'kernel_source_commit=%s\n' "$kernel_source_commit"
+		printf 'kernel_source_tree=%s\n' "$kernel_source_tree"
+		printf 'kernel_source_dirty=%s\n' "$kernel_source_dirty"
+		printf 'kernel_incremental=%s\n' "$kernel_incremental"
+		printf 'kernel_sha256=%s\n' "$kernel_sha256"
+		printf 'world_manifest_sha256=%s\n' \
+		    "$(sha256sum "$world_build" | awk '{ print $1 }')"
+		printf 'world_source_commit=%s\n' "$world_source_commit"
+		printf 'world_source_tree=%s\n' "$world_source_tree"
+		printf 'world_source_dirty=%s\n' "$world_source_dirty"
+		printf 'world_incremental=%s\n' "$world_incremental"
+		printf 'unsigned_loader_sha256=%s\n' "$unsigned_loader_sha256"
+		printf 'signed_loader_sha256=%s\n' "$signed_loader_sha256"
+		printf 'native_manifest_sha256=%s\n' \
+		    "$(sha256sum "$native_artifacts/build.manifest" | awk '{ print $1 }')"
+		printf 'native_source_commit=%s\n' "$native_source_commit"
+		printf 'native_source_tree=%s\n' "$native_source_tree"
+		printf 'native_source_dirty=%s\n' "$native_source_dirty"
+		printf 'target_qcow2_sha256=%s\n' \
+		    "$(sha256sum "$diagnostic_target" | awk '{ print $1 }')"
+		printf 'trust_anchor_sha256=%s\n' "$trust_anchor_sha256"
+		printf 'acceleration=%s\n' "$acceleration"
+		printf 'gate_script_sha256=%s\n' \
+		    "$(sha256sum "$root/tools/six/run-native-root-image.sh" | awk '{ print $1 }')"
+	} > "$diagnostic_evidence"
+	require_free_floor
+	printf 'SIX measured-boot diagnostic image prepared without certification: %s\n' \
+	    "$diagnostic_target"
+	exit 0
+fi
+if [ "$gate_scope" = full ]; then
+	run_mode atom
+	run_mode sxi-launch
+	run_mode compat-launch
+	run_mode context-fault
+	run_mode lookalike
+	run_mode compatibility
+	run_mode power-restricted
+	run_mode power-revoked
+	run_mode power-closed
+	run_mode firmware-reject
+fi
 
-positive_log=$run_dir/launch-root/boot.normalized.log
-atom_log=$run_dir/atom/boot.normalized.log
+case "$gate_scope" in
+s4|s5s6)
+	positive_log=$run_dir/measured-boot-s4/positive.normalized.log
+	;;
+mts)
+	positive_log=$run_dir/measured-boot-mts/positive.normalized.log
+	;;
+sxi)
+	positive_log=$run_dir/measured-boot-sxi/positive.normalized.log
+	;;
+*)
+	positive_log=$run_dir/launch-root/boot.normalized.log
+	;;
+esac
+if [ "$gate_scope" = s4 ] || [ "$gate_scope" = s5s6 ]; then
+	atom_log=$positive_log
+else
+	atom_log=$run_dir/atom/boot.normalized.log
+fi
+if [ "$gate_scope" = sxi ]; then
+	sxi_log=$positive_log
+else
+	sxi_log=$run_dir/sxi-launch/boot.normalized.log
+fi
 compat_launch_log=$run_dir/compat-launch/boot.normalized.log
 context_fault_log=$run_dir/context-fault/boot.normalized.log
 lookalike_log=$run_dir/lookalike/boot.normalized.log
@@ -795,8 +1166,160 @@ require_secure_chain()
 	fi
 }
 
+if [ "$gate_scope" = s4 ] || [ "$gate_scope" = s5s6 ]; then
+	require_secure_chain "$atom_log"
+	for marker in \
+	    'SIX_S4_RESOURCE_OK typed=1 lineage=1 rights=1 cross_principal=1 cross_domain=1 revoke=1' \
+	    'SIX_NATIVE_ATOM_OK generation=2 clones=2 waits=2 failures=1 power=capability personality=six_sysent'; do
+		test "$(grep -Fc "$marker" "$atom_log")" = 1
+	done
+	if [ "$gate_scope" = s5s6 ]; then
+		for marker in \
+		    'SIX_S5_IPC_OK hooks=pipe,socket,posix,sysv directional_grant=1 inherit=1 revoke=1' \
+		    'SIX_S6_NETWORK_OK raw_native=absent raw_linux=denied typed=connection,listener endpoint=bound revoke=1'; do
+			test "$(grep -Fc "$marker" "$atom_log")" = 1
+		done
+	fi
+	test "$(grep -Fc 'All buffers synced.' "$atom_log")" = 1
+	if grep -Eiq 'panic:|Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh|SIX_MAC_CONTEXT_FAIL' \
+	    "$atom_log"; then
+		echo "unexpected failure marker in $gate_scope runtime boot" >&2
+		exit 1
+	fi
+	final_commit=$(git -C "$root" rev-parse HEAD)
+	final_tree=$(git -C "$root" rev-parse 'HEAD^{tree}')
+	final_status=$(git -C "$root" status --porcelain --untracked-files=normal)
+	test "$final_commit" = "$source_commit"
+	test "$final_tree" = "$source_tree"
+	test "$final_status" = "$source_status"
+	evidence=$run_dir/evidence.manifest
+	certification=s4-runtime-candidate-incremental
+	if [ "$gate_scope" = s5s6 ]; then
+		certification=s5-s6-runtime-candidate-incremental
+	fi
+	{
+		printf 'certification=%s\n' "$certification"
+		printf '%s\n' 'certification_scope=kernel-file-state-runtime'
+		printf 'source_commit=%s\n' "$source_commit"
+		printf 'source_tree=%s\n' "$source_tree"
+		printf 'source_status=%s\n' "$source_state"
+		printf 'source_status_sha256=%s\n' "$source_status_sha256"
+		printf 'kernel_sha256=%s\n' "$kernel_sha256"
+		printf '%s\n' 'file_authority=passed'
+		printf '%s\n' 'state_authority=passed'
+		printf '%s\n' 'resource_lineage=passed'
+		printf '%s\n' 'resource_revocation=passed'
+		if [ "$gate_scope" = s5s6 ]; then
+			printf '%s\n' 'ipc_authority=passed'
+			printf '%s\n' 'network_authority=passed'
+		fi
+		printf 'measured_boot_manifest_sha256=%s\n' \
+		    "$(sha256sum "$run_dir/measured-boot-s4/evidence.manifest" | awk '{ print $1 }')"
+		printf 'acceleration=%s\n' "$acceleration"
+		printf 'gate_script_sha256=%s\n' \
+		    "$(sha256sum "$root/tools/six/run-native-root-image.sh" | awk '{ print $1 }')"
+	} > "$evidence"
+	require_free_floor
+	printf 'SIX %s runtime gate passed in CANDIDATE mode: %s\n' \
+	    "$gate_scope" "$run_dir"
+	exit 0
+fi
+
+if [ "$gate_scope" = mts ]; then
+	require_secure_chain "$positive_log"
+	for marker in \
+	    'SIX_MTS_PAGER_KERNEL_OK pager=registered object=swap page=resident migration=checked' \
+	    'SIX_S2_DOMAIN_KERNEL_OK charge=1 budget=1 stale=1 unauthorized=3 transfer=1 exit_release=1' \
+	    'SIX_EFFECT_GUARD_OK domain_revoke=1 active_drain=1 new_ops=denied post_return=denied' \
+	    'SIX_AUTHORITY_RACE_OK close_reuse=1 revoke_drain=1 restrict_consume=1 derive_revoke=2' \
+	    'SIX_NATIVE_ROOT_OK generation=2 authority=handles identity=preserved power=capability personality=six_sysent'; do
+		test "$(grep -Fc "$marker" "$positive_log")" = 1
+	done
+	test "$(grep -Fc 'All buffers synced.' "$positive_log")" = 1
+	if grep -Eiq 'panic:|Fatal trap|init: not found|SIX_MTS_PAGER_KERNEL_FAIL|SIX_S2_DOMAIN_KERNEL_FAIL|SIX_AUTHORITY_RACE_FAIL' \
+	    "$positive_log"; then
+		echo "unexpected failure marker in USH/MTS runtime boot" >&2
+		exit 1
+	fi
+	final_commit=$(git -C "$root" rev-parse HEAD)
+	final_tree=$(git -C "$root" rev-parse 'HEAD^{tree}')
+	final_status=$(git -C "$root" status --porcelain --untracked-files=normal)
+	test "$final_commit" = "$source_commit"
+	test "$final_tree" = "$source_tree"
+	test "$final_status" = "$source_status"
+	evidence=$run_dir/evidence.manifest
+	{
+		printf '%s\n' 'certification=mts-runtime-candidate-incremental'
+		printf '%s\n' 'certification_scope=kernel-ush-mts-runtime'
+		printf 'source_commit=%s\n' "$source_commit"
+		printf 'source_tree=%s\n' "$source_tree"
+		printf 'source_status=%s\n' "$source_state"
+		printf 'source_status_sha256=%s\n' "$source_status_sha256"
+		printf 'kernel_sha256=%s\n' "$kernel_sha256"
+		printf '%s\n' 'mts_pager=registered'
+		printf '%s\n' 'mts_object=swap-backed'
+		printf '%s\n' 'mts_page=resident'
+		printf '%s\n' 'mts_migration=kernel-path-checked'
+		printf '%s\n' 'mts_domain_control=passed'
+		printf '%s\n' 'ush_effect_guard=passed'
+		printf '%s\n' 'ush_authority_races=passed'
+		printf 'acceleration=%s\n' "$acceleration"
+		printf 'gate_script_sha256=%s\n' \
+		    "$(sha256sum "$root/tools/six/run-native-root-image.sh" | awk '{ print $1 }')"
+	} > "$evidence"
+	require_free_floor
+	printf 'SIX USH/MTS runtime gate passed in CANDIDATE mode: %s\n' \
+	    "$run_dir"
+	exit 0
+fi
+
+if [ "$gate_scope" = sxi ]; then
+	require_secure_chain "$sxi_log"
+	test "$(grep -Fc 'SIX_SXI_LAUNCH_OK generation=2 authority=none confinement=managed-native-sxi image=admitted' \
+	    "$sxi_log")" = 1
+	test "$(grep -Fc 'SIX_NATIVE_ATOM_OK generation=2 clones=2 waits=2 failures=1 power=capability personality=six_sysent' \
+	    "$sxi_log")" = 1
+	test "$(grep -Fc 'All buffers synced.' "$sxi_log")" = 1
+	if grep -Eiq 'panic:|Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh|SIX_S0_[A-Z_]*FAIL|SIX_MAC_CONTEXT_FAIL' \
+	    "$sxi_log"; then
+		echo "unexpected failure marker in SXI launch boot" >&2
+		exit 1
+	fi
+	final_commit=$(git -C "$root" rev-parse HEAD)
+	final_tree=$(git -C "$root" rev-parse 'HEAD^{tree}')
+	final_status=$(git -C "$root" status --porcelain --untracked-files=normal)
+	test "$final_commit" = "$source_commit"
+	test "$final_tree" = "$source_tree"
+	test "$final_status" = "$source_status"
+	evidence=$run_dir/evidence.manifest
+	{
+		printf '%s\n' 'certification=sxi-launch-candidate-incremental'
+		printf '%s\n' 'certification_scope=kernel-sxi-launch'
+		printf 'source_commit=%s\n' "$source_commit"
+		printf 'source_tree=%s\n' "$source_tree"
+		printf 'source_status=%s\n' "$source_state"
+		printf 'source_status_sha256=%s\n' "$source_status_sha256"
+		printf 'kernel_sha256=%s\n' "$kernel_sha256"
+		printf 'native_sxi_launch_sha256=%s\n' "$native_sxi_launch_sha256"
+		printf 'native_sxi_entry_sha256=%s\n' "$native_sxi_entry_sha256"
+		printf 'sxi_admission_sha256=%s\n' "$sxi_admission_sha256"
+		printf 'sxi_manifest_sha256=%s\n' "$sxi_manifest_sha256"
+		printf 'sxi_publisher_sha256=%s\n' "$sxi_publisher_sha256"
+		printf '%s\n' 'sxi_generation=2'
+		printf '%s\n' 'sxi_authority=none'
+		printf '%s\n' 'sxi_confinement=managed-native-sxi'
+		printf '%s\n' 'sxi_parent_wait=passed'
+		printf 'acceleration=%s\n' "$acceleration"
+		printf 'gate_script_sha256=%s\n' \
+		    "$(sha256sum "$root/tools/six/run-native-root-image.sh" | awk '{ print $1 }')"
+	} > "$evidence"
+	require_free_floor
+	printf 'SIX SXI launch gate passed in CANDIDATE mode: %s\n' "$run_dir"
+	exit 0
+fi
+
 for chain_log in "$positive_log" "$atom_log" "$context_fault_log" \
-    "$compat_launch_log" "$lookalike_log" "$compat_log" \
+	"$sxi_log" "$compat_launch_log" "$lookalike_log" "$compat_log" \
     "$restricted_log" "$revoked_log" "$closed_log"; do
 	require_secure_chain "$chain_log"
 done
@@ -832,6 +1355,17 @@ if grep -Eiq 'panic:|Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
 	exit 1
 fi
 grep -F 'Verified /boot/six.manifest signed by ' "$atom_log" >/dev/null
+
+test "$(grep -Fc 'SIX_SXI_LAUNCH_OK generation=2 authority=none confinement=managed-native-sxi image=admitted' \
+    "$sxi_log")" = 1
+test "$(grep -Fc 'SIX_NATIVE_ATOM_OK generation=2 clones=2 waits=2 failures=1 power=capability personality=six_sysent' \
+    "$sxi_log")" = 1
+test "$(grep -Fc 'All buffers synced.' "$sxi_log")" = 1
+if grep -Eiq 'panic:|Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
+    "$sxi_log"; then
+	echo "unexpected compatibility or failure marker in SXI boot" >&2
+	exit 1
+fi
 
 for fault_case in 'missing-context:80' 'identity-mismatch:80' \
     'post-bind-rollback:5'; do
@@ -933,6 +1467,42 @@ test "$final_commit" = "$source_commit"
 test "$final_tree" = "$source_tree"
 test -z "$final_status"
 
+ephemeral_manifest_sha256=none
+if [ "$compact_evidence" -eq 1 ]; then
+	ephemeral_manifest=$run_dir/ephemeral-artifacts.manifest
+	ephemeral_modes='launch-root atom sxi-launch compat-launch context-fault lookalike compatibility power-restricted power-revoked power-closed firmware-reject'
+	{
+		printf '%s\n' 'retention=removed-after-successful-gate'
+		artifact=$run_dir/builder-template.qcow2
+		test -f "$artifact" || {
+			echo "missing compact evidence artifact: $artifact" >&2
+			exit 1
+		}
+		printf 'path=%s size=%s allocated_kb=%s\n' \
+		    'builder-template.qcow2' "$(stat -c '%s' "$artifact")" \
+		    "$(du -k "$artifact" | awk '{ print $1 }')"
+		for mode in $ephemeral_modes; do
+			for name in payload.iso builder.qcow2 target.qcow2; do
+				artifact=$run_dir/$mode/$name
+				test -f "$artifact" || {
+					echo "missing compact evidence artifact: $artifact" >&2
+					exit 1
+				}
+				printf 'path=%s size=%s allocated_kb=%s\n' \
+				    "$mode/$name" "$(stat -c '%s' "$artifact")" \
+				    "$(du -k "$artifact" | awk '{ print $1 }')"
+			done
+		done
+	} > "$ephemeral_manifest"
+	ephemeral_manifest_sha256=$(sha256sum "$ephemeral_manifest" | awk '{ print $1 }')
+	rm -f -- "$run_dir/builder-template.qcow2"
+	for mode in $ephemeral_modes; do
+		rm -f -- "$run_dir/$mode/payload.iso" \
+		    "$run_dir/$mode/builder.qcow2" \
+		    "$run_dir/$mode/target.qcow2"
+	done
+fi
+
 evidence_files=$run_dir/evidence-files.sha256
 (
 	cd "$run_dir"
@@ -946,18 +1516,28 @@ evidence=$run_dir/evidence.manifest
 {
 	printf 'provenance_mode=%s\n' "$provenance"
 	printf 'provenance_branch=%s\n' "$source_branch"
+	printf '%s\n' 'certification_scope=native-launch-behavior-without-root-trust'
 	if [ "$provenance" = main ]; then
-		printf '%s\n' 'certification=main-line'
+		printf '%s\n' 'certification=native-launch-main-line'
 		printf '%s\n' \
-		    'certification_note=provenance is origin/main; this run is a main-line certification'
+		    'certification_note=origin/main provenance; root trust is certified only by run-root-trust-image.sh'
+	elif [ "$kernel_incremental" -eq 1 ] || [ "$world_incremental" -eq 1 ]; then
+		printf '%s\n' 'certification=native-launch-candidate-incremental'
+		printf '%s\n' \
+		    'certification_note=candidate provenance with incremental inputs; root trust is out of scope'
 	else
-		printf '%s\n' 'certification=candidate-only'
+		printf '%s\n' 'certification=native-launch-candidate'
 		printf '%s\n' \
-		    'certification_note=provenance is a candidate branch and NOT origin/main; this run is NOT a main-line certification and must never be quoted as one'
+		    'certification_note=candidate provenance; root trust is out of scope'
 	fi
 	printf 'source_commit=%s\n' "$source_commit"
 	printf 'source_tree=%s\n' "$source_tree"
 	printf '%s\n' 'source_status=clean'
+	printf 'kernel_incremental=%s\n' "$kernel_incremental"
+	printf 'world_incremental=%s\n' "$world_incremental"
+	printf 'evidence_retention=%s\n' \
+	    "$([ "$compact_evidence" -eq 1 ] && printf compact || printf full)"
+	printf 'ephemeral_manifest_sha256=%s\n' "$ephemeral_manifest_sha256"
 	printf 'origin_main=%s\n' "$origin_commit"
 	printf 'kernel_sha256=%s\n' "$kernel_sha256"
 	printf 'unsigned_loader_sha256=%s\n' "$unsigned_loader_sha256"
@@ -967,6 +1547,9 @@ evidence=$run_dir/evidence.manifest
 	    "$(sha256sum "$boot_files" | awk '{ print $1 }')"
 	printf 'native_root_sha256=%s\n' "$native_root_sha256"
 	printf 'native_atom_sha256=%s\n' "$native_atom_sha256"
+	printf 'native_sxi_launch_sha256=%s\n' "$native_sxi_launch_sha256"
+	printf 'native_sxi_entry_sha256=%s\n' "$native_sxi_entry_sha256"
+	printf 'sxi_admission_sha256=%s\n' "$sxi_admission_sha256"
 	printf 'native_context_fault_sha256=%s\n' \
 	    "$native_context_fault_sha256"
 	printf 'restricted_root_sha256=%s\n' "$restricted_root_sha256"
@@ -998,6 +1581,9 @@ evidence=$run_dir/evidence.manifest
 	printf '%s\n' 'native_atom_clones=2'
 	printf '%s\n' 'native_atom_waits=2'
 	printf '%s\n' 'native_atom_failures=1'
+	printf '%s\n' 'sxi_launch_generation=2'
+	printf '%s\n' 'sxi_launch_authority=none'
+	printf '%s\n' 'sxi_launch_confinement=managed-native-sxi'
 	printf '%s\n' 'context_fault_generation=2'
 	printf '%s\n' 'context_fault_clones=3'
 	printf '%s\n' 'context_fault_waits=3'
@@ -1022,8 +1608,8 @@ evidence=$run_dir/evidence.manifest
 
 require_free_floor
 if [ "$provenance" = main ]; then
-	printf 'SIX native launch-root image gate passed: %s\n' "$run_dir"
+	printf 'SIX native launch behavior gate passed: %s\n' "$run_dir"
 else
-	printf 'SIX native launch-root image gate passed in CANDIDATE mode (branch %s, commit %s), NOT a main-line certification: %s\n' \
+	printf 'SIX native launch behavior gate passed in CANDIDATE mode (branch %s, commit %s): %s\n' \
 	    "$source_branch" "$source_commit" "$run_dir"
 fi

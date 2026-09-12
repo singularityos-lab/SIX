@@ -123,9 +123,9 @@ main(void)
 		check("StartAuthSession", buf, n, want, sizeof(want));
 	}
 
-	/* --- PolicyPCR, PCRs {7,8,9,11} (Part 3, 23.7). Expect 26 bytes. */
+	/* --- PolicyPCR, PCRs {7,8,9,10,11} (Part 3, 23.7). */
 	{
-		uint32_t pcrs[] = { 7, 8, 9, 11 };
+		uint32_t pcrs[] = { 7, 8, 9, 10, 11 };
 		uint8_t want[] = {
 			0x80, 0x01,			/* TPM_ST_NO_SESSIONS */
 			0x00, 0x00, 0x00, 0x1a,		/* commandSize = 26 */
@@ -135,10 +135,10 @@ main(void)
 			0x00, 0x00, 0x00, 0x01,		/* selection count */
 			0x00, 0x0b,			/* SHA256 */
 			0x03,				/* sizeofSelect */
-			0x80, 0x0b, 0x00		/* bits 7;8,9,11 */
+			0x80, 0x0f, 0x00		/* bits 7-11 */
 		};
 		n = tpm2_build_policy_pcr(buf, sizeof(buf), 0x03000001,
-		    TPM2_ALG_SHA256, pcrs, 4);
+		    TPM2_ALG_SHA256, pcrs, 5);
 		check("PolicyPCR", buf, n, want, sizeof(want));
 	}
 

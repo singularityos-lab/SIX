@@ -35,6 +35,7 @@
 #include <stand.h>
 #include <stddef.h>
 #include <bootstrap.h>
+#include <sys/six_evlog.h>
 
 #include <efi.h>
 #include <efilib.h>
@@ -47,10 +48,12 @@
  * and loader private headers.
  */
 extern void	ve_pcr_hwextend_set(int (*)(int, const unsigned char *,
-		    size_t, const char *));
+		    size_t, const unsigned char *, size_t, const char *));
 extern void	ve_pcr_finalize_set(void (*)(void));
 extern void	six_evlog_record(uint32_t, uint32_t, const unsigned char *,
 		    size_t, const char *);
+extern void	six_evlog_set_initial(const unsigned char
+		    [SIX_EVLOG_INITIAL_COUNT][SIX_EVLOG_DIGEST_LEN]);
 extern void	six_evlog_export(void);
 
 int	efi_tcg2_init(void);
@@ -58,12 +61,109 @@ int	efi_tcg2_present(void);
 int	efi_tcg2_hash_log_extend(uint32_t pcr, const void *data,
 	    uint64_t datalen, uint32_t evtype, const char *desc);
 int	efi_tcg2_pcr_hook(int pcr, const unsigned char *data, size_t dlen,
-	    const char *desc);
+    const unsigned char *digest, size_t digestlen, const char *desc);
 
 static EFI_GUID			tcg2_guid = EFI_TCG2_PROTOCOL_GUID;
 static EFI_TCG2_PROTOCOL	*tcg2 = NULL;
 static int			tcg2_present = 0;
 static int			tcg2_probed = 0;
+
+#define	TPM2_ST_NO_SESSIONS	0x8001u
+#define	TPM2_ALG_SHA256		0x000bu
+#define	TPM2_CC_PCR_READ	0x0000017eu
+#define	TPM2_RC_SUCCESS		0u
+
+static uint16_t
+tcg2_be16(const uint8_t *p)
+{
+
+	return ((uint16_t)(((uint16_t)p[0] << 8) | p[1]));
+}
+
+static uint32_t
+tcg2_be32(const uint8_t *p)
+{
+
+	return (((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+	    ((uint32_t)p[2] << 8) | p[3]);
+}
+
+static void
+tcg2_put_be16(uint8_t *p, uint16_t value)
+{
+
+	p[0] = (uint8_t)(value >> 8);
+	p[1] = (uint8_t)value;
+}
+
+static void
+tcg2_put_be32(uint8_t *p, uint32_t value)
+{
+
+	p[0] = (uint8_t)(value >> 24);
+	p[1] = (uint8_t)(value >> 16);
+	p[2] = (uint8_t)(value >> 8);
+	p[3] = (uint8_t)value;
+}
+
+/* Read one SHA-256 PCR through EFI_TCG2_PROTOCOL SubmitCommand. */
+static int
+efi_tcg2_pcr_read(uint32_t pcr, unsigned char digest[SIX_EVLOG_DIGEST_LEN])
+{
+	uint8_t command[20], response[128];
+	uint32_t response_size;
+	EFI_STATUS status;
+	size_t offset;
+
+	if (pcr >= 24 || tcg2 == NULL)
+		return (-1);
+	memset(command, 0, sizeof(command));
+	memset(response, 0, sizeof(response));
+	tcg2_put_be16(command, TPM2_ST_NO_SESSIONS);
+	tcg2_put_be32(command + 2, sizeof(command));
+	tcg2_put_be32(command + 6, TPM2_CC_PCR_READ);
+	tcg2_put_be32(command + 10, 1);
+	tcg2_put_be16(command + 14, TPM2_ALG_SHA256);
+	command[16] = 3;
+	command[17 + (pcr >> 3)] = (uint8_t)(1u << (pcr & 7));
+
+	status = tcg2->SubmitCommand(tcg2, sizeof(command), command,
+	    sizeof(response), response);
+	if (EFI_ERROR(status) || tcg2_be16(response) != TPM2_ST_NO_SESSIONS ||
+	    tcg2_be32(response + 6) != TPM2_RC_SUCCESS)
+		return (-1);
+	response_size = tcg2_be32(response + 2);
+	if (response_size > sizeof(response) || response_size < 30)
+		return (-1);
+	offset = 10;
+	if (offset + 8 > response_size)
+		return (-1);
+	offset += 4;	/* pcrUpdateCounter */
+	if (tcg2_be32(response + offset) != 1)
+		return (-1);
+	offset += 4;
+	if (offset + 3 > response_size ||
+	    tcg2_be16(response + offset) != TPM2_ALG_SHA256)
+		return (-1);
+	offset += 2;
+	if (response[offset] != 3 || offset + 4 > response_size)
+		return (-1);
+	offset++;
+	if (response[offset + (pcr >> 3)] !=
+	    (uint8_t)(1u << (pcr & 7)))
+		return (-1);
+	offset += 3;
+	if (offset + 6 > response_size || tcg2_be32(response + offset) != 1)
+		return (-1);
+	offset += 4;
+	if (tcg2_be16(response + offset) != SIX_EVLOG_DIGEST_LEN)
+		return (-1);
+	offset += 2;
+	if (offset + SIX_EVLOG_DIGEST_LEN != response_size)
+		return (-1);
+	memcpy(digest, response + offset, SIX_EVLOG_DIGEST_LEN);
+	return (0);
+}
 
 /*
  * Query the protocol capability and decide whether a TPM is actually
@@ -106,7 +206,9 @@ efi_tcg2_capability(void)
 int
 efi_tcg2_init(void)
 {
+	unsigned char initial[SIX_EVLOG_INITIAL_COUNT][SIX_EVLOG_DIGEST_LEN];
 	EFI_STATUS status;
+	uint32_t pcr;
 
 	if (tcg2_probed)
 		return (tcg2_present);
@@ -126,6 +228,15 @@ efi_tcg2_init(void)
 		return (0);
 	}
 	tcg2_present = 1;
+	for (pcr = 8; pcr <= 10; pcr++) {
+		if (efi_tcg2_pcr_read(pcr, initial[pcr - 8]) != 0) {
+			tcg2_present = 0;
+			printf("TCG2: cannot read initial PCR %u; "
+			    "measured boot disabled\n", pcr);
+			return (0);
+		}
+	}
+	six_evlog_set_initial(initial);
 
 	/*
 	 * Arm the libsecureboot measured-boot path: every ve_pcr_extend()
@@ -209,17 +320,20 @@ efi_tcg2_hash_log_extend(uint32_t pcr, const void *data, uint64_t datalen,
  */
 int
 efi_tcg2_pcr_hook(int pcr, const unsigned char *data, size_t dlen,
-    const char *desc)
+    const unsigned char *digest, size_t digestlen, const char *desc)
 {
+	int error;
 
 	if (pcr < 0)
 		return (-1);
 	/*
-	 * Note only the description and PCR index in the log here; the
-	 * per-bank digest lives in the firmware event log retrievable via
-	 * GetEventLog.  EV_IPL marks loader-measured data.
+	 * Keep the same digest the software bank and firmware extend.  The
+	 * kernel replays these entries and compares PCR 8-10 with the TPM.
 	 */
-	six_evlog_record((uint32_t)pcr, EV_IPL, NULL, 0, desc);
-	return (efi_tcg2_hash_log_extend((uint32_t)pcr, data,
-	    (uint64_t)dlen, EV_IPL, desc));
+	error = efi_tcg2_hash_log_extend((uint32_t)pcr, data,
+	    (uint64_t)dlen, EV_IPL, desc);
+	if (error == 0)
+		six_evlog_record((uint32_t)pcr, EV_IPL, digest, digestlen,
+		    desc);
+	return (error);
 }

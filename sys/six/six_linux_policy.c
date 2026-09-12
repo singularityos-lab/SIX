@@ -5,7 +5,7 @@
  *
  * The 64-bit Linuxulator publishes the entire Linux system-call table to any
  * process that carries the Linux personality.  Most of that table is harmless
- * under SIX -- futex, epoll, the file and socket calls and so on run inside
+ * under SIX -- futex, epoll and ordinary file calls run inside
  * the SIX domain that already contains the process.  A confined process must
  * however never be able to reach the handful of Linux calls that would let it
  * manufacture its own kernel-visible isolation, load code into the kernel, or
@@ -19,6 +19,7 @@
  *   - inspection:   ptrace, process_vm_readv, process_vm_writev
  *   - handoff:      userfaultfd, io_uring_setup
  *   - devices:      ioctl requests outside a small terminal/descriptor allowlist
+ *   - networking:   raw socket operations, which must pass through a service
  *
  * Per the SIX charter a workload that genuinely needs Linux cgroups,
  * namespaces, seccomp or an unsupported ioctl must run in a signed guest, not
@@ -110,6 +111,25 @@ six_linux_policy_arg_decision(u_int code, uint64_t arg0, uint64_t arg1)
 {
 
 	switch (code) {
+	/* Raw networking belongs to a native SIX service, not the personality. */
+	case LINUX_SYS_linux_socket:
+	case LINUX_SYS_linux_connect:
+	case LINUX_SYS_linux_accept:
+	case LINUX_SYS_linux_sendto:
+	case LINUX_SYS_linux_recvfrom:
+	case LINUX_SYS_linux_sendmsg:
+	case LINUX_SYS_linux_recvmsg:
+	case LINUX_SYS_linux_shutdown:
+	case LINUX_SYS_linux_bind:
+	case LINUX_SYS_linux_listen:
+	case LINUX_SYS_linux_getsockname:
+	case LINUX_SYS_linux_getpeername:
+	case LINUX_SYS_linux_socketpair:
+	case LINUX_SYS_linux_setsockopt:
+	case LINUX_SYS_linux_getsockopt:
+	case LINUX_SYS_linux_accept4:
+	case LINUX_SYS_linux_recvmmsg:
+	case LINUX_SYS_linux_sendmmsg:
 	/* Namespaces and confinement escape. */
 	case LINUX_SYS_linux_unshare:
 	case LINUX_SYS_linux_setns:

@@ -28,7 +28,7 @@ struct image_params;
 
 /*
  * Extend PCR 11 with the achieved launch state, then unseal the SIX
- * secret under a policy bound to PCR 7, 8, 9, 11.  Returns 0 if the
+ * secret under a policy bound to PCR 7-11.  Returns 0 if the
  * unseal succeeded (the gate may pass), or an errno otherwise.  On
  * success the kernel caps PCR 8-12 so nothing later can re-drive them.
  */

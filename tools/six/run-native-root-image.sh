@@ -1387,7 +1387,7 @@ context_root="${context_root}failures=3 power=capability personality=six_sysent"
 test "$(grep -Fc "$context_root" "$context_fault_log")" = 1
 test "$(grep -Fc 'SIX_S0_FORK_CONTEXT_OK inherited=exact lifetime=held' \
     "$context_fault_log")" = 3
-test "$(grep -Fc 'SIX_S0_WAIT_GUARD_OK observation=nonreaping reap=guarded' \
+test "$(grep -Fc 'SIX_S0_WAIT_GUARD_OK wait=notified reap=guarded' \
     "$context_fault_log")" = 3
 test "$(grep -Fc 'SIX_S0_REPLACE_GUARD_OK authority=held domain=held context=matched' \
     "$context_fault_log")" = 1

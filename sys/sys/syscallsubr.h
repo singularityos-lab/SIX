@@ -291,6 +291,10 @@ int	kern_pdwait(struct thread *td, int fd, int *status,
 int	kern_pdwait_file(struct thread *td, struct file *fp, int *status,
 	    int options, struct __wrusage *wrusage, siginfo_t *sip,
 	    struct mac_six_procdesc_grant *);
+#ifdef SIX
+int	kern_pdwait_native(struct thread *, struct file *, int *,
+	    struct mac_six_procdesc_grant *);
+#endif
 int	kern_procctl(struct thread *td, enum idtype idtype, id_t id, int com,
 	    void *data);
 int	kern_pread(struct thread *td, int fd, void *buf, size_t nbyte,

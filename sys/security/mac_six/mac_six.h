@@ -155,6 +155,9 @@ void	mac_six_procdesc_close_disarm(struct mac_six_procdesc_tag *,
 int	mac_six_procdesc_guard_enter(struct mac_six_procdesc_tag *,
 	    struct mac_six_procdesc_grant *, const struct ucred *, uint32_t,
 	    struct mac_six_procdesc_guard *);
+int	mac_six_procdesc_capability_enter(struct mac_six_procdesc_tag *,
+	    struct mac_six_procdesc_grant *, const struct ucred *, uint32_t,
+	    struct mac_six_procdesc_guard *);
 int	mac_six_procdesc_close_guard_enter(struct mac_six_procdesc_tag *,
 	    struct thread *, const struct ucred *,
 	    struct mac_six_procdesc_guard *);

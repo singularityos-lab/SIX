@@ -1650,6 +1650,44 @@ out_tree_locked:
 	return (error);
 }
 
+#ifdef SIX
+/* Caller holds the consumed TASK handle and its origin effect guards. */
+int
+kern_pdwait_native(struct thread *td, struct file *fp, int *status,
+    struct mac_six_procdesc_grant *grant)
+{
+	struct mac_six_procdesc_guard guard;
+	struct procdesc *pd;
+	struct proc *p;
+	int error;
+
+	if (fp->f_type != DTYPE_PROCDESC || grant == NULL)
+		return (EINVAL);
+	pd = fp->f_data;
+	sx_xlock(&proctree_lock);
+	p = pd->pd_proc;
+	if (p == NULL) {
+		sx_xunlock(&proctree_lock);
+		return (ESRCH);
+	}
+	PROC_LOCK(p);
+	error = mac_six_procdesc_capability_enter(pd->pd_six_tag, grant,
+	    td->td_ucred, MAC_SIX_PROCDESC_OBSERVE, &guard);
+	if (error == 0)
+		error = prison_check(td->td_ucred, p->p_ucred);
+	if (error == 0 && p->p_state != PRS_ZOMBIE)
+		error = EWOULDBLOCK;
+	if (error == 0)
+		proc_reap(td, p, status, WEXITED);
+	else {
+		PROC_UNLOCK(p);
+		sx_xunlock(&proctree_lock);
+	}
+	mac_six_procdesc_guard_exit(&guard);
+	return (error);
+}
+#endif
+
 void
 proc_add_orphan(struct proc *child, struct proc *parent)
 {

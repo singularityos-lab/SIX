@@ -495,7 +495,7 @@ grep -Fx 'SIX_S0_REPLACE_GUARD_OK authority=held domain=held context=matched' \
     "$normalized"
 test "$(grep -Fc 'SIX_S0_FORK_CONTEXT_OK inherited=exact lifetime=held' \
     "$normalized")" = 2
-test "$(grep -Fc 'SIX_S0_WAIT_GUARD_OK observation=nonreaping reap=guarded' \
+test "$(grep -Fc 'SIX_S0_WAIT_GUARD_OK wait=notified reap=guarded' \
     "$normalized")" = 2
 grep -Fx 'SIX_S0_POWEROFF_GUARD_OK authority=held domain=held' \
     "$normalized"

@@ -2026,7 +2026,8 @@ static int
 mac_six_procdesc_guard_enter_impl(struct mac_six_procdesc_tag *tag,
     struct mac_six_procdesc_grant *grant, const struct ucred *subject,
     struct thread *close_td, bool *close_controlp, uint32_t rights,
-    bool close, bool internal, struct mac_six_procdesc_guard *guard)
+    bool close, bool internal, bool native,
+    struct mac_six_procdesc_guard *guard)
 {
 	struct mac_six_procdesc_grant *cursor;
 	struct mac_six_subject_token subject_token;
@@ -2040,17 +2041,22 @@ mac_six_procdesc_guard_enter_impl(struct mac_six_procdesc_tag *tag,
 		return (EINVAL);
 	if (close_controlp != NULL)
 		*close_controlp = false;
+	if (native && (tag == NULL || grant == NULL || close || internal))
+		return (EAUTH);
 	if (tag == NULL)
 		return (mac_six_cred_managed(subject) ? EAUTH : 0);
 	if (!internal && subject == NULL)
 		return (EAUTH);
 	if (!internal) {
 		error = mac_six_subject_token(subject, &subject_token);
-		if (error != 0 ||
-		    subject_token.mst_domain_id !=
+		if (error != 0)
+			return (EAUTH);
+		if (native && subject_token.mst_personality != SIX_PERSONALITY_NATIVE)
+			return (EAUTH);
+		if (!native && (subject_token.mst_domain_id !=
 		    tag->mpt_target.mst_domain_id ||
 		    subject_token.mst_domain_generation !=
-		    tag->mpt_target.mst_domain_generation)
+		    tag->mpt_target.mst_domain_generation))
 			return (EAUTH);
 	}
 	error = mac_six_effect_guard_enter(tag->mpt_grant_set,
@@ -2129,7 +2135,18 @@ mac_six_procdesc_guard_enter(struct mac_six_procdesc_tag *tag,
 {
 
 	return (mac_six_procdesc_guard_enter_impl(tag, grant, subject, NULL,
-	    NULL, rights, false, false, guard));
+	    NULL, rights, false, false, false, guard));
+}
+
+/* Caller retains native handle, origin and caller-domain effect guards. */
+int
+mac_six_procdesc_capability_enter(struct mac_six_procdesc_tag *tag,
+    struct mac_six_procdesc_grant *grant, const struct ucred *subject,
+    uint32_t rights, struct mac_six_procdesc_guard *guard)
+{
+
+	return (mac_six_procdesc_guard_enter_impl(tag, grant, subject, NULL,
+	    NULL, rights, false, false, true, guard));
 }
 
 int
@@ -2149,7 +2166,7 @@ mac_six_procdesc_close_guard_enter_mode(struct mac_six_procdesc_tag *tag,
 {
 
 	return (mac_six_procdesc_guard_enter_impl(tag, NULL, subject, td,
-	    controlp, MAC_SIX_PROCDESC_CONTROL, true, false, guard));
+	    controlp, MAC_SIX_PROCDESC_CONTROL, true, false, false, guard));
 }
 
 int
@@ -2159,7 +2176,7 @@ mac_six_procdesc_tag_live(struct mac_six_procdesc_tag *tag)
 	int error;
 
 	error = mac_six_procdesc_guard_enter_impl(tag, NULL, NULL, NULL, NULL,
-	    MAC_SIX_PROCDESC_OBSERVE, false, true, &guard);
+	    MAC_SIX_PROCDESC_OBSERVE, false, true, false, &guard);
 	mac_six_procdesc_guard_exit(&guard);
 	return (error);
 }

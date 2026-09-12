@@ -128,6 +128,10 @@ struct six_wait_request {
 	struct six_wait_slot swr_slots[SIX_WAIT_MAX_ENTRIES + 1];
 };
 
+struct six_handle_table;
+static int six_wait_origins_link(struct six_handle_table *,
+    struct six_waiter *, struct six_wait_slot *);
+
 _Static_assert(sizeof(struct six_wait_entry) == SIX_WAIT_ENTRY_SIZE,
     "SIX wait entry size changed");
 _Static_assert(sizeof(struct six_wait_result) == SIX_WAIT_RESULT_SIZE,
@@ -4789,7 +4793,12 @@ sys_six_task_wait(struct thread *td, struct six_task_wait_args *uap)
 	struct six_handle_table *table;
 	struct six_task_wait_info info;
 	struct six_handle task;
+	struct six_wait_slot slot;
+	struct six_waiter waiter;
+	struct six_wait_link table_link, domain_link;
+	struct six_domain_charge *request_charge;
 	struct file *task_file;
+	u_int i;
 	bool failed, wakeup_active;
 	int error, status;
 
@@ -4805,9 +4814,15 @@ sys_six_task_wait(struct thread *td, struct six_task_wait_args *uap)
 	    SIX_OBJECT_TASK, &consumed);
 	if (error != 0)
 		goto out_table;
+	error = six_domain_charge_try_acquire(table->sht_domain_control,
+	    SIX_DOMAIN_CHARGE_REQUEST, 1, table->sht_domain_generation,
+	    &request_charge);
+	if (error != 0)
+		goto out_consumed;
 	mtx_lock(&consumed.sch_object->so_lock);
 	if (consumed.sch_object->so_task_reaped ||
-	    consumed.sch_object->so_task_file == NULL)
+	    consumed.sch_object->so_task_file == NULL ||
+	    consumed.sch_grant->sg_procdesc_tag == NULL)
 		error = ESTALE;
 	else if (consumed.sch_object->so_task_waiting)
 		error = EAGAIN;
@@ -4818,30 +4833,54 @@ sys_six_task_wait(struct thread *td, struct six_task_wait_args *uap)
 	}
 	mtx_unlock(&consumed.sch_object->so_lock);
 	if (error != 0)
-		goto out_consumed;
+		goto out_request;
 
-	/* Recheck authority before consuming the wakeup result. */
+	/* Subscribe before sampling; no effect guard survives a sleep. */
 	six_handle_unlock(&consumed);
 	wakeup_active = false;
 	status = 0;
-	error = kern_pdwait_file(td, task_file, &status, WEXITED | WNOWAIT,
-	    NULL, NULL, consumed.sch_grant->sg_procdesc_grant);
-	if (error == 0) {
+	memset(&slot, 0, sizeof(slot));
+	slot.sws_grant = consumed.sch_grant;
+	six_waiter_init(&waiter);
+	six_wait_link(&table_link, &waiter, table);
+	six_wait_link(&domain_link, &waiter, table->sht_grant_set);
+	six_wait_link(&slot.sws_links[0], &waiter, consumed.sch_object);
+	six_wait_link(&slot.sws_links[1], &waiter, consumed.sch_grant->sg_authority);
+	six_wait_link(&slot.sws_links[2], &waiter, task_file->f_data);
+	six_wait_link(&slot.sws_links[3], &waiter, consumed.sch_grant->sg_procdesc_tag);
+	error = six_wait_origins_link(table, &waiter, &slot);
+	while (error == 0) {
+		six_waiter_prepare(&waiter);
+		PROC_LOCK(td->td_proc);
+		error = td->td_proc->p_six_handles == table ? 0 : ESTALE;
+		PROC_UNLOCK(td->td_proc);
+		if (error != 0)
+			break;
 		error = six_handle_consume(table, &task, SIX_RIGHT_TASK_WAIT,
 		    SIX_OBJECT_TASK, &wakeup);
-		if (error == 0) {
-			wakeup_active = true;
-			if (wakeup.sch_object != consumed.sch_object)
-				error = ESTALE;
-		}
+		if (error != 0)
+			break;
+		wakeup_active = true;
+		if (wakeup.sch_grant != consumed.sch_grant)
+			error = ESTALE;
+		else
+			error = kern_pdwait_native(td, task_file, &status,
+			    wakeup.sch_grant->sg_procdesc_grant);
+		if (error != EWOULDBLOCK)
+			break;
+		six_handle_release(&wakeup);
+		wakeup_active = false;
+		error = six_waiter_sleep(&waiter, 0);
 	}
-	if (error == 0) {
-		KASSERT(wakeup_active && wakeup.sch_effect_guard.meg_active,
-		    ("SIX task reap lost its effect guard"));
-		sx_assert(&wakeup.sch_authority->sa_lock, SA_SLOCKED);
-		error = kern_pdwait_file(td, task_file, &status, WEXITED, NULL,
-		    NULL, wakeup.sch_grant->sg_procdesc_grant);
-	}
+	for (i = 0; i < nitems(slot.sws_links); i++)
+		six_wait_unlink(&slot.sws_links[i]);
+	for (i = 0; i < slot.sws_origin_count; i++)
+		six_wait_unlink(&slot.sws_origins[i]);
+	free(slot.sws_origins, M_SIX_HANDLE);
+	six_domain_charge_release(slot.sws_origin_charge);
+	six_wait_unlink(&table_link);
+	six_wait_unlink(&domain_link);
+	six_waiter_destroy(&waiter);
 	mtx_lock(&consumed.sch_object->so_lock);
 	consumed.sch_object->so_task_waiting = false;
 	if (error == 0) {
@@ -4851,7 +4890,7 @@ sys_six_task_wait(struct thread *td, struct six_task_wait_args *uap)
 		consumed.sch_object->so_task_reaped = true;
 		six_wait_notify(consumed.sch_object);
 #ifdef SIX_DEVELOPMENT_NATIVE
-		printf("SIX_S0_WAIT_GUARD_OK observation=nonreaping "
+		printf("SIX_S0_WAIT_GUARD_OK wait=notified "
 		    "reap=guarded\n");
 #endif
 	}
@@ -4859,7 +4898,7 @@ sys_six_task_wait(struct thread *td, struct six_task_wait_args *uap)
 	if (wakeup_active)
 		six_handle_release(&wakeup);
 	if (error != 0)
-		goto out_consumed;
+		goto out_request;
 	fdrop(task_file, td);
 
 	failed = !WIFEXITED(status) || WEXITSTATUS(status) != 0;
@@ -4883,6 +4922,8 @@ sys_six_task_wait(struct thread *td, struct six_task_wait_args *uap)
 	if (error == 0)
 		error = copyout(&info, uap->info, sizeof(info));
 
+out_request:
+	six_domain_charge_release(request_charge);
 out_consumed:
 	six_handle_release(&consumed);
 out_table:
@@ -6717,9 +6758,9 @@ six_task_target_acquire(struct thread *td, struct six_handle_table *table,
 		if ((pd->pd_proc->p_flag & P_WEXIT) != 0)
 			error = ESRCH;
 		else {
-			error = procdesc_six_guard_enter(pd, td->td_ucred,
+			error = mac_six_procdesc_capability_enter(pd->pd_six_tag,
 			    target->stt_handle.sch_grant->sg_procdesc_grant,
-			    procdesc_right, &target->stt_guard);
+			    td->td_ucred, procdesc_right, &target->stt_guard);
 			if (error == 0) {
 				target->stt_proc = pd->pd_proc;
 				_PHOLD(target->stt_proc);
@@ -6798,8 +6839,8 @@ six_wait_probe(struct thread *td, struct six_handle_table *table,
 		if (error != 0)
 			goto out;
 		pd = slot->sws_task_file->f_data;
-		error = procdesc_six_guard_enter(pd, td->td_ucred,
-		    consumed.sch_grant->sg_procdesc_grant,
+		error = mac_six_procdesc_capability_enter(pd->pd_six_tag,
+		    consumed.sch_grant->sg_procdesc_grant, td->td_ucred,
 		    MAC_SIX_PROCDESC_OBSERVE, &task_guard);
 		if (error == 0) {
 			PROCDESC_LOCK(pd);

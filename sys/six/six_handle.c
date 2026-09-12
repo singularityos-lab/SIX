@@ -224,6 +224,7 @@ struct six_object {
 	bool		so_portal_test_unbound;
 #endif
 	struct mac_six_procdesc_tag *so_procdesc_tag;
+	struct six_close_authority *so_close_authority;
 	struct file	*so_task_file;
 	struct six_object *so_ticket_image;
 	struct six_object *so_ticket_principal;
@@ -328,6 +329,19 @@ struct six_origin_guards {
 	struct six_domain_charge *sog_charge;
 	u_int		sog_count;
 	struct mac_six_effect_guard sog_guards[];
+};
+
+struct six_close_origin {
+	struct six_grant_set *sco_set;
+	uint64_t	sco_generation;
+	uint64_t	sco_epoch;
+	struct mac_six_effect_guard sco_guard;
+};
+
+struct six_close_authority {
+	struct six_domain_charge *sca_charge;
+	u_int		sca_count;
+	struct six_close_origin sca_origins[];
 };
 
 struct six_task_transition {
@@ -1406,6 +1420,91 @@ six_object_hold(struct six_object *object)
 }
 
 static void
+six_close_authority_drop(struct six_close_authority *close)
+{
+	struct six_domain_charge *charge;
+	u_int i;
+
+	if (close == NULL)
+		return;
+	for (i = 0; i < close->sca_count; i++) {
+		mac_six_effect_guard_exit(&close->sca_origins[i].sco_guard);
+		mac_six_grant_set_drop(close->sca_origins[i].sco_set);
+	}
+	charge = close->sca_charge;
+	free(close, M_SIX_HANDLE);
+	six_domain_charge_release(charge);
+}
+
+static struct six_close_authority *
+six_close_authority_alloc(struct six_handle_table *table,
+    struct six_grant *grant)
+{
+	struct six_close_authority *close;
+	struct six_close_origin *origin;
+	struct six_domain_charge *charge;
+	struct six_grant *ancestor;
+	size_t size;
+	u_int count;
+
+	if (grant->sg_procdesc_tag == NULL)
+		return (NULL);
+	count = 1;
+	for (ancestor = grant; ancestor != NULL; ancestor = ancestor->sg_parent)
+		if (ancestor->sg_origin != NULL)
+			count++;
+	size = sizeof(*close) + count * sizeof(close->sca_origins[0]);
+	if (six_domain_charge_try_acquire(table->sht_domain_control,
+	    SIX_DOMAIN_CHARGE_MEMORY, size, table->sht_domain_generation,
+	    &charge) != 0)
+		return (NULL);
+	close = malloc(size, M_SIX_HANDLE, M_NOWAIT | M_ZERO);
+	if (close == NULL) {
+		six_domain_charge_release(charge);
+		return (NULL);
+	}
+	close->sca_charge = charge;
+	origin = &close->sca_origins[close->sca_count++];
+	origin->sco_set = table->sht_grant_set;
+	origin->sco_generation = table->sht_domain_generation;
+	origin->sco_epoch = table->sht_policy_epoch;
+	mac_six_grant_set_hold(origin->sco_set);
+	/* Retaining the grant itself would cycle through its task object. */
+	for (ancestor = grant; ancestor != NULL; ancestor = ancestor->sg_parent) {
+		if (ancestor->sg_origin == NULL)
+			continue;
+		origin = &close->sca_origins[close->sca_count++];
+		origin->sco_set = ancestor->sg_origin;
+		origin->sco_generation = ancestor->sg_origin_generation;
+		origin->sco_epoch = ancestor->sg_origin_epoch;
+		mac_six_grant_set_hold(origin->sco_set);
+	}
+	return (close);
+}
+
+static bool
+six_close_authority_enter(struct six_close_authority *close)
+{
+	struct six_close_origin *origin;
+	u_int i;
+
+	if (close == NULL)
+		return (false);
+	for (i = 0; i < close->sca_count; i++) {
+		origin = &close->sca_origins[i];
+		if (mac_six_effect_guard_enter(origin->sco_set,
+		    origin->sco_generation, origin->sco_epoch,
+		    &origin->sco_guard) != 0) {
+			while (i != 0)
+				mac_six_effect_guard_exit(
+				    &close->sca_origins[--i].sco_guard);
+			return (false);
+		}
+	}
+	return (true);
+}
+
+static void
 six_object_drop(struct six_object *object)
 {
 	struct mac_six_procdesc_tag *procdesc_tag;
@@ -1481,17 +1580,18 @@ six_object_drop(struct six_object *object)
 	object->so_task_file = NULL;
 	charge = object->so_task_charge;
 	object->so_task_charge = NULL;
-	if (task_file != NULL && procdesc_tag != NULL)
+	if (task_file != NULL && procdesc_tag != NULL) {
+		if (!six_close_authority_enter(object->so_close_authority))
+			mac_six_procdesc_close_disarm(procdesc_tag, curthread);
 		(void)mac_six_procdesc_close_arm(procdesc_tag, curthread);
+	}
 	if (task_file != NULL)
 		fdrop(task_file, curthread);
 	if (procdesc_tag != NULL)
 		mac_six_procdesc_close_disarm(procdesc_tag, curthread);
+	six_close_authority_drop(object->so_close_authority);
 	mac_six_procdesc_tag_drop(procdesc_tag);
-	/*
-	 * Dropping the process descriptor reaps the task and frees its
-	 * address space, so the domain charge is released only afterwards.
-	 */
+	/* Retain task accounting until descriptor cleanup completes. */
 	if (charge != NULL)
 		six_domain_charge_release(charge);
 	mtx_destroy(&object->so_lock);
@@ -1998,6 +2098,7 @@ six_handle_close_value(struct six_handle_table *table,
 	struct six_handle_entry *entry;
 	struct six_authority *authority;
 	struct six_grant *entry_grant, *grant;
+	struct six_close_authority *close, *previous_close;
 	uint64_t rights;
 	bool close_authorized;
 	bool drain_procdesc;
@@ -2006,6 +2107,8 @@ six_handle_close_value(struct six_handle_table *table,
 	error = six_handle_pin(table, handle, &grant);
 	if (error != 0)
 		return (error);
+	close = six_close_authority_alloc(table, grant);
+	previous_close = NULL;
 	authority = grant->sg_authority;
 	drain_procdesc = false;
 	sx_xlock(&authority->sa_lock);
@@ -2019,6 +2122,10 @@ six_handle_close_value(struct six_handle_table *table,
 		close_authorized = six_grant_lineage_live(grant) &&
 		    six_rights_subset(SIX_RIGHT_REVOKE, rights);
 		if (grant->sg_procdesc_registered) {
+			previous_close = authority->sa_object->so_close_authority;
+			authority->sa_object->so_close_authority = close;
+			close_authorized = close_authorized && close != NULL;
+			close = NULL;
 			mac_six_procdesc_grant_unregister_begin(
 			    grant->sg_procdesc_grant, close_authorized);
 			grant->sg_procdesc_registered = false;
@@ -2034,6 +2141,8 @@ six_handle_close_value(struct six_handle_table *table,
 	}
 	mtx_unlock(&table->sht_lock);
 	sx_xunlock(&authority->sa_lock);
+	six_close_authority_drop(close);
+	six_close_authority_drop(previous_close);
 	if (drain_procdesc)
 		mac_six_procdesc_grant_drain(grant->sg_procdesc_grant);
 	if (entry_grant != NULL)
@@ -2199,6 +2308,7 @@ six_handle_table_drop(struct six_handle_table *table)
 {
 	struct six_authority *authority;
 	struct six_grant *grant;
+	struct six_close_authority *close, *previous_close;
 	uint64_t rights;
 	bool close_authorized;
 	uint32_t slot;
@@ -2210,6 +2320,8 @@ six_handle_table_drop(struct six_handle_table *table)
 	for (slot = 0; slot < SIX_HANDLE_SLOT_COUNT; slot++) {
 		grant = table->sht_entries[slot].she_grant;
 		if (grant != NULL) {
+			close = six_close_authority_alloc(table, grant);
+			previous_close = NULL;
 			authority = grant->sg_authority;
 			sx_xlock(&authority->sa_lock);
 			rights = table->sht_entries[slot].she_rights &
@@ -2218,12 +2330,18 @@ six_handle_table_drop(struct six_handle_table *table)
 			close_authorized = six_grant_lineage_live(grant) &&
 			    six_rights_subset(SIX_RIGHT_REVOKE, rights);
 			if (grant->sg_procdesc_registered) {
+				previous_close = authority->sa_object->so_close_authority;
+				authority->sa_object->so_close_authority = close;
+				close_authorized = close_authorized && close != NULL;
+				close = NULL;
 				mac_six_procdesc_grant_unregister_begin(
 				    grant->sg_procdesc_grant,
 				    close_authorized);
 				grant->sg_procdesc_registered = false;
 			}
 			sx_xunlock(&authority->sa_lock);
+			six_close_authority_drop(close);
+			six_close_authority_drop(previous_close);
 			mac_six_procdesc_grant_drain(
 			    grant->sg_procdesc_grant);
 			six_grant_drop(grant);
@@ -3985,6 +4103,7 @@ six_handle_derive_value(struct six_handle_table *table,
 	struct six_handle_entry *entry;
 	struct six_authority *authority;
 	struct six_grant *child, *parent;
+	struct six_origin_guards *origins;
 	uint64_t rights;
 	int error;
 
@@ -4004,6 +4123,12 @@ six_handle_derive_value(struct six_handle_table *table,
 		six_grant_drop(parent);
 		mac_six_effect_guard_exit(&effect_guard);
 		return (ELOOP);
+	}
+	error = six_grant_origins_enter(table, parent, &origins);
+	if (error != 0) {
+		six_grant_drop(parent);
+		mac_six_effect_guard_exit(&effect_guard);
+		return (error);
 	}
 	child = six_grant_alloc_child(parent, requested);
 	SIX_HANDLE_TEST_PAUSE(table, SIX_HANDLE_TEST_DERIVE_PINNED);
@@ -4034,6 +4159,7 @@ six_handle_derive_value(struct six_handle_table *table,
 		SIX_HANDLE_TEST_PAUSE(table,
 		    SIX_HANDLE_TEST_DERIVE_INSTALLED);
 	sx_xunlock(&authority->sa_lock);
+	six_grant_origins_exit(origins);
 	six_grant_drop(parent);
 	if (error != 0)
 		six_grant_drop(child);
@@ -4049,12 +4175,22 @@ six_handle_clone_to_table(struct six_handle_table *parent,
 	struct six_handle_entry *entry;
 	struct six_authority *authority;
 	struct six_grant *child_grant, *parent_grant;
+	struct six_origin_guards *origins;
 	uint64_t rights;
 	int error;
 
 	error = six_handle_pin(parent, handle, &parent_grant);
 	if (error != 0)
 		return (error);
+	if (parent_grant->sg_depth >= SIX_GRANT_MAX_DEPTH) {
+		six_grant_drop(parent_grant);
+		return (ELOOP);
+	}
+	error = six_grant_origins_enter(parent, parent_grant, &origins);
+	if (error != 0) {
+		six_grant_drop(parent_grant);
+		return (error);
+	}
 	child_grant = six_grant_alloc_child(parent_grant, requested);
 	authority = parent_grant->sg_authority;
 	sx_xlock(&authority->sa_lock);
@@ -4078,6 +4214,7 @@ six_handle_clone_to_table(struct six_handle_table *parent,
 	}
 	mtx_unlock(&parent->sht_lock);
 	sx_xunlock(&authority->sa_lock);
+	six_grant_origins_exit(origins);
 	six_grant_drop(parent_grant);
 	if (error != 0)
 		six_grant_drop(child_grant);
@@ -4178,6 +4315,7 @@ six_handle_restrict_value(struct six_handle_table *table,
 	struct six_handle_entry *entry;
 	struct six_authority *authority;
 	struct six_grant *grant;
+	struct six_origin_guards *origins;
 	uint64_t rights;
 	uint32_t new_procdesc_rights;
 	bool drain_procdesc;
@@ -4191,7 +4329,8 @@ six_handle_restrict_value(struct six_handle_table *table,
 	    SIX_RIGHTS_FILE_SEALED | SIX_RIGHTS_FILE_STATE |
 	    SIX_RIGHTS_CONNECTION | SIX_RIGHTS_LISTENER |
 	    SIX_RIGHTS_PORTAL_REQUEST | SIX_RIGHTS_PORTAL_RESPONSE |
-	    SIX_RIGHTS_DEVICE))
+	    SIX_RIGHTS_DEVICE | SIX_RIGHTS_CLOCK | SIX_RIGHTS_RANDOM |
+	    SIX_RIGHTS_TIMER))
 		return (EINVAL);
 	error = mac_six_effect_guard_enter(table->sht_grant_set,
 	    table->sht_domain_generation, table->sht_policy_epoch,
@@ -4200,6 +4339,12 @@ six_handle_restrict_value(struct six_handle_table *table,
 		return (error);
 	error = six_handle_pin(table, handle, &grant);
 	if (error != 0) {
+		mac_six_effect_guard_exit(&effect_guard);
+		return (error);
+	}
+	error = six_grant_origins_enter(table, grant, &origins);
+	if (error != 0) {
+		six_grant_drop(grant);
 		mac_six_effect_guard_exit(&effect_guard);
 		return (error);
 	}
@@ -4240,6 +4385,7 @@ six_handle_restrict_value(struct six_handle_table *table,
 	sx_xunlock(&authority->sa_lock);
 	if (drain_procdesc)
 		mac_six_procdesc_grant_drain(grant->sg_procdesc_grant);
+	six_grant_origins_exit(origins);
 	six_grant_drop(grant);
 	mac_six_effect_guard_exit(&effect_guard);
 	return (error);
@@ -4253,6 +4399,7 @@ six_handle_revoke_value(struct six_handle_table *table,
 	struct six_handle_entry *entry;
 	struct six_authority *authority;
 	struct six_grant *grant;
+	struct six_origin_guards *origins;
 	uint64_t rights;
 	bool device_revoke;
 	bool drain_procdesc_grant, drain_procdesc_tag;
@@ -4265,6 +4412,12 @@ six_handle_revoke_value(struct six_handle_table *table,
 		return (error);
 	error = six_handle_pin(table, handle, &grant);
 	if (error != 0) {
+		mac_six_effect_guard_exit(&effect_guard);
+		return (error);
+	}
+	error = six_grant_origins_enter(table, grant, &origins);
+	if (error != 0) {
+		six_grant_drop(grant);
 		mac_six_effect_guard_exit(&effect_guard);
 		return (error);
 	}
@@ -4327,6 +4480,7 @@ six_handle_revoke_value(struct six_handle_table *table,
 		mac_six_procdesc_tag_revoke_drain(grant->sg_procdesc_tag);
 	else if (drain_procdesc_grant)
 		mac_six_procdesc_grant_drain(grant->sg_procdesc_grant);
+	six_grant_origins_exit(origins);
 	six_grant_drop(grant);
 	mac_six_effect_guard_exit(&effect_guard);
 	return (error);

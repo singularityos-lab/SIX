@@ -33,9 +33,12 @@ struct six_channel {
 	u_int sc_refs;
 	struct mtx sc_lock;
 	struct six_domain *sc_domain;
+	struct six_domain *sc_sender;
 	struct six_domain_charge *sc_memory;
 	uint64_t sc_generation;
 	uint64_t sc_epoch;
+	uint64_t sc_sender_generation;
+	uint64_t sc_sender_epoch;
 	struct six_channel_packets sc_packets;
 	size_t sc_bytes;
 	size_t sc_byte_limit;
@@ -49,26 +52,64 @@ static struct mtx six_channels_lock;
 MTX_SYSINIT(six_channels_lock, &six_channels_lock, "six channels", MTX_DEF);
 static LIST_HEAD(, six_channel) six_channels = LIST_HEAD_INITIALIZER(six_channels);
 
+static int
+six_channel_enter(struct six_channel *channel, struct six_domain *subject,
+    uint64_t generation, bool send, struct six_domain_effect effects[2])
+{
+	int error;
+
+	if (subject == NULL || subject != (send ? channel->sc_sender :
+	    channel->sc_domain) || generation != (send ?
+	    channel->sc_sender_generation : channel->sc_generation))
+		return (EAUTH);
+	error = six_domain_effect_enter(channel->sc_sender,
+	    channel->sc_sender_generation, channel->sc_sender_epoch, &effects[0]);
+	if (error != 0)
+		return (error);
+	error = six_domain_effect_enter(channel->sc_domain,
+	    channel->sc_generation, channel->sc_epoch, &effects[1]);
+	if (error != 0)
+		six_domain_effect_exit(&effects[0]);
+	return (error);
+}
+
+static void
+six_channel_exit(struct six_domain_effect effects[2])
+{
+
+	six_domain_effect_exit(&effects[1]);
+	six_domain_effect_exit(&effects[0]);
+}
+
 int
 six_channel_create(struct six_domain *domain, uint64_t generation,
-    u_int count, size_t bytes, struct six_channel **channelp)
+    struct six_domain *sender, uint64_t sender_generation, u_int count,
+    size_t bytes, struct six_channel **channelp)
 {
 	struct six_channel *channel;
 	struct six_domain_charge *memory;
-	struct six_domain_effect effect;
-	uint64_t epoch;
+	struct six_domain_effect effect, sender_effect;
+	uint64_t epoch, sender_epoch;
 	int error;
 
 	if (channelp == NULL)
 		return (EINVAL);
 	*channelp = NULL;
-	if (domain == NULL || count == 0 || count > SIX_CHANNEL_MAX_MESSAGES ||
+	if (domain == NULL || sender == NULL || count == 0 ||
+	    count > SIX_CHANNEL_MAX_MESSAGES ||
 	    bytes == 0 || bytes > SIX_CHANNEL_MAX_BYTES)
 		return (EINVAL);
 	epoch = six_domain_policy_epoch(domain);
-	error = six_domain_effect_enter(domain, generation, epoch, &effect);
+	sender_epoch = six_domain_policy_epoch(sender);
+	error = six_domain_effect_enter(sender, sender_generation, sender_epoch,
+	    &sender_effect);
 	if (error != 0)
 		return (error);
+	error = six_domain_effect_enter(domain, generation, epoch, &effect);
+	if (error != 0) {
+		six_domain_effect_exit(&sender_effect);
+		return (error);
+	}
 	error = six_domain_charge_try_acquire(domain, SIX_DOMAIN_CHARGE_MEMORY,
 	    sizeof(*channel), generation, &memory);
 	if (error != 0)
@@ -84,8 +125,12 @@ six_channel_create(struct six_domain *domain, uint64_t generation,
 	TAILQ_INIT(&channel->sc_packets);
 	channel->sc_domain = domain;
 	six_domain_hold(domain);
+	channel->sc_sender = sender;
+	six_domain_hold(sender);
 	channel->sc_generation = generation;
 	channel->sc_epoch = epoch;
+	channel->sc_sender_generation = sender_generation;
+	channel->sc_sender_epoch = sender_epoch;
 	channel->sc_memory = memory;
 	channel->sc_count_limit = count;
 	channel->sc_byte_limit = bytes;
@@ -95,6 +140,7 @@ six_channel_create(struct six_domain *domain, uint64_t generation,
 	*channelp = channel;
 out:
 	six_domain_effect_exit(&effect);
+	six_domain_effect_exit(&sender_effect);
 	return (error);
 }
 
@@ -145,7 +191,7 @@ void
 six_channel_drop(struct six_channel *channel)
 {
 	struct six_domain_charge *memory;
-	struct six_domain *domain;
+	struct six_domain *domain, *sender;
 
 	if (!refcount_release(&channel->sc_refs))
 		return;
@@ -154,11 +200,13 @@ six_channel_drop(struct six_channel *channel)
 	mtx_unlock(&six_channels_lock);
 	six_channel_close(channel);
 	domain = channel->sc_domain;
+	sender = channel->sc_sender;
 	memory = channel->sc_memory;
 	mtx_destroy(&channel->sc_lock);
 	free(channel, M_SIX_CHANNEL);
 	six_domain_charge_release(memory);
 	six_domain_drop(domain);
+	six_domain_drop(sender);
 }
 
 void
@@ -169,8 +217,12 @@ six_channel_retire(struct six_domain *domain, uint64_t epoch)
 	for (;;) {
 		mtx_lock(&six_channels_lock);
 		LIST_FOREACH(channel, &six_channels, sc_link) {
-			if (channel->sc_domain != domain || channel->sc_retired ||
-			    (epoch != 0 && channel->sc_epoch >= epoch))
+			if (channel->sc_retired)
+				continue;
+			if (!(channel->sc_domain == domain &&
+			    (epoch == 0 || channel->sc_epoch < epoch)) &&
+			    !(channel->sc_sender == domain &&
+			    (epoch == 0 || channel->sc_sender_epoch < epoch)))
 				continue;
 			if (refcount_acquire_if_not_zero(&channel->sc_refs)) {
 				channel->sc_retired = true;
@@ -187,19 +239,19 @@ six_channel_retire(struct six_domain *domain, uint64_t epoch)
 }
 
 int
-six_channel_send(struct six_channel *channel, const void *data, size_t size,
-    void *attachment, void (*dispose)(void *))
+six_channel_send(struct six_channel *channel, struct six_domain *subject,
+    uint64_t generation, const void *data, size_t size, void *attachment,
+    void (*dispose)(void *))
 {
 	struct six_channel_packet *packet;
 	struct six_domain_charge *memory, *ipc;
-	struct six_domain_effect effect;
+	struct six_domain_effect effects[2];
 	int error;
 
 	if (size > SIX_CHANNEL_MAX_PAYLOAD || size > channel->sc_byte_limit ||
 	    (size != 0 && data == NULL) || (attachment != NULL && dispose == NULL))
 		return (EINVAL);
-	error = six_domain_effect_enter(channel->sc_domain,
-	    channel->sc_generation, channel->sc_epoch, &effect);
+	error = six_channel_enter(channel, subject, generation, true, effects);
 	if (error != 0)
 		return (error);
 	error = six_domain_charge_try_acquire(channel->sc_domain,
@@ -245,24 +297,24 @@ six_channel_send(struct six_channel *channel, const void *data, size_t size,
 	if (packet != NULL)
 		six_channel_message_drop(&packet->scp_message);
 out:
-	six_domain_effect_exit(&effect);
+	six_channel_exit(effects);
 	return (error);
 }
 
 int
-six_channel_take(struct six_channel *channel, size_t capacity,
-    struct six_channel_message **messagep, size_t *needed)
+six_channel_take(struct six_channel *channel, struct six_domain *subject,
+    uint64_t generation, size_t capacity, struct six_channel_message **messagep,
+    size_t *needed)
 {
 	struct six_channel_packet *packet;
-	struct six_domain_effect effect;
+	struct six_domain_effect effects[2];
 	int error;
 
 	if (messagep == NULL || needed == NULL)
 		return (EINVAL);
 	*messagep = NULL;
 	*needed = 0;
-	error = six_domain_effect_enter(channel->sc_domain,
-	    channel->sc_generation, channel->sc_epoch, &effect);
+	error = six_channel_enter(channel, subject, generation, false, effects);
 	if (error != 0)
 		return (error);
 	mtx_lock(&channel->sc_lock);
@@ -284,22 +336,22 @@ six_channel_take(struct six_channel *channel, size_t capacity,
 		}
 	}
 	mtx_unlock(&channel->sc_lock);
-	six_domain_effect_exit(&effect);
+	six_channel_exit(effects);
 	return (error);
 }
 
 int
-six_channel_pending(struct six_channel *channel, u_int *count, size_t *bytes)
+six_channel_pending(struct six_channel *channel, struct six_domain *subject,
+    uint64_t generation, u_int *count, size_t *bytes)
 {
-	struct six_domain_effect effect;
+	struct six_domain_effect effects[2];
 	int error;
 
 	if (count == NULL || bytes == NULL)
 		return (EINVAL);
 	*count = 0;
 	*bytes = 0;
-	error = six_domain_effect_enter(channel->sc_domain,
-	    channel->sc_generation, channel->sc_epoch, &effect);
+	error = six_channel_enter(channel, subject, generation, false, effects);
 	if (error != 0)
 		return (error);
 	mtx_lock(&channel->sc_lock);
@@ -307,6 +359,6 @@ six_channel_pending(struct six_channel *channel, u_int *count, size_t *bytes)
 	*bytes = channel->sc_bytes;
 	error = channel->sc_closed ? ECANCELED : 0;
 	mtx_unlock(&channel->sc_lock);
-	six_domain_effect_exit(&effect);
+	six_channel_exit(effects);
 	return (error);
 }

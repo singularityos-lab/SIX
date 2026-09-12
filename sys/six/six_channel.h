@@ -20,19 +20,24 @@ struct six_channel_message {
 	void *scm_attachment;
 };
 
-int six_channel_create(struct six_domain *, uint64_t, u_int, size_t,
-    struct six_channel **);
+/* The caller must authorize the sender-to-receiver binding before creation. */
+int six_channel_create(struct six_domain *, uint64_t, struct six_domain *,
+    uint64_t, u_int, size_t, struct six_channel **);
 void six_channel_hold(struct six_channel *);
 void six_channel_drop(struct six_channel *);
 void six_channel_close(struct six_channel *);
 /* Epoch zero retires the domain; otherwise retire only older bindings. */
 void six_channel_retire(struct six_domain *, uint64_t);
-/* Attachment ownership moves only when send succeeds. Data is kernel memory. */
-int six_channel_send(struct six_channel *, const void *, size_t, void *,
-    void (*)(void *));
-int six_channel_take(struct six_channel *, size_t,
+/*
+ * Subject and generation come from the caller's authenticated table.
+ * Attachment ownership moves only when send succeeds. Data is kernel memory.
+ */
+int six_channel_send(struct six_channel *, struct six_domain *, uint64_t,
+    const void *, size_t, void *, void (*)(void *));
+int six_channel_take(struct six_channel *, struct six_domain *, uint64_t, size_t,
     struct six_channel_message **, size_t *);
 void six_channel_message_drop(struct six_channel_message *);
-int six_channel_pending(struct six_channel *, u_int *, size_t *);
+int six_channel_pending(struct six_channel *, struct six_domain *, uint64_t,
+    u_int *, size_t *);
 
 #endif

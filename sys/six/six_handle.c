@@ -248,6 +248,9 @@ struct six_grant {
 	u_int		sg_refs;
 	struct six_authority *sg_authority;
 	struct six_grant *sg_parent;
+	struct six_grant_set *sg_origin;
+	uint64_t	sg_origin_generation;
+	uint64_t	sg_origin_epoch;
 	struct six_domain_charge *sg_handle_charge;
 	struct six_domain_charge *sg_memory_charge;
 	uint64_t	sg_id;
@@ -318,6 +321,12 @@ struct six_handle_table {
 	struct six_handle_entry sht_entries[SIX_HANDLE_SLOT_COUNT];
 };
 
+struct six_origin_guards {
+	struct six_domain_charge *sog_charge;
+	u_int		sog_count;
+	struct mac_six_effect_guard sog_guards[];
+};
+
 struct six_task_transition {
 	uint32_t	stt_magic;
 	uint32_t	stt_kind;
@@ -334,6 +343,7 @@ struct six_task_transition {
 	struct six_grant *stt_effect_grant;
 	struct six_authority *stt_effect_authority;
 	struct mac_six_effect_guard stt_effect_guard;
+	struct six_origin_guards *stt_origins;
 	uint32_t	stt_personality;
 	uint32_t	stt_authority_profile;
 	uint32_t	stt_confinement_flags;
@@ -347,6 +357,7 @@ struct six_consumed_handle {
 	struct six_authority *sch_authority;
 	struct six_object *sch_object;
 	struct mac_six_effect_guard sch_effect_guard;
+	struct six_origin_guards *sch_origins;
 	uint64_t	sch_rights;
 };
 
@@ -1541,6 +1552,7 @@ static void
 six_grant_drop(struct six_grant *grant)
 {
 	struct six_authority *authority;
+	struct six_grant_set *origin;
 	struct six_domain_charge *handle_charge, *memory_charge;
 	struct mac_six_procdesc_grant *procdesc_grant;
 	struct mac_six_procdesc_tag *procdesc_tag;
@@ -1554,6 +1566,7 @@ six_grant_drop(struct six_grant *grant)
 	procdesc_grant = grant->sg_procdesc_grant;
 	procdesc_tag = grant->sg_procdesc_tag;
 	parent = grant->sg_parent;
+	origin = grant->sg_origin;
 	handle_charge = grant->sg_handle_charge;
 	memory_charge = grant->sg_memory_charge;
 	free(grant, M_SIX_HANDLE);
@@ -1562,6 +1575,8 @@ six_grant_drop(struct six_grant *grant)
 	six_authority_drop(authority);
 	if (parent != NULL)
 		six_grant_drop(parent);
+	if (origin != NULL)
+		mac_six_grant_set_drop(origin);
 	six_domain_charge_release(handle_charge);
 	six_domain_charge_release(memory_charge);
 }
@@ -1596,6 +1611,69 @@ six_grant_lineage_live(struct six_grant *grant)
 			return (false);
 	}
 	return (true);
+}
+
+static void
+six_grant_origins_exit(struct six_origin_guards *origins)
+{
+	struct six_domain_charge *charge;
+
+	if (origins == NULL)
+		return;
+	while (origins->sog_count != 0)
+		mac_six_effect_guard_exit(
+		    &origins->sog_guards[--origins->sog_count]);
+	charge = origins->sog_charge;
+	free(origins, M_SIX_HANDLE);
+	six_domain_charge_release(charge);
+}
+
+static int
+six_grant_origins_enter(struct six_handle_table *table,
+    struct six_grant *grant, struct six_origin_guards **originsp)
+{
+	struct six_domain_charge *charge;
+	struct six_origin_guards *origins;
+	struct six_grant *ancestor;
+	size_t size;
+	u_int count;
+	int error;
+
+	*originsp = NULL;
+	count = 0;
+	/* Parent links and transfer epochs are immutable once published. */
+	for (ancestor = grant; ancestor != NULL; ancestor = ancestor->sg_parent)
+		if (ancestor->sg_origin != NULL)
+			count++;
+	if (count == 0)
+		return (0);
+	KASSERT(count <= SIX_GRANT_MAX_DEPTH,
+	    ("SIX transfer lineage exceeds depth limit"));
+	size = sizeof(*origins) + count * sizeof(origins->sog_guards[0]);
+	error = six_domain_charge_try_acquire(table->sht_domain_control,
+	    SIX_DOMAIN_CHARGE_MEMORY, size, table->sht_domain_generation, &charge);
+	if (error != 0)
+		return (error);
+	origins = malloc(size, M_SIX_HANDLE, M_NOWAIT | M_ZERO);
+	if (origins == NULL) {
+		six_domain_charge_release(charge);
+		return (ENOMEM);
+	}
+	origins->sog_charge = charge;
+	for (ancestor = grant; ancestor != NULL; ancestor = ancestor->sg_parent) {
+		if (ancestor->sg_origin == NULL)
+			continue;
+		error = mac_six_effect_guard_enter(ancestor->sg_origin,
+		    ancestor->sg_origin_generation, ancestor->sg_origin_epoch,
+		    &origins->sog_guards[origins->sog_count]);
+		if (error != 0) {
+			six_grant_origins_exit(origins);
+			return (error);
+		}
+		origins->sog_count++;
+	}
+	*originsp = origins;
+	return (0);
 }
 
 static bool
@@ -1996,7 +2074,11 @@ six_handle_consume(struct six_handle_table *table,
 	error = mac_six_effect_guard_enter(table->sht_grant_set,
 	    table->sht_domain_generation, table->sht_policy_epoch,
 	    &consumed->sch_effect_guard);
+	if (error == 0)
+		error = six_grant_origins_enter(table, grant,
+		    &consumed->sch_origins);
 	if (error != 0) {
+		mac_six_effect_guard_exit(&consumed->sch_effect_guard);
 		six_grant_drop(grant);
 		return (error);
 	}
@@ -2021,6 +2103,8 @@ six_handle_consume(struct six_handle_table *table,
 	mtx_unlock(&table->sht_lock);
 	if (error != 0) {
 		sx_sunlock(&authority->sa_lock);
+		six_grant_origins_exit(consumed->sch_origins);
+		consumed->sch_origins = NULL;
 		six_grant_drop(grant);
 		mac_six_effect_guard_exit(&consumed->sch_effect_guard);
 		return (error);
@@ -2041,6 +2125,8 @@ six_handle_unlock(struct six_consumed_handle *consumed)
 	    ("SIX consumed handle is not locked"));
 	sx_sunlock(&consumed->sch_authority->sa_lock);
 	consumed->sch_authority = NULL;
+	six_grant_origins_exit(consumed->sch_origins);
+	consumed->sch_origins = NULL;
 	mac_six_effect_guard_exit(&consumed->sch_effect_guard);
 }
 
@@ -2050,6 +2136,7 @@ six_handle_release(struct six_consumed_handle *consumed)
 
 	if (consumed->sch_authority != NULL)
 		sx_sunlock(&consumed->sch_authority->sa_lock);
+	six_grant_origins_exit(consumed->sch_origins);
 	mac_six_effect_guard_exit(&consumed->sch_effect_guard);
 	six_grant_drop(consumed->sch_grant);
 }
@@ -2215,6 +2302,7 @@ six_task_transition_free(void *data)
 		transition->stt_effect_authority = NULL;
 	}
 	mac_six_effect_guard_exit(&transition->stt_effect_guard);
+	six_grant_origins_exit(transition->stt_origins);
 	if (transition->stt_effect_grant != NULL) {
 		six_grant_drop(transition->stt_effect_grant);
 		transition->stt_effect_grant = NULL;
@@ -4833,6 +4921,7 @@ sys_six_task_replace(struct thread *td, struct six_task_replace_args *uap)
 	transition->stt_effect_grant = consumed.sch_grant;
 	transition->stt_effect_authority = consumed.sch_authority;
 	transition->stt_effect_guard = consumed.sch_effect_guard;
+	transition->stt_origins = consumed.sch_origins;
 	memset(&consumed, 0, sizeof(consumed));
 	error = six_handle_snapshot_power(table,
 	    &transition->stt_power_grant, &transition->stt_power_rights);
@@ -5321,6 +5410,7 @@ six_compat_ticket_consume(struct six_handle_table *table,
 	transition->stt_effect_grant = consumed->sch_grant;
 	transition->stt_effect_authority = consumed->sch_authority;
 	transition->stt_effect_guard = consumed->sch_effect_guard;
+	transition->stt_origins = consumed->sch_origins;
 	transition->stt_personality = ticket->so_ticket_personality;
 	transition->stt_authority_profile =
 	    ticket->so_ticket_authority_profile;
@@ -7253,6 +7343,10 @@ sys_six_handle_send(struct thread *td, struct six_handle_send_args *uap)
 	    desc.sms_rights);
 	message->shm_grant->sg_handle_charge = handle_charge;
 	message->shm_grant->sg_memory_charge = grant_memory_charge;
+	message->shm_grant->sg_origin = table->sht_grant_set;
+	message->shm_grant->sg_origin_generation = table->sht_domain_generation;
+	message->shm_grant->sg_origin_epoch = table->sht_policy_epoch;
+	mac_six_grant_set_hold(message->shm_grant->sg_origin);
 	message->shm_ipc_charge = ipc_charge;
 	message->shm_memory_charge = memory_charge;
 	message->shm_sender = table->sht_grant_set;
@@ -7309,7 +7403,8 @@ sys_six_handle_receive(struct thread *td, struct six_handle_receive_args *uap)
 	struct six_handle_message *message;
 	struct six_handle_message_info info;
 	struct six_authority *authority;
-	struct mac_six_effect_guard receiver_effect, sender_effect;
+	struct mac_six_effect_guard receiver_effect;
+	struct six_origin_guards *origins;
 	bool installed;
 	int error;
 
@@ -7334,9 +7429,7 @@ sys_six_handle_receive(struct thread *td, struct six_handle_receive_args *uap)
 	if (error != 0)
 		goto out_receiver;
 	installed = false;
-	error = mac_six_effect_guard_enter(message->shm_sender,
-	    message->shm_info.smi_domain_generation,
-	    message->shm_info.smi_policy_epoch, &sender_effect);
+	error = six_grant_origins_enter(table, message->shm_grant, &origins);
 	if (error == 0) {
 		authority = message->shm_grant->sg_authority;
 		sx_xlock(&authority->sa_lock);
@@ -7355,7 +7448,7 @@ sys_six_handle_receive(struct thread *td, struct six_handle_receive_args *uap)
 		}
 		mtx_unlock(&table->sht_lock);
 		sx_xunlock(&authority->sa_lock);
-		mac_six_effect_guard_exit(&sender_effect);
+		six_grant_origins_exit(origins);
 	}
 	mtx_lock(&table->sht_lock);
 	if ((error == EMFILE || error == ENOMEM) && !table->sht_mailbox_closed) {

@@ -117,6 +117,9 @@ struct six_wait_slot {
 	struct file *sws_task_file;
 	struct six_wait_link sws_links[4];
 	u_int sws_link_count;
+	struct six_wait_link *sws_origins;
+	struct six_domain_charge *sws_origin_charge;
+	u_int sws_origin_count;
 };
 
 struct six_wait_request {
@@ -371,6 +374,7 @@ struct six_task_target {
 struct six_seal_consumption {
 	struct six_consumed_handle ssc_seal;
 	struct six_authority *ssc_source_authority;
+	struct six_origin_guards *ssc_source_origins;
 };
 
 typedef int (*six_seal_handoff_t)(const void *, void *, size_t);
@@ -3313,6 +3317,8 @@ six_seal_consumption_release(struct six_seal_consumption *consumption)
 		sx_sunlock(&consumption->ssc_source_authority->sa_lock);
 		consumption->ssc_source_authority = NULL;
 	}
+	six_grant_origins_exit(consumption->ssc_source_origins);
+	consumption->ssc_source_origins = NULL;
 	if (consumption->ssc_seal.sch_grant != NULL) {
 		six_handle_release(&consumption->ssc_seal);
 		consumption->ssc_seal.sch_grant = NULL;
@@ -3377,6 +3383,10 @@ six_seal_consume_value(struct thread *td, struct six_handle_table *table,
 	if (error != 0)
 		return (error);
 	object = consumption->ssc_seal.sch_object;
+	error = six_grant_origins_enter(table, object->so_seal_source_grant,
+	    &consumption->ssc_source_origins);
+	if (error != 0)
+		goto out;
 	if (!six_seal_source_lock(object,
 	    &consumption->ssc_source_authority)) {
 		error = ECANCELED;
@@ -3471,6 +3481,7 @@ six_file_read_value(struct thread *td, struct six_handle_table *table,
 	struct six_consumed_handle consumed;
 	struct six_resource_guard resource_guard;
 	struct six_authority *source_authority;
+	struct six_origin_guards *source_origins;
 	struct six_object *object;
 	ssize_t resid;
 	bool source_locked;
@@ -3494,10 +3505,15 @@ six_file_read_value(struct thread *td, struct six_handle_table *table,
 		return (0);
 	}
 	source_locked = false;
+	source_origins = NULL;
 	if (object->so_type == SIX_OBJECT_FILE) {
+		error = six_grant_origins_enter(table, object->so_seal_source_grant,
+		    &source_origins);
+		if (error != 0)
+			goto out_source;
 		if (!six_seal_source_lock(object, &source_authority)) {
 			error = ECANCELED;
-			goto out;
+			goto out_source;
 		}
 		source_locked = true;
 		error = six_sealed_object_validate(td, object);
@@ -3518,6 +3534,7 @@ six_file_read_value(struct thread *td, struct six_handle_table *table,
 out_source:
 	if (source_locked)
 		sx_sunlock(&source_authority->sa_lock);
+	six_grant_origins_exit(source_origins);
 out:
 	six_handle_release(&consumed);
 	return (error);
@@ -3571,6 +3588,7 @@ six_file_stat_value(struct thread *td, struct six_handle_table *table,
 	struct six_consumed_handle consumed;
 	struct six_resource_guard resource_guard;
 	struct six_authority *source_authority;
+	struct six_origin_guards *source_origins;
 	struct six_object *object;
 	struct vattr attr;
 	bool source_locked;
@@ -3586,10 +3604,15 @@ six_file_stat_value(struct thread *td, struct six_handle_table *table,
 		goto out;
 	}
 	source_locked = false;
+	source_origins = NULL;
 	if (object->so_type == SIX_OBJECT_FILE) {
+		error = six_grant_origins_enter(table, object->so_seal_source_grant,
+		    &source_origins);
+		if (error != 0)
+			goto out_source;
 		if (!six_seal_source_lock(object, &source_authority)) {
 			error = ECANCELED;
-			goto out;
+			goto out_source;
 		}
 		source_locked = true;
 		error = six_sealed_object_validate(td, object);
@@ -3623,6 +3646,7 @@ six_file_stat_value(struct thread *td, struct six_handle_table *table,
 out_source:
 	if (source_locked)
 		sx_sunlock(&source_authority->sa_lock);
+	six_grant_origins_exit(source_origins);
 out:
 	six_handle_release(&consumed);
 	return (error);
@@ -6566,6 +6590,7 @@ six_wait_probe(struct thread *td, struct six_handle_table *table,
 	struct six_consumed_handle consumed;
 	struct six_object *object;
 	struct six_authority *clock;
+	struct six_origin_guards *origins;
 	struct mac_six_effect_guard effect;
 	struct six_portal_session *session;
 	struct six_portal_context context;
@@ -6673,6 +6698,11 @@ six_wait_probe(struct thread *td, struct six_handle_table *table,
 	    &effect);
 	if (error != 0)
 		goto out;
+	error = six_grant_origins_enter(table, object->so_timer_clock, &origins);
+	if (error != 0) {
+		mac_six_effect_guard_exit(&effect);
+		goto out;
+	}
 	clock = object->so_timer_clock->sg_authority;
 	sx_slock(&clock->sa_lock);
 	if (!six_grant_lineage_live(object->so_timer_clock))
@@ -6697,10 +6727,56 @@ six_wait_probe(struct thread *td, struct six_handle_table *table,
 		}
 	}
 	sx_sunlock(&clock->sa_lock);
+	six_grant_origins_exit(origins);
 	mac_six_effect_guard_exit(&effect);
 out:
 	six_handle_release(&consumed);
 	return (error);
+}
+
+static int
+six_wait_origins_link(struct six_handle_table *table,
+    struct six_waiter *waiter, struct six_wait_slot *slot)
+{
+	struct six_grant *roots[2], *grant;
+	struct six_object *object;
+	size_t size;
+	u_int count, i;
+	int error;
+
+	roots[0] = slot->sws_grant;
+	object = roots[0]->sg_authority->sa_object;
+	roots[1] = object->so_type == SIX_OBJECT_TIMER ?
+	    object->so_timer_clock : NULL;
+	count = 0;
+	for (i = 0; i < nitems(roots); i++)
+		for (grant = roots[i]; grant != NULL; grant = grant->sg_parent)
+			if (grant->sg_origin != NULL)
+				count++;
+	if (count == 0)
+		return (0);
+	size = count * sizeof(slot->sws_origins[0]);
+	error = six_domain_charge_try_acquire(table->sht_domain_control,
+	    SIX_DOMAIN_CHARGE_MEMORY, size, table->sht_domain_generation,
+	    &slot->sws_origin_charge);
+	if (error != 0)
+		return (error);
+	slot->sws_origins = malloc(size, M_SIX_HANDLE, M_NOWAIT | M_ZERO);
+	if (slot->sws_origins == NULL) {
+		six_domain_charge_release(slot->sws_origin_charge);
+		slot->sws_origin_charge = NULL;
+		return (ENOMEM);
+	}
+	/* The pinned grant owns both chains until all links are removed. */
+	for (i = 0; i < nitems(roots); i++) {
+		for (grant = roots[i]; grant != NULL; grant = grant->sg_parent) {
+			if (grant->sg_origin == NULL)
+				continue;
+			six_wait_link(&slot->sws_origins[slot->sws_origin_count++],
+			    waiter, grant->sg_origin);
+		}
+	}
+	return (0);
 }
 
 int
@@ -6784,6 +6860,9 @@ sys_six_wait_many(struct thread *td, struct six_wait_many_args *uap)
 		six_wait_link(&slot->sws_links[1], &request->swr_waiter,
 		    slot->sws_grant->sg_authority);
 		slot->sws_link_count = 2;
+		error = six_wait_origins_link(table, &request->swr_waiter, slot);
+		if (error != 0)
+			goto out_links;
 		if (object->so_type == SIX_OBJECT_TIMER) {
 			six_wait_link(&slot->sws_links[2], &request->swr_waiter,
 			    object->so_timer_clock->sg_authority);
@@ -6869,6 +6948,10 @@ out_links:
 		slot = &request->swr_slots[i];
 		for (j = 0; j < slot->sws_link_count; j++)
 			six_wait_unlink(&slot->sws_links[j]);
+		for (j = 0; j < slot->sws_origin_count; j++)
+			six_wait_unlink(&slot->sws_origins[j]);
+		free(slot->sws_origins, M_SIX_HANDLE);
+		six_domain_charge_release(slot->sws_origin_charge);
 		if (slot->sws_task_file != NULL)
 			fdrop(slot->sws_task_file, td);
 		six_grant_drop(slot->sws_grant);
@@ -6965,6 +7048,7 @@ six_timer_operate(struct thread *td, const struct six_handle *user_timer,
 	struct six_consumed_handle timer;
 	struct mac_six_effect_guard effect;
 	struct six_authority *clock_authority;
+	struct six_origin_guards *origins;
 	struct six_object *object;
 	struct six_timer_info info;
 	struct six_handle handle;
@@ -6988,6 +7072,9 @@ six_timer_operate(struct thread *td, const struct six_handle *user_timer,
 	    &effect);
 	if (error != 0)
 		goto out_timer;
+	error = six_grant_origins_enter(table, object->so_timer_clock, &origins);
+	if (error != 0)
+		goto out_effect;
 	clock_authority = object->so_timer_clock->sg_authority;
 	sx_slock(&clock_authority->sa_lock);
 	if (!six_grant_lineage_live(object->so_timer_clock)) {
@@ -7048,6 +7135,8 @@ six_timer_operate(struct thread *td, const struct six_handle *user_timer,
 		error = copyout(&info, user_info, sizeof(info));
 out_clock:
 	sx_sunlock(&clock_authority->sa_lock);
+	six_grant_origins_exit(origins);
+out_effect:
 	mac_six_effect_guard_exit(&effect);
 out_timer:
 	six_handle_release(&timer);

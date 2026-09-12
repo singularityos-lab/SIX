@@ -4,6 +4,7 @@
 
 #include <sys/param.h>
 #include <sys/errno.h>
+#include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mutex.h>
@@ -28,6 +29,7 @@ struct six_channel_packet {
 TAILQ_HEAD(six_channel_packets, six_channel_packet);
 
 struct six_channel {
+	LIST_ENTRY(six_channel) sc_link;
 	u_int sc_refs;
 	struct mtx sc_lock;
 	struct six_domain *sc_domain;
@@ -40,7 +42,12 @@ struct six_channel {
 	u_int sc_count;
 	u_int sc_count_limit;
 	bool sc_closed;
+	bool sc_retired;
 };
+
+static struct mtx six_channels_lock;
+MTX_SYSINIT(six_channels_lock, &six_channels_lock, "six channels", MTX_DEF);
+static LIST_HEAD(, six_channel) six_channels = LIST_HEAD_INITIALIZER(six_channels);
 
 int
 six_channel_create(struct six_domain *domain, uint64_t generation,
@@ -82,6 +89,9 @@ six_channel_create(struct six_domain *domain, uint64_t generation,
 	channel->sc_memory = memory;
 	channel->sc_count_limit = count;
 	channel->sc_byte_limit = bytes;
+	mtx_lock(&six_channels_lock);
+	LIST_INSERT_HEAD(&six_channels, channel, sc_link);
+	mtx_unlock(&six_channels_lock);
 	*channelp = channel;
 out:
 	six_domain_effect_exit(&effect);
@@ -139,6 +149,9 @@ six_channel_drop(struct six_channel *channel)
 
 	if (!refcount_release(&channel->sc_refs))
 		return;
+	mtx_lock(&six_channels_lock);
+	LIST_REMOVE(channel, sc_link);
+	mtx_unlock(&six_channels_lock);
 	six_channel_close(channel);
 	domain = channel->sc_domain;
 	memory = channel->sc_memory;
@@ -146,6 +159,31 @@ six_channel_drop(struct six_channel *channel)
 	free(channel, M_SIX_CHANNEL);
 	six_domain_charge_release(memory);
 	six_domain_drop(domain);
+}
+
+void
+six_channel_retire(struct six_domain *domain, uint64_t epoch)
+{
+	struct six_channel *channel;
+
+	for (;;) {
+		mtx_lock(&six_channels_lock);
+		LIST_FOREACH(channel, &six_channels, sc_link) {
+			if (channel->sc_domain != domain || channel->sc_retired ||
+			    (epoch != 0 && channel->sc_epoch >= epoch))
+				continue;
+			if (refcount_acquire_if_not_zero(&channel->sc_refs)) {
+				channel->sc_retired = true;
+				break;
+			}
+		}
+		mtx_unlock(&six_channels_lock);
+		if (channel == NULL)
+			break;
+		/* Disposal may release other channels; never hold the registry lock. */
+		six_channel_close(channel);
+		six_channel_drop(channel);
+	}
 }
 
 int

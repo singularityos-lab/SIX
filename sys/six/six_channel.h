@@ -25,6 +25,8 @@ int six_channel_create(struct six_domain *, uint64_t, u_int, size_t,
 void six_channel_hold(struct six_channel *);
 void six_channel_drop(struct six_channel *);
 void six_channel_close(struct six_channel *);
+/* Epoch zero retires the domain; otherwise retire only older bindings. */
+void six_channel_retire(struct six_domain *, uint64_t);
 /* Attachment ownership moves only when send succeeds. Data is kernel memory. */
 int six_channel_send(struct six_channel *, const void *, size_t, void *,
     void (*)(void *));

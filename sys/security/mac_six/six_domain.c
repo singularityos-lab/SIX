@@ -35,6 +35,7 @@
 #include <machine/atomic.h>
 
 #include <security/mac_six/mac_six.h>
+#include <six/six_channel.h>
 #endif
 
 #include <security/mac_six/six_domain.h>
@@ -77,6 +78,7 @@ struct six_domain {
 	enum six_domain_successor_state sdm_successor;
 	bool		sdm_controller_bound;
 	bool		sdm_teardown_active;
+	bool		sdm_epoch_retiring;
 };
 
 struct six_domain_charge {
@@ -348,7 +350,7 @@ six_domain_epoch_precheck(const struct six_domain_controller *controller,
 		error = ECANCELED;
 	else if (policy_epoch <= domain->sdm_policy_epoch)
 		error = ESTALE;
-	else if (domain->sdm_active_effects != 0)
+	else if (domain->sdm_active_effects != 0 || domain->sdm_epoch_retiring)
 		error = EBUSY;
 	else
 		error = mac_six_grant_set_epoch_check(domain->sdm_grant_set,
@@ -373,6 +375,8 @@ six_domain_advance_epoch(const struct six_domain_controller *controller,
 	mtx_lock(&domain->sdm_lock);
 	if (domain->sdm_state != SIX_DOMAIN_ACTIVE)
 		error = ECANCELED;
+	else if (domain->sdm_epoch_retiring)
+		error = EBUSY;
 	else if (policy_epoch == domain->sdm_policy_epoch)
 		error = 0;
 	else if (policy_epoch < domain->sdm_policy_epoch)
@@ -386,7 +390,19 @@ six_domain_advance_epoch(const struct six_domain_controller *controller,
 			atomic_store_rel_64(&domain->sdm_policy_epoch,
 			    policy_epoch);
 	}
+	if (error == 0)
+		domain->sdm_epoch_retiring = true;
 	mtx_unlock(&domain->sdm_lock);
+#ifndef SIX_DOMAIN_HOST_HARNESS
+	if (error == 0)
+		six_channel_retire(domain, policy_epoch);
+#endif
+	if (error == 0) {
+		mtx_lock(&domain->sdm_lock);
+		domain->sdm_epoch_retiring = false;
+		cv_broadcast(&domain->sdm_drain);
+		mtx_unlock(&domain->sdm_lock);
+	}
 	return (error);
 }
 
@@ -435,7 +451,7 @@ six_domain_teardown(const struct six_domain_controller *controller)
 	if (error != 0)
 		return (error);
 	mtx_lock(&domain->sdm_lock);
-	while (domain->sdm_teardown_active)
+	while (domain->sdm_teardown_active || domain->sdm_epoch_retiring)
 		cv_wait(&domain->sdm_drain, &domain->sdm_lock);
 	if (domain->sdm_state == SIX_DOMAIN_DEAD) {
 		mtx_unlock(&domain->sdm_lock);
@@ -463,6 +479,9 @@ six_domain_teardown(const struct six_domain_controller *controller)
 		six_domain_drop(domain);
 	}
 
+#ifndef SIX_DOMAIN_HOST_HARNESS
+	six_channel_retire(domain, 0);
+#endif
 	error = release != NULL ? release(release_arg) : 0;
 	if (error == 0)
 		error = mac_six_grant_set_revoke(domain->sdm_grant_set);

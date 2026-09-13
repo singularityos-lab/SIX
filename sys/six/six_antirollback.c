@@ -19,6 +19,9 @@
 #include <sys/systm.h>
 #include <sys/kernel.h>
 #include <sys/endian.h>
+#include <sys/malloc.h>
+#include <sys/mutex.h>
+#include <sys/six_abi.h>
 
 #include <sys/efi.h>
 #include <machine/efi.h>
@@ -35,6 +38,10 @@
 #define	SIX_EFI_VAR_BOOTSERVICE_ACCESS			0x00000002
 #define	SIX_EFI_VAR_RUNTIME_ACCESS			0x00000004
 #define	SIX_EFI_VAR_TIME_BASED_AUTHENTICATED_WRITE_ACCESS 0x00000020
+#define	SIX_EFI_TIME_SIZE		16
+#define	SIX_EFI_CERT_HEADER_SIZE	24
+#define	SIX_EFI_CERT_REVISION_2_0	0x0200
+#define	SIX_EFI_CERT_TYPE_GUID		0x0ef1
 
 /*
  * The vendor GUID and name of the floor variable.  The name is UCS-2, as the
@@ -59,6 +66,46 @@ static efi_char six_antirollback_name[] = {
 	(SIX_EFI_VAR_NON_VOLATILE | SIX_EFI_VAR_BOOTSERVICE_ACCESS |	\
 	 SIX_EFI_VAR_RUNTIME_ACCESS |					\
 	 SIX_EFI_VAR_TIME_BASED_AUTHENTICATED_WRITE_ACCESS)
+
+static struct mtx six_antirollback_lock;
+MTX_SYSINIT(six_antirollback_lock, &six_antirollback_lock,
+    "six antirollback", MTX_DEF);
+
+static const uint8_t six_efi_pkcs7_guid[16] = {
+	0x9d, 0xd2, 0xaf, 0x4a, 0xdf, 0x68, 0xee, 0x49,
+	0x8a, 0xa9, 0x34, 0x7d, 0x37, 0x56, 0x65, 0xa7
+};
+
+static int
+six_antirollback_auth_valid(const uint8_t *data, size_t size, uint64_t seq)
+{
+	uint32_t cert_size;
+	uint16_t year;
+
+	if (data == NULL || size < SIX_EFI_TIME_SIZE +
+	    SIX_EFI_CERT_HEADER_SIZE + sizeof(uint64_t) ||
+	    size > SIX_ANTIROLLBACK_AUTH_SIZE_MAX)
+		return (EINVAL);
+	year = le16dec(data);
+	if (year < 1900 || year > 9999 || data[2] < 1 || data[2] > 12 ||
+	    data[3] < 1 || data[3] > 31 || data[4] > 23 || data[5] > 59 ||
+	    data[6] > 59 || data[7] != 0 || le32dec(data + 8) != 0 ||
+	    le16dec(data + 12) != 0 || data[14] != 0 || data[15] != 0)
+		return (EINVAL);
+	cert_size = le32dec(data + SIX_EFI_TIME_SIZE);
+	if (cert_size <= SIX_EFI_CERT_HEADER_SIZE ||
+	    cert_size > size - SIX_EFI_TIME_SIZE - sizeof(uint64_t) ||
+	    size != SIX_EFI_TIME_SIZE + cert_size + sizeof(uint64_t) ||
+	    le16dec(data + SIX_EFI_TIME_SIZE + 4) !=
+	    SIX_EFI_CERT_REVISION_2_0 ||
+	    le16dec(data + SIX_EFI_TIME_SIZE + 6) !=
+	    SIX_EFI_CERT_TYPE_GUID ||
+	    memcmp(data + SIX_EFI_TIME_SIZE + 8, six_efi_pkcs7_guid,
+	    sizeof(six_efi_pkcs7_guid)) != 0 ||
+	    le64dec(data + size - sizeof(uint64_t)) != seq)
+		return (EINVAL);
+	return (0);
+}
 
 int
 six_antirollback_read(uint64_t *minseq)
@@ -88,6 +135,8 @@ six_antirollback_read(uint64_t *minseq)
 		return (error);		/* ENOENT when never written */
 	if (datasize != sizeof(buf))
 		return (EINVAL);	/* malformed floor: wrong width */
+	if (attrib != SIX_ANTIROLLBACK_ATTR)
+		return (EAUTH);
 
 	*minseq = le64dec(buf);
 	return (0);
@@ -119,31 +168,24 @@ six_antirollback_enforce(uint64_t seq)
 		printf("six: anti-rollback floor unset; allowing release "
 		    "sequence %ju (first boot)\n", (uintmax_t)seq);
 		return;
-	case ENXIO:
-		/*
-		 * No EFI runtime (a non-UEFI development kernel).  The floor
-		 * cannot be enforced here; this is the declared limitation of
-		 * option (a), not a silent pass.
-		 */
-		printf("six: no EFI runtime; anti-rollback NOT enforced for "
-		    "release sequence %ju\n", (uintmax_t)seq);
-		return;
 	default:
-		printf("six: WARNING anti-rollback floor unreadable (error "
-		    "%d); allowing release sequence %ju\n", error,
-		    (uintmax_t)seq);
-		return;
+		panic("six: anti-rollback floor unavailable (error %d) for "
+		    "release sequence %ju", error, (uintmax_t)seq);
 	}
 }
 
 int
-six_antirollback_raise(uint64_t seq)
+six_antirollback_raise(uint64_t seq, const void *authentication,
+    size_t authentication_size)
 {
-	uint8_t buf[sizeof(uint64_t)];
 	uint64_t floor;
 	efi_guid_t vendor;
 	enum six_antirollback_read_state state;
 	int error;
+
+	if (!six_root_anchor_configured() || seq == 0 ||
+	    seq != six_root_anchor.sra_sequence)
+		return (ENOTCAPABLE);
 
 	/*
 	 * Only ever advance.  Read the current floor first, then let the pure,
@@ -152,6 +194,7 @@ six_antirollback_raise(uint64_t seq)
 	 * guarantee a single point of truth, and means a spurious call can never
 	 * write a value below the persisted floor.
 	 */
+	mtx_lock(&six_antirollback_lock);
 	error = six_antirollback_read(&floor);
 	if (error == 0)
 		state = SIX_AR_READ_OK;
@@ -167,26 +210,24 @@ six_antirollback_raise(uint64_t seq)
 		 * unreadable (fail closed, propagate the error).  Neither path
 		 * ever lowers the floor.
 		 */
-		return (state == SIX_AR_READ_ERROR ? error : 0);
+		error = state == SIX_AR_READ_ERROR ? error : 0;
+		goto out;
 	}
 
-	if (efi_rt_ok() != 0)
-		return (ENXIO);
-
-	le64enc(buf, seq);
+	error = six_antirollback_auth_valid(authentication, authentication_size,
+	    seq);
+	if (error != 0)
+		goto out;
 	vendor = six_antirollback_guid;
-
-	/*
-	 * INTEGRATION BOUNDARY: for the firmware to accept this the data must be
-	 * prefixed with an EFI_VARIABLE_AUTHENTICATION_2 descriptor (a signed,
-	 * monotonic-timestamped PKCS#7 payload over name+guid+attrs+value) keyed
-	 * to a certificate in the platform's authorised set.  Passing the bare
-	 * 8-byte value with the authenticated attribute is correct for the API
-	 * but will be rejected (EFI_SECURITY_VIOLATION) until that descriptor is
-	 * constructed.  The signing of that descriptor is the remaining work;
-	 * the read/enforce path above needs none of it and stands on its own.
-	 */
 	error = efi_var_set(six_antirollback_name, &vendor,
-	    SIX_ANTIROLLBACK_ATTR, sizeof(buf), buf);
+	    SIX_ANTIROLLBACK_ATTR, authentication_size,
+	    __DECONST(void *, authentication));
+	if (error == 0) {
+		error = six_antirollback_read(&floor);
+		if (error == 0 && floor < seq)
+			error = EIO;
+	}
+out:
+	mtx_unlock(&six_antirollback_lock);
 	return (error);
 }

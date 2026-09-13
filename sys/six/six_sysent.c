@@ -93,4 +93,5 @@ struct sysent six_sysent[] = {
 	{ .sy_narg = AS(six_state_freeze_args), .sy_call = (sy_call_t *)sys_six_state_freeze, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 77 = six_state_freeze */
 	{ .sy_narg = AS(six_state_activate_args), .sy_call = (sy_call_t *)sys_six_state_activate, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 78 = six_state_activate */
 	{ .sy_narg = AS(six_state_grant_args), .sy_call = (sy_call_t *)sys_six_state_grant, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 79 = six_state_grant */
+	{ .sy_narg = AS(six_antirollback_commit_args), .sy_call = (sy_call_t *)sys_six_antirollback_commit, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 80 = six_antirollback_commit */
 };

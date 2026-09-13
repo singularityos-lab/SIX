@@ -78,25 +78,22 @@ int	six_antirollback_read(uint64_t *minseq);
 /*
  * Enforce the floor against the running release sequence.  If the sequence is
  * below the persisted floor, the running image is a signed-but-old release and
- * this panics (fail closed, mirroring the root-mount admission control).  A
- * missing variable or absent EFI runtime is logged and allowed, so first boot
- * and non-UEFI development kernels are not bricked.  Wired from vfs_mountroot
- * once the root anchor has been verified.
+ * this panics.  An absent EFI runtime, malformed variable or read failure also
+ * panics.  Only an unset variable is accepted for first boot.  Wired from
+ * vfs_mountroot once the root anchor has been verified.
  */
 void	six_antirollback_enforce(uint64_t seq);
 
 /*
- * Raise the floor to seq (no-op if the floor is already >= seq).  This is the
- * primitive Atom invokes ONLY after a release is confirmed good (commit), never
- * during a trial, or a bad release that boots once would block rollback to the
- * previous good release.  Returns 0 on success or an errno.
- *
- * NOTE: a tamper-resistant floor requires the firmware to accept the write,
- * which means an EFI_VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS payload
- * signed by a key in the platform's authorised set.  Constructing that signed
- * descriptor is the integration boundary; see six_antirollback.c.
+ * Raise the floor to seq using a complete serialized
+ * EFI_VARIABLE_AUTHENTICATION_2 descriptor followed by the new little-endian
+ * value.  Firmware verifies its PKCS#7 signature and timestamp.  The kernel
+ * validates the envelope and value before the write, serializes writers and
+ * reads the stored floor back.  A zero-size payload is valid only when the
+ * floor is already at or above seq.
  */
-int	six_antirollback_raise(uint64_t seq);
+int	six_antirollback_raise(uint64_t seq, const void *authentication,
+	    size_t authentication_size);
 
 #endif	/* _KERNEL */
 

@@ -431,6 +431,10 @@ struct six_state_grant_args {
 	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
 	char handle_l_[PADL_(struct six_handle *)]; struct six_handle * handle; char handle_r_[PADR_(struct six_handle *)];
 };
+struct six_antirollback_commit_args {
+	char desc_l_[PADL_(const struct six_antirollback_commit_desc *)]; const struct six_antirollback_commit_desc * desc; char desc_r_[PADR_(const struct six_antirollback_commit_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
 int	sys_six_abi_query(struct thread *, struct six_abi_query_args *);
 int	sys_six_task_exit(struct thread *, struct six_task_exit_args *);
 int	sys_six_event_create(struct thread *, struct six_event_create_args *);
@@ -510,6 +514,7 @@ int	sys_six_broker_resolution_import(struct thread *, struct six_broker_resoluti
 int	sys_six_state_freeze(struct thread *, struct six_state_freeze_args *);
 int	sys_six_state_activate(struct thread *, struct six_state_activate_args *);
 int	sys_six_state_grant(struct thread *, struct six_state_grant_args *);
+int	sys_six_antirollback_commit(struct thread *, struct six_antirollback_commit_args *);
 #define	SIX_SYS_AUE_six_abi_query	AUE_NULL
 #define	SIX_SYS_AUE_six_task_exit	AUE_EXIT
 #define	SIX_SYS_AUE_six_event_create	AUE_NULL
@@ -589,6 +594,7 @@ int	sys_six_state_grant(struct thread *, struct six_state_grant_args *);
 #define	SIX_SYS_AUE_six_state_freeze	AUE_NULL
 #define	SIX_SYS_AUE_six_state_activate	AUE_NULL
 #define	SIX_SYS_AUE_six_state_grant	AUE_NULL
+#define	SIX_SYS_AUE_six_antirollback_commit	AUE_NULL
 
 #undef PAD_
 #undef PADL_

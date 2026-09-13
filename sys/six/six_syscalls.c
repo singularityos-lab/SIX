@@ -85,4 +85,5 @@ const char *six_syscallnames[] = {
 	"six_state_freeze",			/* 77 = six_state_freeze */
 	"six_state_activate",			/* 78 = six_state_activate */
 	"six_state_grant",			/* 79 = six_state_grant */
+	"six_antirollback_commit",			/* 80 = six_antirollback_commit */
 };

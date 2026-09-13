@@ -83,4 +83,5 @@
 #define	SIX_SYS_six_state_freeze	77
 #define	SIX_SYS_six_state_activate	78
 #define	SIX_SYS_six_state_grant	79
-#define	SIX_SYS_MAXSYSCALL	80
+#define	SIX_SYS_six_antirollback_commit	80
+#define	SIX_SYS_MAXSYSCALL	81

@@ -16,7 +16,7 @@
 #include <sys/six_abi.h>
 
 #define	SIX_SDK_VERSION_MAJOR	1
-#define	SIX_SDK_VERSION_MINOR	25
+#define	SIX_SDK_VERSION_MINOR	26
 #define	SIX_STATUS_OK		0
 
 typedef uint32_t six_status_t;
@@ -62,6 +62,8 @@ six_status_t	six_domain_launch(const struct six_domain_launch_desc *,
 		    struct six_handle *, struct six_handle *, uint64_t *);
 six_status_t	six_domain_control(const struct six_domain_control_desc *,
 		    struct six_domain_info *);
+six_status_t	six_antirollback_commit(
+		    const struct six_antirollback_commit_desc *);
 six_status_t	six_memory_create(const struct six_memory_create_desc *,
 		    struct six_handle *);
 six_status_t	six_memory_map(const struct six_memory_map_desc *, uint64_t *);

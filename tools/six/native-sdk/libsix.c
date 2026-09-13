@@ -168,6 +168,16 @@ SIX_ASSERT_SIZE(struct six_domain_create_desc, SIX_DOMAIN_CREATE_DESC_SIZE);
 SIX_ASSERT_SIZE(struct six_domain_token, SIX_DOMAIN_TOKEN_SIZE);
 SIX_ASSERT_SIZE(struct six_domain_launch_desc, SIX_DOMAIN_LAUNCH_DESC_SIZE);
 SIX_ASSERT_SIZE(struct six_domain_control_desc, SIX_DOMAIN_CONTROL_DESC_SIZE);
+SIX_ASSERT_SIZE(struct six_antirollback_commit_desc,
+    SIX_ANTIROLLBACK_COMMIT_DESC_SIZE);
+SIX_ASSERT_OFFSET(struct six_antirollback_commit_desc, sac_sequence,
+    SIX_ANTIROLLBACK_COMMIT_SEQUENCE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_antirollback_commit_desc, sac_authentication,
+    SIX_ANTIROLLBACK_COMMIT_AUTH_OFFSET);
+SIX_ASSERT_OFFSET(struct six_antirollback_commit_desc,
+    sac_authentication_size, SIX_ANTIROLLBACK_COMMIT_AUTH_SIZE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_antirollback_commit_desc, sac_reserved,
+    SIX_ANTIROLLBACK_COMMIT_RESERVED_OFFSET);
 SIX_ASSERT_SIZE(struct six_memory_create_desc, SIX_MEMORY_CREATE_DESC_SIZE);
 SIX_ASSERT_SIZE(struct six_memory_map_desc, SIX_MEMORY_MAP_DESC_SIZE);
 SIX_ASSERT_SIZE(struct six_memory_range_desc, SIX_MEMORY_RANGE_DESC_SIZE);
@@ -520,6 +530,15 @@ six_domain_control(const struct six_domain_control_desc *desc,
 	return (__six_syscall4(SIX_SYS_six_domain_control,
 	    (uint64_t)(uintptr_t)desc, SIX_DOMAIN_CONTROL_DESC_SIZE,
 	    (uint64_t)(uintptr_t)info, 0, 0));
+}
+
+six_status_t
+six_antirollback_commit(const struct six_antirollback_commit_desc *desc)
+{
+
+	return (__six_syscall4(SIX_SYS_six_antirollback_commit,
+	    (uint64_t)(uintptr_t)desc, SIX_ANTIROLLBACK_COMMIT_DESC_SIZE,
+	    0, 0, 0));
 }
 
 six_status_t

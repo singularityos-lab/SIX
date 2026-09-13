@@ -74,9 +74,11 @@
 #include <security/mac_six/six_resource.h>
 
 #include <six/six_handle.h>
+#include <six/six_antirollback.h>
 #include <six/six_channel.h>
 #include <six/six_device.h>
 #include <six/six_portal.h>
+#include <six/six_root_anchor.h>
 #include <six/six_wait.h>
 #include <six/six_sxi_launch.h>
 #include <six/six_sysproto.h>
@@ -156,6 +158,9 @@ _Static_assert(sizeof(struct six_state_grant_desc) ==
     SIX_STATE_GRANT_DESC_SIZE, "SIX state grant description size changed");
 _Static_assert(sizeof(struct six_state_receipt) == SIX_STATE_RECEIPT_SIZE,
     "SIX state receipt size changed");
+_Static_assert(sizeof(struct six_antirollback_commit_desc) ==
+    SIX_ANTIROLLBACK_COMMIT_DESC_SIZE,
+    "SIX anti-rollback commit description size changed");
 
 #define	SIX_HANDLE_SLOT_COUNT	256
 #define	SIX_GRANT_MAX_DEPTH	64
@@ -180,6 +185,7 @@ struct six_wait_request {
 struct six_handle_table;
 static int six_wait_origins_link(struct six_handle_table *,
     struct six_waiter *, struct six_wait_slot *);
+static int six_compat_issuer_check(struct six_handle_table *);
 
 _Static_assert(sizeof(struct six_wait_entry) == SIX_WAIT_ENTRY_SIZE,
     "SIX wait entry size changed");
@@ -5507,6 +5513,92 @@ sys_six_domain_budget(struct thread *td, struct six_domain_budget_args *uap)
 	    (enum six_domain_charge_class)uap->resource, uap->limit);
 	mac_six_effect_guard_exit(&guard);
 out:
+	six_handle_table_drop(table);
+	return (error);
+}
+
+int
+sys_six_antirollback_commit(struct thread *td,
+    struct six_antirollback_commit_args *uap)
+{
+	struct six_antirollback_commit_desc desc;
+	struct six_domain_charge *memory, *request;
+	struct six_domain_effect effect;
+	struct six_handle_table *table;
+	struct mac_six_effect_guard guard;
+	void *authentication;
+	int error;
+
+	CTASSERT(sizeof(desc) == SIX_ANTIROLLBACK_COMMIT_DESC_SIZE);
+	if (uap->size != sizeof(desc))
+		return (EINVAL);
+	error = copyin(uap->desc, &desc, sizeof(desc));
+	if (error != 0)
+		return (error);
+	if (desc.sac_size != sizeof(desc) || desc.sac_flags != 0 ||
+	    desc.sac_reserved != 0 || desc.sac_sequence == 0 ||
+	    desc.sac_authentication_size > SIX_ANTIROLLBACK_AUTH_SIZE_MAX ||
+	    ((desc.sac_authentication == 0) !=
+	    (desc.sac_authentication_size == 0)))
+		return (EINVAL);
+	if (!six_root_anchor_configured() ||
+	    desc.sac_sequence != six_root_anchor.sra_sequence)
+		return (ENOTCAPABLE);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	memory = NULL;
+	request = NULL;
+	authentication = NULL;
+	memset(&guard, 0, sizeof(guard));
+	memset(&effect, 0, sizeof(effect));
+	error = six_compat_issuer_check(table);
+	if (error != 0 || !table->sht_domain_controller_held) {
+		if (error == 0)
+			error = ENOTCAPABLE;
+		goto out;
+	}
+	error = six_domain_controller_check(&table->sht_domain_controller,
+	    SIX_DOMAIN_RIGHT_CREATE);
+	if (error != 0)
+		goto out;
+	error = mac_six_effect_guard_enter(table->sht_grant_set,
+	    table->sht_domain_generation, table->sht_policy_epoch, &guard);
+	if (error != 0)
+		goto out;
+	error = six_domain_effect_enter(table->sht_domain_control,
+	    table->sht_domain_generation, table->sht_policy_epoch, &effect);
+	if (error != 0)
+		goto out;
+	error = six_domain_charge_acquire(table->sht_domain_control,
+	    SIX_DOMAIN_CHARGE_REQUEST, 1, table->sht_domain_generation,
+	    &request);
+	if (error != 0)
+		goto out;
+	if (desc.sac_authentication_size != 0) {
+		error = six_domain_charge_acquire(table->sht_domain_control,
+		    SIX_DOMAIN_CHARGE_MEMORY, desc.sac_authentication_size,
+		    table->sht_domain_generation, &memory);
+		if (error != 0)
+			goto out;
+		authentication = malloc(desc.sac_authentication_size,
+		    M_SIX_HANDLE, M_WAITOK);
+		error = copyin((const void *)(uintptr_t)desc.sac_authentication,
+		    authentication, desc.sac_authentication_size);
+		if (error != 0)
+			goto out;
+	}
+	error = six_antirollback_raise(desc.sac_sequence, authentication,
+	    desc.sac_authentication_size);
+out:
+	if (authentication != NULL) {
+		explicit_bzero(authentication, desc.sac_authentication_size);
+		free(authentication, M_SIX_HANDLE);
+	}
+	six_domain_charge_release(memory);
+	six_domain_charge_release(request);
+	six_domain_effect_exit(&effect);
+	mac_six_effect_guard_exit(&guard);
 	six_handle_table_drop(table);
 	return (error);
 }

@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MPL-2.0
 #
 # Seal the SIX boot secret against a PCR policy, and persist it where the
-# kernel expects it (six.tpm.sealed_handle, default 0x81010001).
+# kernel expects it (SIX_TPM_SEALED_HANDLE, default 0x81010001). Production
+# kernels do not accept a loader override for this trust identity.
 #
 # The policy binds PCR 7-11.  The policy is computed from
 # PCR values the HARNESS predicts for the GOOD image (predict_pcr.py), not

@@ -1,4 +1,5 @@
-.PATH: ${SRCTOP}/sys/compat/linux ${SRCTOP}/sys/${MACHINE}/linux
+.PATH: ${SRCTOP}/sys/compat/linux ${SRCTOP}/sys/${MACHINE}/linux \
+	${SRCTOP}/sys/six
 .if ${MACHINE_CPUARCH} == "amd64"
 .PATH: ${SRCTOP}/sys/x86/linux
 .endif
@@ -18,6 +19,7 @@ SRCS=	linux_dummy_machdep.c \
 	linux_ptrace.c \
 	linux_rseq.c \
 	linux_signal.c \
+	six_linux_policy.c \
 	linux_socket.c \
 	linux_stats.c \
 	linux_syscalls.c \
@@ -31,6 +33,7 @@ SRCS=	linux_dummy_machdep.c \
 	opt_ktrace.h \
 	opt_inet6.h \
 	opt_posix.h \
+	opt_six.h \
 	opt_usb.h \
 	bus_if.h \
 	device_if.h \

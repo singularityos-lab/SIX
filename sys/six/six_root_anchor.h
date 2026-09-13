@@ -123,6 +123,8 @@ six_root_anchor_configured(void)
 			return (false);
 	if (six_root_anchor.sra_version != SIX_ANCHOR_VERSION)
 		return (false);
+	if (six_root_anchor.sra_sequence == 0)
+		return (false);
 	nonzero = false;
 	for (i = 0; i < SIX_ANCHOR_DIGEST_LEN; i++)
 		if (six_root_anchor.sra_root_hash[i] != 0)

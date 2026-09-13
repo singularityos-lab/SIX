@@ -14,6 +14,7 @@ options		MAC_VERIEXEC
 options		MAC_VERIEXEC_SHA256
 options		GEOM_VERITY
 options		SIX_TPM
+options		COMPAT_LINUX
 options		UFS_EXTATTR
 options		UFS_EXTATTR_AUTOSTART
 device		mac_veriexec_parser

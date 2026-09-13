@@ -175,20 +175,45 @@ for config in "$root/sys/amd64/conf/SIX" "$root/sys/arm64/conf/SIX"; do
 		exit 1
 	fi
 done
+grep -Eq '^options[[:space:]]+COMPAT_LINUX$' "$root/sys/amd64/conf/SIX" || {
+	echo "amd64 production config does not include the Linux personality" >&2
+	exit 1
+}
+grep -Fq 'linux_six_fetch_syscall_args' \
+    "$root/sys/arm64/linux/linux_sysvec.c" || {
+	echo "arm64 Linux personality does not enter the SIX policy" >&2
+	exit 1
+}
+grep -Fq 'six_linux_policy.c' "$root/sys/modules/linux64/Makefile" || {
+	echo "linux64 module does not carry the SIX policy" >&2
+	exit 1
+}
 
-# Native SIX exposes only typed identity, task, image, event, compatibility,
-# seal, power, and SXI admission calls. Resource adapters remain unavailable
-# until their USH/MTS slices have runtime gates.
-if grep -Eiq '\b(open|read|write|socket|connect|ioctl|mmap|portal|device)\b' \
+# Native resource access is typed. Ambient BSD-shaped entry points remain
+# forbidden even after the USH/MTS resource slices are enabled.
+if grep -Eq 'int[[:space:]]+six_(open|socket|connect|ioctl|mmap|mount)[[:space:]]*\(' \
     "$root/sys/six/syscalls.master"; then
 	echo "ambient resource operation exposed by the native syscall table" >&2
 	exit 1
 fi
-if grep -Eq '^#define[[:space:]]+SIX_OBJECT_(FILE|SOCKET|DEVICE|PORTAL|DISPLAY|SECRET|STATE)' \
-    "$root/sys/sys/six_abi.h"; then
-	echo "ungated native resource object is enabled" >&2
-	exit 1
-fi
+for object in FILE STATE CONNECTION LISTENER PORTAL_REQUEST PORTAL_RESPONSE \
+    DEVICE DISPLAY RESOLUTION MEMORY THREAD CHANNEL_SEND CHANNEL_RECEIVE; do
+	grep -Eq "^#define[[:space:]]+SIX_OBJECT_${object}[[:space:]]" \
+	    "$root/sys/sys/six_abi.h" || {
+		echo "missing typed native object: $object" >&2
+		exit 1
+	}
+done
+for syscall in six_file_read six_file_write six_state_freeze \
+    six_connection_send six_listener_accept six_portal_response_collect \
+    six_device_control six_broker_resolution_import six_memory_map \
+    six_thread_create six_channel_send_handle six_antirollback_commit; do
+	grep -Eq "int[[:space:]]+${syscall}[[:space:]]*\(" \
+	    "$root/sys/six/syscalls.master" || {
+		echo "missing typed native syscall: $syscall" >&2
+		exit 1
+	}
+done
 
 mts_dir=$obj_root/images/amd64/$mts_run
 mts_evidence=$mts_dir/evidence.manifest

@@ -44,11 +44,15 @@
 #include <six/six_tpm.h>
 
 /*
- * Tunables.  The sealed object is made persistent at provisioning time
+ * The sealed object is made persistent at provisioning time
  * (tpm2_evictcontrol) so the kernel references it by a persistent handle
- * and never has to TPM2_Load it.  Overridable from the loader environment.
+ * and never has to TPM2_Load it.  Production must not take this identity from
+ * the loader environment because the ESP is outside the signed kernel.
  */
-static u_long six_tpm_sealed_handle = 0x81010001UL;
+#ifndef SIX_TPM_SEALED_HANDLE
+#define	SIX_TPM_SEALED_HANDLE	0x81010001UL
+#endif
+static u_long six_tpm_sealed_handle = SIX_TPM_SEALED_HANDLE;
 
 /* PCR set the SIX secret is sealed against. */
 static const uint32_t six_tpm_policy_pcrs[] = {
@@ -115,14 +119,17 @@ SYSCTL_INT(_security_six_tpm, OID_AUTO, event_log_verified, CTLFLAG_RD,
 static void
 six_tpm_sysinit(void *arg __unused)
 {
+#ifdef SIX_DEVELOPMENT_NATIVE
 	char *cp;
+#endif
 
 	mtx_init(&six_tpm_mtx, "six tpm", NULL, MTX_DEF);
-
+#ifdef SIX_DEVELOPMENT_NATIVE
 	if ((cp = kern_getenv("six.tpm.sealed_handle")) != NULL) {
 		six_tpm_sealed_handle = strtoul(cp, NULL, 0);
 		freeenv(cp);
 	}
+#endif
 }
 SYSINIT(six_tpm, SI_SUB_DRIVERS, SI_ORDER_ANY, six_tpm_sysinit, NULL);
 

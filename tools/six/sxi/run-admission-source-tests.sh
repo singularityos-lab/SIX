@@ -31,7 +31,7 @@ require_fixed()
 	grep -F "$1" "$2" >/dev/null
 }
 
-require_fixed '#define	SIX_ABI_KERNEL_BUILD_ID		13' "$abi"
+require_fixed '#define	SIX_ABI_KERNEL_BUILD_ID		32' "$abi"
 require_fixed \
     '#define	SIX_ABI_FEATURE_SXI_LAUNCH	0x0000000000000080' "$abi"
 require_fixed '#define	SIX_OBJECT_SXI_IMAGE		9' "$abi"

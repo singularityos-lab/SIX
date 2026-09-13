@@ -14,10 +14,14 @@ if [ -z "$data_image" ] || [ -z "$output_dir" ] || [ -z "$sequence" ]; then
 fi
 case "$sequence" in
 	''|*[!0-9]*)
-		echo "release sequence must be a non-negative integer" >&2
+		echo "release sequence must be a positive integer" >&2
 		exit 2
 		;;
 esac
+if [ "$sequence" -eq 0 ]; then
+	echo "release sequence must be a positive integer" >&2
+	exit 2
+fi
 case "$allow_dirty" in
 	0|1)
 		;;

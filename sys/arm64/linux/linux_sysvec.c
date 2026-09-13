@@ -28,6 +28,8 @@
 
 #define	__ELF_WORD_SIZE	64
 
+#include "opt_six.h"
+
 #include <sys/param.h>
 #include <sys/elf.h>
 #include <sys/exec.h>
@@ -65,6 +67,10 @@
 #include <machine/pcb.h>
 #ifdef VFP
 #include <machine/vfp.h>
+#endif
+
+#ifdef SIX
+#include <six/six_linux_policy.h>
 #endif
 
 MODULE_VERSION(linux64elf, 1);
@@ -135,6 +141,19 @@ linux_fetch_syscall_args(struct thread *td)
 	td->td_retval[0] = 0;
 	return (0);
 }
+
+#ifdef SIX
+static int
+linux_six_fetch_syscall_args(struct thread *td)
+{
+	int error;
+
+	error = linux_fetch_syscall_args(td);
+	if (error != 0)
+		return (error);
+	return (six_linux_policy_check(td));
+}
+#endif
 
 static void
 linux_set_syscall_retval(struct thread *td, int error)
@@ -451,7 +470,11 @@ struct sysentvec elf_linux_sysvec = {
 	.sv_flags	= SV_ABI_LINUX | SV_LP64 | SV_SHP | SV_SIG_DISCIGN |
 	    SV_SIG_WAITNDQ | SV_TIMEKEEP,
 	.sv_set_syscall_retval = linux_set_syscall_retval,
+#ifdef SIX
+	.sv_fetch_syscall_args = linux_six_fetch_syscall_args,
+#else
 	.sv_fetch_syscall_args = linux_fetch_syscall_args,
+#endif
 	.sv_syscallnames = linux_syscallnames,
 	.sv_shared_page_base = LINUX_SHAREDPAGE,
 	.sv_shared_page_len = PAGE_SIZE,

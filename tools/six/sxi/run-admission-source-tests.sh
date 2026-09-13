@@ -42,7 +42,7 @@ require_fixed '#define	SIX_SXI_CONTROL_SIZE_MAX	262144' "$abi"
 require_fixed '21	AUE_NULL	STD|CAPENABLED {' "$master"
 require_fixed '#define	SIX_SYS_six_sxi_image_admit	21' \
     "$root/sys/sys/six_syscall.h"
-require_fixed '#define	SIX_SDK_VERSION_MINOR	3' "$sdk_header"
+require_fixed '#define	SIX_SDK_VERSION_MINOR	26' "$sdk_header"
 sxi_syscall=$(sed -n '/^21[[:space:]]/,/^}$/p' "$master")
 printf '%s\n' "$sxi_syscall" | grep -F '_In_z_ const char *admission_path' \
     >/dev/null

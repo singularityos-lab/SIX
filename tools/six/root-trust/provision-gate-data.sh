@@ -26,7 +26,8 @@ test "$(/sbin/sha256 -q "$media/six.manifest.certs")" = \
 /sbin/newfs -U -L SIXROOTDATA "/dev/$target"
 /bin/mkdir -p "$root"
 /sbin/mount -t ufs "/dev/$target" "$root"
-/bin/mkdir -p "$root/boot" "$root/etc" "$root/usr/local/libexec"
+/bin/mkdir -p "$root/.mount" "$root/boot" "$root/dev" "$root/etc" \
+    "$root/usr/local/libexec"
 /bin/cp -p "$media/launch-root" \
     "$root/usr/local/libexec/six-native-root"
 /bin/chmod 0555 "$root/usr/local/libexec/six-native-root"
@@ -34,7 +35,15 @@ test "$(/sbin/sha256 -q "$media/six.manifest.certs")" = \
     "$media/six.manifest.certs" "$root/boot/"
 /bin/chmod 0444 "$root/boot/six.manifest" \
     "$root/boot/six.manifest.sig" "$root/boot/six.manifest.certs"
-printf '%s\n' '/dev/vtbd1.six / ufs ro 1 1' > "$root/etc/fstab"
+{
+	printf '%s\n' '.onfail panic'
+	printf '%s\n' '.timeout 10'
+	printf '%s\n' 'ufs:/dev/gpt/six-root.six ro'
+} > "$root/.mount.conf"
+{
+	printf '%s\n' '/dev/gpt/six-root.six / ufs ro 1 1'
+	printf '%s\n' '/dev/gpt/six-boot /boot ufs ro 1 1'
+} > "$root/etc/fstab"
 /bin/sync
 /sbin/umount "$root"
 /sbin/fsck_ufs -fy "/dev/$target"

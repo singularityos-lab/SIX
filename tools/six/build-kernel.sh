@@ -107,6 +107,7 @@ root_anchor_enabled=0
 root_anchor_sha256=none
 root_anchor_json_sha256=none
 root_payload_sha256=none
+root_anchor_sequence=none
 kernel_conf_cflags=
 anchor_input_count=0
 for anchor_input in "$root_anchor_json" "$root_payload"; do
@@ -128,12 +129,12 @@ if [ "$anchor_input_count" -eq 2 ]; then
 		exit 2
 	fi
 	for anchor_input in "$root_anchor_json" "$root_payload"; do
-	case "$anchor_input" in
-		*[![:graph:]]*)
-			echo "root trust input paths must not contain whitespace" >&2
-			exit 2
-			;;
-	esac
+		case "$anchor_input" in
+			*[![:graph:]]*)
+				echo "root trust input paths must not contain whitespace" >&2
+				exit 2
+				;;
+		esac
 		if [ ! -f "$anchor_input" ] || [ -L "$anchor_input" ]; then
 			echo "root trust inputs must be regular non-symlink files" >&2
 			exit 1
@@ -164,6 +165,18 @@ if [ "$anchor_input_count" -eq 2 ]; then
 	root_anchor_json_sha256=$(sha256sum "$staged_root_anchor_json" |
 	    awk '{ print $1 }')
 	root_payload_sha256=$(sha256sum "$root_payload" | awk '{ print $1 }')
+	root_anchor_sequence=$(python3 - "$staged_root_anchor_json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="ascii") as stream:
+    value = json.load(stream)["sequence"]
+if (isinstance(value, bool) or not isinstance(value, int) or value <= 0 or
+        value > (1 << 64) - 1):
+    raise SystemExit("production root anchor sequence is outside the positive uint64 range")
+print(value)
+PY
+)
 	root_anchor_identity=$(stat -Lc '%d:%i:%s:%Y' "$staged_root_anchor")
 	root_anchor_json_identity=$(stat -Lc '%d:%i:%s:%Y' \
 	    "$staged_root_anchor_json")
@@ -288,6 +301,7 @@ fi
 	printf 'root_anchor_sha256=%s\n' "$root_anchor_sha256"
 	printf 'root_anchor_json_sha256=%s\n' "$root_anchor_json_sha256"
 	printf 'root_payload_sha256=%s\n' "$root_payload_sha256"
+	printf 'root_anchor_sequence=%s\n' "$root_anchor_sequence"
 	printf 'jobs=%s\n' "$jobs"
 	printf 'stage=%s\n' "$stage"
 	printf 'incremental=%s\n' "$incremental"

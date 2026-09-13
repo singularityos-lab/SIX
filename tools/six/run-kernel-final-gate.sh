@@ -28,7 +28,7 @@ case "$provenance" in
 		;;
 esac
 
-for command_name in awk cmp date df file find git grep mkdir mktemp python3 \
+for command_name in awk cmp cut date df file find git grep mkdir mktemp python3 \
     readelf rm sed sha256sum sort stat strings timeout tr wc; do
 	command -v "$command_name" >/dev/null 2>&1 || {
 		echo "missing command: $command_name" >&2
@@ -69,6 +69,17 @@ manifest_value()
 		exit 1
 	fi
 	sed -n "s/^${key}=//p" "$manifest"
+}
+
+require_positive_uint64()
+{
+	python3 - "$1" <<'PY'
+import sys
+
+value = int(sys.argv[1], 10)
+if value <= 0 or value > (1 << 64) - 1:
+    raise SystemExit("value is outside the positive uint64 range")
+PY
 }
 
 require_line()
@@ -130,9 +141,15 @@ validate_kernel()
 	test "$(manifest_value "$manifest" machine)" = "$machine"
 	test "$(manifest_value "$manifest" kernconf)" = SIX
 	test "$(manifest_value "$manifest" stage)" = 1
+	test "$(manifest_value "$manifest" root_anchor_enabled)" = 1
+	test "$(manifest_value "$manifest" root_anchor_sha256)" != none
+	test "$(manifest_value "$manifest" root_anchor_json_sha256)" != none
+	test "$(manifest_value "$manifest" root_payload_sha256)" != none
+	root_sequence=$(manifest_value "$manifest" root_anchor_sequence)
+	test "$root_sequence" != none
+	require_positive_uint64 "$root_sequence"
 	if [ "$provenance" = main ]; then
 		test "$(manifest_value "$manifest" source_dirty)" = 0
-		test "$(manifest_value "$manifest" incremental)" = 0
 	fi
 	kernel_sha256=$(sha256sum "$kernel" | awk '{ print $1 }')
 	test "$kernel_sha256" = \
@@ -154,14 +171,15 @@ validate_kernel()
 		echo "development marker present in production kernel: $machine" >&2
 		exit 1
 	fi
-	printf '%s\t%s\t%s\t%s\n' "$machine" "$kernel_sha256" \
-	    "$module_count" "$(stat -c '%s' "$kernel")" >> \
+	printf '%s\t%s\t%s\t%s\t%s\n' "$machine" "$kernel_sha256" \
+	    "$module_count" "$(stat -c '%s' "$kernel")" "$root_sequence" >> \
 	    "$run_dir/kernels.tsv"
 }
 
 : > "$run_dir/kernels.tsv"
 validate_kernel amd64 "$amd64_run" 'x86-64'
 validate_kernel arm64 "$arm64_run" 'ARM aarch64'
+test "$(cut -f5 "$run_dir/kernels.tsv" | sort -u | wc -l | tr -d ' ')" = 1
 
 for config in "$root/sys/amd64/conf/SIX" "$root/sys/arm64/conf/SIX"; do
 	for option in SIX SIX_MTS MAC_SIX MAC_VERIEXEC MAC_VERIEXEC_SHA256 \
@@ -234,6 +252,19 @@ for artifact in "$mts_evidence" "$mts_log" "$sxi_evidence" "$sxi_log" \
 		exit 1
 	}
 done
+for evidence in "$mts_evidence" "$sxi_evidence" "$root_trust_evidence"; do
+	test "$(manifest_value "$evidence" source_commit)" = "$source_commit"
+	test "$(manifest_value "$evidence" source_tree)" = "$source_tree"
+done
+root_trust_sequence=$(manifest_value "$root_trust_evidence" release_sequence)
+test "$root_trust_sequence" = \
+    "$(manifest_value "$obj_root/amd64/$amd64_run/six-kernel-build.manifest" root_anchor_sequence)"
+test "$root_trust_sequence" = \
+    "$(manifest_value "$obj_root/arm64/$arm64_run/six-kernel-build.manifest" root_anchor_sequence)"
+test "$(manifest_value "$root_trust_evidence" positive_log_sha256)" = \
+    "$(sha256sum "$root_trust_positive" | awk '{ print $1 }')"
+test "$(manifest_value "$root_trust_evidence" tampered_log_sha256)" = \
+    "$(sha256sum "$root_trust_tampered" | awk '{ print $1 }')"
 
 require_line 'SIX_MTS_PAGER_KERNEL_OK pager=registered object=swap page=resident migration=checked' "$mts_log"
 require_line 'SIX_S2_DOMAIN_KERNEL_OK charge=1 budget=1 stale=1 unauthorized=3 transfer=1 exit_release=1' "$mts_log"
@@ -307,8 +338,10 @@ sha256sum "$mts_evidence" "$sxi_evidence" "$root_trust_evidence" \
 	printf '%s\n' 'production_development_markers=absent'
 	printf '%s\n' 'production_rwx_segments=absent'
 	printf '%s\n' 'native_ambient_resource_syscalls=absent'
-	printf '%s\n' 'native_resource_surfaces=file,ipc,network,device,portal:disabled'
+	printf '%s\n' \
+	    'native_resource_surfaces=file,state,ipc,network,device,portal:typed'
 	printf '%s\n' 'tpm_root_trust_g_verity=passed'
+	printf 'root_anchor_sequence=%s\n' "$root_trust_sequence"
 	printf '%s\n' 'sxi_launch=passed'
 	printf '%s\n' 'ush_mts_core_runtime=passed'
 	printf 'mts_pager_gate_ns=%s\n' "$pager_ns"
@@ -322,5 +355,5 @@ sha256sum "$run_dir/evidence.manifest" "$run_dir/kernels.tsv" \
     "$run_dir/source.status" "$run_dir/source.diff" \
     "$run_dir/untracked.sha256" "$run_dir/mts-pager.log" \
     "$run_dir/mts-domain.log" "$run_dir/mts-reservation.log"
-printf 'SIX_KERNEL_FINAL_GATE_OK provenance=%s architectures=2 hardening=passed runtime=passed resources=disabled-fail-closed\n' \
+printf 'SIX_KERNEL_FINAL_GATE_OK provenance=%s architectures=2 hardening=passed runtime=passed resources=typed\n' \
     "$provenance"

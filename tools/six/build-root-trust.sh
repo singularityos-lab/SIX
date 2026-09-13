@@ -18,10 +18,6 @@ case "$sequence" in
 		exit 2
 		;;
 esac
-if [ "$sequence" -eq 0 ]; then
-	echo "release sequence must be a positive integer" >&2
-	exit 2
-fi
 case "$allow_dirty" in
 	0|1)
 		;;
@@ -36,6 +32,13 @@ for command_name in df git python3 realpath sha256sum stat; do
 		exit 1
 	}
 done
+python3 - "$sequence" <<'PY'
+import sys
+
+value = int(sys.argv[1], 10)
+if value <= 0 or value > (1 << 64) - 1:
+    raise SystemExit("release sequence is outside the positive uint64 range")
+PY
 if [ ! -f "$data_image" ] || [ -L "$data_image" ]; then
 	echo "the UFS data image must be a regular non-symlink file" >&2
 	exit 1

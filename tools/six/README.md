@@ -150,6 +150,23 @@ its configuration, kernel, and modules. The kernel then checks the signed
 Veriexec manifest and exact `six_launch_root` token before it creates native
 PID 1 authority.
 
+The production root-trust gate creates a UFS data image, appends its complete
+Merkle tree, compiles the resulting geometry, root hash and positive release
+sequence into both production kernels, and boots the amd64 payload through
+Secure Boot and the TPM policy. It also provisions an otherwise identical
+payload with a corrupted tree block and requires rejection before native PID 1.
+Existing kernel object trees are reused incrementally when their manifests are
+present:
+
+```sh
+SIX_ROOT_SEQUENCE=1 \
+SIX_LOADER_TRUST_ANCHOR=/secure/public/ta_sig.pem \
+SIX_SIGNING_KEY=/secure/private/signing-key.pem \
+SIX_EFI_SIGNING_KEY=/secure/private/efi-key.pem \
+SIX_EFI_SIGNING_CERT=/secure/public/efi-cert.pem \
+tools/six/run-root-trust-image.sh runtime-gate-v2
+```
+
 The gate boots a positive root plus signed negative images for a lookalike
 policy token, a BSD compatibility ELF, and POWER authority that was restricted,
 revoked, or closed before task replacement. A separate target uses the same

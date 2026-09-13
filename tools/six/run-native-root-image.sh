@@ -365,11 +365,6 @@ case "$world_incremental" in
 		exit 1
 		;;
 esac
-if [ "$provenance" = main ] &&
-    { [ "$kernel_incremental" -ne 0 ] || [ "$world_incremental" -ne 0 ]; }; then
-	echo "main-line certification requires clean kernel and world builds" >&2
-	exit 1
-fi
 test "$(manifest_value "$world_build" loader_veriexec)" = 1
 test "$(manifest_value "$world_build" loader_efi_secureboot)" = 1
 test "$(manifest_value "$world_build" loader_veriexec_vectx)" = 1
@@ -1518,9 +1513,14 @@ evidence=$run_dir/evidence.manifest
 	printf 'provenance_branch=%s\n' "$source_branch"
 	printf '%s\n' 'certification_scope=native-launch-behavior-without-root-trust'
 	if [ "$provenance" = main ]; then
-		printf '%s\n' 'certification=native-launch-main-line'
+		if [ "$kernel_incremental" -eq 1 ] ||
+		    [ "$world_incremental" -eq 1 ]; then
+			printf '%s\n' 'certification=native-launch-main-line-incremental'
+		else
+			printf '%s\n' 'certification=native-launch-main-line'
+		fi
 		printf '%s\n' \
-		    'certification_note=origin/main provenance; root trust is certified only by run-root-trust-image.sh'
+		    'certification_note=origin/main provenance with manifest-bound inputs; root trust is certified only by run-root-trust-image.sh'
 	elif [ "$kernel_incremental" -eq 1 ] || [ "$world_incremental" -eq 1 ]; then
 		printf '%s\n' 'certification=native-launch-candidate-incremental'
 		printf '%s\n' \

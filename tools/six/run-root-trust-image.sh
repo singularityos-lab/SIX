@@ -23,6 +23,8 @@ signing_key=${SIX_SIGNING_KEY:-}
 signer_certs=${SIX_SIGNER_CERTS:-$trust_anchor}
 efi_signing_key=${SIX_EFI_SIGNING_KEY:-}
 efi_signing_cert=${SIX_EFI_SIGNING_CERT:-}
+base_ovmf_code=${SIX_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
+base_ovmf_vars=${SIX_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
 secure_ovmf_code=${SIX_SECURE_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd}
 secure_ovmf_vars=${SIX_SECURE_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd}
 run_root=${SIX_ROOT_TRUST_ROOT:-$obj_root/root-trust-gate}
@@ -33,12 +35,15 @@ minimum_kb=$((20 * 1024 * 1024))
 run_budget_gib=${SIX_RUN_BUDGET_GIB:-8}
 allow_tcg=${SIX_ALLOW_TCG:-0}
 
-case "$run_id" in
-	''|.|..|*[!A-Za-z0-9._-]*)
-		echo "invalid run ID: $run_id" >&2
-		exit 2
-		;;
-esac
+for named_run in "$run_id" "$kernel_run" "$arm64_kernel_run" \
+    "$native_run" "$world_run"; do
+	case "$named_run" in
+		''|.|..|*[!A-Za-z0-9._-]*)
+			echo "invalid run ID: $named_run" >&2
+			exit 2
+			;;
+	esac
+done
 case "$sequence" in
 	''|*[!0-9]*)
 		echo "SIX_ROOT_SEQUENCE must be a positive integer" >&2
@@ -90,8 +95,9 @@ PY
 for input in "$prepared_base" "$native_root" "$native_build" \
     "$world_stage/boot/loader.efi" "$world_build" "$trust_anchor" \
     "$signing_key" "$signer_certs" \
-    "$efi_signing_key" "$efi_signing_cert" "$secure_ovmf_code" \
-    "$secure_ovmf_vars" "$root/tools/six/native-root/image-user-data" \
+    "$efi_signing_key" "$efi_signing_cert" "$base_ovmf_code" \
+    "$base_ovmf_vars" "$secure_ovmf_code" "$secure_ovmf_vars" \
+    "$root/tools/six/native-root/image-user-data" \
     "$root/tools/six/native-root/image-meta-data" \
     "$root/tools/six/native-root/image-provision.local" \
     "$root/tools/six/root-trust/provision-gate-data.sh" \
@@ -211,6 +217,18 @@ git -C "$root" diff --quiet "$world_source_commit" "$source_commit" -- \
     stand lib/libsecureboot tools/six/build-world.sh
 test "$(manifest_value "$world_build" source_dirty)" = 0
 test "$(manifest_value "$world_build" stage)" = 1
+for world_feature in loader_veriexec loader_efi_secureboot \
+    loader_veriexec_vectx loader_veriexec_pass_manifest \
+    loader_veriexec_self_tests; do
+	test "$(manifest_value "$world_build" "$world_feature")" = 1
+done
+trust_anchor_sha256=$(sha256sum "$trust_anchor" | awk '{ print $1 }')
+test "$(manifest_value "$world_build" loader_trust_anchor_sha256)" = \
+    "$trust_anchor_sha256"
+test "$(manifest_value "$world_build" loader_generated_trust_anchor_sha256)" = \
+    "$trust_anchor_sha256"
+test "$(manifest_value "$world_build" loader_embedded_trust_anchor_sha256)" = \
+    "$trust_anchor_sha256"
 for private_key in "$signing_key" "$efi_signing_key"; do
 	case "$private_key" in
 	"$root"/*|"$run_dir"/*)
@@ -231,8 +249,8 @@ else
 	exit 1
 fi
 
-cp /usr/share/OVMF/OVMF_CODE_4M.fd "$run_dir/OVMF_CODE_4M.fd"
-cp /usr/share/OVMF/OVMF_VARS_4M.fd "$run_dir/OVMF_VARS_4M.template.fd"
+cp "$base_ovmf_code" "$run_dir/OVMF_CODE_4M.fd"
+cp "$base_ovmf_vars" "$run_dir/OVMF_VARS_4M.template.fd"
 cp "$secure_ovmf_code" "$run_dir/OVMF_CODE_4M.secboot.fd"
 cp "$secure_ovmf_vars" "$run_dir/OVMF_VARS_4M.secboot.template.fd"
 cp "$root/tools/six/native-root/image-user-data" "$run_dir/user-data"
@@ -289,6 +307,13 @@ grep -Fx "SIX_ROOT_GATE_DATA_OK launch=$launch_root_sha256 bytes=$data_size_byte
 trust_inputs=$run_dir/root-trust-inputs
 "$root/tools/six/build-root-trust.sh" "$data_image" "$trust_inputs" \
     "$sequence"
+test "$(manifest_value "$trust_inputs/root-trust.manifest" source_commit)" = \
+    "$source_commit"
+test "$(manifest_value "$trust_inputs/root-trust.manifest" source_tree)" = \
+    "$source_tree"
+test "$(manifest_value "$trust_inputs/root-trust.manifest" source_dirty)" = 0
+test "$(manifest_value "$trust_inputs/root-trust.manifest" release_sequence)" = \
+    "$sequence"
 root_payload=$trust_inputs/six-root.payload
 root_anchor_json=$trust_inputs/six-root-anchor.json
 root_payload_sha256=$(sha256sum "$root_payload" | awk '{ print $1 }')
@@ -312,6 +337,10 @@ kernel_build=$kernel_root/six-kernel-build.manifest
 kernel_stage=$kernel_root/stage/boot/SIX
 test "$(manifest_value "$kernel_build" source_commit)" = "$source_commit"
 test "$(manifest_value "$kernel_build" source_tree)" = "$source_tree"
+test "$(manifest_value "$kernel_build" source_dirty)" = 0
+test "$(manifest_value "$kernel_build" machine)" = amd64
+test "$(manifest_value "$kernel_build" kernconf)" = SIX
+test "$(manifest_value "$kernel_build" stage)" = 1
 test "$(manifest_value "$kernel_build" root_anchor_enabled)" = 1
 test "$(manifest_value "$kernel_build" root_anchor_json_sha256)" = \
     "$(sha256sum "$root_anchor_json" | awk '{ print $1 }')"
@@ -334,6 +363,10 @@ SIX_ROOT_ANCHOR_JSON="$root_anchor_json" SIX_ROOT_PAYLOAD="$root_payload" \
 arm64_kernel_build=$arm64_kernel_root/six-kernel-build.manifest
 test "$(manifest_value "$arm64_kernel_build" source_commit)" = "$source_commit"
 test "$(manifest_value "$arm64_kernel_build" source_tree)" = "$source_tree"
+test "$(manifest_value "$arm64_kernel_build" source_dirty)" = 0
+test "$(manifest_value "$arm64_kernel_build" machine)" = arm64
+test "$(manifest_value "$arm64_kernel_build" kernconf)" = SIX
+test "$(manifest_value "$arm64_kernel_build" stage)" = 1
 test "$(manifest_value "$arm64_kernel_build" root_anchor_enabled)" = 1
 test "$(manifest_value "$arm64_kernel_build" root_anchor_json_sha256)" = \
     "$(sha256sum "$root_anchor_json" | awk '{ print $1 }')"

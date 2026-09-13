@@ -14,3 +14,12 @@ Security:	<Vulnerability reference (one per line) or description.>
 Sponsored by:	<If the change was sponsored by an organization.>
 Pull Request:	<https://github.com/freebsd/<repo>/pull/###>
 Differential Revision:	<https://reviews.freebsd.org/D###>
+
+## Generative AI assistance
+
+AI assistance: none
+
+Change `none` to `trivial` for exempt single-line completions, renames, or
+formatting. Change it to `disclosed` when assisted commits contain the
+`Assisted-by` and `AI-Scope` trailers required by
+[AGENTS.md](https://github.com/singularityos-lab/six/blob/main/AGENTS.md).

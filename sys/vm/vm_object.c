@@ -62,6 +62,7 @@
  *	Virtual memory object module.
  */
 
+#include "opt_six.h"
 #include "opt_vm.h"
 
 #include <sys/systm.h>
@@ -98,6 +99,9 @@
 #include <vm/vm_pageout.h>
 #include <vm/vm_pager.h>
 #include <vm/vm_phys.h>
+#ifdef SIX
+#include <vm/six_mts_pager.h>
+#endif
 #include <vm/vm_pagequeue.h>
 #include <vm/swap_pager.h>
 #include <vm/vm_kern.h>
@@ -449,12 +453,24 @@ vm_object_allocate_dyn(objtype_t dyntype, vm_pindex_t size, u_short flags)
  *	anonymous memory for special split/collapse handling.  Color
  *	to be initialized by the caller.
  */
-vm_object_t
-vm_object_allocate_anon(vm_pindex_t size, vm_object_t backing_object,
-    struct ucred *cred)
+static vm_object_t
+vm_object_allocate_anon_impl(vm_pindex_t size, vm_object_t backing_object,
+    struct ucred *cred, struct six_domain *domain, uint64_t generation)
 {
 	vm_object_t handle, object;
 
+#ifdef SIX
+	if (domain != NULL || (backing_object != NULL &&
+	    (backing_object->flags & OBJ_SIX_MTS) != 0)) {
+		object = six_mts_object_alloc_anon(size, backing_object, cred,
+		    domain, generation);
+		KASSERT(object != NULL,
+		    ("managed anonymous object allocation failed"));
+		return (object);
+	}
+#else
+	MPASS(domain == NULL && generation == 0);
+#endif
 	if (backing_object == NULL)
 		handle = NULL;
 	else if ((backing_object->flags & OBJ_ANON) != 0)
@@ -467,6 +483,25 @@ vm_object_allocate_anon(vm_pindex_t size, vm_object_t backing_object,
 	object->cred = cred;
 	return (object);
 }
+
+vm_object_t
+vm_object_allocate_anon(vm_pindex_t size, vm_object_t backing_object,
+    struct ucred *cred)
+{
+
+	return (vm_object_allocate_anon_impl(size, backing_object, cred, NULL, 0));
+}
+
+#ifdef SIX
+vm_object_t
+vm_object_allocate_anon_six(vm_pindex_t size, vm_object_t backing_object,
+    struct ucred *cred, struct six_domain *domain, uint64_t generation)
+{
+
+	return (vm_object_allocate_anon_impl(size, backing_object, cred, domain,
+	    generation));
+}
+#endif
 
 static void
 vm_object_reference_vnode(vm_object_t object)
@@ -1422,9 +1457,10 @@ next_pindex:
  *	The new object and offset into that object
  *	are returned in the source parameters.
  */
-void
-vm_object_shadow(vm_object_t *object, vm_ooffset_t *offset, vm_size_t length,
-    struct ucred *cred, bool shared)
+static void
+vm_object_shadow_impl(vm_object_t *object, vm_ooffset_t *offset,
+    vm_size_t length, struct ucred *cred, bool shared,
+    struct six_domain *domain, uint64_t generation)
 {
 	vm_object_t source;
 	vm_object_t result;
@@ -1446,7 +1482,8 @@ vm_object_shadow(vm_object_t *object, vm_ooffset_t *offset, vm_size_t length,
 	/*
 	 * Allocate a new object with the given length.
 	 */
-	result = vm_object_allocate_anon(atop(length), source, cred);
+	result = vm_object_allocate_anon_impl(atop(length), source, cred, domain,
+	    generation);
 
 	/*
 	 * Store the offset into the source object, and fix up the offset into
@@ -1496,6 +1533,26 @@ vm_object_shadow(vm_object_t *object, vm_ooffset_t *offset, vm_size_t length,
 	*object = result;
 }
 
+void
+vm_object_shadow(vm_object_t *object, vm_ooffset_t *offset, vm_size_t length,
+    struct ucred *cred, bool shared)
+{
+
+	vm_object_shadow_impl(object, offset, length, cred, shared, NULL, 0);
+}
+
+#ifdef SIX
+void
+vm_object_shadow_six(vm_object_t *object, vm_ooffset_t *offset,
+    vm_size_t length, struct ucred *cred, bool shared,
+    struct six_domain *domain, uint64_t generation)
+{
+
+	vm_object_shadow_impl(object, offset, length, cred, shared, domain,
+	    generation);
+}
+#endif
+
 /*
  *	vm_object_split:
  *
@@ -1543,7 +1600,7 @@ vm_object_split(vm_map_entry_t entry)
 		cred = NULL;
 	}
 
-	new_object = vm_object_allocate_anon(size, orig_object, cred);
+	new_object = vm_object_allocate_anon_impl(size, orig_object, cred, NULL, 0);
 
 	/*
 	 * We must wait for the orig_object to complete any in-progress
@@ -1846,6 +1903,12 @@ vm_object_collapse(vm_object_t object)
 		backing_object = vm_object_backing_collapse_wait(object);
 		if (backing_object == NULL)
 			return;
+#ifdef SIX
+		if (!six_mts_object_compatible(object, backing_object)) {
+			VM_OBJECT_WUNLOCK(backing_object);
+			return;
+		}
+#endif
 
 		KASSERT(object->ref_count > 0 &&
 		    object->ref_count > atomic_load_int(&object->shadow_count),

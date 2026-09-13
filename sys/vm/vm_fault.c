@@ -72,6 +72,7 @@
  */
 
 #include "opt_ktrace.h"
+#include "opt_six.h"
 #include "opt_vm.h"
 
 #include <sys/systm.h>
@@ -2324,8 +2325,15 @@ vm_fault_copy_entry(vm_map_t dst_map, vm_map_t src_map __unused,
 		 * Doesn't actually shadow anything - we copy the pages
 		 * directly.
 		 */
-		dst_object = vm_object_allocate_anon(atop(dst_entry->end -
-		    dst_entry->start), NULL, NULL);
+#ifdef SIX
+		if (dst_map->six_domain != NULL)
+			dst_object = vm_object_allocate_anon_six(
+			    atop(dst_entry->end - dst_entry->start), NULL, NULL,
+			    dst_map->six_domain, dst_map->six_domain_generation);
+		else
+#endif
+			dst_object = vm_object_allocate_anon(atop(dst_entry->end -
+			    dst_entry->start), NULL, NULL);
 #if VM_NRESERVLEVEL > 0
 		dst_object->flags |= OBJ_COLORED;
 		dst_object->pg_color = atop(dst_entry->start);

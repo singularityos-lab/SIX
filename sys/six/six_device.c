@@ -4,6 +4,7 @@
 
 #include <sys/param.h>
 #include <sys/conf.h>
+#include <sys/condvar.h>
 #include <sys/errno.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
@@ -17,6 +18,8 @@
 #include <security/mac_six/six_domain.h>
 #include <security/mac_six/mac_six.h>
 
+#include <vm/vm_object.h>
+
 #include <six/six_device.h>
 
 MALLOC_DEFINE(M_SIX_DEVICE, "six_device", "SIX device gateways");
@@ -25,12 +28,14 @@ struct six_device_backend {
 	LIST_ENTRY(six_device_backend) sdb_link;
 	u_int		sdb_refs;
 	struct mtx	sdb_lock;
+	struct cv	sdb_drain;
 	struct cdev	*sdb_device;
 	struct six_device_backend_ops sdb_ops;
 	void		*sdb_arg;
 	uint64_t	sdb_domain_generation;
 	uint64_t	sdb_instance;
 	u_int		sdb_dma_contexts;
+	u_int		sdb_active_operations;
 	uint32_t	sdb_class;
 	uint32_t	sdb_flags;
 	bool		sdb_registered;
@@ -41,6 +46,8 @@ struct six_device_backend {
 static struct mtx six_device_registry_lock;
 static LIST_HEAD(, six_device_backend) six_device_registry =
     LIST_HEAD_INITIALIZER(six_device_registry);
+static uint64_t six_device_instance_mask;
+static uint64_t six_device_instance_sequence;
 
 static void
 six_device_init(void *unused __unused)
@@ -48,6 +55,10 @@ six_device_init(void *unused __unused)
 
 	mtx_init(&six_device_registry_lock, "six device registry", NULL,
 	    MTX_DEF);
+	do {
+		arc4random_buf(&six_device_instance_mask,
+		    sizeof(six_device_instance_mask));
+	} while (six_device_instance_mask == 0);
 }
 SYSINIT(six_device, SI_SUB_DRIVERS, SI_ORDER_FIRST, six_device_init, NULL);
 
@@ -78,12 +89,10 @@ six_device_backend_register(struct cdev *device, uint32_t device_class,
 	backend = malloc(sizeof(*backend), M_SIX_DEVICE, M_WAITOK | M_ZERO);
 	refcount_init(&backend->sdb_refs, 2);
 	mtx_init(&backend->sdb_lock, "six device backend", NULL, MTX_DEF);
+	cv_init(&backend->sdb_drain, "six device drain");
 	backend->sdb_device = device;
 	backend->sdb_ops = *ops;
 	backend->sdb_arg = arg;
-	backend->sdb_instance = ((uint64_t)arc4random() << 32) | arc4random();
-	if (backend->sdb_instance == 0)
-		backend->sdb_instance = 1;
 	backend->sdb_class = device_class;
 	backend->sdb_flags = flags;
 	backend->sdb_registered = true;
@@ -91,15 +100,59 @@ six_device_backend_register(struct cdev *device, uint32_t device_class,
 	LIST_FOREACH(cursor, &six_device_registry, sdb_link) {
 		if (cursor->sdb_device == device) {
 			mtx_unlock(&six_device_registry_lock);
+			cv_destroy(&backend->sdb_drain);
 			mtx_destroy(&backend->sdb_lock);
 			free(backend, M_SIX_DEVICE);
 			return (EEXIST);
 		}
 	}
+	if (six_device_instance_sequence == UINT64_MAX) {
+		mtx_unlock(&six_device_registry_lock);
+		cv_destroy(&backend->sdb_drain);
+		mtx_destroy(&backend->sdb_lock);
+		free(backend, M_SIX_DEVICE);
+		return (EOVERFLOW);
+	}
+	six_device_instance_sequence++;
+	backend->sdb_instance = six_device_instance_sequence ^
+	    six_device_instance_mask;
+	if (backend->sdb_instance == 0) {
+		if (six_device_instance_sequence == UINT64_MAX) {
+			mtx_unlock(&six_device_registry_lock);
+			cv_destroy(&backend->sdb_drain);
+			mtx_destroy(&backend->sdb_lock);
+			free(backend, M_SIX_DEVICE);
+			return (EOVERFLOW);
+		}
+		six_device_instance_sequence++;
+		backend->sdb_instance = six_device_instance_sequence ^
+		    six_device_instance_mask;
+	}
 	LIST_INSERT_HEAD(&six_device_registry, backend, sdb_link);
 	mtx_unlock(&six_device_registry_lock);
 	*backendp = backend;
 	return (0);
+}
+
+int
+six_device_backend_identity(struct six_device_backend *backend,
+    uint64_t *instancep, uint32_t *classp)
+{
+	int error;
+
+	if (backend == NULL || instancep == NULL || classp == NULL)
+		return (EINVAL);
+	mtx_lock(&backend->sdb_lock);
+	if (!backend->sdb_registered || backend->sdb_quarantined ||
+	    backend->sdb_revoking)
+		error = ENXIO;
+	else {
+		*instancep = backend->sdb_instance;
+		*classp = backend->sdb_class;
+		error = 0;
+	}
+	mtx_unlock(&backend->sdb_lock);
+	return (error);
 }
 
 int
@@ -113,7 +166,8 @@ six_device_backend_unregister(struct six_device_backend *backend)
 	mtx_lock(&backend->sdb_lock);
 	if (!backend->sdb_registered)
 		error = EALREADY;
-	else if (backend->sdb_dma_contexts != 0 || backend->sdb_revoking)
+	else if (backend->sdb_dma_contexts != 0 ||
+	    backend->sdb_active_operations != 0 || backend->sdb_revoking)
 		error = EBUSY;
 	else {
 		backend->sdb_registered = false;
@@ -162,8 +216,10 @@ six_device_backend_drop(struct six_device_backend *backend)
 
 	if (backend == NULL || !refcount_release(&backend->sdb_refs))
 		return;
-	KASSERT(!backend->sdb_registered && backend->sdb_dma_contexts == 0,
+	KASSERT(!backend->sdb_registered && backend->sdb_dma_contexts == 0 &&
+	    backend->sdb_active_operations == 0,
 	    ("destroying a live SIX device backend"));
+	cv_destroy(&backend->sdb_drain);
 	mtx_destroy(&backend->sdb_lock);
 	free(backend, M_SIX_DEVICE);
 }
@@ -187,8 +243,7 @@ six_device_dma_context_begin(struct six_device_backend *backend,
 		error = EOPNOTSUPP;
 	else if (six_domain_generation(domain) != domain_generation)
 		error = ESTALE;
-	else if (backend->sdb_dma_contexts != 0 &&
-	    backend->sdb_domain_generation != domain_generation)
+	else if (backend->sdb_dma_contexts != 0)
 		error = EBUSY;
 	else {
 		backend->sdb_domain_generation = domain_generation;
@@ -233,6 +288,8 @@ six_device_backend_revoke(struct six_device_backend *backend,
 		return (EBUSY);
 	}
 	backend->sdb_revoking = true;
+	while (backend->sdb_active_operations != 0)
+		cv_wait(&backend->sdb_drain, &backend->sdb_lock);
 	contexts = backend->sdb_dma_contexts;
 	mtx_unlock(&backend->sdb_lock);
 
@@ -272,6 +329,177 @@ six_device_backend_quarantined(struct six_device_backend *backend)
 	quarantined = backend->sdb_quarantined;
 	mtx_unlock(&backend->sdb_lock);
 	return (quarantined);
+}
+
+static int
+six_device_operation_enter(struct six_device_backend *backend)
+{
+	int error;
+
+	if (backend == NULL)
+		return (ENXIO);
+	mtx_lock(&backend->sdb_lock);
+	if (!backend->sdb_registered || backend->sdb_quarantined ||
+	    backend->sdb_revoking)
+		error = ENXIO;
+	else {
+		backend->sdb_active_operations++;
+		error = 0;
+	}
+	mtx_unlock(&backend->sdb_lock);
+	return (error);
+}
+
+static void
+six_device_operation_exit(struct six_device_backend *backend)
+{
+
+	mtx_lock(&backend->sdb_lock);
+	KASSERT(backend->sdb_active_operations != 0,
+	    ("SIX device operation underflow"));
+	backend->sdb_active_operations--;
+	if (backend->sdb_active_operations == 0)
+		cv_broadcast(&backend->sdb_drain);
+	mtx_unlock(&backend->sdb_lock);
+}
+
+int
+six_device_backend_read(struct six_device_backend *backend, uint64_t offset,
+    void *buffer, size_t length, size_t *actual)
+{
+	int error;
+
+	if (buffer == NULL || actual == NULL || length > SIX_DEVICE_IO_SIZE_MAX)
+		return (EINVAL);
+	*actual = 0;
+	error = six_device_operation_enter(backend);
+	if (error != 0)
+		return (error);
+	if (backend->sdb_ops.sdbo_read == NULL)
+		error = EOPNOTSUPP;
+	else
+		error = backend->sdb_ops.sdbo_read(backend->sdb_arg, offset,
+		    buffer, length, actual);
+	if (*actual > length) {
+		*actual = 0;
+		error = EIO;
+	}
+	six_device_operation_exit(backend);
+	return (error);
+}
+
+int
+six_device_backend_write(struct six_device_backend *backend, uint64_t offset,
+    const void *buffer, size_t length, size_t *actual)
+{
+	int error;
+
+	if (buffer == NULL || actual == NULL || length > SIX_DEVICE_IO_SIZE_MAX)
+		return (EINVAL);
+	*actual = 0;
+	error = six_device_operation_enter(backend);
+	if (error != 0)
+		return (error);
+	if (backend->sdb_ops.sdbo_write == NULL)
+		error = EOPNOTSUPP;
+	else
+		error = backend->sdb_ops.sdbo_write(backend->sdb_arg, offset,
+		    buffer, length, actual);
+	if (*actual > length) {
+		*actual = 0;
+		error = EIO;
+	}
+	six_device_operation_exit(backend);
+	return (error);
+}
+
+int
+six_device_backend_control(struct six_device_backend *backend,
+    uint64_t command, const void *input, size_t input_size, void *output,
+    size_t *output_size)
+{
+	size_t capacity;
+	int error;
+
+	if (output_size == NULL || input_size > SIX_DEVICE_CONTROL_SIZE_MAX ||
+	    *output_size > SIX_DEVICE_CONTROL_SIZE_MAX ||
+	    (input_size != 0 && input == NULL) ||
+	    (*output_size != 0 && output == NULL))
+		return (EINVAL);
+	capacity = *output_size;
+	*output_size = 0;
+	error = six_device_operation_enter(backend);
+	if (error != 0)
+		return (error);
+	if (backend->sdb_ops.sdbo_control == NULL)
+		error = EOPNOTSUPP;
+	else {
+		*output_size = capacity;
+		error = backend->sdb_ops.sdbo_control(backend->sdb_arg, command,
+		    input, input_size, output, output_size);
+	}
+	if (*output_size > capacity) {
+		*output_size = 0;
+		error = EIO;
+	}
+	six_device_operation_exit(backend);
+	return (error);
+}
+
+int
+six_device_backend_poll(struct six_device_backend *backend, int events,
+    int *revents)
+{
+	int error;
+
+	if (events == 0 || revents == NULL)
+		return (EINVAL);
+	*revents = 0;
+	error = six_device_operation_enter(backend);
+	if (error != 0)
+		return (error);
+	if (backend->sdb_ops.sdbo_poll == NULL)
+		error = EOPNOTSUPP;
+	else
+		error = backend->sdb_ops.sdbo_poll(backend->sdb_arg, events,
+		    revents);
+	if ((*revents & ~events) != 0) {
+		*revents = 0;
+		error = EIO;
+	}
+	six_device_operation_exit(backend);
+	return (error);
+}
+
+int
+six_device_backend_map(struct six_device_backend *backend, uint64_t offset,
+    uint64_t length, uint32_t protection, struct vm_object **objectp,
+    uint64_t *object_offsetp)
+{
+	int error;
+
+	if (length == 0 || objectp == NULL || object_offsetp == NULL)
+		return (EINVAL);
+	*objectp = NULL;
+	*object_offsetp = 0;
+	error = six_device_operation_enter(backend);
+	if (error != 0)
+		return (error);
+	if (backend->sdb_ops.sdbo_map == NULL)
+		error = EOPNOTSUPP;
+	else
+		error = backend->sdb_ops.sdbo_map(backend->sdb_arg, offset,
+		    length, protection, objectp, object_offsetp);
+	if (error == 0 && *objectp == NULL)
+		error = EIO;
+	if (error != 0) {
+		if (*objectp != NULL)
+			vm_object_deallocate(*objectp);
+		*objectp = NULL;
+		*object_offsetp = 0;
+	}
+	six_device_operation_exit(backend);
+	return (error);
 }
 
 #ifdef SIX_DEVELOPMENT_NATIVE

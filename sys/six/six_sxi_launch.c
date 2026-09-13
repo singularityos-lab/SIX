@@ -102,7 +102,10 @@ six_sxi_admit_desc_check(const struct six_sxi_admit_desc *desc,
 #else
 #error unsupported SIX SXI architecture
 #endif
-	if (desc->sad_size != sizeof(*desc) || desc->sad_flags != 0 ||
+	if (desc->sad_size != sizeof(*desc) ||
+	    (desc->sad_flags & ~SIX_SXI_ADMIT_PUBLISHER_IDENTITY) != 0 ||
+	    (((desc->sad_flags & SIX_SXI_ADMIT_PUBLISHER_IDENTITY) != 0) !=
+	    six_sxi_digest_valid(desc->sad_publisher_identity)) ||
 	    desc->sad_release_sequence == 0 || desc->sad_policy_epoch == 0 ||
 	    desc->sad_policy_epoch != policy_epoch ||
 	    !six_sxi_trust_epoch_valid(desc->sad_trust_epoch) ||

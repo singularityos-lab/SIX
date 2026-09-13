@@ -65,6 +65,7 @@
  */
 
 #include <sys/cdefs.h>
+#include "opt_six.h"
 #include "opt_vm.h"
 
 #include <sys/param.h>
@@ -103,6 +104,9 @@
 #include <vm/vm_pagequeue.h>
 #include <vm/vm_pager.h>
 #include <vm/vm_radix.h>
+#ifdef SIX
+#include <vm/six_mts_pager.h>
+#endif
 #include <vm/vm_reserv.h>
 #include <vm/vm_extern.h>
 #include <vm/vm_dumpset.h>
@@ -1953,6 +1957,7 @@ vm_page_iter_rename(struct pctrie_iter *old_pages, vm_page_t m,
     vm_object_t new_object, vm_pindex_t new_pindex)
 {
 	vm_pindex_t opidx;
+	bool pager_transfer;
 
 	KASSERT((m->ref_count & VPRC_OBJREF) != 0,
 	    ("%s: page %p is missing object ref", __func__, m));
@@ -1970,7 +1975,12 @@ vm_page_iter_rename(struct pctrie_iter *old_pages, vm_page_t m,
 		m->pindex = opidx;
 		return (false);
 	}
-	if (!vm_pager_page_insert_pre(new_object, new_pindex)) {
+	pager_transfer = false;
+#ifdef SIX
+	pager_transfer = six_mts_page_transfer(m->object, new_object);
+#endif
+	if (!pager_transfer &&
+	    !vm_pager_page_insert_pre(new_object, new_pindex)) {
 		(void)vm_radix_remove(&new_object->rtree, new_pindex);
 		m->pindex = opidx;
 		return (false);

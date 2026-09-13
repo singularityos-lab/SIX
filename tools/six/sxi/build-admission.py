@@ -62,12 +62,12 @@ def file_digest(path, name, size_limit=None):
 
 
 def main():
-    if len(sys.argv) != 14:
+    if len(sys.argv) not in (14, 15):
         print(
             "usage: build-admission.py output application-id "
             "release-sequence policy-epoch trust-epoch architecture "
             "entry-path manifest-path publisher-path entry-file "
-            "manifest-file publisher-file release-id",
+            "manifest-file publisher-file release-id [publisher-identity]",
             file=sys.stderr,
         )
         return 2
@@ -85,7 +85,7 @@ def main():
         manifest_file,
         publisher_file,
         release_id,
-    ) = sys.argv[1:]
+    ) = sys.argv[1:14]
     if re.fullmatch(r"[a-z0-9]+(?:[.-][a-z0-9]+)*", application_id) is None:
         fail("invalid application ID")
     if architecture not in ARCHITECTURES:
@@ -103,6 +103,16 @@ def main():
         fail("invalid release ID")
     if len(release_digest) != 32 or release_digest == bytes(32):
         fail("invalid release ID")
+    publisher_identity = bytes(32)
+    flags = 0
+    if len(sys.argv) == 15:
+        try:
+            publisher_identity = bytes.fromhex(sys.argv[14])
+        except ValueError:
+            fail("invalid publisher identity")
+        if len(publisher_identity) != 32 or publisher_identity == bytes(32):
+            fail("invalid publisher identity")
+        flags = 1
     personality_name = os.environ.get("SIX_SXI_PERSONALITY", "native")
     if personality_name not in PERSONALITIES:
         fail("invalid personality")
@@ -110,7 +120,7 @@ def main():
     header = struct.pack(
         "<IIQQQIIII",
         ADMISSION_SIZE,
-        0,
+        flags,
         parse_uint64(release_sequence, "release sequence"),
         parse_uint64(policy_epoch, "policy epoch"),
         parse_uint64(trust_epoch, "trust epoch"),
@@ -130,7 +140,8 @@ def main():
             file_digest(manifest_file, "manifest", CONTROL_SIZE_MAX),
             file_digest(publisher_file, "publisher", CONTROL_SIZE_MAX),
             release_digest,
-            bytes(48),
+            publisher_identity,
+            bytes(16),
         )
     )
     if len(admission) != ADMISSION_SIZE:

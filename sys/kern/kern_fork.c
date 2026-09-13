@@ -436,6 +436,7 @@ do_fork(struct thread *td, struct fork_req *fr, struct proc *p2, struct thread *
 	bzero(&p2->p_startzero,
 	    __rangeof(struct proc, p_startzero, p_endzero));
 	p2->p_six_handles = NULL;
+	p2->p_six_task_charge = NULL;
 	p2->p_execblock = 0;
 
 	/* Tell the prison that we exist. */
@@ -1098,7 +1099,13 @@ fork1(struct thread *td, struct fork_req *fr)
 	}
 
 	if ((flags & RFMEM) == 0) {
-		vm2 = vmspace_fork(p1->p_vmspace, &mem_charged);
+#ifdef SIX
+		if (fr->fr_six_domain != NULL)
+			vm2 = vmspace_fork_six(p1->p_vmspace, &mem_charged,
+			    fr->fr_six_domain, fr->fr_six_domain_generation);
+		else
+#endif
+			vm2 = vmspace_fork(p1->p_vmspace, &mem_charged);
 		if (vm2 == NULL) {
 			error = ENOMEM;
 			goto fail2;

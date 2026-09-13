@@ -295,6 +295,142 @@ struct six_channel_receive_handle_args {
 	char capacity_l_[PADL_(uint32_t)]; uint32_t capacity; char capacity_r_[PADR_(uint32_t)];
 	char info_l_[PADL_(struct six_channel_handle_info *)]; struct six_channel_handle_info * info; char info_r_[PADR_(struct six_channel_handle_info *)];
 };
+struct six_domain_query_args {
+	char info_l_[PADL_(struct six_domain_info *)]; struct six_domain_info * info; char info_r_[PADR_(struct six_domain_info *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_domain_budget_args {
+	char resource_l_[PADL_(uint32_t)]; uint32_t resource; char resource_r_[PADR_(uint32_t)];
+	char limit_l_[PADL_(uint64_t)]; uint64_t limit; char limit_r_[PADR_(uint64_t)];
+};
+struct six_domain_create_args {
+	char desc_l_[PADL_(const struct six_domain_create_desc *)]; const struct six_domain_create_desc * desc; char desc_r_[PADR_(const struct six_domain_create_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+	char domain_l_[PADL_(struct six_domain_token *)]; struct six_domain_token * domain; char domain_r_[PADR_(struct six_domain_token *)];
+};
+struct six_domain_launch_args {
+	char desc_l_[PADL_(const struct six_domain_launch_desc *)]; const struct six_domain_launch_desc * desc; char desc_r_[PADR_(const struct six_domain_launch_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+	char task_l_[PADL_(struct six_handle *)]; struct six_handle * task; char task_r_[PADR_(struct six_handle *)];
+	char image_l_[PADL_(struct six_handle *)]; struct six_handle * image; char image_r_[PADR_(struct six_handle *)];
+};
+struct six_domain_control_args {
+	char desc_l_[PADL_(const struct six_domain_control_desc *)]; const struct six_domain_control_desc * desc; char desc_r_[PADR_(const struct six_domain_control_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+	char info_l_[PADL_(struct six_domain_info *)]; struct six_domain_info * info; char info_r_[PADR_(struct six_domain_info *)];
+};
+struct six_domain_successor_args {
+	char predecessor_l_[PADL_(const struct six_domain_token *)]; const struct six_domain_token * predecessor; char predecessor_r_[PADR_(const struct six_domain_token *)];
+	char desc_l_[PADL_(const struct six_domain_create_desc *)]; const struct six_domain_create_desc * desc; char desc_r_[PADR_(const struct six_domain_create_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+	char domain_l_[PADL_(struct six_domain_token *)]; struct six_domain_token * domain; char domain_r_[PADR_(struct six_domain_token *)];
+};
+struct six_memory_create_args {
+	char desc_l_[PADL_(const struct six_memory_create_desc *)]; const struct six_memory_create_desc * desc; char desc_r_[PADR_(const struct six_memory_create_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+	char memory_l_[PADL_(struct six_handle *)]; struct six_handle * memory; char memory_r_[PADR_(struct six_handle *)];
+};
+struct six_memory_map_args {
+	char desc_l_[PADL_(const struct six_memory_map_desc *)]; const struct six_memory_map_desc * desc; char desc_r_[PADR_(const struct six_memory_map_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+	char address_l_[PADL_(uint64_t *)]; uint64_t * address; char address_r_[PADR_(uint64_t *)];
+};
+struct six_memory_protect_args {
+	char desc_l_[PADL_(const struct six_memory_range_desc *)]; const struct six_memory_range_desc * desc; char desc_r_[PADR_(const struct six_memory_range_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_memory_unmap_args {
+	char desc_l_[PADL_(const struct six_memory_range_desc *)]; const struct six_memory_range_desc * desc; char desc_r_[PADR_(const struct six_memory_range_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_thread_create_args {
+	char desc_l_[PADL_(const struct six_thread_create_desc *)]; const struct six_thread_create_desc * desc; char desc_r_[PADR_(const struct six_thread_create_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+	char thread_l_[PADL_(struct six_handle *)]; struct six_handle * thread; char thread_r_[PADR_(struct six_handle *)];
+};
+struct six_thread_join_args {
+	char thread_l_[PADL_(const struct six_handle *)]; const struct six_handle * thread; char thread_r_[PADR_(const struct six_handle *)];
+	char info_l_[PADL_(struct six_thread_info *)]; struct six_thread_info * info; char info_r_[PADR_(struct six_thread_info *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_thread_exit_args {
+	char value_l_[PADL_(uint64_t)]; uint64_t value; char value_r_[PADR_(uint64_t)];
+};
+struct six_device_read_args {
+	char device_l_[PADL_(const struct six_handle *)]; const struct six_handle * device; char device_r_[PADR_(const struct six_handle *)];
+	char io_l_[PADL_(struct six_device_io_desc *)]; struct six_device_io_desc * io; char io_r_[PADR_(struct six_device_io_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_device_write_args {
+	char device_l_[PADL_(const struct six_handle *)]; const struct six_handle * device; char device_r_[PADR_(const struct six_handle *)];
+	char io_l_[PADL_(struct six_device_io_desc *)]; struct six_device_io_desc * io; char io_r_[PADR_(struct six_device_io_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_device_control_args {
+	char device_l_[PADL_(const struct six_handle *)]; const struct six_handle * device; char device_r_[PADR_(const struct six_handle *)];
+	char control_l_[PADL_(struct six_device_control_desc *)]; struct six_device_control_desc * control; char control_r_[PADR_(struct six_device_control_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_device_poll_args {
+	char device_l_[PADL_(const struct six_handle *)]; const struct six_handle * device; char device_r_[PADR_(const struct six_handle *)];
+	char info_l_[PADL_(struct six_device_poll_info *)]; struct six_device_poll_info * info; char info_r_[PADR_(struct six_device_poll_info *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_device_map_args {
+	char device_l_[PADL_(const struct six_handle *)]; const struct six_handle * device; char device_r_[PADR_(const struct six_handle *)];
+	char desc_l_[PADL_(const struct six_device_map_desc *)]; const struct six_device_map_desc * desc; char desc_r_[PADR_(const struct six_device_map_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+	char address_l_[PADL_(uint64_t *)]; uint64_t * address; char address_r_[PADR_(uint64_t *)];
+};
+struct six_broker_device_scope_args {
+	char source_l_[PADL_(const struct six_handle *)]; const struct six_handle * source; char source_r_[PADR_(const struct six_handle *)];
+	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
+	char info_l_[PADL_(struct six_device_scope_info *)]; struct six_device_scope_info * info; char info_r_[PADR_(struct six_device_scope_info *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_broker_network_scope_args {
+	char source_l_[PADL_(const struct six_handle *)]; const struct six_handle * source; char source_r_[PADR_(const struct six_handle *)];
+	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
+	char listener_l_[PADL_(uint32_t)]; uint32_t listener; char listener_r_[PADR_(uint32_t)];
+	char info_l_[PADL_(struct six_network_scope_info *)]; struct six_network_scope_info * info; char info_r_[PADR_(struct six_network_scope_info *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_broker_device_import_args {
+	char desc_l_[PADL_(const struct six_device_import_desc *)]; const struct six_device_import_desc * desc; char desc_r_[PADR_(const struct six_device_import_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+	char handle_l_[PADL_(struct six_handle *)]; struct six_handle * handle; char handle_r_[PADR_(struct six_handle *)];
+};
+struct six_broker_network_import_args {
+	char desc_l_[PADL_(const struct six_network_import_desc *)]; const struct six_network_import_desc * desc; char desc_r_[PADR_(const struct six_network_import_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+	char handle_l_[PADL_(struct six_handle *)]; struct six_handle * handle; char handle_r_[PADR_(struct six_handle *)];
+};
+struct six_broker_resolution_import_args {
+	char desc_l_[PADL_(const struct six_resolution_import_desc *)]; const struct six_resolution_import_desc * desc; char desc_r_[PADR_(const struct six_resolution_import_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+	char info_l_[PADL_(struct six_resolution_info *)]; struct six_resolution_info * info; char info_r_[PADR_(struct six_resolution_info *)];
+	char info_size_l_[PADL_(uint32_t)]; uint32_t info_size; char info_size_r_[PADR_(uint32_t)];
+};
+struct six_state_freeze_args {
+	char state_l_[PADL_(const struct six_handle *)]; const struct six_handle * state; char state_r_[PADR_(const struct six_handle *)];
+	char desc_l_[PADL_(const struct six_state_freeze_desc *)]; const struct six_state_freeze_desc * desc; char desc_r_[PADR_(const struct six_state_freeze_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+	char receipt_l_[PADL_(struct six_state_receipt *)]; struct six_state_receipt * receipt; char receipt_r_[PADR_(struct six_state_receipt *)];
+	char receipt_size_l_[PADL_(uint32_t)]; uint32_t receipt_size; char receipt_size_r_[PADR_(uint32_t)];
+};
+struct six_state_activate_args {
+	char state_l_[PADL_(const struct six_handle *)]; const struct six_handle * state; char state_r_[PADR_(const struct six_handle *)];
+	char desc_l_[PADL_(const struct six_state_activate_desc *)]; const struct six_state_activate_desc * desc; char desc_r_[PADR_(const struct six_state_activate_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+	char receipt_l_[PADL_(struct six_state_receipt *)]; struct six_state_receipt * receipt; char receipt_r_[PADR_(struct six_state_receipt *)];
+	char receipt_size_l_[PADL_(uint32_t)]; uint32_t receipt_size; char receipt_size_r_[PADR_(uint32_t)];
+};
+struct six_state_grant_args {
+	char state_l_[PADL_(const struct six_handle *)]; const struct six_handle * state; char state_r_[PADR_(const struct six_handle *)];
+	char desc_l_[PADL_(const struct six_state_grant_desc *)]; const struct six_state_grant_desc * desc; char desc_r_[PADR_(const struct six_state_grant_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+	char handle_l_[PADL_(struct six_handle *)]; struct six_handle * handle; char handle_r_[PADR_(struct six_handle *)];
+};
 int	sys_six_abi_query(struct thread *, struct six_abi_query_args *);
 int	sys_six_task_exit(struct thread *, struct six_task_exit_args *);
 int	sys_six_event_create(struct thread *, struct six_event_create_args *);
@@ -348,6 +484,32 @@ int	sys_six_channel_send(struct thread *, struct six_channel_send_args *);
 int	sys_six_channel_receive(struct thread *, struct six_channel_receive_args *);
 int	sys_six_channel_send_handle(struct thread *, struct six_channel_send_handle_args *);
 int	sys_six_channel_receive_handle(struct thread *, struct six_channel_receive_handle_args *);
+int	sys_six_domain_query(struct thread *, struct six_domain_query_args *);
+int	sys_six_domain_budget(struct thread *, struct six_domain_budget_args *);
+int	sys_six_domain_create(struct thread *, struct six_domain_create_args *);
+int	sys_six_domain_launch(struct thread *, struct six_domain_launch_args *);
+int	sys_six_domain_control(struct thread *, struct six_domain_control_args *);
+int	sys_six_domain_successor(struct thread *, struct six_domain_successor_args *);
+int	sys_six_memory_create(struct thread *, struct six_memory_create_args *);
+int	sys_six_memory_map(struct thread *, struct six_memory_map_args *);
+int	sys_six_memory_protect(struct thread *, struct six_memory_protect_args *);
+int	sys_six_memory_unmap(struct thread *, struct six_memory_unmap_args *);
+int	sys_six_thread_create(struct thread *, struct six_thread_create_args *);
+int	sys_six_thread_join(struct thread *, struct six_thread_join_args *);
+int	sys_six_thread_exit(struct thread *, struct six_thread_exit_args *);
+int	sys_six_device_read(struct thread *, struct six_device_read_args *);
+int	sys_six_device_write(struct thread *, struct six_device_write_args *);
+int	sys_six_device_control(struct thread *, struct six_device_control_args *);
+int	sys_six_device_poll(struct thread *, struct six_device_poll_args *);
+int	sys_six_device_map(struct thread *, struct six_device_map_args *);
+int	sys_six_broker_device_scope(struct thread *, struct six_broker_device_scope_args *);
+int	sys_six_broker_network_scope(struct thread *, struct six_broker_network_scope_args *);
+int	sys_six_broker_device_import(struct thread *, struct six_broker_device_import_args *);
+int	sys_six_broker_network_import(struct thread *, struct six_broker_network_import_args *);
+int	sys_six_broker_resolution_import(struct thread *, struct six_broker_resolution_import_args *);
+int	sys_six_state_freeze(struct thread *, struct six_state_freeze_args *);
+int	sys_six_state_activate(struct thread *, struct six_state_activate_args *);
+int	sys_six_state_grant(struct thread *, struct six_state_grant_args *);
 #define	SIX_SYS_AUE_six_abi_query	AUE_NULL
 #define	SIX_SYS_AUE_six_task_exit	AUE_EXIT
 #define	SIX_SYS_AUE_six_event_create	AUE_NULL
@@ -401,6 +563,32 @@ int	sys_six_channel_receive_handle(struct thread *, struct six_channel_receive_h
 #define	SIX_SYS_AUE_six_channel_receive	AUE_NULL
 #define	SIX_SYS_AUE_six_channel_send_handle	AUE_NULL
 #define	SIX_SYS_AUE_six_channel_receive_handle	AUE_NULL
+#define	SIX_SYS_AUE_six_domain_query	AUE_NULL
+#define	SIX_SYS_AUE_six_domain_budget	AUE_NULL
+#define	SIX_SYS_AUE_six_domain_create	AUE_NULL
+#define	SIX_SYS_AUE_six_domain_launch	AUE_NULL
+#define	SIX_SYS_AUE_six_domain_control	AUE_NULL
+#define	SIX_SYS_AUE_six_domain_successor	AUE_NULL
+#define	SIX_SYS_AUE_six_memory_create	AUE_NULL
+#define	SIX_SYS_AUE_six_memory_map	AUE_NULL
+#define	SIX_SYS_AUE_six_memory_protect	AUE_NULL
+#define	SIX_SYS_AUE_six_memory_unmap	AUE_NULL
+#define	SIX_SYS_AUE_six_thread_create	AUE_NULL
+#define	SIX_SYS_AUE_six_thread_join	AUE_NULL
+#define	SIX_SYS_AUE_six_thread_exit	AUE_NULL
+#define	SIX_SYS_AUE_six_device_read	AUE_NULL
+#define	SIX_SYS_AUE_six_device_write	AUE_NULL
+#define	SIX_SYS_AUE_six_device_control	AUE_NULL
+#define	SIX_SYS_AUE_six_device_poll	AUE_NULL
+#define	SIX_SYS_AUE_six_device_map	AUE_NULL
+#define	SIX_SYS_AUE_six_broker_device_scope	AUE_NULL
+#define	SIX_SYS_AUE_six_broker_network_scope	AUE_NULL
+#define	SIX_SYS_AUE_six_broker_device_import	AUE_NULL
+#define	SIX_SYS_AUE_six_broker_network_import	AUE_NULL
+#define	SIX_SYS_AUE_six_broker_resolution_import	AUE_NULL
+#define	SIX_SYS_AUE_six_state_freeze	AUE_NULL
+#define	SIX_SYS_AUE_six_state_activate	AUE_NULL
+#define	SIX_SYS_AUE_six_state_grant	AUE_NULL
 
 #undef PAD_
 #undef PADL_

@@ -27,10 +27,12 @@
 #define	SIX_DOMAIN_RIGHT_TEARDOWN	0x0002000000000000ULL
 #define	SIX_DOMAIN_RIGHT_BUDGET		0x0004000000000000ULL
 #define	SIX_DOMAIN_RIGHT_SUCCESSOR	0x0008000000000000ULL
+#define	SIX_DOMAIN_RIGHT_CREATE		0x0010000000000000ULL
 #define	SIX_DOMAIN_RIGHTS_CONTROLLER	(SIX_DOMAIN_RIGHT_POLICY_EPOCH | \
 					 SIX_DOMAIN_RIGHT_TEARDOWN | \
 					 SIX_DOMAIN_RIGHT_BUDGET | \
-					 SIX_DOMAIN_RIGHT_SUCCESSOR)
+					 SIX_DOMAIN_RIGHT_SUCCESSOR | \
+					 SIX_DOMAIN_RIGHT_CREATE)
 
 enum six_domain_state {
 	SIX_DOMAIN_ACTIVE = 1,
@@ -155,6 +157,9 @@ int	six_domain_controller_bind(struct six_domain *, uint64_t,
 void	six_domain_controller_release(struct six_domain_controller *);
 int	six_domain_controller_check(const struct six_domain_controller *,
 	    uint64_t);
+int	six_domain_create(const struct six_domain_controller *,
+	    const struct six_domain_config *, struct six_domain **,
+	    struct six_domain_controller *);
 
 int	six_domain_advance_epoch(const struct six_domain_controller *,
 	    uint64_t);
@@ -166,6 +171,11 @@ int	six_domain_teardown(const struct six_domain_controller *);
 void	six_domain_quarantine(struct six_domain *);
 int	six_domain_successor(const struct six_domain_controller *,
 	    const struct six_domain_config *, struct six_domain **);
+/* A prepared successor owns the reservation until commit, abort, or last drop. */
+int	six_domain_successor_prepare(const struct six_domain_controller *,
+	    const struct six_domain_config *, struct six_domain **);
+int	six_domain_successor_commit(struct six_domain *);
+int	six_domain_successor_abort(struct six_domain *);
 
 int	six_domain_charge_acquire(struct six_domain *,
 	    enum six_domain_charge_class, uint64_t, uint64_t,

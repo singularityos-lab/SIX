@@ -1071,6 +1071,9 @@ proc_reap(struct thread *td, struct proc *p, int *status, int options)
 	 * cpu_exit couldn't release while still running in process context.
 	 */
 	vm_waitproc(p);
+#ifdef SIX
+	six_handle_onreap(p);
+#endif
 #ifdef MAC
 	mac_proc_destroy(p);
 #endif

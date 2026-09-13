@@ -190,6 +190,7 @@ struct procdesc;
 struct racct;
 struct sbuf;
 struct sleepqueue;
+struct six_domain_charge;
 struct six_handle_table;
 struct socket;
 struct td_sched;
@@ -266,6 +267,7 @@ struct thread {
 	int		td_inhibitors;	/* (t) Why can not run. */
 	int		td_pflags;	/* (k) Private thread (TDP_*) flags. */
 	int		td_pflags2;	/* (k) Private thread (TDP2_*) flags. */
+	void		*td_six_thread;	/* (k) Native SIX thread state. */
 	int		td_dupfd;	/* (k) Ret value from fdopen. XXX */
 	int		td_sqqueue;	/* (t) Sleepqueue queue blocked on. */
 	const void	*td_wchan;	/* (t) Sleep address. */
@@ -781,6 +783,7 @@ struct proc {
 	LIST_ENTRY(proc) p_jaillist;	/* (d) Jail process linkage. */
 	u_int		p_execblock;	/* (c) Blockers for execve. */
 	struct six_handle_table *p_six_handles; /* (x) SIX handles. */
+	struct six_domain_charge *p_six_task_charge; /* (c) Held until reap. */
 };
 
 #define	p_session	p_pgrp->pg_session
@@ -1122,6 +1125,10 @@ struct	fork_req {
 	int 		fr_pd_flags;
 	struct filecaps	*fr_pd_fcaps;
 	int 		fr_flags2;
+#ifdef SIX
+	struct six_domain *fr_six_domain;
+	uint64_t	fr_six_domain_generation;
+#endif
 #define	FR2_DROPSIG_CAUGHT	0x00000001 /* Drop caught non-DFL signals */
 #define	FR2_SHARE_PATHS		0x00000002 /* Invert sense of RFFDG for paths */
 #define	FR2_KPROC		0x00000004 /* Create a kernel process */

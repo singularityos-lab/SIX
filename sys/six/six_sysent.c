@@ -67,4 +67,30 @@ struct sysent six_sysent[] = {
 	{ .sy_narg = AS(six_channel_receive_args), .sy_call = (sy_call_t *)sys_six_channel_receive, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 51 = six_channel_receive */
 	{ .sy_narg = AS(six_channel_send_handle_args), .sy_call = (sy_call_t *)sys_six_channel_send_handle, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 52 = six_channel_send_handle */
 	{ .sy_narg = AS(six_channel_receive_handle_args), .sy_call = (sy_call_t *)sys_six_channel_receive_handle, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 53 = six_channel_receive_handle */
+	{ .sy_narg = AS(six_domain_query_args), .sy_call = (sy_call_t *)sys_six_domain_query, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 54 = six_domain_query */
+	{ .sy_narg = AS(six_domain_budget_args), .sy_call = (sy_call_t *)sys_six_domain_budget, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 55 = six_domain_budget */
+	{ .sy_narg = AS(six_domain_create_args), .sy_call = (sy_call_t *)sys_six_domain_create, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 56 = six_domain_create */
+	{ .sy_narg = AS(six_domain_launch_args), .sy_call = (sy_call_t *)sys_six_domain_launch, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 57 = six_domain_launch */
+	{ .sy_narg = AS(six_domain_control_args), .sy_call = (sy_call_t *)sys_six_domain_control, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 58 = six_domain_control */
+	{ .sy_narg = AS(six_domain_successor_args), .sy_call = (sy_call_t *)sys_six_domain_successor, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 59 = six_domain_successor */
+	{ .sy_narg = AS(six_memory_create_args), .sy_call = (sy_call_t *)sys_six_memory_create, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 60 = six_memory_create */
+	{ .sy_narg = AS(six_memory_map_args), .sy_call = (sy_call_t *)sys_six_memory_map, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 61 = six_memory_map */
+	{ .sy_narg = AS(six_memory_protect_args), .sy_call = (sy_call_t *)sys_six_memory_protect, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 62 = six_memory_protect */
+	{ .sy_narg = AS(six_memory_unmap_args), .sy_call = (sy_call_t *)sys_six_memory_unmap, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 63 = six_memory_unmap */
+	{ .sy_narg = AS(six_thread_create_args), .sy_call = (sy_call_t *)sys_six_thread_create, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 64 = six_thread_create */
+	{ .sy_narg = AS(six_thread_join_args), .sy_call = (sy_call_t *)sys_six_thread_join, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 65 = six_thread_join */
+	{ .sy_narg = AS(six_thread_exit_args), .sy_call = (sy_call_t *)sys_six_thread_exit, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 66 = six_thread_exit */
+	{ .sy_narg = AS(six_device_read_args), .sy_call = (sy_call_t *)sys_six_device_read, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 67 = six_device_read */
+	{ .sy_narg = AS(six_device_write_args), .sy_call = (sy_call_t *)sys_six_device_write, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 68 = six_device_write */
+	{ .sy_narg = AS(six_device_control_args), .sy_call = (sy_call_t *)sys_six_device_control, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 69 = six_device_control */
+	{ .sy_narg = AS(six_device_poll_args), .sy_call = (sy_call_t *)sys_six_device_poll, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 70 = six_device_poll */
+	{ .sy_narg = AS(six_device_map_args), .sy_call = (sy_call_t *)sys_six_device_map, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 71 = six_device_map */
+	{ .sy_narg = AS(six_broker_device_scope_args), .sy_call = (sy_call_t *)sys_six_broker_device_scope, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 72 = six_broker_device_scope */
+	{ .sy_narg = AS(six_broker_network_scope_args), .sy_call = (sy_call_t *)sys_six_broker_network_scope, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 73 = six_broker_network_scope */
+	{ .sy_narg = AS(six_broker_device_import_args), .sy_call = (sy_call_t *)sys_six_broker_device_import, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 74 = six_broker_device_import */
+	{ .sy_narg = AS(six_broker_network_import_args), .sy_call = (sy_call_t *)sys_six_broker_network_import, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 75 = six_broker_network_import */
+	{ .sy_narg = AS(six_broker_resolution_import_args), .sy_call = (sy_call_t *)sys_six_broker_resolution_import, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 76 = six_broker_resolution_import */
+	{ .sy_narg = AS(six_state_freeze_args), .sy_call = (sy_call_t *)sys_six_state_freeze, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 77 = six_state_freeze */
+	{ .sy_narg = AS(six_state_activate_args), .sy_call = (sy_call_t *)sys_six_state_activate, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 78 = six_state_activate */
+	{ .sy_narg = AS(six_state_grant_args), .sy_call = (sy_call_t *)sys_six_state_grant, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 79 = six_state_grant */
 };

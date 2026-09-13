@@ -48,6 +48,7 @@
 /* Cheap corruption / wrong-type guard for the lifecycle asserts. */
 #define	SIX_MTS_SOFTC_MAGIC	0x736d7473u	/* "smts" */
 #define	SIX_MTS_SOFTC_MANAGED	0x00000001u
+#define	SIX_MTS_SOFTC_NONTIER	0x00000002u
 
 /* Drain sentinel for six_mts_uncharge(): release every outstanding charge. */
 #define	SIX_MTS_UNCHARGE_ALL	((u_int)~0U)
@@ -69,10 +70,11 @@ SLIST_HEAD(six_mts_charge_list, six_mts_charge_node);
  * pager-private slot every swap-derived dynamic pager uses (tmpfs at
  * fs/tmpfs/tmpfs_subr.c:666, POSIX shm at kern/uipc_shm.c:956).
  *
- * sm_domain is resolved ONCE in pgo_alloc (six_handle_domain_borrow) in the
- * mmap/exec context and held for the object's life; it is never resolved per
- * fault.  sm_lock guards sm_charged, sm_reserved, and sm_charges; it is the
- * pager's own lock and the subject of the R1-R6 race/mutation/coverage suite.
+ * sm_domain is supplied explicitly by native memory and vmspace COW paths, or
+ * resolved once in pgo_alloc for legacy callers, and held for the object's
+ * life.  It is never resolved per fault.  sm_lock guards the accounting fields
+ * and charge list; it is the pager's own lock and the subject of the R1-R6
+ * race/mutation/coverage suite.
  */
 struct six_mts_softc {
 	uint32_t	sm_magic;	/* SIX_MTS_SOFTC_MAGIC */
@@ -85,6 +87,7 @@ struct six_mts_softc {
 	uint64_t	sm_generation;	/* domain generation at bind time */
 	uint64_t	sm_charged;	/* bytes currently charged to MEMORY */
 	u_int		sm_reserved;	/* admitted pages not yet published */
+	u_int		sm_transfer_out; /* removals already moved to a peer */
 	struct six_mts_charge_list sm_charges; /* outstanding PAGE_SIZE charges */
 };
 
@@ -137,12 +140,20 @@ extern int six_mts_pager_type;
 
 int	six_mts_pager_register(void);
 void	six_mts_pager_unregister(void);
+bool	six_mts_available(void);
 
 /*
  * Phase 5 integration seam.  Managed callers fail closed until MTS bindings
  * survive COW shadow and collapse.
  */
 vm_object_t six_mts_object_alloc(vm_ooffset_t size, struct ucred *cred);
+vm_object_t six_mts_object_alloc_domain(vm_ooffset_t, struct six_domain *,
+    uint64_t, uint32_t, struct ucred *);
+vm_object_t six_mts_object_alloc_anon(vm_pindex_t, vm_object_t, struct ucred *,
+    struct six_domain *, uint64_t);
+struct six_domain *six_mts_object_domain(vm_object_t, uint64_t *, uint32_t *);
+bool	six_mts_object_compatible(vm_object_t, vm_object_t);
+bool	six_mts_page_transfer(vm_object_t, vm_object_t);
 
 /*
  * Phase 4 integration seam: migrate every resident page of an MTS object to a

@@ -18,6 +18,7 @@ enum six_resource_class {
 	SIX_RESOURCE_DISPLAY,
 	SIX_RESOURCE_SECRET,
 	SIX_RESOURCE_PORTAL,
+	SIX_RESOURCE_MEMORY,
 };
 
 #define	SIX_RESOURCE_KEY_SEALED		0x00000001
@@ -67,6 +68,7 @@ void	six_resource_grant_hold(struct six_resource_grant *);
 void	six_resource_grant_drop(struct six_resource_grant *);
 void	six_resource_grant_revoke_begin(struct six_resource_grant *);
 void	six_resource_grant_revoke_drain(struct six_resource_grant *);
+void	six_resource_grant_revoke_descendants(struct six_resource_grant *);
 bool	six_resource_grant_descends(struct six_resource_grant *,
 	    struct six_resource_grant *);
 void	six_resource_grant_revoke_mappings(struct six_resource_grant *);

@@ -85,6 +85,7 @@
 
 #ifdef SIX
 #include <security/mac_six/six_resource.h>
+#include <security/mac_six/six_domain.h>
 #endif
 
 #include <vm/vm.h>
@@ -383,6 +384,13 @@ vmspace_dofree(struct vmspace *vm)
 	(void)vm_map_remove(&vm->vm_map, vm_map_min(&vm->vm_map),
 	    vm_map_max(&vm->vm_map));
 
+#ifdef SIX
+	if (vm->vm_map.six_domain != NULL) {
+		six_domain_drop(vm->vm_map.six_domain);
+		vm->vm_map.six_domain = NULL;
+		vm->vm_map.six_domain_generation = 0;
+	}
+#endif
 	pmap_release(vmspace_pmap(vm));
 	vm->vm_map.pmap = NULL;
 	uma_zfree(vmspace_zone, vm);
@@ -2491,7 +2499,7 @@ vm_map_try_merge_entries(vm_map_t map, vm_map_entry_t prev_entry,
  *	Allocate an object to back a map entry.
  */
 static inline void
-vm_map_entry_back(vm_map_entry_t entry)
+vm_map_entry_back(vm_map_t map, vm_map_entry_t entry)
 {
 	vm_object_t object;
 
@@ -2499,8 +2507,15 @@ vm_map_entry_back(vm_map_entry_t entry)
 	    ("map entry %p has backing object", entry));
 	KASSERT((entry->eflags & MAP_ENTRY_IS_SUB_MAP) == 0,
 	    ("map entry %p is a submap", entry));
-	object = vm_object_allocate_anon(atop(entry->end - entry->start), NULL,
-	    entry->cred);
+#ifdef SIX
+	if (map->six_domain != NULL)
+		object = vm_object_allocate_anon_six(
+		    atop(entry->end - entry->start), NULL, entry->cred,
+		    map->six_domain, map->six_domain_generation);
+	else
+#endif
+		object = vm_object_allocate_anon(atop(entry->end - entry->start),
+		    NULL, entry->cred);
 	entry->object.vm_object = object;
 	entry->offset = 0;
 	entry->cred = NULL;
@@ -2523,7 +2538,7 @@ vm_map_entry_charge_object(vm_map_t map, vm_map_entry_t entry)
 	object = entry->object.vm_object;
 	if (object == NULL && !vm_map_is_system(map) &&
 	    (entry->eflags & MAP_ENTRY_GUARD) == 0)
-		vm_map_entry_back(entry);
+		vm_map_entry_back(map, entry);
 	else if (object != NULL &&
 	    ((entry->eflags & MAP_ENTRY_NEEDS_COPY) == 0) &&
 	    entry->cred != NULL) {
@@ -2884,9 +2899,71 @@ vm_map_protect_guard(vm_map_entry_t entry, vm_prot_t new_prot,
  *	Sets the protection and/or the maximum protection of the
  *	specified address region in the target map.
  */
+static bool
+vm_map_six_range_owned_locked(vm_map_t map, vm_offset_t start,
+    vm_offset_t end, struct six_resource_grant *grant)
+{
+#ifdef SIX
+	vm_map_entry_t entry;
+	vm_offset_t cursor;
+
+	vm_map_assert_locked(map);
+	if (grant == NULL || !vm_map_lookup_entry(map, start, &entry))
+		return (false);
+	cursor = start;
+	while (cursor < end) {
+		if (entry == &map->header || entry->start > cursor ||
+		    entry->six_resource_grant == NULL ||
+		    !six_resource_grant_descends(entry->six_resource_grant, grant))
+			return (false);
+		cursor = MIN(entry->end, end);
+		entry = vm_map_entry_succ(entry);
+	}
+	return (true);
+#else
+	return (false);
+#endif
+}
+
+#ifdef SIX
 int
-vm_map_protect(vm_map_t map, vm_offset_t start, vm_offset_t end,
-    vm_prot_t new_prot, vm_prot_t new_maxprot, int flags)
+vm_map_six_range_check(vm_map_t map, vm_offset_t start, vm_offset_t end,
+    struct six_resource_grant *grant, vm_prot_t required,
+    vm_prot_t forbidden)
+{
+	vm_map_entry_t entry;
+	vm_offset_t cursor;
+	int result;
+
+	if (grant == NULL || start >= end || start < vm_map_min(map) ||
+	    end > vm_map_max(map))
+		return (KERN_INVALID_ARGUMENT);
+	result = KERN_SUCCESS;
+	vm_map_lock_read(map);
+	if (!vm_map_six_range_owned_locked(map, start, end, grant) ||
+	    !vm_map_lookup_entry(map, start, &entry))
+		result = KERN_INVALID_ARGUMENT;
+	else {
+		cursor = start;
+		while (cursor < end) {
+			if ((entry->protection & required) != required ||
+			    (entry->protection & forbidden) != 0) {
+				result = KERN_PROTECTION_FAILURE;
+				break;
+			}
+			cursor = MIN(entry->end, end);
+			entry = vm_map_entry_succ(entry);
+		}
+	}
+	vm_map_unlock_read(map);
+	return (result);
+}
+#endif
+
+static int
+vm_map_protect_impl(vm_map_t map, vm_offset_t start, vm_offset_t end,
+    vm_prot_t new_prot, vm_prot_t new_maxprot, int flags,
+    struct six_resource_grant *grant)
 {
 	vm_map_entry_t entry, first_entry, in_tran, prev_entry;
 	vm_object_t obj;
@@ -2925,6 +3002,11 @@ again:
 	vm_map_wait_busy(map);
 
 	VM_MAP_RANGE_CHECK(map, start, end);
+	if (grant != NULL &&
+	    !vm_map_six_range_owned_locked(map, start, end, grant)) {
+		vm_map_unlock(map);
+		return (KERN_INVALID_ARGUMENT);
+	}
 
 	if (!vm_map_lookup_entry(map, start, &first_entry))
 		first_entry = vm_map_entry_succ(first_entry);
@@ -3107,6 +3189,29 @@ again:
 	vm_map_unlock(map);
 	return (rv);
 }
+
+int
+vm_map_protect(vm_map_t map, vm_offset_t start, vm_offset_t end,
+    vm_prot_t new_prot, vm_prot_t new_maxprot, int flags)
+{
+
+	return (vm_map_protect_impl(map, start, end, new_prot, new_maxprot,
+	    flags, NULL));
+}
+
+#ifdef SIX
+int
+vm_map_protect_six(vm_map_t map, vm_offset_t start, vm_offset_t end,
+    vm_prot_t new_prot, vm_prot_t new_maxprot, int flags,
+    struct six_resource_grant *grant)
+{
+
+	if (grant == NULL)
+		return (KERN_INVALID_ARGUMENT);
+	return (vm_map_protect_impl(map, start, end, new_prot, new_maxprot,
+	    flags, grant));
+}
+#endif
 
 /*
  *	vm_map_madvise:
@@ -4202,6 +4307,24 @@ vm_map_remove(vm_map_t map, vm_offset_t start, vm_offset_t end)
 }
 
 #ifdef SIX
+int
+vm_map_remove_six(vm_map_t map, vm_offset_t start, vm_offset_t end,
+    struct six_resource_grant *grant)
+{
+	int result;
+
+	if (grant == NULL)
+		return (KERN_INVALID_ARGUMENT);
+	vm_map_lock(map);
+	VM_MAP_RANGE_CHECK(map, start, end);
+	if (!vm_map_six_range_owned_locked(map, start, end, grant))
+		result = KERN_INVALID_ARGUMENT;
+	else
+		result = vm_map_delete(map, start, end);
+	vm_map_unlock(map);
+	return (result);
+}
+
 void
 six_resource_grant_revoke_mappings(struct six_resource_grant *grant)
 {
@@ -4525,8 +4648,9 @@ vmspace_map_entry_forked(const struct vmspace *vm1, struct vmspace *vm2,
  *
  * The source map must not be locked.
  */
-struct vmspace *
-vmspace_fork(struct vmspace *vm1, vm_ooffset_t *fork_charge)
+static struct vmspace *
+vmspace_fork_impl(struct vmspace *vm1, vm_ooffset_t *fork_charge,
+    struct six_domain *six_domain, uint64_t six_generation)
 {
 	struct vmspace *vm2;
 	vm_map_t new_map, old_map;
@@ -4551,6 +4675,21 @@ vmspace_fork(struct vmspace *vm1, vm_ooffset_t *fork_charge)
 	if (old_map->busy)
 		vm_map_wait_busy(old_map);
 	new_map = &vm2->vm_map;
+#ifdef SIX
+	if (six_domain == NULL) {
+		six_domain = old_map->six_domain;
+		six_generation = old_map->six_domain_generation;
+	}
+	if (six_domain != NULL) {
+		KASSERT(six_generation != 0,
+		    ("SIX vmspace fork has no domain generation"));
+		six_domain_hold(six_domain);
+		new_map->six_domain = six_domain;
+		new_map->six_domain_generation = six_generation;
+	}
+#else
+	MPASS(six_domain == NULL && six_generation == 0);
+#endif
 	locked = vm_map_trylock(new_map); /* trylock to silence WITNESS */
 	KASSERT(locked, ("vmspace_fork: lock failed"));
 
@@ -4587,7 +4726,7 @@ vmspace_fork(struct vmspace *vm1, vm_ooffset_t *fork_charge)
 			 */
 			object = old_entry->object.vm_object;
 			if (object == NULL) {
-				vm_map_entry_back(old_entry);
+				vm_map_entry_back(old_map, old_entry);
 				object = old_entry->object.vm_object;
 			}
 
@@ -4747,6 +4886,44 @@ vmspace_fork(struct vmspace *vm1, vm_ooffset_t *fork_charge)
 
 	return (vm2);
 }
+
+struct vmspace *
+vmspace_fork(struct vmspace *vm1, vm_ooffset_t *fork_charge)
+{
+
+	return (vmspace_fork_impl(vm1, fork_charge, NULL, 0));
+}
+
+#ifdef SIX
+struct vmspace *
+vmspace_fork_six(struct vmspace *vm1, vm_ooffset_t *fork_charge,
+    struct six_domain *domain, uint64_t generation)
+{
+
+	KASSERT(domain != NULL && generation != 0,
+	    ("invalid SIX vmspace fork owner"));
+	return (vmspace_fork_impl(vm1, fork_charge, domain, generation));
+}
+
+void
+vmspace_six_bind(struct vmspace *vmspace, struct six_domain *domain,
+    uint64_t generation)
+{
+	struct six_domain *previous;
+
+	KASSERT(vmspace != NULL && refcount_load(&vmspace->vm_refcnt) == 1,
+	    ("binding a shared SIX vmspace"));
+	KASSERT((domain == NULL) == (generation == 0),
+	    ("invalid SIX vmspace owner"));
+	if (domain != NULL)
+		six_domain_hold(domain);
+	previous = vmspace->vm_map.six_domain;
+	vmspace->vm_map.six_domain = domain;
+	vmspace->vm_map.six_domain_generation = generation;
+	if (previous != NULL)
+		six_domain_drop(previous);
+}
+#endif
 
 /*
  * Create a process's stack for exec_new_vmspace().  This function is never
@@ -5291,8 +5468,15 @@ RetryLookupLocked:
 				entry->cred = cred;
 			}
 			eobject = entry->object.vm_object;
-			vm_object_shadow(&entry->object.vm_object,
-			    &entry->offset, size, entry->cred, false);
+#ifdef SIX
+			if (map->six_domain != NULL)
+				vm_object_shadow_six(&entry->object.vm_object,
+				    &entry->offset, size, entry->cred, false,
+				    map->six_domain, map->six_domain_generation);
+			else
+#endif
+				vm_object_shadow(&entry->object.vm_object,
+				    &entry->offset, size, entry->cred, false);
 			if (eobject == entry->object.vm_object) {
 				/*
 				 * The object was not shadowed.
@@ -5319,8 +5503,15 @@ RetryLookupLocked:
 	if (entry->object.vm_object == NULL && !vm_map_is_system(map)) {
 		if (vm_map_lock_upgrade(map))
 			goto RetryLookup;
-		entry->object.vm_object = vm_object_allocate_anon(atop(size),
-		    NULL, entry->cred);
+#ifdef SIX
+		if (map->six_domain != NULL)
+			entry->object.vm_object = vm_object_allocate_anon_six(
+			    atop(size), NULL, entry->cred, map->six_domain,
+			    map->six_domain_generation);
+		else
+#endif
+			entry->object.vm_object = vm_object_allocate_anon(atop(size),
+			    NULL, entry->cred);
 		entry->offset = 0;
 		entry->cred = NULL;
 		vm_map_lock_downgrade(map);

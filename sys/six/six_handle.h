@@ -46,6 +46,7 @@ void	six_handle_compat_onexec_cred(struct proc *, struct image_params *);
 void	six_handle_compat_onexec_commit(struct proc *, struct image_params *);
 void	six_handle_compat_onexit(struct proc *);
 void	six_handle_onexit(struct proc *);
+void	six_handle_onreap(struct proc *);
 int	six_handle_fork_check(struct thread *);
 int	six_setid_allowed(struct thread *, struct image_params *);
 void	six_set_syscall_retval(struct thread *, int);

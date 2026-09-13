@@ -47,9 +47,8 @@ static MALLOC_DEFINE(M_SIX_DOMAIN, "six_domain", "SIX MTS domain control");
 
 /*
  * The successor slot is single use.  It is reserved under the domain lock
- * before the successor record is allocated and is only closed once that
- * allocation has succeeded, so a failed attempt hands the slot back to a
- * later caller while a successful one closes it for good.
+ * before allocation and remains reserved until publication commits.  Abort
+ * returns the slot to a later caller; commit closes it for good.
  */
 enum six_domain_successor_state {
 	SIX_DOMAIN_SUCCESSOR_FREE = 0,
@@ -68,6 +67,9 @@ struct six_domain {
 	uint64_t	sdm_controller_cookie;
 	uint64_t	sdm_request_nonce;
 	struct six_grant_set *sdm_grant_set;
+	struct six_domain_charge *sdm_owner_charge;
+	struct six_domain *sdm_predecessor;
+	struct six_domain *sdm_successor_record;
 	six_domain_release_fn *sdm_release;
 	void		*sdm_release_arg;
 	uint64_t	sdm_used[SIX_DOMAIN_CHARGE_COUNT];
@@ -155,10 +157,13 @@ void
 six_domain_drop(struct six_domain *domain)
 {
 	struct six_grant_set *grant_set;
+	struct six_domain_charge *owner_charge;
 	u_int class;
 
 	if (!refcount_release(&domain->sdm_refs))
 		return;
+	if (domain->sdm_predecessor != NULL)
+		(void)six_domain_successor_abort(domain);
 	for (class = 0; class < SIX_DOMAIN_CHARGE_COUNT; class++)
 		KASSERT(domain->sdm_used[class] == 0,
 		    ("SIX domain freed with an outstanding charge"));
@@ -168,11 +173,13 @@ six_domain_drop(struct six_domain *domain)
 	KASSERT(TAILQ_EMPTY(&domain->sdm_requests),
 	    ("SIX domain freed with linked requests"));
 	grant_set = domain->sdm_grant_set;
+	owner_charge = domain->sdm_owner_charge;
 	domain->sdm_grant_set = NULL;
 	cv_destroy(&domain->sdm_drain);
 	mtx_destroy(&domain->sdm_lock);
 	free(domain, M_SIX_DOMAIN);
 	mac_six_grant_set_drop(grant_set);
+	six_domain_charge_release(owner_charge);
 }
 
 uint64_t
@@ -334,6 +341,55 @@ six_domain_controller_check(const struct six_domain_controller *controller,
 }
 
 int
+six_domain_create(const struct six_domain_controller *controller,
+    const struct six_domain_config *config, struct six_domain **domainp,
+    struct six_domain_controller *child_controller)
+{
+	struct six_domain_effect effect;
+	struct six_domain_charge *charge;
+	struct six_domain *owner, *domain;
+	int error;
+
+	if (config == NULL || domainp == NULL || child_controller == NULL ||
+	    child_controller == controller)
+		return (EINVAL);
+	*domainp = NULL;
+	error = six_domain_controller_resolve(controller,
+	    SIX_DOMAIN_RIGHT_CREATE, &owner);
+	if (error != 0)
+		return (error);
+	if (config->sdc_id == owner->sdm_id ||
+	    config->sdc_grant_set == owner->sdm_grant_set)
+		return (EINVAL);
+	error = six_domain_effect_enter(owner, owner->sdm_generation,
+	    six_domain_policy_epoch(owner), &effect);
+	if (error != 0)
+		return (error);
+	error = six_domain_charge_try_acquire(owner, SIX_DOMAIN_CHARGE_MEMORY,
+	    sizeof(*domain), owner->sdm_generation, &charge);
+	if (error != 0)
+		goto out;
+	domain = six_domain_alloc(config);
+	if (domain == NULL) {
+		six_domain_charge_release(charge);
+		error = EINVAL;
+		goto out;
+	}
+	domain->sdm_owner_charge = charge;
+	/* Only bootstrap controllers create domains; children cannot nest. */
+	error = six_domain_controller_bind(domain,
+	    SIX_DOMAIN_RIGHTS_CONTROLLER & ~SIX_DOMAIN_RIGHT_CREATE,
+	    child_controller);
+	if (error != 0)
+		six_domain_drop(domain);
+	else
+		*domainp = domain;
+out:
+	six_domain_effect_exit(&effect);
+	return (error);
+}
+
+int
 six_domain_epoch_precheck(const struct six_domain_controller *controller,
     uint64_t policy_epoch)
 {
@@ -351,7 +407,8 @@ six_domain_epoch_precheck(const struct six_domain_controller *controller,
 		error = ECANCELED;
 	else if (policy_epoch <= domain->sdm_policy_epoch)
 		error = ESTALE;
-	else if (domain->sdm_active_effects != 0 || domain->sdm_epoch_retiring)
+	else if (domain->sdm_active_effects != 0 || domain->sdm_epoch_retiring ||
+	    domain->sdm_predecessor != NULL)
 		error = EBUSY;
 	else
 		error = mac_six_grant_set_epoch_check(domain->sdm_grant_set,
@@ -376,34 +433,42 @@ six_domain_advance_epoch(const struct six_domain_controller *controller,
 	mtx_lock(&domain->sdm_lock);
 	if (domain->sdm_state != SIX_DOMAIN_ACTIVE)
 		error = ECANCELED;
-	else if (domain->sdm_epoch_retiring)
+	else if (domain->sdm_epoch_retiring || domain->sdm_predecessor != NULL)
 		error = EBUSY;
-	else if (policy_epoch == domain->sdm_policy_epoch)
-		error = 0;
-	else if (policy_epoch < domain->sdm_policy_epoch)
+	else if (policy_epoch == domain->sdm_policy_epoch) {
+		mtx_unlock(&domain->sdm_lock);
+		return (0);
+	} else if (policy_epoch < domain->sdm_policy_epoch)
 		error = ESTALE;
 	else if (domain->sdm_active_effects != 0)
 		error = EBUSY;
-	else {
-		error = mac_six_grant_set_advance_epoch(domain->sdm_grant_set,
-		    policy_epoch);
-		if (error == 0)
-			atomic_store_rel_64(&domain->sdm_policy_epoch,
-			    policy_epoch);
-	}
+	else
+		error = 0;
 	if (error == 0)
 		domain->sdm_epoch_retiring = true;
 	mtx_unlock(&domain->sdm_lock);
+	if (error != 0)
+		return (error);
+
+	/* Resource revocation may sleep or release domain charges. */
+	error = mac_six_grant_set_advance_epoch(domain->sdm_grant_set,
+	    policy_epoch);
+	if (error == 0) {
+		mtx_lock(&domain->sdm_lock);
+		atomic_store_rel_64(&domain->sdm_policy_epoch, policy_epoch);
+		mtx_unlock(&domain->sdm_lock);
+	}
 #ifndef SIX_DOMAIN_HOST_HARNESS
 	if (error == 0)
 		six_channel_retire(domain, policy_epoch);
 #endif
-	if (error == 0) {
-		mtx_lock(&domain->sdm_lock);
-		domain->sdm_epoch_retiring = false;
-		cv_broadcast(&domain->sdm_drain);
-		mtx_unlock(&domain->sdm_lock);
-	}
+	mtx_lock(&domain->sdm_lock);
+	domain->sdm_epoch_retiring = false;
+	cv_broadcast(&domain->sdm_drain);
+	mtx_unlock(&domain->sdm_lock);
+#ifndef SIX_DOMAIN_HOST_HARNESS
+	six_wait_notify(domain);
+#endif
 	return (error);
 }
 
@@ -521,18 +586,18 @@ six_domain_quarantine(struct six_domain *domain)
  * One DEAD record yields at most one successor.  The check and the claim are
  * a single critical section that leaves the slot RESERVED, so a racing caller
  * observes the claim rather than the pre-claim state and is refused.  The
- * slot is only closed after the successor record exists; a caller that fails
- * validation before claiming, or whose allocation is refused afterwards,
- * leaves the slot exactly as it found it, so a corrected retry can still win
- * it.  EEXIST therefore means the one successor was handed out and is final,
+ * slot closes only when publication commits.  Failed validation, allocation,
+ * or publication leaves the slot available after abort.  EEXIST therefore
+ * means the one successor was committed and is final,
  * while EBUSY means the record is still in use or another caller holds the
  * claim, and is safe to retry.
  */
 int
-six_domain_successor(const struct six_domain_controller *controller,
+six_domain_successor_prepare(const struct six_domain_controller *controller,
     const struct six_domain_config *config, struct six_domain **successorp)
 {
-	struct six_domain *domain, *successor;
+	struct six_domain_charge *charge;
+	struct six_domain *domain, *owner, *successor;
 	u_int class;
 	int error;
 
@@ -544,7 +609,8 @@ six_domain_successor(const struct six_domain_controller *controller,
 		return (EINVAL);
 	*successorp = NULL;
 	if (config->sdc_id == domain->sdm_id ||
-	    config->sdc_generation <= domain->sdm_generation)
+	    config->sdc_generation <= domain->sdm_generation ||
+	    config->sdc_grant_set == domain->sdm_grant_set)
 		return (EINVAL);
 	mtx_lock(&domain->sdm_lock);
 	if (domain->sdm_successor == SIX_DOMAIN_SUCCESSOR_TAKEN)
@@ -552,6 +618,8 @@ six_domain_successor(const struct six_domain_controller *controller,
 	else if (domain->sdm_successor == SIX_DOMAIN_SUCCESSOR_RESERVED)
 		error = EBUSY;
 	else if (domain->sdm_state != SIX_DOMAIN_DEAD)
+		error = EBUSY;
+	else if (domain->sdm_predecessor != NULL)
 		error = EBUSY;
 	else if (domain->sdm_active_effects != 0 ||
 	    domain->sdm_pending_requests != 0)
@@ -571,24 +639,113 @@ six_domain_successor(const struct six_domain_controller *controller,
 		if (domain->sdm_used[class] != 0)
 			error = EBUSY;
 	}
-	if (error == 0)
+	if (error == 0) {
 		domain->sdm_successor = SIX_DOMAIN_SUCCESSOR_RESERVED;
+		six_domain_hold(domain);
+	}
 	mtx_unlock(&domain->sdm_lock);
 	if (error != 0)
 		return (error);
 
-	successor = six_domain_alloc(config);
+	charge = NULL;
+	successor = NULL;
+	if (domain->sdm_owner_charge != NULL) {
+		owner = domain->sdm_owner_charge->sdg_domain;
+		error = six_domain_charge_try_acquire(owner,
+		    SIX_DOMAIN_CHARGE_MEMORY, sizeof(*successor),
+		    owner->sdm_generation, &charge);
+	}
+	if (error == 0) {
+		successor = six_domain_alloc(config);
+		if (successor == NULL) {
+			six_domain_charge_release(charge);
+			error = EINVAL;
+		} else
+			successor->sdm_owner_charge = charge;
+	}
 
 	mtx_lock(&domain->sdm_lock);
 	KASSERT(domain->sdm_successor == SIX_DOMAIN_SUCCESSOR_RESERVED,
 	    ("SIX domain successor claim was taken from under its owner"));
-	domain->sdm_successor = successor != NULL ?
-	    SIX_DOMAIN_SUCCESSOR_TAKEN : SIX_DOMAIN_SUCCESSOR_FREE;
+	if (successor != NULL) {
+		successor->sdm_predecessor = domain;
+		domain->sdm_successor_record = successor;
+	} else
+		domain->sdm_successor = SIX_DOMAIN_SUCCESSOR_FREE;
 	mtx_unlock(&domain->sdm_lock);
-	if (successor == NULL)
-		return (EINVAL);
+	if (successor == NULL) {
+		six_domain_drop(domain);
+		return (error);
+	}
 	*successorp = successor;
 	return (0);
+}
+
+static int
+six_domain_successor_finish(struct six_domain *successor, bool commit)
+{
+	struct six_domain *domain;
+
+	if (successor == NULL)
+		return (EINVAL);
+	mtx_lock(&successor->sdm_lock);
+	domain = successor->sdm_predecessor;
+	if (domain == NULL) {
+		mtx_unlock(&successor->sdm_lock);
+		return (EALREADY);
+	}
+	if (commit && successor->sdm_state != SIX_DOMAIN_ACTIVE) {
+		mtx_unlock(&successor->sdm_lock);
+		return (ECANCELED);
+	}
+	mtx_lock(&domain->sdm_lock);
+	KASSERT(domain->sdm_successor == SIX_DOMAIN_SUCCESSOR_RESERVED &&
+	    domain->sdm_successor_record == successor,
+	    ("SIX successor lost its publication reservation"));
+	domain->sdm_successor = commit ? SIX_DOMAIN_SUCCESSOR_TAKEN :
+	    SIX_DOMAIN_SUCCESSOR_FREE;
+	domain->sdm_successor_record = NULL;
+	successor->sdm_predecessor = NULL;
+	if (!commit && successor->sdm_state == SIX_DOMAIN_ACTIVE)
+		successor->sdm_state = SIX_DOMAIN_REVOKING;
+	mtx_unlock(&domain->sdm_lock);
+	mtx_unlock(&successor->sdm_lock);
+#ifndef SIX_DOMAIN_HOST_HARNESS
+	six_wait_notify(successor);
+#endif
+	six_domain_drop(domain);
+	return (0);
+}
+
+int
+six_domain_successor_commit(struct six_domain *successor)
+{
+
+	return (six_domain_successor_finish(successor, true));
+}
+
+int
+six_domain_successor_abort(struct six_domain *successor)
+{
+
+	return (six_domain_successor_finish(successor, false));
+}
+
+int
+six_domain_successor(const struct six_domain_controller *controller,
+    const struct six_domain_config *config, struct six_domain **successorp)
+{
+	int error;
+
+	error = six_domain_successor_prepare(controller, config, successorp);
+	if (error != 0)
+		return (error);
+	error = six_domain_successor_commit(*successorp);
+	if (error != 0) {
+		six_domain_drop(*successorp);
+		*successorp = NULL;
+	}
+	return (error);
 }
 
 static int
@@ -611,6 +768,8 @@ six_domain_charge_acquire_flags(struct six_domain *domain,
 		error = ECANCELED;
 	else if (domain->sdm_generation != generation)
 		error = ESTALE;
+	else if (domain->sdm_epoch_retiring || domain->sdm_predecessor != NULL)
+		error = EAGAIN;
 	else if (amount > UINT64_MAX - domain->sdm_used[class] ||
 	    domain->sdm_used[class] + amount > domain->sdm_limit[class])
 		error = EDQUOT;
@@ -710,6 +869,8 @@ six_domain_effect_enter(struct six_domain *domain, uint64_t generation,
 		error = ESTALE;
 	else if (domain->sdm_active_effects == ~0U)
 		error = EOVERFLOW;
+	else if (domain->sdm_epoch_retiring || domain->sdm_predecessor != NULL)
+		error = EAGAIN;
 	else {
 		domain->sdm_active_effects++;
 		effect->sde_domain = domain;
@@ -757,6 +918,8 @@ six_domain_request_begin(struct six_domain *domain, uint64_t generation,
 		error = ESTALE;
 	else if (domain->sdm_pending_requests == ~0U)
 		error = EOVERFLOW;
+	else if (domain->sdm_epoch_retiring || domain->sdm_predecessor != NULL)
+		error = EAGAIN;
 	else if (domain->sdm_used[SIX_DOMAIN_CHARGE_REQUEST] >=
 	    domain->sdm_limit[SIX_DOMAIN_CHARGE_REQUEST])
 		error = EDQUOT;
@@ -839,6 +1002,10 @@ six_domain_request_complete(struct six_domain *domain,
 	if (domain == NULL || request == NULL)
 		return (EINVAL);
 	mtx_lock(&domain->sdm_lock);
+	if (domain->sdm_epoch_retiring) {
+		mtx_unlock(&domain->sdm_lock);
+		return (EAGAIN);
+	}
 	error = six_domain_request_claim(domain, request);
 	if (error != 0) {
 		mtx_unlock(&domain->sdm_lock);
@@ -897,6 +1064,8 @@ six_domain_decision_admit(struct six_domain *domain,
 	    decision->sdd_generation != domain->sdm_generation ||
 	    decision->sdd_policy_epoch != domain->sdm_policy_epoch)
 		error = ESTALE;
+	else if (domain->sdm_epoch_retiring || domain->sdm_predecessor != NULL)
+		error = EAGAIN;
 	else
 		error = 0;
 	mtx_unlock(&domain->sdm_lock);

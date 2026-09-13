@@ -48,6 +48,35 @@ SIX_ASSERT_OFFSET(struct six_handle_info, shi_grant_generation,
     SIX_HANDLE_INFO_GRANT_GEN_OFFSET);
 SIX_ASSERT_OFFSET(struct six_handle_info, shi_reserved,
     SIX_HANDLE_INFO_RESERVED_OFFSET);
+SIX_ASSERT_SIZE(struct six_network_import_desc,
+    SIX_NETWORK_IMPORT_DESC_SIZE);
+SIX_ASSERT_OFFSET(struct six_network_import_desc, sni_resolution,
+    SIX_NETWORK_IMPORT_RESOLUTION_OFFSET);
+SIX_ASSERT_SIZE(struct six_resolution_import_desc,
+    SIX_RESOLUTION_IMPORT_DESC_SIZE);
+SIX_ASSERT_OFFSET(struct six_resolution_import_desc, sri_source_fd,
+    SIX_RESOLUTION_IMPORT_FD_OFFSET);
+SIX_ASSERT_OFFSET(struct six_resolution_import_desc, sri_rights,
+    SIX_RESOLUTION_IMPORT_RIGHTS_OFFSET);
+SIX_ASSERT_OFFSET(struct six_resolution_import_desc, sri_source_task,
+    SIX_RESOLUTION_IMPORT_SOURCE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_resolution_import_desc, sri_target_task,
+    SIX_RESOLUTION_IMPORT_TARGET_OFFSET);
+SIX_ASSERT_OFFSET(struct six_resolution_import_desc, sri_response,
+    SIX_RESOLUTION_IMPORT_RESPONSE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_resolution_import_desc, sri_name_hash,
+    SIX_RESOLUTION_IMPORT_NAME_OFFSET);
+SIX_ASSERT_OFFSET(struct six_resolution_import_desc, sri_reserved,
+    SIX_RESOLUTION_IMPORT_RESERVED_OFFSET);
+SIX_ASSERT_SIZE(struct six_resolution_info, SIX_RESOLUTION_INFO_SIZE);
+SIX_ASSERT_OFFSET(struct six_resolution_info, sri_handle,
+    SIX_RESOLUTION_INFO_HANDLE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_resolution_info, sri_endpoint,
+    SIX_RESOLUTION_INFO_ENDPOINT_OFFSET);
+SIX_ASSERT_OFFSET(struct six_resolution_info, sri_scope_hash,
+    SIX_RESOLUTION_INFO_SCOPE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_resolution_info, sri_reserved,
+    SIX_RESOLUTION_INFO_RESERVED_OFFSET);
 SIX_ASSERT_SIZE(struct six_file_io_desc, SIX_FILE_IO_DESC_SIZE);
 SIX_ASSERT_OFFSET(struct six_file_io_desc, sfi_size,
     SIX_FILE_IO_SIZE_OFFSET);
@@ -84,7 +113,114 @@ SIX_ASSERT_OFFSET(struct six_file_info, sfi_policy_epoch,
     SIX_FILE_INFO_EPOCH_OFFSET);
 SIX_ASSERT_OFFSET(struct six_file_info, sfi_reserved,
     SIX_FILE_INFO_RESERVED_OFFSET);
+SIX_ASSERT_SIZE(struct six_state_freeze_desc, SIX_STATE_FREEZE_DESC_SIZE);
+SIX_ASSERT_OFFSET(struct six_state_freeze_desc, sfd_expected_revision,
+    SIX_STATE_FREEZE_REVISION_OFFSET);
+SIX_ASSERT_OFFSET(struct six_state_freeze_desc, sfd_transaction_id,
+    SIX_STATE_FREEZE_TRANSACTION_OFFSET);
+SIX_ASSERT_SIZE(struct six_state_activate_desc,
+    SIX_STATE_ACTIVATE_DESC_SIZE);
+SIX_ASSERT_OFFSET(struct six_state_activate_desc, sad_image,
+    SIX_STATE_ACTIVATE_IMAGE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_state_activate_desc, sad_expected_revision,
+    SIX_STATE_ACTIVATE_REVISION_OFFSET);
+SIX_ASSERT_OFFSET(struct six_state_activate_desc, sad_transaction_id,
+    SIX_STATE_ACTIVATE_TRANSACTION_OFFSET);
+SIX_ASSERT_SIZE(struct six_state_grant_desc, SIX_STATE_GRANT_DESC_SIZE);
+SIX_ASSERT_OFFSET(struct six_state_grant_desc, sgd_target,
+    SIX_STATE_GRANT_TARGET_OFFSET);
+SIX_ASSERT_OFFSET(struct six_state_grant_desc, sgd_rights,
+    SIX_STATE_GRANT_RIGHTS_OFFSET);
+SIX_ASSERT_OFFSET(struct six_state_grant_desc, sgd_expected_revision,
+    SIX_STATE_GRANT_REVISION_OFFSET);
+SIX_ASSERT_SIZE(struct six_state_receipt, SIX_STATE_RECEIPT_SIZE);
+SIX_ASSERT_OFFSET(struct six_state_receipt, sr_state_id,
+    SIX_STATE_RECEIPT_STATE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_state_receipt, sr_revision,
+    SIX_STATE_RECEIPT_REVISION_OFFSET);
+SIX_ASSERT_OFFSET(struct six_state_receipt, sr_file_system,
+    SIX_STATE_RECEIPT_FSID_OFFSET);
+SIX_ASSERT_OFFSET(struct six_state_receipt, sr_file_id,
+    SIX_STATE_RECEIPT_FILE_ID_OFFSET);
+SIX_ASSERT_OFFSET(struct six_state_receipt, sr_file_generation,
+    SIX_STATE_RECEIPT_FILE_GEN_OFFSET);
+SIX_ASSERT_OFFSET(struct six_state_receipt, sr_file_size,
+    SIX_STATE_RECEIPT_FILE_SIZE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_state_receipt, sr_mtime_seconds,
+    SIX_STATE_RECEIPT_MTIME_SEC_OFFSET);
+SIX_ASSERT_OFFSET(struct six_state_receipt, sr_mtime_nanoseconds,
+    SIX_STATE_RECEIPT_MTIME_NSEC_OFFSET);
+SIX_ASSERT_OFFSET(struct six_state_receipt, sr_phase,
+    SIX_STATE_RECEIPT_PHASE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_state_receipt, sr_transaction_id,
+    SIX_STATE_RECEIPT_TRANSACTION_OFFSET);
+SIX_ASSERT_OFFSET(struct six_state_receipt, sr_digest,
+    SIX_STATE_RECEIPT_DIGEST_OFFSET);
+SIX_ASSERT_OFFSET(struct six_state_receipt, sr_application_id,
+    SIX_STATE_RECEIPT_APPLICATION_OFFSET);
+SIX_ASSERT_OFFSET(struct six_state_receipt, sr_release_id,
+    SIX_STATE_RECEIPT_RELEASE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_state_receipt, sr_reserved,
+    SIX_STATE_RECEIPT_RESERVED_OFFSET);
 SIX_ASSERT_SIZE(struct six_task_info, SIX_TASK_INFO_SIZE);
+SIX_ASSERT_SIZE(struct six_domain_info, SIX_DOMAIN_INFO_SIZE);
+SIX_ASSERT_SIZE(struct six_domain_create_desc, SIX_DOMAIN_CREATE_DESC_SIZE);
+SIX_ASSERT_SIZE(struct six_domain_token, SIX_DOMAIN_TOKEN_SIZE);
+SIX_ASSERT_SIZE(struct six_domain_launch_desc, SIX_DOMAIN_LAUNCH_DESC_SIZE);
+SIX_ASSERT_SIZE(struct six_domain_control_desc, SIX_DOMAIN_CONTROL_DESC_SIZE);
+SIX_ASSERT_SIZE(struct six_memory_create_desc, SIX_MEMORY_CREATE_DESC_SIZE);
+SIX_ASSERT_SIZE(struct six_memory_map_desc, SIX_MEMORY_MAP_DESC_SIZE);
+SIX_ASSERT_SIZE(struct six_memory_range_desc, SIX_MEMORY_RANGE_DESC_SIZE);
+SIX_ASSERT_SIZE(struct six_thread_create_desc, SIX_THREAD_CREATE_DESC_SIZE);
+SIX_ASSERT_SIZE(struct six_thread_info, SIX_THREAD_INFO_SIZE);
+SIX_ASSERT_SIZE(struct six_device_io_desc, SIX_DEVICE_IO_DESC_SIZE);
+SIX_ASSERT_SIZE(struct six_device_control_desc, SIX_DEVICE_CONTROL_DESC_SIZE);
+SIX_ASSERT_SIZE(struct six_device_poll_info, SIX_DEVICE_POLL_INFO_SIZE);
+SIX_ASSERT_SIZE(struct six_device_map_desc, SIX_DEVICE_MAP_DESC_SIZE);
+SIX_ASSERT_OFFSET(struct six_thread_create_desc, stc_size,
+    SIX_THREAD_CREATE_SIZE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_thread_create_desc, stc_flags,
+    SIX_THREAD_CREATE_FLAGS_OFFSET);
+SIX_ASSERT_OFFSET(struct six_thread_create_desc, stc_entry,
+    SIX_THREAD_CREATE_ENTRY_OFFSET);
+SIX_ASSERT_OFFSET(struct six_thread_create_desc, stc_argument,
+    SIX_THREAD_CREATE_ARGUMENT_OFFSET);
+SIX_ASSERT_OFFSET(struct six_thread_create_desc, stc_stack,
+    SIX_THREAD_CREATE_STACK_OFFSET);
+SIX_ASSERT_OFFSET(struct six_thread_create_desc, stc_stack_address,
+    SIX_THREAD_CREATE_STACK_ADDRESS_OFFSET);
+SIX_ASSERT_OFFSET(struct six_thread_create_desc, stc_stack_length,
+    SIX_THREAD_CREATE_STACK_LENGTH_OFFSET);
+SIX_ASSERT_OFFSET(struct six_thread_create_desc, stc_tcb,
+    SIX_THREAD_CREATE_TCB_OFFSET);
+SIX_ASSERT_OFFSET(struct six_thread_create_desc, stc_tcb_address,
+    SIX_THREAD_CREATE_TCB_ADDRESS_OFFSET);
+SIX_ASSERT_OFFSET(struct six_thread_create_desc, stc_tcb_length,
+    SIX_THREAD_CREATE_TCB_LENGTH_OFFSET);
+SIX_ASSERT_OFFSET(struct six_thread_create_desc, stc_reserved,
+    SIX_THREAD_CREATE_RESERVED_OFFSET);
+SIX_ASSERT_OFFSET(struct six_thread_info, sti_size,
+    SIX_THREAD_INFO_SIZE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_thread_info, sti_flags,
+    SIX_THREAD_INFO_FLAGS_OFFSET);
+SIX_ASSERT_OFFSET(struct six_thread_info, sti_id,
+    SIX_THREAD_INFO_ID_OFFSET);
+SIX_ASSERT_OFFSET(struct six_thread_info, sti_value,
+    SIX_THREAD_INFO_VALUE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_domain_info, sdi_size,
+    SIX_DOMAIN_INFO_SIZE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_domain_info, sdi_state,
+    SIX_DOMAIN_INFO_STATE_OFFSET);
+SIX_ASSERT_OFFSET(struct six_domain_info, sdi_id,
+    SIX_DOMAIN_INFO_ID_OFFSET);
+SIX_ASSERT_OFFSET(struct six_domain_info, sdi_generation,
+    SIX_DOMAIN_INFO_GENERATION_OFFSET);
+SIX_ASSERT_OFFSET(struct six_domain_info, sdi_policy_epoch,
+    SIX_DOMAIN_INFO_EPOCH_OFFSET);
+SIX_ASSERT_OFFSET(struct six_domain_info, sdi_used,
+    SIX_DOMAIN_INFO_USED_OFFSET);
+SIX_ASSERT_OFFSET(struct six_domain_info, sdi_limit,
+    SIX_DOMAIN_INFO_LIMIT_OFFSET);
 SIX_ASSERT_OFFSET(struct six_task_info, sti_size, SIX_TASK_INFO_SIZE_OFFSET);
 SIX_ASSERT_OFFSET(struct six_task_info, sti_flags,
     SIX_TASK_INFO_FLAGS_OFFSET);
@@ -216,6 +352,8 @@ SIX_ASSERT_OFFSET(struct six_sxi_admit_desc, sad_release_id,
     SIX_SXI_ADMIT_RELEASE_ID_OFFSET);
 SIX_ASSERT_OFFSET(struct six_sxi_admit_desc, sad_reserved,
     SIX_SXI_ADMIT_RESERVED_OFFSET);
+SIX_ASSERT_OFFSET(struct six_sxi_admit_desc, sad_publisher_identity,
+    SIX_SXI_ADMIT_PUBLISHER_IDENTITY_OFFSET);
 
 six_status_t
 six_abi_query(struct six_abi_info *info)
@@ -326,6 +464,224 @@ six_task_query(struct six_task_info *info)
 
 	return (__six_syscall4(SIX_SYS_six_task_query,
 	    (uint64_t)(uintptr_t)info, SIX_TASK_INFO_SIZE, 0, 0, 0));
+}
+
+six_status_t
+six_domain_query(struct six_domain_info *info)
+{
+
+	return (__six_syscall4(SIX_SYS_six_domain_query,
+	    (uint64_t)(uintptr_t)info, SIX_DOMAIN_INFO_SIZE, 0, 0, 0));
+}
+
+six_status_t
+six_domain_budget(uint32_t resource, uint64_t limit)
+{
+
+	return (__six_syscall4(SIX_SYS_six_domain_budget,
+	    resource, limit, 0, 0, 0));
+}
+
+six_status_t
+six_domain_create(const struct six_domain_create_desc *desc,
+    struct six_domain_token *domain)
+{
+
+	return (__six_syscall4(SIX_SYS_six_domain_create,
+	    (uint64_t)(uintptr_t)desc, SIX_DOMAIN_CREATE_DESC_SIZE,
+	    (uint64_t)(uintptr_t)domain, 0, 0));
+}
+
+six_status_t
+six_domain_successor(const struct six_domain_token *predecessor,
+    const struct six_domain_create_desc *desc, struct six_domain_token *domain)
+{
+
+	return (__six_syscall4(SIX_SYS_six_domain_successor,
+	    (uint64_t)(uintptr_t)predecessor, (uint64_t)(uintptr_t)desc,
+	    SIX_DOMAIN_CREATE_DESC_SIZE, (uint64_t)(uintptr_t)domain, 0));
+}
+
+six_status_t
+six_domain_launch(const struct six_domain_launch_desc *desc,
+    struct six_handle *task, struct six_handle *image, uint64_t *role)
+{
+
+	return (__six_syscall4(SIX_SYS_six_domain_launch,
+	    (uint64_t)(uintptr_t)desc, SIX_DOMAIN_LAUNCH_DESC_SIZE,
+	    (uint64_t)(uintptr_t)task, (uint64_t)(uintptr_t)image, role));
+}
+
+six_status_t
+six_domain_control(const struct six_domain_control_desc *desc,
+    struct six_domain_info *info)
+{
+
+	return (__six_syscall4(SIX_SYS_six_domain_control,
+	    (uint64_t)(uintptr_t)desc, SIX_DOMAIN_CONTROL_DESC_SIZE,
+	    (uint64_t)(uintptr_t)info, 0, 0));
+}
+
+six_status_t
+six_memory_create(const struct six_memory_create_desc *desc,
+    struct six_handle *memory)
+{
+
+	return (__six_syscall4(SIX_SYS_six_memory_create,
+	    (uint64_t)(uintptr_t)desc, SIX_MEMORY_CREATE_DESC_SIZE,
+	    (uint64_t)(uintptr_t)memory, 0, 0));
+}
+
+six_status_t
+six_memory_map(const struct six_memory_map_desc *desc, uint64_t *address)
+{
+
+	return (__six_syscall4(SIX_SYS_six_memory_map,
+	    (uint64_t)(uintptr_t)desc, SIX_MEMORY_MAP_DESC_SIZE,
+	    (uint64_t)(uintptr_t)address, 0, 0));
+}
+
+six_status_t
+six_memory_protect(const struct six_memory_range_desc *desc)
+{
+
+	return (__six_syscall4(SIX_SYS_six_memory_protect,
+	    (uint64_t)(uintptr_t)desc, SIX_MEMORY_RANGE_DESC_SIZE, 0, 0, 0));
+}
+
+six_status_t
+six_memory_unmap(const struct six_memory_range_desc *desc)
+{
+
+	return (__six_syscall4(SIX_SYS_six_memory_unmap,
+	    (uint64_t)(uintptr_t)desc, SIX_MEMORY_RANGE_DESC_SIZE, 0, 0, 0));
+}
+
+six_status_t
+six_thread_create(const struct six_thread_create_desc *desc,
+    struct six_handle *thread)
+{
+
+	return (__six_syscall4(SIX_SYS_six_thread_create,
+	    (uint64_t)(uintptr_t)desc, SIX_THREAD_CREATE_DESC_SIZE,
+	    (uint64_t)(uintptr_t)thread, 0, 0));
+}
+
+six_status_t
+six_thread_join(const struct six_handle *thread, struct six_thread_info *info)
+{
+
+	return (__six_syscall4(SIX_SYS_six_thread_join,
+	    (uint64_t)(uintptr_t)thread, (uint64_t)(uintptr_t)info,
+	    SIX_THREAD_INFO_SIZE, 0, 0));
+}
+
+__attribute__((noreturn)) void
+six_thread_exit(uint64_t value)
+{
+
+	(void)__six_syscall4(SIX_SYS_six_thread_exit, value, 0, 0, 0, 0);
+	__builtin_trap();
+}
+
+six_status_t
+six_device_read(const struct six_handle *device,
+    struct six_device_io_desc *io)
+{
+
+	return (__six_syscall4(SIX_SYS_six_device_read,
+	    (uint64_t)(uintptr_t)device, (uint64_t)(uintptr_t)io,
+	    SIX_DEVICE_IO_DESC_SIZE, 0, 0));
+}
+
+six_status_t
+six_device_write(const struct six_handle *device,
+    struct six_device_io_desc *io)
+{
+
+	return (__six_syscall4(SIX_SYS_six_device_write,
+	    (uint64_t)(uintptr_t)device, (uint64_t)(uintptr_t)io,
+	    SIX_DEVICE_IO_DESC_SIZE, 0, 0));
+}
+
+six_status_t
+six_device_control(const struct six_handle *device,
+    struct six_device_control_desc *control)
+{
+
+	return (__six_syscall4(SIX_SYS_six_device_control,
+	    (uint64_t)(uintptr_t)device, (uint64_t)(uintptr_t)control,
+	    SIX_DEVICE_CONTROL_DESC_SIZE, 0, 0));
+}
+
+six_status_t
+six_device_poll(const struct six_handle *device,
+    struct six_device_poll_info *info)
+{
+
+	return (__six_syscall4(SIX_SYS_six_device_poll,
+	    (uint64_t)(uintptr_t)device, (uint64_t)(uintptr_t)info,
+	    SIX_DEVICE_POLL_INFO_SIZE, 0, 0));
+}
+
+six_status_t
+six_device_map(const struct six_handle *device,
+    const struct six_device_map_desc *desc, uint64_t *address)
+{
+
+	return (__six_syscall4(SIX_SYS_six_device_map,
+	    (uint64_t)(uintptr_t)device, (uint64_t)(uintptr_t)desc,
+	    SIX_DEVICE_MAP_DESC_SIZE, (uint64_t)(uintptr_t)address, 0));
+}
+
+six_status_t
+six_broker_device_scope(const struct six_handle *source, int fd,
+    struct six_device_scope_info *info)
+{
+
+	return (__six_syscall4(SIX_SYS_six_broker_device_scope,
+	    (uint64_t)(uintptr_t)source, (uint64_t)fd,
+	    (uint64_t)(uintptr_t)info, SIX_DEVICE_SCOPE_INFO_SIZE, 0));
+}
+
+six_status_t
+six_broker_network_scope(const struct six_handle *source, int fd,
+    uint32_t listener, struct six_network_scope_info *info)
+{
+
+	return (__six_syscall4(SIX_SYS_six_broker_network_scope,
+	    (uint64_t)(uintptr_t)source, (uint64_t)fd, listener,
+	    (uint64_t)(uintptr_t)info, SIX_NETWORK_SCOPE_INFO_SIZE));
+}
+
+six_status_t
+six_broker_device_import(const struct six_device_import_desc *desc,
+    struct six_handle *handle)
+{
+
+	return (__six_syscall4(SIX_SYS_six_broker_device_import,
+	    (uint64_t)(uintptr_t)desc, SIX_DEVICE_IMPORT_DESC_SIZE,
+	    (uint64_t)(uintptr_t)handle, 0, 0));
+}
+
+six_status_t
+six_broker_network_import(const struct six_network_import_desc *desc,
+    struct six_handle *handle)
+{
+
+	return (__six_syscall4(SIX_SYS_six_broker_network_import,
+	    (uint64_t)(uintptr_t)desc, SIX_NETWORK_IMPORT_DESC_SIZE,
+	    (uint64_t)(uintptr_t)handle, 0, 0));
+}
+
+six_status_t
+six_broker_resolution_import(const struct six_resolution_import_desc *desc,
+    struct six_resolution_info *info)
+{
+
+	return (__six_syscall4(SIX_SYS_six_broker_resolution_import,
+	    (uint64_t)(uintptr_t)desc, SIX_RESOLUTION_IMPORT_DESC_SIZE,
+	    (uint64_t)(uintptr_t)info, SIX_RESOLUTION_INFO_SIZE, 0));
 }
 
 six_status_t
@@ -444,6 +800,40 @@ six_state_admit(const char *path, uint64_t rights, struct six_handle *state)
 	return (__six_syscall4(SIX_SYS_six_state_admit,
 	    (uint64_t)(uintptr_t)path, rights, (uint64_t)(uintptr_t)state,
 	    SIX_HANDLE_SIZE, 0));
+}
+
+six_status_t
+six_state_freeze(const struct six_handle *state,
+    const struct six_state_freeze_desc *desc,
+    struct six_state_receipt *receipt)
+{
+
+	return (__six_syscall4(SIX_SYS_six_state_freeze,
+	    (uint64_t)(uintptr_t)state, (uint64_t)(uintptr_t)desc,
+	    SIX_STATE_FREEZE_DESC_SIZE, (uint64_t)(uintptr_t)receipt,
+	    SIX_STATE_RECEIPT_SIZE));
+}
+
+six_status_t
+six_state_activate(const struct six_handle *state,
+    const struct six_state_activate_desc *desc,
+    struct six_state_receipt *receipt)
+{
+
+	return (__six_syscall4(SIX_SYS_six_state_activate,
+	    (uint64_t)(uintptr_t)state, (uint64_t)(uintptr_t)desc,
+	    SIX_STATE_ACTIVATE_DESC_SIZE, (uint64_t)(uintptr_t)receipt,
+	    SIX_STATE_RECEIPT_SIZE));
+}
+
+six_status_t
+six_state_grant(const struct six_handle *state,
+    const struct six_state_grant_desc *desc, struct six_handle *handle)
+{
+
+	return (__six_syscall4(SIX_SYS_six_state_grant,
+	    (uint64_t)(uintptr_t)state, (uint64_t)(uintptr_t)desc,
+	    SIX_STATE_GRANT_DESC_SIZE, (uint64_t)(uintptr_t)handle, 0));
 }
 
 six_status_t

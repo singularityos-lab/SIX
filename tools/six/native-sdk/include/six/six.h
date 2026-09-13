@@ -16,7 +16,7 @@
 #include <sys/six_abi.h>
 
 #define	SIX_SDK_VERSION_MAJOR	1
-#define	SIX_SDK_VERSION_MINOR	18
+#define	SIX_SDK_VERSION_MINOR	25
 #define	SIX_STATUS_OK		0
 
 typedef uint32_t six_status_t;
@@ -52,6 +52,47 @@ six_status_t	six_image_seal(const struct six_handle *,
 six_status_t	six_seal_consume(const struct six_handle *,
 		    struct six_seal_info *);
 six_status_t	six_task_query(struct six_task_info *);
+six_status_t	six_domain_query(struct six_domain_info *);
+six_status_t	six_domain_budget(uint32_t, uint64_t);
+six_status_t	six_domain_create(const struct six_domain_create_desc *,
+		    struct six_domain_token *);
+six_status_t	six_domain_successor(const struct six_domain_token *,
+		    const struct six_domain_create_desc *, struct six_domain_token *);
+six_status_t	six_domain_launch(const struct six_domain_launch_desc *,
+		    struct six_handle *, struct six_handle *, uint64_t *);
+six_status_t	six_domain_control(const struct six_domain_control_desc *,
+		    struct six_domain_info *);
+six_status_t	six_memory_create(const struct six_memory_create_desc *,
+		    struct six_handle *);
+six_status_t	six_memory_map(const struct six_memory_map_desc *, uint64_t *);
+six_status_t	six_memory_protect(const struct six_memory_range_desc *);
+six_status_t	six_memory_unmap(const struct six_memory_range_desc *);
+six_status_t	six_thread_create(const struct six_thread_create_desc *,
+		    struct six_handle *);
+six_status_t	six_thread_join(const struct six_handle *,
+		    struct six_thread_info *);
+__attribute__((noreturn)) void six_thread_exit(uint64_t);
+six_status_t	six_device_read(const struct six_handle *,
+		    struct six_device_io_desc *);
+six_status_t	six_device_write(const struct six_handle *,
+		    struct six_device_io_desc *);
+six_status_t	six_device_control(const struct six_handle *,
+		    struct six_device_control_desc *);
+six_status_t	six_device_poll(const struct six_handle *,
+		    struct six_device_poll_info *);
+six_status_t	six_device_map(const struct six_handle *,
+		    const struct six_device_map_desc *, uint64_t *);
+six_status_t	six_broker_device_scope(const struct six_handle *, int,
+		    struct six_device_scope_info *);
+six_status_t	six_broker_network_scope(const struct six_handle *, int,
+		    uint32_t, struct six_network_scope_info *);
+six_status_t	six_broker_device_import(const struct six_device_import_desc *,
+		    struct six_handle *);
+six_status_t	six_broker_network_import(const struct six_network_import_desc *,
+		    struct six_handle *);
+six_status_t	six_broker_resolution_import(
+		    const struct six_resolution_import_desc *,
+		    struct six_resolution_info *);
 six_status_t	six_task_replace(const struct six_handle *,
 		    const struct six_task_replace_desc *);
 six_status_t	six_system_poweroff(const struct six_handle *);
@@ -69,6 +110,14 @@ six_status_t	six_file_from_seal(const struct six_handle *, uint64_t,
 six_status_t	six_file_read(const struct six_handle *, uint64_t, void *,
 		    uint64_t, uint64_t *);
 six_status_t	six_state_admit(const char *, uint64_t, struct six_handle *);
+six_status_t	six_state_freeze(const struct six_handle *,
+		    const struct six_state_freeze_desc *,
+		    struct six_state_receipt *);
+six_status_t	six_state_activate(const struct six_handle *,
+		    const struct six_state_activate_desc *,
+		    struct six_state_receipt *);
+six_status_t	six_state_grant(const struct six_handle *,
+		    const struct six_state_grant_desc *, struct six_handle *);
 six_status_t	six_file_write(const struct six_handle *, uint64_t,
 		    const void *, uint64_t, uint64_t *);
 six_status_t	six_file_stat(const struct six_handle *, struct six_file_info *);

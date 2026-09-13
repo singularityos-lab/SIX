@@ -188,8 +188,8 @@ six_mts_charged(struct six_mts_softc *sc)
 /*
  * six_mts_page_inserted()  <-  tmpfs_page_inserted (fs/tmpfs/tmpfs_subr.c:248)
  *
- * Consume the reservation established by six_mts_page_reserve().  Backed
- * pages require no new reservation and keep their existing charge.
+ * Consume the reservation established by six_mts_page_reserve().  Charges
+ * track resident pages, so a page read back from swap reserves again.
  */
 void
 six_mts_page_inserted(vm_object_t object, vm_page_t m)
@@ -199,8 +199,7 @@ six_mts_page_inserted(vm_object_t object, vm_page_t m)
 	if ((object->flags & OBJ_SIX_MTS) == 0)
 		return;
 	sc = object->un_pager.swp.swp_priv;
-	if (sc == NULL || sc->sm_domain == NULL ||
-	    vm_pager_has_page(object, m->pindex, NULL, NULL))
+	if (sc == NULL || sc->sm_domain == NULL)
 		return;
 	mtx_lock(&sc->sm_lock);
 	mtx_assert(&sc->sm_lock, MA_OWNED);
@@ -213,8 +212,8 @@ six_mts_page_inserted(vm_object_t object, vm_page_t m)
 /*
  * six_mts_page_removed()  <-  tmpfs_page_removed (fs/tmpfs/tmpfs_subr.c:267)
  *
- * Uncharge one page unless it is still backed by swap.  Making this a no-op is
- * the P1-N4 negative control (a leak the zero-final assertion catches).
+ * Uncharge one resident page.  Swap backing is not resident-memory ownership.
+ * Making this a no-op is the P1-N4 negative control.
  */
 void
 six_mts_page_removed(vm_object_t object, vm_page_t m)
@@ -226,30 +225,27 @@ six_mts_page_removed(vm_object_t object, vm_page_t m)
 	sc = object->un_pager.swp.swp_priv;
 	if (sc == NULL || sc->sm_domain == NULL)
 		return;
-	if (!vm_pager_has_page(object, m->pindex, NULL, NULL))
-		six_mts_uncharge(sc, 1);
+	mtx_lock(&sc->sm_lock);
+	if (sc->sm_transfer_out != 0) {
+		sc->sm_transfer_out--;
+		mtx_unlock(&sc->sm_lock);
+		return;
+	}
+	mtx_unlock(&sc->sm_lock);
+	six_mts_uncharge(sc, 1);
 }
 
 /*
  * six_mts_freespace()  <-  tmpfs_pager_freespace (fs/tmpfs/tmpfs_subr.c:224)
  *
- * Free the swap for [start, start+size) and uncharge exactly the count swap
- * reports freed.  Uncharging a fixed 1 instead of that count is the P1-N5
- * negative control (caught by a multi-page free).
+ * Free swap for [start, start+size).  Nonresident swap blocks carry no MTS
+ * MEMORY charge; the resident-page removal callback owns that accounting.
  */
 void
 six_mts_freespace(vm_object_t object, vm_pindex_t start, vm_size_t size)
 {
-	struct six_mts_softc *sc;
-	vm_size_t freed;
 
-	swap_pager_freespace(object, start, size, &freed);
-	if ((object->flags & OBJ_SIX_MTS) == 0 || freed == 0)
-		return;
-	sc = object->un_pager.swp.swp_priv;
-	if (sc == NULL || sc->sm_domain == NULL)
-		return;
-	six_mts_uncharge(sc, (u_int)freed);
+	swap_pager_freespace(object, start, size, NULL);
 }
 
 /*
@@ -289,12 +285,6 @@ six_mts_can_alloc_page(vm_object_t object, vm_pindex_t pindex)
 	if (status.sds_state != SIX_DOMAIN_ACTIVE ||
 	    status.sds_generation != sc->sm_generation)
 		return (FALSE);
-	/*
-	 * A page already backed by swap is not a new charge after the binding has
-	 * passed the live state and generation checks.
-	 */
-	if (vm_pager_has_page(object, pindex, NULL, NULL))
-		return (TRUE);
 	if (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] >
 	    status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY] ||
 	    PAGE_SIZE > status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY] -
@@ -320,8 +310,6 @@ six_mts_page_reserve(vm_object_t object, vm_pindex_t pindex)
 	if (status.sds_state != SIX_DOMAIN_ACTIVE ||
 	    status.sds_generation != sc->sm_generation)
 		return (FALSE);
-	if (vm_pager_has_page(object, pindex, NULL, NULL))
-		return (TRUE);
 	return (six_mts_charge_one(sc, M_NOWAIT, true));
 }
 
@@ -353,44 +341,65 @@ struct pagerops six_mts_pager_ops = {
 	.pgo_can_alloc_page = six_mts_can_alloc_page,
 };
 
+struct six_mts_alloc {
+	struct six_domain *sma_domain;
+	uint64_t	sma_generation;
+	uint32_t	sma_flags;
+	void		*sma_swap_handle;
+};
+
 /*
  * six_mts_pager_alloc()  <-  tmpfs_pager_alloc (fs/tmpfs/tmpfs_subr.c:88)
  *
  * Allocate the OBJT_SWAP-derived object (OBJ_COLORED | OBJ_SWAP so the swap
  * pctrie is initialised at vm_object.c:236) and complete swap state with
- * swap_pager_init_object().  Then resolve the caller's MTS domain ONCE here,
- * in the mmap/exec context, with six_handle_domain_borrow(); the fault path
- * never resolves a domain.  Managed allocation fails closed until COW shadow
- * and collapse preserve the MTS binding.  An unmanaged caller may use the
- * swap-backed object without domain charging.
+ * swap_pager_init_object().  The pager size is bytes; vm_object stores pages.
+ * An explicit allocation descriptor carries ownership for native memory and
+ * vmspace COW.  Legacy callers resolve the current process domain once here.
+ * The fault path never resolves process credentials or handle state.  An
+ * unmanaged caller may use the swap-backed object without domain charging.
  */
 static vm_object_t
 six_mts_pager_alloc(void *handle, vm_ooffset_t size, vm_prot_t prot,
     vm_ooffset_t offset, struct ucred *cred)
 {
 	vm_object_t object;
+	struct six_mts_alloc *allocation;
 	struct six_mts_softc *sc;
 	struct six_domain *domain;
 	uint64_t generation;
+	uint32_t flags;
 	bool managed;
 
-	MPASS(handle == NULL);
 	MPASS(offset == 0);
 
 	managed = mac_six_cred_is_managed(cred);
-	/*
-	 * vm_object_shadow() creates a plain OBJT_SWAP COW object and
-	 * swap_pager_copy() does not transfer MTS accounting.  Refuse managed
-	 * objects until shadow and collapse can preserve the binding.
-	 */
-	if (managed)
-		return (NULL);
-	generation = 0;
-	domain = six_handle_domain_borrow(curproc, &generation);
+	allocation = handle;
+	flags = 0;
+	if (allocation != NULL) {
+		domain = allocation->sma_domain;
+		generation = allocation->sma_generation;
+		flags = allocation->sma_flags;
+		if (domain == NULL || generation == 0 ||
+		    (flags & ~(SIX_MTS_SOFTC_MANAGED |
+		    SIX_MTS_SOFTC_NONTIER)) != 0)
+			return (NULL);
+		allocation->sma_domain = NULL;
+	} else {
+		generation = 0;
+		domain = six_handle_domain_borrow(curproc, &generation);
+		if (managed && domain == NULL)
+			return (NULL);
+		if (managed)
+			flags |= SIX_MTS_SOFTC_MANAGED;
+	}
 
-	object = vm_object_allocate_dyn(six_mts_pager_type, size,
+	object = vm_object_allocate_dyn(six_mts_pager_type,
+	    OFF_TO_IDX(PAGE_MASK + size),
 	    OBJ_COLORED | OBJ_SWAP);
-	if (!swap_pager_init_object(object, NULL, NULL, size, 0)) {
+	if (!swap_pager_init_object(object,
+	    allocation != NULL ? allocation->sma_swap_handle : NULL,
+	    NULL, size, 0)) {
 		vm_object_deallocate(object);
 		if (domain != NULL)
 			six_domain_drop(domain);
@@ -401,7 +410,7 @@ six_mts_pager_alloc(void *handle, vm_ooffset_t size, vm_prot_t prot,
 	sc->sm_magic = SIX_MTS_SOFTC_MAGIC;
 	sc->sm_object = object;
 	sc->sm_size = object->size;
-	sc->sm_flags = 0;
+	sc->sm_flags = flags;
 	sc->sm_domain = domain;
 	sc->sm_generation = generation;
 	sc->sm_tier = domain != NULL ? six_mts_tier_for(domain, vm_ndomains) : -1;
@@ -483,9 +492,10 @@ SYSCTL_PROC(_vm_six_mts, OID_AUTO, charged,
  *
  * Integration seam: create a swap-backed vm_object of the MTS type through the
  * generic vm_pager_allocate() path (which dispatches to six_mts_pager_alloc).
- * If the pager never registered, or if the caller is managed while COW
- * propagation is unavailable, this returns NULL.  A managed caller must treat
- * NULL as denial rather than falling back to an unaccounted object.
+ * If the pager never registered or a managed caller has no bound domain, this
+ * returns NULL.  A managed caller must treat NULL as denial rather than fall
+ * back to an unaccounted object.  Native memory objects use the explicit
+ * domain-bound entry point below.
  */
 vm_object_t
 six_mts_object_alloc(vm_ooffset_t size, struct ucred *cred)
@@ -495,6 +505,154 @@ six_mts_object_alloc(vm_ooffset_t size, struct ucred *cred)
 		return (NULL);
 	return (vm_pager_allocate(six_mts_pager_type, NULL, size,
 	    VM_PROT_DEFAULT, 0, cred));
+}
+
+vm_object_t
+six_mts_object_alloc_domain(vm_ooffset_t size, struct six_domain *domain,
+    uint64_t generation, uint32_t flags, struct ucred *cred)
+{
+	struct six_mts_alloc allocation;
+	vm_object_t object;
+
+	if (six_mts_pager_type == -1 || domain == NULL || generation == 0 ||
+	    size == 0 || (flags & ~(SIX_MTS_SOFTC_MANAGED |
+	    SIX_MTS_SOFTC_NONTIER)) != 0)
+		return (NULL);
+	memset(&allocation, 0, sizeof(allocation));
+	six_domain_hold(domain);
+	allocation.sma_domain = domain;
+	allocation.sma_generation = generation;
+	allocation.sma_flags = flags | SIX_MTS_SOFTC_MANAGED;
+	object = vm_pager_allocate(six_mts_pager_type, &allocation, size,
+	    VM_PROT_DEFAULT, 0, cred);
+	if (allocation.sma_domain != NULL)
+		six_domain_drop(allocation.sma_domain);
+	return (object);
+}
+
+struct six_domain *
+six_mts_object_domain(vm_object_t object, uint64_t *generationp,
+    uint32_t *flagsp)
+{
+	struct six_mts_softc *sc;
+	struct six_domain *domain;
+
+	if (object == NULL || (object->flags & OBJ_SIX_MTS) == 0)
+		return (NULL);
+	sc = object->un_pager.swp.swp_priv;
+	if (sc == NULL || sc->sm_magic != SIX_MTS_SOFTC_MAGIC ||
+	    sc->sm_domain == NULL)
+		return (NULL);
+	domain = sc->sm_domain;
+	six_domain_hold(domain);
+	if (generationp != NULL)
+		*generationp = sc->sm_generation;
+	if (flagsp != NULL)
+		*flagsp = sc->sm_flags;
+	return (domain);
+}
+
+vm_object_t
+six_mts_object_alloc_anon(vm_pindex_t size, vm_object_t backing_object,
+    struct ucred *cred, struct six_domain *domain, uint64_t generation)
+{
+	struct six_mts_alloc allocation;
+	struct six_domain *backing_domain;
+	vm_object_t object;
+	uint64_t backing_generation;
+	uint32_t flags;
+	bool held;
+
+	if (six_mts_pager_type == -1 || size == 0)
+		return (NULL);
+	memset(&allocation, 0, sizeof(allocation));
+	held = false;
+	flags = SIX_MTS_SOFTC_MANAGED;
+	backing_domain = backing_object == NULL ? NULL :
+	    six_mts_object_domain(backing_object, &backing_generation, &flags);
+	if (domain == NULL && backing_domain != NULL) {
+		domain = backing_domain;
+		generation = backing_generation;
+		held = true;
+	} else if (backing_domain != NULL) {
+		six_domain_drop(backing_domain);
+	}
+	if (domain == NULL || generation == 0)
+		return (NULL);
+	if (!held)
+		six_domain_hold(domain);
+	allocation.sma_domain = domain;
+	allocation.sma_generation = generation;
+	allocation.sma_flags = flags | SIX_MTS_SOFTC_MANAGED;
+	if (backing_object != NULL &&
+	    (backing_object->flags & OBJ_ANON) != 0)
+		allocation.sma_swap_handle = backing_object->handle;
+	else
+		allocation.sma_swap_handle = backing_object;
+	object = vm_pager_allocate(six_mts_pager_type, &allocation,
+	    ptoa(size), VM_PROT_DEFAULT, 0, NULL);
+	if (allocation.sma_domain != NULL)
+		six_domain_drop(allocation.sma_domain);
+	if (object == NULL)
+		return (NULL);
+	object->cred = cred;
+	vm_object_set_flag(object, OBJ_ANON | OBJ_ONEMAPPING);
+	return (object);
+}
+
+bool
+six_mts_object_compatible(vm_object_t first, vm_object_t second)
+{
+	struct six_mts_softc *first_sc, *second_sc;
+
+	if ((first->flags & OBJ_SIX_MTS) == 0 ||
+	    (second->flags & OBJ_SIX_MTS) == 0)
+		return ((first->flags & OBJ_SIX_MTS) ==
+		    (second->flags & OBJ_SIX_MTS));
+	first_sc = first->un_pager.swp.swp_priv;
+	second_sc = second->un_pager.swp.swp_priv;
+	return (first_sc != NULL && second_sc != NULL &&
+	    first_sc->sm_magic == SIX_MTS_SOFTC_MAGIC &&
+	    second_sc->sm_magic == SIX_MTS_SOFTC_MAGIC &&
+	    first_sc->sm_domain == second_sc->sm_domain &&
+	    first_sc->sm_generation == second_sc->sm_generation);
+}
+
+bool
+six_mts_page_transfer(vm_object_t old_object, vm_object_t new_object)
+{
+	struct six_mts_charge_node *node;
+	struct six_mts_softc *first, *old_sc, *new_sc, *second;
+
+	if (!six_mts_object_compatible(old_object, new_object) ||
+	    (old_object->flags & OBJ_SIX_MTS) == 0)
+		return (false);
+	old_sc = old_object->un_pager.swp.swp_priv;
+	new_sc = new_object->un_pager.swp.swp_priv;
+	if ((uintptr_t)old_sc < (uintptr_t)new_sc) {
+		first = old_sc;
+		second = new_sc;
+	} else {
+		first = new_sc;
+		second = old_sc;
+	}
+	mtx_lock(&first->sm_lock);
+	mtx_lock(&second->sm_lock);
+	node = SLIST_FIRST(&old_sc->sm_charges);
+	if (node == NULL) {
+		mtx_unlock(&second->sm_lock);
+		mtx_unlock(&first->sm_lock);
+		return (false);
+	}
+	SLIST_REMOVE_HEAD(&old_sc->sm_charges, scn_link);
+	old_sc->sm_charged -= PAGE_SIZE;
+	old_sc->sm_transfer_out++;
+	SLIST_INSERT_HEAD(&new_sc->sm_charges, node, scn_link);
+	new_sc->sm_charged += PAGE_SIZE;
+	new_sc->sm_reserved++;
+	mtx_unlock(&second->sm_lock);
+	mtx_unlock(&first->sm_lock);
+	return (true);
 }
 
 /*
@@ -528,7 +686,8 @@ six_mts_object_migrate(vm_object_t object, int tier)
 		return (-1);
 	}
 	sc = object->un_pager.swp.swp_priv;
-	if (sc == NULL || tier < 0 || tier >= vm_ndomains) {
+	if (sc == NULL || (sc->sm_flags & SIX_MTS_SOFTC_NONTIER) != 0 ||
+	    tier < 0 || tier >= vm_ndomains) {
 		VM_OBJECT_WUNLOCK(object);
 		return (0);
 	}
@@ -570,6 +729,13 @@ six_mts_pager_unregister(void)
 	if (six_mts_pager_type != -1)
 		vm_pager_free_dyn_type(six_mts_pager_type);
 	six_mts_pager_type = -1;
+}
+
+bool
+six_mts_available(void)
+{
+
+	return (six_mts_pager_type != -1);
 }
 
 static void

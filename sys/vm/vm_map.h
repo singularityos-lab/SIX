@@ -69,6 +69,7 @@
 #include <sys/_mutex.h>
 
 struct six_resource_grant;
+struct six_domain;
 
 /*
  *	Types defined:
@@ -217,6 +218,10 @@ struct vm_map {
 	pmap_t pmap;			/* (c) Physical map */
 	vm_offset_t anon_loc;
 	int busy;
+#ifdef SIX
+	struct six_domain *six_domain;	/* (c) native memory owner */
+	uint64_t six_domain_generation;	/* (c) owner generation */
+#endif
 #ifdef DIAGNOSTIC
 	int nupdates;
 #endif
@@ -498,6 +503,8 @@ int vm_map_find_six(vm_map_t, vm_object_t, vm_ooffset_t, vm_offset_t *,
 int vm_map_find_min_six(vm_map_t, vm_object_t, vm_ooffset_t, vm_offset_t *,
     vm_size_t, vm_offset_t, vm_offset_t, int, vm_prot_t, vm_prot_t, int,
     struct six_resource_grant *);
+int vm_map_six_range_check(vm_map_t, vm_offset_t, vm_offset_t,
+    struct six_resource_grant *, vm_prot_t, vm_prot_t);
 #endif
 int vm_map_find_aligned(vm_map_t map, vm_offset_t *addr, vm_size_t length,
     vm_offset_t max_addr, vm_offset_t alignment);
@@ -547,6 +554,13 @@ vm_map_entry_succ(vm_map_entry_t entry)
 
 int vm_map_protect(vm_map_t map, vm_offset_t start, vm_offset_t end,
     vm_prot_t new_prot, vm_prot_t new_maxprot, int flags);
+#ifdef SIX
+struct six_resource_grant;
+int vm_map_protect_six(vm_map_t, vm_offset_t, vm_offset_t, vm_prot_t,
+    vm_prot_t, int, struct six_resource_grant *);
+int vm_map_remove_six(vm_map_t, vm_offset_t, vm_offset_t,
+    struct six_resource_grant *);
+#endif
 int vm_map_remove (vm_map_t, vm_offset_t, vm_offset_t);
 vm_map_entry_t vm_map_try_merge_entries(vm_map_t map, vm_map_entry_t prev,
     vm_map_entry_t entry);

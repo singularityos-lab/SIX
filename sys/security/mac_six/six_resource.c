@@ -51,6 +51,7 @@ struct six_resource_grant {
 	bool		srg_registered;
 	bool		srg_global_registered;
 	bool		srg_domain_revoked;
+	bool		srg_ancestor_revoked;
 	bool		srg_revoked;
 };
 
@@ -69,7 +70,7 @@ six_resource_key_valid(const struct six_resource_key *key)
 	return (key != NULL && key->srk_scope != 0 &&
 	    key->srk_object != 0 && key->srk_generation != 0 &&
 	    key->srk_class >= SIX_RESOURCE_FILE &&
-	    key->srk_class <= SIX_RESOURCE_PORTAL &&
+	    key->srk_class <= SIX_RESOURCE_MEMORY &&
 	    (key->srk_flags & ~SIX_RESOURCE_KEY_FLAGS_ALL) == 0);
 }
 
@@ -299,6 +300,45 @@ six_resource_grant_revoke_drain(struct six_resource_grant *grant)
 		cv_wait(&tag->srt_drain, &tag->srt_lock);
 	mtx_unlock(&tag->srt_lock);
 	six_resource_grant_revoke_mappings(grant);
+}
+
+void
+six_resource_grant_revoke_descendants(struct six_resource_grant *ancestor)
+{
+	struct six_resource_grant *grant, *match, *parent;
+	bool descends;
+
+	if (ancestor == NULL)
+		return;
+	for (;;) {
+		match = NULL;
+		mtx_lock(&six_resource_grants_lock);
+		LIST_FOREACH(grant, &six_resource_grants, srg_global_link) {
+			if (grant == ancestor || grant->srg_tag != ancestor->srg_tag ||
+			    grant->srg_ancestor_revoked)
+				continue;
+			descends = false;
+			for (parent = grant->srg_parent; parent != NULL;
+			    parent = parent->srg_parent) {
+				if (parent == ancestor) {
+					descends = true;
+					break;
+				}
+			}
+			if (!descends ||
+			    !refcount_acquire_if_not_zero(&grant->srg_refs))
+				continue;
+			grant->srg_ancestor_revoked = true;
+			match = grant;
+			break;
+		}
+		mtx_unlock(&six_resource_grants_lock);
+		if (match == NULL)
+			break;
+		six_resource_grant_revoke_begin(match);
+		six_resource_grant_revoke_drain(match);
+		six_resource_grant_drop(match);
+	}
 }
 
 bool

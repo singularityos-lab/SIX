@@ -120,6 +120,12 @@ void vm_sync_icache(vm_map_t, vm_offset_t, vm_size_t);
 typedef int (*pmap_pinit_t)(struct pmap *pmap);
 struct vmspace *vmspace_alloc(vm_offset_t, vm_offset_t, pmap_pinit_t);
 struct vmspace *vmspace_fork(struct vmspace *, vm_ooffset_t *);
+#ifdef SIX
+struct six_domain;
+struct vmspace *vmspace_fork_six(struct vmspace *, vm_ooffset_t *,
+    struct six_domain *, uint64_t);
+void vmspace_six_bind(struct vmspace *, struct six_domain *, uint64_t);
+#endif
 int vmspace_exec(struct proc *, vm_offset_t, vm_offset_t);
 int vmspace_unshare(struct proc *);
 void vmspace_exit(struct thread *);

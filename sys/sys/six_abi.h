@@ -11,7 +11,7 @@
 #define	NT_SIX_ABI			1
 
 #define	SIX_ABI_EPOCH			1
-#define	SIX_ABI_KERNEL_BUILD_ID		24
+#define	SIX_ABI_KERNEL_BUILD_ID		31
 #define	SIX_ABI_FEATURE_AUTHORITY	0x0000000000000001
 #define	SIX_ABI_FEATURE_TASK_REPLACE	0x0000000000000002
 #define	SIX_ABI_FEATURE_IDENTITY	0x0000000000000004
@@ -36,6 +36,19 @@
 #define	SIX_ABI_FEATURE_CHANNEL_DATA	0x0000000000200000
 #define	SIX_ABI_FEATURE_WAIT_CHANNEL	0x0000000000400000
 #define	SIX_ABI_FEATURE_CHANNEL_HANDLE	0x0000000000800000
+#define	SIX_ABI_FEATURE_DOMAIN_QUERY	0x0000000001000000
+#define	SIX_ABI_FEATURE_DOMAIN_BUDGET	0x0000000002000000
+#define	SIX_ABI_FEATURE_DOMAIN_CREATE	0x0000000004000000
+#define	SIX_ABI_FEATURE_DOMAIN_LAUNCH	0x0000000008000000
+#define	SIX_ABI_FEATURE_DOMAIN_CONTROL	0x0000000010000000
+#define	SIX_ABI_FEATURE_SXI_PUBLISHER_IDENTITY 0x0000000020000000
+#define	SIX_ABI_FEATURE_DOMAIN_SUCCESSOR	0x0000000040000000
+#define	SIX_ABI_FEATURE_MEMORY		0x0000000080000000
+#define	SIX_ABI_FEATURE_THREAD		0x0000000100000000
+#define	SIX_ABI_FEATURE_DEVICE_IO	0x0000000200000000
+#define	SIX_ABI_FEATURE_BROKER_IMPORT	0x0000000400000000
+#define	SIX_ABI_FEATURE_NAME_RESOLUTION 0x0000000800000000
+#define	SIX_ABI_FEATURE_STATE_LIFECYCLE 0x0000001000000000
 #define	SIX_ABI_SUPPORTED_FEATURES	(SIX_ABI_FEATURE_AUTHORITY | \
 					 SIX_ABI_FEATURE_TASK_REPLACE | \
 					 SIX_ABI_FEATURE_IDENTITY | \
@@ -59,7 +72,47 @@
 					 SIX_ABI_FEATURE_WAIT_TASK | \
 					 SIX_ABI_FEATURE_CHANNEL_DATA | \
 					 SIX_ABI_FEATURE_WAIT_CHANNEL | \
-					 SIX_ABI_FEATURE_CHANNEL_HANDLE)
+					 SIX_ABI_FEATURE_CHANNEL_HANDLE | \
+					 SIX_ABI_FEATURE_DOMAIN_QUERY | \
+					 SIX_ABI_FEATURE_DOMAIN_BUDGET | \
+					 SIX_ABI_FEATURE_DOMAIN_CREATE | \
+					 SIX_ABI_FEATURE_DOMAIN_LAUNCH | \
+					 SIX_ABI_FEATURE_DOMAIN_CONTROL | \
+					 SIX_ABI_FEATURE_SXI_PUBLISHER_IDENTITY | \
+					 SIX_ABI_FEATURE_DOMAIN_SUCCESSOR | \
+					 SIX_ABI_FEATURE_MEMORY | \
+					 SIX_ABI_FEATURE_THREAD | \
+					 SIX_ABI_FEATURE_DEVICE_IO | \
+					 SIX_ABI_FEATURE_BROKER_IMPORT | \
+					 SIX_ABI_FEATURE_NAME_RESOLUTION | \
+					 SIX_ABI_FEATURE_STATE_LIFECYCLE)
+
+#define	SIX_DOMAIN_INFO_SIZE		112
+#define	SIX_DOMAIN_INFO_SIZE_OFFSET	0
+#define	SIX_DOMAIN_INFO_STATE_OFFSET	4
+#define	SIX_DOMAIN_INFO_ID_OFFSET	8
+#define	SIX_DOMAIN_INFO_GENERATION_OFFSET 16
+#define	SIX_DOMAIN_INFO_EPOCH_OFFSET	24
+#define	SIX_DOMAIN_INFO_USED_OFFSET	32
+#define	SIX_DOMAIN_INFO_LIMIT_OFFSET	72
+#define	SIX_DOMAIN_INFO_ACTIVE		1
+#define	SIX_DOMAIN_INFO_REVOKING		2
+#define	SIX_DOMAIN_INFO_DEAD		3
+#define	SIX_DOMAIN_RESOURCE_TASK		0
+#define	SIX_DOMAIN_RESOURCE_MEMORY	1
+#define	SIX_DOMAIN_RESOURCE_HANDLE	2
+#define	SIX_DOMAIN_RESOURCE_IPC		3
+#define	SIX_DOMAIN_RESOURCE_REQUEST	4
+#define	SIX_DOMAIN_RESOURCE_COUNT	5
+#define	SIX_DOMAIN_CREATE_DESC_SIZE	64
+#define	SIX_DOMAIN_TOKEN_SIZE		16
+#define	SIX_DOMAIN_LAUNCH_DESC_SIZE	64
+#define	SIX_DOMAIN_CONTROL_DESC_SIZE	40
+#define	SIX_DOMAIN_CONTROL_QUERY		0
+#define	SIX_DOMAIN_CONTROL_BUDGET	1
+#define	SIX_DOMAIN_CONTROL_EPOCH		2
+#define	SIX_DOMAIN_CONTROL_TEARDOWN	3
+#define	SIX_DOMAIN_CONTROL_RELEASE	4
 
 #define	SIX_ABI_NOTE_SIZE		40
 #define	SIX_ABI_INFO_SIZE		48
@@ -207,6 +260,37 @@
 #define	SIX_OBJECT_TIMER		20
 #define	SIX_OBJECT_CHANNEL_SEND		21
 #define	SIX_OBJECT_CHANNEL_RECEIVE	22
+#define	SIX_OBJECT_MEMORY		23
+#define	SIX_OBJECT_THREAD		24
+#define	SIX_OBJECT_RESOLUTION		25
+
+#define	SIX_THREAD_CREATE_DESC_SIZE	96
+#define	SIX_THREAD_INFO_SIZE		24
+#define	SIX_THREAD_CREATE_SIZE_OFFSET	0
+#define	SIX_THREAD_CREATE_FLAGS_OFFSET	4
+#define	SIX_THREAD_CREATE_ENTRY_OFFSET	8
+#define	SIX_THREAD_CREATE_ARGUMENT_OFFSET 16
+#define	SIX_THREAD_CREATE_STACK_OFFSET	24
+#define	SIX_THREAD_CREATE_STACK_ADDRESS_OFFSET 40
+#define	SIX_THREAD_CREATE_STACK_LENGTH_OFFSET 48
+#define	SIX_THREAD_CREATE_TCB_OFFSET	56
+#define	SIX_THREAD_CREATE_TCB_ADDRESS_OFFSET 72
+#define	SIX_THREAD_CREATE_TCB_LENGTH_OFFSET 80
+#define	SIX_THREAD_CREATE_RESERVED_OFFSET 88
+#define	SIX_THREAD_INFO_SIZE_OFFSET	0
+#define	SIX_THREAD_INFO_FLAGS_OFFSET	4
+#define	SIX_THREAD_INFO_ID_OFFSET	8
+#define	SIX_THREAD_INFO_VALUE_OFFSET	16
+#define	SIX_THREAD_INFO_EXITED		0x00000001
+
+#define	SIX_MEMORY_CREATE_DESC_SIZE	32
+#define	SIX_MEMORY_MAP_DESC_SIZE	56
+#define	SIX_MEMORY_RANGE_DESC_SIZE	48
+#define	SIX_MEMORY_CREATE_NONTIER	0x00000001
+#define	SIX_MEMORY_PROT_READ		0x00000001
+#define	SIX_MEMORY_PROT_WRITE		0x00000002
+#define	SIX_MEMORY_PROT_EXEC		0x00000004
+#define	SIX_MEMORY_PROT_ALL		0x00000007
 
 #define	SIX_CHANNEL_DESC_SIZE		32
 #define	SIX_CHANNEL_PAIR_SIZE		32
@@ -257,6 +341,7 @@
 #define	SIX_RIGHT_CHANNEL_RECEIVE	0x0000000000000040
 #define	SIX_RIGHTS_CHANNEL_SEND		0x0000000000000027
 #define	SIX_RIGHTS_CHANNEL_RECEIVE	0x0000000000000047
+#define	SIX_RIGHTS_MEMORY		0x03e0000000000007
 #define	SIX_RIGHT_EVENT_SIGNAL		0x0000000000000100
 #define	SIX_RIGHT_EVENT_WAIT		0x0000000000000200
 #define	SIX_RIGHT_IMAGE_SEAL		0x0000000000000800
@@ -296,12 +381,24 @@
 #define	SIX_RIGHT_TASK_SEND		0x0000200000000000
 #define	SIX_RIGHT_CLOCK_READ		0x0000400000000000
 #define	SIX_RIGHT_RANDOM_READ		0x0000800000000000
+#define	SIX_RIGHT_MEMORY_READ		0x0020000000000000
+#define	SIX_RIGHT_MEMORY_WRITE		0x0040000000000000
+#define	SIX_RIGHT_MEMORY_EXEC		0x0080000000000000
+#define	SIX_RIGHT_MEMORY_MAP		0x0100000000000000
+#define	SIX_RIGHT_MEMORY_PROTECT	0x0200000000000000
+#define	SIX_RIGHT_THREAD_CREATE		0x0400000000000000
+#define	SIX_RIGHT_THREAD_JOIN		0x0800000000000000
+#define	SIX_RIGHT_BROKER_IMPORT		0x1000000000000000
+#define	SIX_RIGHT_TASK_IMPORT		0x2000000000000000
+#define	SIX_RIGHT_RESOLUTION_USE	0x4000000000000000
+#define	SIX_RIGHTS_THREAD		0x0800000000000007
+#define	SIX_RIGHTS_RESOLUTION		0x4000000000000007
 #define	SIX_RIGHTS_CLOCK			0x0000400000000007
 #define	SIX_RIGHTS_RANDOM		0x0000800000000007
 #define	SIX_RIGHTS_EVENT_ALL		0x0000000000000307
 #define	SIX_RIGHTS_IMAGE_ALL		0x0000000000021807
 #define	SIX_RIGHTS_COMPAT_IMAGE		0x0000000000020001
-#define	SIX_RIGHTS_TASK_ALL		0x0000300000002007
+#define	SIX_RIGHTS_TASK_ALL		0x2000300000002007
 #define	SIX_RIGHTS_SEAL_ALL		0x0000000000008007
 #define	SIX_RIGHTS_COMPAT_TICKET_ALL	0x0000000000040007
 #define	SIX_RIGHTS_SXI_IMAGE		0x0000000000081007
@@ -322,6 +419,27 @@
 #define	SIX_DEVICE_CLASS_RAW_STORAGE	5
 #define	SIX_DEVICE_CLASS_DISPLAY_CAPTURE 6
 #define	SIX_DEVICE_CLASS_MEDIATED	7
+#define	SIX_DEVICE_IO_DESC_SIZE		48
+#define	SIX_DEVICE_CONTROL_DESC_SIZE	64
+#define	SIX_DEVICE_POLL_INFO_SIZE	16
+#define	SIX_DEVICE_MAP_DESC_SIZE	48
+#define	SIX_DEVICE_IO_SIZE_MAX		16777216
+#define	SIX_DEVICE_CONTROL_SIZE_MAX	65536
+#define	SIX_DEVICE_POLL_READ		0x00000001
+#define	SIX_DEVICE_POLL_WRITE		0x00000002
+#define	SIX_DEVICE_POLL_ERROR		0x00000004
+#define	SIX_DEVICE_POLL_ALL		0x00000007
+#define	SIX_DEVICE_SCOPE_INFO_SIZE	48
+#define	SIX_DEVICE_IMPORT_DESC_SIZE	120
+#define	SIX_DEVICE_SCOPE_CLASS_OFFSET	4
+#define	SIX_DEVICE_SCOPE_HASH_OFFSET	8
+#define	SIX_DEVICE_IMPORT_FD_OFFSET	8
+#define	SIX_DEVICE_IMPORT_RIGHTS_OFFSET	16
+#define	SIX_DEVICE_IMPORT_SOURCE_OFFSET	24
+#define	SIX_DEVICE_IMPORT_TARGET_OFFSET	40
+#define	SIX_DEVICE_IMPORT_RESPONSE_OFFSET 56
+#define	SIX_DEVICE_IMPORT_SCOPE_OFFSET	72
+#define	SIX_DEVICE_IMPORT_RESERVED_OFFSET 104
 #define	SIX_FILE_IO_SIZE_MAX		16777216
 #define	SIX_FILE_IO_DESC_SIZE		64
 #define	SIX_FILE_IO_SIZE_OFFSET		0
@@ -346,6 +464,37 @@
 #define	SIX_FILE_INFO_STATE		0x00000002
 #define	SIX_FILE_CLASS_FILE		1
 #define	SIX_FILE_CLASS_STATE		2
+#define	SIX_STATE_FREEZE_DESC_SIZE	64
+#define	SIX_STATE_ACTIVATE_DESC_SIZE	64
+#define	SIX_STATE_GRANT_DESC_SIZE	64
+#define	SIX_STATE_RECEIPT_SIZE		448
+#define	SIX_STATE_TRANSACTION_ID_SIZE	32
+#define	SIX_STATE_PHASE_ACTIVE		1
+#define	SIX_STATE_PHASE_FROZEN		2
+#define	SIX_STATE_RECEIPT_FROZEN	0x00000001
+#define	SIX_STATE_RECEIPT_ACTIVE	0x00000002
+#define	SIX_STATE_FREEZE_REVISION_OFFSET 8
+#define	SIX_STATE_FREEZE_TRANSACTION_OFFSET 16
+#define	SIX_STATE_ACTIVATE_IMAGE_OFFSET 8
+#define	SIX_STATE_ACTIVATE_REVISION_OFFSET 24
+#define	SIX_STATE_ACTIVATE_TRANSACTION_OFFSET 32
+#define	SIX_STATE_GRANT_TARGET_OFFSET	8
+#define	SIX_STATE_GRANT_RIGHTS_OFFSET	24
+#define	SIX_STATE_GRANT_REVISION_OFFSET 32
+#define	SIX_STATE_RECEIPT_STATE_OFFSET	8
+#define	SIX_STATE_RECEIPT_REVISION_OFFSET 16
+#define	SIX_STATE_RECEIPT_FSID_OFFSET	24
+#define	SIX_STATE_RECEIPT_FILE_ID_OFFSET 32
+#define	SIX_STATE_RECEIPT_FILE_GEN_OFFSET 40
+#define	SIX_STATE_RECEIPT_FILE_SIZE_OFFSET 48
+#define	SIX_STATE_RECEIPT_MTIME_SEC_OFFSET 56
+#define	SIX_STATE_RECEIPT_MTIME_NSEC_OFFSET 64
+#define	SIX_STATE_RECEIPT_PHASE_OFFSET	68
+#define	SIX_STATE_RECEIPT_TRANSACTION_OFFSET 72
+#define	SIX_STATE_RECEIPT_DIGEST_OFFSET 104
+#define	SIX_STATE_RECEIPT_APPLICATION_OFFSET 136
+#define	SIX_STATE_RECEIPT_RELEASE_OFFSET 392
+#define	SIX_STATE_RECEIPT_RESERVED_OFFSET 424
 
 #define	SIX_NETWORK_IO_SIZE_MAX		16777216
 #define	SIX_NETWORK_IO_DESC_SIZE	48
@@ -373,6 +522,32 @@
 #define	SIX_ENDPOINT_DIRECTION_INGRESS	1
 #define	SIX_ENDPOINT_DIRECTION_EGRESS	2
 #define	SIX_ENDPOINT_DIRECTION_BIDIRECTIONAL 3
+#define	SIX_NETWORK_SCOPE_INFO_SIZE	136
+#define	SIX_NETWORK_IMPORT_DESC_SIZE	216
+#define	SIX_RESOLUTION_IMPORT_DESC_SIZE 120
+#define	SIX_RESOLUTION_INFO_SIZE	160
+#define	SIX_NETWORK_SCOPE_ENDPOINT_OFFSET 8
+#define	SIX_NETWORK_SCOPE_HASH_OFFSET	104
+#define	SIX_NETWORK_IMPORT_FD_OFFSET	8
+#define	SIX_NETWORK_IMPORT_LISTENER_OFFSET 12
+#define	SIX_NETWORK_IMPORT_RIGHTS_OFFSET	16
+#define	SIX_NETWORK_IMPORT_SOURCE_OFFSET	24
+#define	SIX_NETWORK_IMPORT_TARGET_OFFSET	40
+#define	SIX_NETWORK_IMPORT_RESPONSE_OFFSET 56
+#define	SIX_NETWORK_IMPORT_SCOPE_OFFSET	72
+#define	SIX_NETWORK_IMPORT_ENDPOINT_OFFSET 104
+#define	SIX_NETWORK_IMPORT_RESOLUTION_OFFSET 200
+#define	SIX_RESOLUTION_IMPORT_FD_OFFSET 8
+#define	SIX_RESOLUTION_IMPORT_RIGHTS_OFFSET 16
+#define	SIX_RESOLUTION_IMPORT_SOURCE_OFFSET 24
+#define	SIX_RESOLUTION_IMPORT_TARGET_OFFSET 40
+#define	SIX_RESOLUTION_IMPORT_RESPONSE_OFFSET 56
+#define	SIX_RESOLUTION_IMPORT_NAME_OFFSET 72
+#define	SIX_RESOLUTION_IMPORT_RESERVED_OFFSET 104
+#define	SIX_RESOLUTION_INFO_HANDLE_OFFSET 8
+#define	SIX_RESOLUTION_INFO_ENDPOINT_OFFSET 24
+#define	SIX_RESOLUTION_INFO_SCOPE_OFFSET 120
+#define	SIX_RESOLUTION_INFO_RESERVED_OFFSET 152
 
 #define	SIX_PORTAL_SCOPE_HASH_SIZE	32
 #define	SIX_PORTAL_REQUEST_DESC_SIZE	80
@@ -403,6 +578,8 @@
 #define	SIX_PORTAL_OPERATION_CAPTURE	5
 #define	SIX_PORTAL_OPERATION_SECRET	6
 #define	SIX_PORTAL_OPERATION_DEVICE	7
+#define	SIX_PORTAL_OPERATION_NETWORK	8
+#define	SIX_PORTAL_OPERATION_NAME_RESOLVE 9
 #define	SIX_PORTAL_SESSION_LOCKED	0x00000001
 #define	SIX_PORTAL_PROMPT_INFO_SIZE	144
 #define	SIX_PORTAL_PROMPT_REQUEST_OFFSET	8
@@ -427,6 +604,7 @@
 #define	SIX_SXI_PATH_SIZE		1024
 #define	SIX_SXI_DIGEST_SIZE		32
 #define	SIX_SXI_ADMIT_DESC_SIZE		3552
+#define	SIX_SXI_ADMIT_PUBLISHER_IDENTITY	0x00000001
 #define	SIX_SXI_ADMIT_SIZE_OFFSET	0
 #define	SIX_SXI_ADMIT_FLAGS_OFFSET	4
 #define	SIX_SXI_ADMIT_RELEASE_OFFSET	8
@@ -444,7 +622,8 @@
 #define	SIX_SXI_ADMIT_MANIFEST_DIGEST_OFFSET 3408
 #define	SIX_SXI_ADMIT_PUBLISHER_DIGEST_OFFSET 3440
 #define	SIX_SXI_ADMIT_RELEASE_ID_OFFSET	3472
-#define	SIX_SXI_ADMIT_RESERVED_OFFSET	3504
+#define	SIX_SXI_ADMIT_PUBLISHER_IDENTITY_OFFSET 3504
+#define	SIX_SXI_ADMIT_RESERVED_OFFSET	3536
 #define	SIX_SXI_ARCH_AMD64		1
 #define	SIX_SXI_ARCH_ARM64		2
 #define	SIX_SXI_CONTROL_SIZE_MAX	262144
@@ -545,6 +724,50 @@ struct six_file_info {
 	uint64_t	sfi_reserved;
 };
 
+struct six_state_freeze_desc {
+	uint32_t	sfd_size;
+	uint32_t	sfd_flags;
+	uint64_t	sfd_expected_revision;
+	uint8_t		sfd_transaction_id[SIX_STATE_TRANSACTION_ID_SIZE];
+	uint64_t	sfd_reserved[2];
+};
+
+struct six_state_activate_desc {
+	uint32_t	sad_size;
+	uint32_t	sad_flags;
+	struct six_handle sad_image;
+	uint64_t	sad_expected_revision;
+	uint8_t		sad_transaction_id[SIX_STATE_TRANSACTION_ID_SIZE];
+};
+
+struct six_state_grant_desc {
+	uint32_t	sgd_size;
+	uint32_t	sgd_flags;
+	struct six_handle sgd_target;
+	uint64_t	sgd_rights;
+	uint64_t	sgd_expected_revision;
+	uint64_t	sgd_reserved[3];
+};
+
+struct six_state_receipt {
+	uint32_t	sr_size;
+	uint32_t	sr_flags;
+	uint64_t	sr_state_id;
+	uint64_t	sr_revision;
+	uint64_t	sr_file_system;
+	uint64_t	sr_file_id;
+	uint64_t	sr_file_generation;
+	uint64_t	sr_file_size;
+	int64_t		sr_mtime_seconds;
+	uint32_t	sr_mtime_nanoseconds;
+	uint32_t	sr_phase;
+	uint8_t		sr_transaction_id[SIX_STATE_TRANSACTION_ID_SIZE];
+	uint8_t		sr_digest[SIX_SXI_DIGEST_SIZE];
+	char		sr_application_id[SIX_SXI_APPLICATION_ID_SIZE];
+	uint8_t		sr_release_id[SIX_SXI_DIGEST_SIZE];
+	uint64_t	sr_reserved[3];
+};
+
 struct six_network_io_desc {
 	uint32_t	sni_size;
 	uint32_t	sni_flags;
@@ -567,6 +790,69 @@ struct six_endpoint_policy {
 	uint8_t		sep_name_hash[SIX_ENDPOINT_NAME_HASH_SIZE];
 	uint64_t	sep_dns_epoch;
 	uint64_t	sep_reserved;
+};
+
+struct six_device_scope_info {
+	uint32_t	sds_size;
+	uint32_t	sds_class;
+	uint8_t		sds_scope_hash[SIX_PORTAL_SCOPE_HASH_SIZE];
+	uint64_t	sds_reserved;
+};
+
+struct six_device_import_desc {
+	uint32_t	sdi_size;
+	uint32_t	sdi_flags;
+	int32_t		sdi_source_fd;
+	uint32_t	sdi_reserved0;
+	uint64_t	sdi_rights;
+	struct six_handle sdi_source_task;
+	struct six_handle sdi_target_task;
+	struct six_handle sdi_response;
+	uint8_t		sdi_scope_hash[SIX_PORTAL_SCOPE_HASH_SIZE];
+	uint64_t	sdi_reserved[2];
+};
+
+struct six_network_scope_info {
+	uint32_t	sns_size;
+	uint32_t	sns_flags;
+	struct six_endpoint_policy sns_endpoint;
+	uint8_t		sns_scope_hash[SIX_PORTAL_SCOPE_HASH_SIZE];
+};
+
+struct six_network_import_desc {
+	uint32_t	sni_size;
+	uint32_t	sni_flags;
+	int32_t		sni_source_fd;
+	uint32_t	sni_listener;
+	uint64_t	sni_rights;
+	struct six_handle sni_source_task;
+	struct six_handle sni_target_task;
+	struct six_handle sni_response;
+	uint8_t		sni_scope_hash[SIX_PORTAL_SCOPE_HASH_SIZE];
+	struct six_endpoint_policy sni_endpoint;
+	struct six_handle sni_resolution;
+};
+
+struct six_resolution_import_desc {
+	uint32_t	sri_size;
+	uint32_t	sri_flags;
+	int32_t		sri_source_fd;
+	uint32_t	sri_reserved0;
+	uint64_t	sri_rights;
+	struct six_handle sri_source_task;
+	struct six_handle sri_target_task;
+	struct six_handle sri_response;
+	uint8_t		sri_name_hash[SIX_ENDPOINT_NAME_HASH_SIZE];
+	uint64_t	sri_reserved[2];
+};
+
+struct six_resolution_info {
+	uint32_t	sri_size;
+	uint32_t	sri_flags;
+	struct six_handle sri_handle;
+	struct six_endpoint_policy sri_endpoint;
+	uint8_t		sri_scope_hash[SIX_PORTAL_SCOPE_HASH_SIZE];
+	uint64_t	sri_reserved;
 };
 
 struct six_portal_request_desc {
@@ -671,6 +957,134 @@ struct six_handle_message_info {
 	uint8_t		smi_data[SIX_HANDLE_MESSAGE_DATA_SIZE];
 };
 
+struct six_domain_info {
+	uint32_t	sdi_size;
+	uint32_t	sdi_state;
+	uint64_t	sdi_id;
+	uint64_t	sdi_generation;
+	uint64_t	sdi_policy_epoch;
+	uint64_t	sdi_used[SIX_DOMAIN_RESOURCE_COUNT];
+	uint64_t	sdi_limit[SIX_DOMAIN_RESOURCE_COUNT];
+};
+
+struct six_domain_create_desc {
+	uint32_t	sdc_size;
+	uint32_t	sdc_flags;
+	struct six_handle sdc_image;
+	uint64_t	sdc_limits[SIX_DOMAIN_RESOURCE_COUNT];
+};
+
+struct six_domain_token {
+	uint64_t	sdt_owner;
+	uint64_t	sdt_domain;
+};
+
+struct six_domain_launch_desc {
+	uint32_t	sdl_size;
+	uint32_t	sdl_flags;
+	struct six_domain_token sdl_domain;
+	uint64_t	sdl_context[SIX_TASK_CONTEXT_WORDS];
+};
+
+struct six_domain_control_desc {
+	uint32_t	sco_size;
+	uint32_t	sco_operation;
+	struct six_domain_token sco_domain;
+	uint64_t	sco_value;
+	uint32_t	sco_resource;
+	uint32_t	sco_reserved;
+};
+
+struct six_memory_create_desc {
+	uint32_t	smc_size;
+	uint32_t	smc_flags;
+	uint64_t	smc_length;
+	uint64_t	smc_rights;
+	uint64_t	smc_reserved;
+};
+
+struct six_memory_map_desc {
+	uint32_t	smm_size;
+	uint32_t	smm_flags;
+	struct six_handle smm_memory;
+	uint64_t	smm_offset;
+	uint64_t	smm_length;
+	uint64_t	smm_hint;
+	uint32_t	smm_protection;
+	uint32_t	smm_reserved;
+};
+
+struct six_memory_range_desc {
+	uint32_t	smr_size;
+	uint32_t	smr_flags;
+	struct six_handle smr_memory;
+	uint64_t	smr_address;
+	uint64_t	smr_length;
+	uint32_t	smr_protection;
+	uint32_t	smr_reserved;
+};
+
+struct six_device_io_desc {
+	uint32_t	sdi_size;
+	uint32_t	sdi_flags;
+	uint64_t	sdi_offset;
+	uint64_t	sdi_buffer;
+	uint64_t	sdi_length;
+	uint64_t	sdi_actual;
+	uint64_t	sdi_reserved;
+};
+
+struct six_device_control_desc {
+	uint32_t	sdc_size;
+	uint32_t	sdc_flags;
+	uint64_t	sdc_command;
+	uint64_t	sdc_input;
+	uint64_t	sdc_input_length;
+	uint64_t	sdc_output;
+	uint64_t	sdc_output_capacity;
+	uint64_t	sdc_output_actual;
+	uint64_t	sdc_reserved;
+};
+
+struct six_device_poll_info {
+	uint32_t	sdp_size;
+	uint32_t	sdp_events;
+	uint32_t	sdp_ready;
+	uint32_t	sdp_reserved;
+};
+
+struct six_device_map_desc {
+	uint32_t	sdm_size;
+	uint32_t	sdm_flags;
+	uint64_t	sdm_offset;
+	uint64_t	sdm_length;
+	uint64_t	sdm_hint;
+	uint32_t	sdm_protection;
+	uint32_t	sdm_reserved0;
+	uint64_t	sdm_reserved;
+};
+
+struct six_thread_create_desc {
+	uint32_t	stc_size;
+	uint32_t	stc_flags;
+	uint64_t	stc_entry;
+	uint64_t	stc_argument;
+	struct six_handle stc_stack;
+	uint64_t	stc_stack_address;
+	uint64_t	stc_stack_length;
+	struct six_handle stc_tcb;
+	uint64_t	stc_tcb_address;
+	uint64_t	stc_tcb_length;
+	uint64_t	stc_reserved;
+};
+
+struct six_thread_info {
+	uint32_t	sti_size;
+	uint32_t	sti_flags;
+	uint64_t	sti_id;
+	uint64_t	sti_value;
+};
+
 struct six_task_info {
 	uint32_t	sti_size;
 	uint32_t	sti_flags;
@@ -752,7 +1166,8 @@ struct six_sxi_admit_desc {
 	uint8_t		sad_manifest_digest[SIX_SXI_DIGEST_SIZE];
 	uint8_t		sad_publisher_digest[SIX_SXI_DIGEST_SIZE];
 	uint8_t		sad_release_id[SIX_SXI_DIGEST_SIZE];
-	uint64_t	sad_reserved[6];
+	uint8_t		sad_publisher_identity[SIX_SXI_DIGEST_SIZE];
+	uint64_t	sad_reserved[2];
 };
 #endif
 

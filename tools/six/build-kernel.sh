@@ -242,14 +242,28 @@ CC=${SIX_HOST_CC:-$host_bindir/clang}
 CXX=${SIX_HOST_CXX:-$host_bindir/clang++}
 CPP=${SIX_HOST_CPP:-$host_bindir/clang-cpp}
 host_llvm_bindir=${SIX_HOST_LLVM_BINDIR:-$(dirname "$(readlink -f "$CC")")}
+XCC=${XCC:-$CC}
+XCXX=${XCXX:-$CXX}
+XCPP=${XCPP:-$CPP}
+XLD=${SIX_HOST_LD:-$host_llvm_bindir/ld.lld}
 XAR=${SIX_HOST_AR:-$host_llvm_bindir/llvm-ar}
 XRANLIB=${SIX_HOST_RANLIB:-$host_llvm_bindir/llvm-ranlib}
-for host_tool in "$CC" "$CXX" "$CPP" "$XAR" "$XRANLIB"; do
+for host_tool in "$CC" "$CXX" "$CPP" "$XCC" "$XCXX" "$XCPP" "$XLD" \
+    "$XAR" "$XRANLIB"; do
 	if [ ! -x "$host_tool" ]; then
 		echo "host build tool is not executable: $host_tool" >&2
 		exit 1
 	fi
 done
+
+compiler_major=$(LC_ALL=C "$XCC" --version |
+	sed -n '1s/.*version \([0-9][0-9]*\)\..*/\1/p')
+linker_major=$(LC_ALL=C "$XLD" --version |
+	sed -n '1s/.*LLD \([0-9][0-9]*\)\..*/\1/p')
+if [ -z "$compiler_major" ] || [ "$compiler_major" != "$linker_major" ]; then
+	echo "cross Clang and LLD major versions do not match" >&2
+	exit 1
+fi
 
 manifest=$obj_dir/six-kernel-build.manifest
 parent_manifest_sha256=none
@@ -329,6 +343,11 @@ fi
 	    "$(sha256sum "$(readlink -f "$XAR")" | awk '{ print $1 }')"
 	printf 'ranlib_sha256=%s\n' \
 	    "$(sha256sum "$(readlink -f "$XRANLIB")" | awk '{ print $1 }')"
+	printf 'cross_cc_sha256=%s\n' \
+	    "$(sha256sum "$(readlink -f "$XCC")" | awk '{ print $1 }')"
+	printf 'ld=%s\n' "$(LC_ALL=C "$XLD" --version | sed -n '1p')"
+	printf 'ld_sha256=%s\n' \
+	    "$(sha256sum "$(readlink -f "$XLD")" | awk '{ print $1 }')"
 } > "$manifest.tmp"
 
 # A failed incremental build must not leave an old manifest beside mutated
@@ -337,7 +356,7 @@ rm -f "$manifest"
 
 export MAKEOBJDIRPREFIX="$obj_dir"
 export SOURCE_DATE_EPOCH="$source_epoch"
-export USER HOSTNAME CC CXX CPP XAR XRANLIB
+export USER HOSTNAME CC CXX CPP XCC XCXX XCPP XLD XAR XRANLIB
 
 run_kernel_make()
 {
@@ -354,9 +373,7 @@ run_kernel_make()
 }
 
 if [ "$reuse_kernel_toolchain" -eq 1 ]; then
-	source_path=${root#/}
-	tool_root=$obj_dir/$source_path/$target.$target_arch/tmp/usr/bin
-	for tool in "$obj_dir/bmake-install/bin/bmake" "$tool_root/ld"; do
+	for tool in "$obj_dir/bmake-install/bin/bmake" "$XLD"; do
 		if [ ! -x "$tool" ]; then
 			echo "missing reusable kernel toolchain input: $tool" >&2
 			exit 1

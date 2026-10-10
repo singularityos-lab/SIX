@@ -86,6 +86,14 @@ be empty unless `SIX_INCREMENTAL=1` is set for an explicit resume. Both
 builders use the in-tree cross-build bootstrap and do not install host
 packages.
 
+Kernel validation does not need a second compiler installation in the guest.
+Use `SIX_WORLD_PROFILE=kernel` to build the base, static libc and EFI loader
+without guest LLVM tools, lib32, tests, manuals or profiled libraries. The
+manifest records this profile; it is not a complete distribution build. The
+default `full` profile is unchanged. Kernel builds use the selected external
+Clang and matching LLD, and record their hashes. Set `SIX_HOST_LD` for the native
+ABI builder when its kernel tree uses that external linker.
+
 The kernel bootstrap keeps the in-tree PE-capable `elfcopy` but disables its
 unused archive-input path, avoiding a host `libarchive` development dependency.
 The embedded kernel build identity is fixed to `six@six-builder`; the source

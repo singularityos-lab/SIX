@@ -137,6 +137,7 @@ build_machine()
 	fi
 	object_run_root=$obj_root/$arch/$kernel_run$object_source_root
 	toolbin=$object_run_root/$arch.$target_arch/tmp/usr/bin
+	linker=${SIX_HOST_LD:-$toolbin/ld}
 	toolsysroot=${toolbin%/usr/bin}
 	kernel_obj=$object_run_root/$arch.$target_arch/sys/$kernconf
 	authority_source=$root/tools/six/native-abi/authority.c
@@ -157,7 +158,7 @@ build_machine()
 	    "$compat_target_source" "$sxi_entry_source" "$sdk_source" \
 	    "$sdk_internal" \
 	    "$sdk_syscall_source" "$sdk_include/six/six.h" \
-	    "$toolbin/ld"; do
+	    "$linker"; do
 		if [ ! -e "$artifact" ]; then
 			echo "missing $arch native ABI input: $artifact" >&2
 			exit 1
@@ -239,7 +240,7 @@ build_machine()
 		name=$1
 		shift
 		"$cc" --target="$target" --sysroot="$toolsysroot" \
-		    -B"$toolbin" -I"$root/sys" -I"$kernel_obj" \
+		    -B"$toolbin" -fuse-ld="$linker" -I"$root/sys" -I"$kernel_obj" \
 		    -I"$sdk_include" \
 		    -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
 		    "$@" "$source" "$sdk_archive" -o "$out/$name"
@@ -261,7 +262,7 @@ build_machine()
 	build_native native-sxi-entry -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$sxi_entry_source"
 	"$cc" --target="$target" --sysroot="$toolsysroot" -B"$toolbin" \
-	    -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
+	    -fuse-ld="$linker" -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
 	    "$compat_target_source" -o "$out/compat-freebsd-target"
 	build_native native-context-fault -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror \
@@ -308,7 +309,8 @@ build_machine()
 	cp "$out/native-valid" "$out/native-oversized-note"
 	"$mutator" oversize "$out/native-oversized-note"
 
-	"$cc" --target="$target" -B"$toolbin" -I"$root/sys" -nostdlib \
+	"$cc" --target="$target" -B"$toolbin" -fuse-ld="$linker" \
+	    -I"$root/sys" -nostdlib \
 	    -Wl,--build-id=none -Wl,-e,_start \
 	    -Wl,--dynamic-linker,/libexec/ld-elf.so.1 "$source" \
 	    -o "$out/native-with-interp"
@@ -323,7 +325,7 @@ build_machine()
 			fi
 		done
 		"$cc" --target="$target" -B"$toolbin" --sysroot="$stage" \
-		    -static -O2 -pipe -Wall -Wextra -Werror \
+		    -fuse-ld="$linker" -static -O2 -pipe -Wall -Wextra -Werror \
 		    -Wl,--build-id=none "$checker_source" -lrt \
 		    -o "$out/exec-check"
 	fi
@@ -439,7 +441,9 @@ build_machine()
 			    "$(sha256sum "$out/exec-check" | awk '{ print $1 }')"
 		fi
 		printf 'compiler=%s\n' "$($cc --version | sed -n '1p')"
-		printf 'linker=%s\n' "$($toolbin/ld --version | sed -n '1p')"
+		printf 'linker=%s\n' "$("$linker" --version | sed -n '1p')"
+		printf 'linker_sha256=%s\n' \
+		    "$(sha256sum "$(readlink -f "$linker")" | awk '{ print $1 }')"
 		printf 'archiver=%s\n' "$($ar --version | sed -n '1p')"
 	} > "$out/build.manifest"
 

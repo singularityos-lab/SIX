@@ -34,6 +34,15 @@ incremental=${SIX_INCREMENTAL:-0}
 stage=${SIX_STAGE:-0}
 allow_dirty=${SIX_ALLOW_DIRTY:-0}
 veriexec=${SIX_VERIEXEC:-0}
+profile=${SIX_WORLD_PROFILE:-full}
+case "$profile" in
+	full|kernel)
+		;;
+	*)
+		echo "SIX_WORLD_PROFILE must be full or kernel" >&2
+		exit 2
+		;;
+esac
 case "$incremental" in
 	0|1)
 		;;
@@ -313,6 +322,7 @@ fi
 	printf 'target=%s\n' "$target"
 	printf 'target_arch=%s\n' "$target_arch"
 	printf 'jobs=%s\n' "$jobs"
+	printf 'world_profile=%s\n' "$profile"
 	printf 'stage=%s\n' "$stage"
 	printf 'incremental=%s\n' "$incremental"
 	printf 'incremental_parent_manifest_sha256=%s\n' \
@@ -374,6 +384,11 @@ export USER HOSTNAME CC CXX CPP XLD XAR XRANLIB
 
 run_world_make()
 {
+	if [ "$profile" = kernel ]; then
+		set -- "$@" -DWITHOUT_CLANG -DWITHOUT_LLD -DWITHOUT_LLDB \
+		    -DWITHOUT_LIB32 -DWITHOUT_TESTS -DWITHOUT_MAN \
+		    -DWITHOUT_PROFILE
+	fi
 	if [ "$veriexec" -eq 1 ]; then
 		"$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
 		    -j"$jobs" "$@" TARGET="$target" TARGET_ARCH="$target_arch" \
@@ -432,7 +447,13 @@ if [ "$stage" -eq 1 ]; then
 	fi
 	mkdir -p "$stage_dir"
 	run_world_make installworld distribution DESTDIR="$stage_dir" -DNO_ROOT
-	for artifact in METALOG bin/sh usr/bin/clang; do
+	stage_artifacts='METALOG bin/sh'
+	if [ "$profile" = full ]; then
+		stage_artifacts="$stage_artifacts usr/bin/clang"
+	else
+		stage_artifacts="$stage_artifacts usr/lib/libc.a"
+	fi
+	for artifact in $stage_artifacts; do
 		if [ ! -f "$stage_dir/$artifact" ]; then
 			echo "missing staged world artifact: $stage_dir/$artifact" >&2
 			exit 1

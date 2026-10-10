@@ -94,8 +94,13 @@ NF == 0 { next }
     done
 
 : > "$work/opt_global.h"
+if [ "$machine" = amd64 ]; then
+	printf '%s\n' '#define COMPAT_LINUX 1' > "$work/opt_global.h"
+fi
 cat > "$work/opt_six.h" <<'EOF'
 #define SIX 1
+#define SIX_MTS 1
+#define SIX_TPM 1
 #define SIX_DEVELOPMENT_NATIVE 1
 EOF
 cat > "$work/opt_mac.h" <<'EOF'

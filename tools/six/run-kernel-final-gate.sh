@@ -270,6 +270,10 @@ require_line 'SIX_MTS_PAGER_KERNEL_OK pager=registered object=swap page=resident
 require_line 'SIX_S2_DOMAIN_KERNEL_OK charge=1 budget=1 stale=1 unauthorized=3 transfer=1 exit_release=1' "$mts_log"
 require_line 'SIX_EFFECT_GUARD_OK domain_revoke=1 active_drain=1 new_ops=denied post_return=denied' "$mts_log"
 require_line 'SIX_AUTHORITY_RACE_OK close_reuse=1 revoke_drain=1 restrict_consume=1 derive_revoke=2' "$mts_log"
+require_line 'SIX_S7_DMA_OK iommu=required quiesce=1 unmap=1 reset=1 quarantine=device,domain mediated=1' "$mts_log"
+require_line 'SIX_S8_PORTAL_OK identity=kernel nonce=kernel one_shot=1 rights=subset scope=bound stale=denied cross_domain=denied audit=sanitized' "$mts_log"
+test "$(manifest_value "$mts_evidence" device_dma_lifecycle)" = mock-backend-passed
+test "$(manifest_value "$mts_evidence" portal_authority)" = passed
 require_line 'SIX_NATIVE_ROOT_OK generation=2 authority=handles identity=preserved power=capability personality=six_sysent' "$mts_log"
 require_line 'SIX_TPM_LAUNCH_GATE_OK policy=7,8,9,10,11 cap=8-12' "$mts_log"
 require_line 'All buffers synced.' "$mts_log"

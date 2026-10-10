@@ -18,6 +18,7 @@
 #include <security/mac_six/six_domain.h>
 #include <security/mac_six/mac_six.h>
 
+#include <vm/vm.h>
 #include <vm/vm_object.h>
 
 #include <six/six_device.h>

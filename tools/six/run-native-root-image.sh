@@ -1227,11 +1227,13 @@ if [ "$gate_scope" = mts ]; then
 	    'SIX_S2_DOMAIN_KERNEL_OK charge=1 budget=1 stale=1 unauthorized=3 transfer=1 exit_release=1' \
 	    'SIX_EFFECT_GUARD_OK domain_revoke=1 active_drain=1 new_ops=denied post_return=denied' \
 	    'SIX_AUTHORITY_RACE_OK close_reuse=1 revoke_drain=1 restrict_consume=1 derive_revoke=2' \
+	    'SIX_S7_DMA_OK iommu=required quiesce=1 unmap=1 reset=1 quarantine=device,domain mediated=1' \
+	    'SIX_S8_PORTAL_OK identity=kernel nonce=kernel one_shot=1 rights=subset scope=bound stale=denied cross_domain=denied audit=sanitized' \
 	    'SIX_NATIVE_ROOT_OK generation=2 authority=handles identity=preserved power=capability personality=six_sysent'; do
 		test "$(grep -Fc "$marker" "$positive_log")" = 1
 	done
 	test "$(grep -Fc 'All buffers synced.' "$positive_log")" = 1
-	if grep -Eiq 'panic:|Fatal trap|init: not found|SIX_MTS_PAGER_KERNEL_FAIL|SIX_S2_DOMAIN_KERNEL_FAIL|SIX_AUTHORITY_RACE_FAIL' \
+	if grep -Eiq 'panic:|Fatal trap|init: not found|SIX_MTS_PAGER_KERNEL_FAIL|SIX_S2_DOMAIN_KERNEL_FAIL|SIX_AUTHORITY_RACE_FAIL|SIX_S7_DMA_FAIL|SIX_S8_PORTAL_FAIL' \
 	    "$positive_log"; then
 		echo "unexpected failure marker in USH/MTS runtime boot" >&2
 		exit 1
@@ -1258,6 +1260,8 @@ if [ "$gate_scope" = mts ]; then
 		printf '%s\n' 'mts_domain_control=passed'
 		printf '%s\n' 'ush_effect_guard=passed'
 		printf '%s\n' 'ush_authority_races=passed'
+		printf '%s\n' 'device_dma_lifecycle=mock-backend-passed'
+		printf '%s\n' 'portal_authority=passed'
 		printf 'acceleration=%s\n' "$acceleration"
 		printf 'gate_script_sha256=%s\n' \
 		    "$(sha256sum "$root/tools/six/run-native-root-image.sh" | awk '{ print $1 }')"

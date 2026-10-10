@@ -57,9 +57,11 @@
 
 #include <vm/vm.h>
 #include <vm/vm_extern.h>
+#include <vm/pmap.h>
 #include <vm/vm_map.h>
 #include <vm/vm_object.h>
 #include <vm/vm_param.h>
+#include <vm/vnode_pager.h>
 #include <vm/six_mts_pager.h>
 
 #include <machine/atomic.h>
@@ -9802,10 +9804,10 @@ sys_six_wait_many(struct thread *td, struct six_wait_many_args *uap)
 			if (object->so_task_reaped || object->so_task_file == NULL ||
 			    slot->sws_grant->sg_procdesc_tag == NULL)
 				error = ESTALE;
-			else {
+			else if (!fhold(object->so_task_file))
+				error = ESTALE;
+			else
 				slot->sws_task_file = object->so_task_file;
-				fhold(slot->sws_task_file);
-			}
 			mtx_unlock(&object->so_lock);
 			if (error != 0)
 				goto out_links;

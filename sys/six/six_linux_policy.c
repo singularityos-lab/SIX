@@ -138,7 +138,11 @@ six_linux_policy_arg_decision(u_int code, uint64_t arg0, uint64_t arg1)
 	case LINUX_SYS_linux_bpf:
 	/* Filesystem topology. */
 	case LINUX_SYS_linux_mount:
+#ifdef LINUX_SYS_linux_umount
 	case LINUX_SYS_linux_umount:
+#else
+	case 39:	/* arm64 umount2 is unimplemented in the Linuxulator. */
+#endif
 	case LINUX_SYS_linux_pivot_root:
 	case LINUX_SYS_chroot:
 	/* Kernel image and module control. */

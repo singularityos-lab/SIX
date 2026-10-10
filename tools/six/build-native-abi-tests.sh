@@ -142,6 +142,7 @@ build_machine()
 	kernel_obj=$object_run_root/$arch.$target_arch/sys/$kernconf
 	authority_source=$root/tools/six/native-abi/authority.c
 	context_fault_source=$root/tools/six/native-abi/context-fault.c
+	resources_source=$root/tools/six/native-abi/resources.c
 	task_source=$root/tools/six/native-abi/task-replace.c
 	atom_source=$root/tools/six/native-abi/native-atom.c
 	sdk_dir=$root/tools/six/native-sdk
@@ -154,6 +155,7 @@ build_machine()
 	sxi_entry_source=$root/tools/six/native-abi/sxi-entry.c
 
 	for artifact in "$source" "$authority_source" "$context_fault_source" \
+	    "$resources_source" \
 	    "$task_source" "$atom_source" "$compat_launch_source" \
 	    "$compat_target_source" "$sxi_entry_source" "$sdk_source" \
 	    "$sdk_internal" \
@@ -182,37 +184,53 @@ build_machine()
 	    -ffreestanding -Wall -Wextra -Werror -c "$sdk_syscall_source" \
 	    -o "$sdk_syscall_object"
 	"$ar" crsD "$sdk_archive" "$sdk_object" "$sdk_syscall_object"
-	if [ "$arch" = amd64 ]; then
-		sdk_syscall_text=$("$objdump" --x86-asm-syntax=att \
-		    --no-show-raw-insn --disassemble-symbols=__six_syscall4 \
-		    "$sdk_syscall_object")
-		sdk_syscall_return=$(printf '%s\n' "$sdk_syscall_text" |
-		    sed -n '/[[:space:]]syscall$/,$p')
-		for instruction in 'testq[[:space:]]+%r12, %r12' \
-		    'movq[[:space:]]+%rax, \(%r12\)' \
-		    'popq[[:space:]]+%r12'; do
+	for sdk_syscall in __six_syscall4 __six_syscall5; do
+		if [ "$arch" = amd64 ]; then
+			sdk_syscall_text=$("$objdump" --x86-asm-syntax=att \
+			    --no-show-raw-insn --disassemble-symbols="$sdk_syscall" \
+			    "$sdk_syscall_object")
+			sdk_syscall_return=$(printf '%s\n' "$sdk_syscall_text" |
+			    sed -n '/[[:space:]]syscall$/,$p')
+			for instruction in 'testq[[:space:]]+%r12, %r12' \
+			    'movq[[:space:]]+%rax, \(%r12\)' \
+			    'popq[[:space:]]+%r12'; do
+				printf '%s\n' "$sdk_syscall_return" |
+				    grep -E "$instruction" >/dev/null || {
+					echo "amd64 libsix loses the syscall result" \
+					    "pointer" >&2
+					exit 1
+				}
+			done
+			if printf '%s\n' "$sdk_syscall_return" |
+			    grep -F '%r9' >/dev/null
+			then
+				echo "amd64 libsix reuses a volatile syscall" \
+				    "register" >&2
+				exit 1
+			fi
+		else
+			sdk_syscall_text=$("$objdump" --no-show-raw-insn \
+			    --disassemble-symbols="$sdk_syscall" "$sdk_syscall_object")
+			sdk_syscall_return=$(printf '%s\n' "$sdk_syscall_text" |
+			    sed -n '/[[:space:]]svc[[:space:]]/,$p')
+			result_register=x5
+			if [ "$sdk_syscall" = __six_syscall5 ]; then
+				result_register=x6
+			fi
 			printf '%s\n' "$sdk_syscall_return" |
-			    grep -E "$instruction" >/dev/null || {
-				echo "amd64 libsix loses the syscall result" \
-				    "pointer" >&2
+			    grep -E "str[[:space:]]+x0, \\[${result_register}\\]" >/dev/null || {
+				echo "arm64 libsix loses the syscall result pointer" >&2
 				exit 1
 			}
-		done
-		if printf '%s\n' "$sdk_syscall_return" |
-		    grep -F '%r9' >/dev/null
-		then
-			echo "amd64 libsix reuses a volatile syscall" \
-			    "register" >&2
-			exit 1
 		fi
-	fi
+	done
 
 	sdk_symbol_expression='s/^[[:space:]]*(int|void)'
 	sdk_symbol_expression=$sdk_symbol_expression'[[:space:]]+(six_'
 	sdk_symbol_expression=$sdk_symbol_expression'[A-Za-z0-9_]+)\(.*/\2/p'
 	sdk_expected_symbols=$(
 		{
-			printf '%s\n' __six_syscall4
+			printf '%s\n' __six_syscall4 __six_syscall5
 			sed -n -E "$sdk_symbol_expression" \
 			    "$root/sys/six/syscalls.master"
 		} | LC_ALL=C sort
@@ -240,7 +258,7 @@ build_machine()
 		name=$1
 		shift
 		"$cc" --target="$target" --sysroot="$toolsysroot" \
-		    -B"$toolbin" -fuse-ld="$linker" -I"$root/sys" -I"$kernel_obj" \
+		    -B"$toolbin" --ld-path="$linker" -I"$root/sys" -I"$kernel_obj" \
 		    -I"$sdk_include" \
 		    -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
 		    "$@" "$source" "$sdk_archive" -o "$out/$name"
@@ -249,6 +267,8 @@ build_machine()
 	build_native native-valid
 	build_native native-authority -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$authority_source"
+	build_native native-resources -DSIX_AUTHORITY_START -ffreestanding \
+	    -fno-stack-protector -Wall -Wextra -Werror "$resources_source"
 	build_native native-task-replace -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$task_source"
 	build_native native-atom -DSIX_AUTHORITY_START -ffreestanding \
@@ -262,7 +282,7 @@ build_machine()
 	build_native native-sxi-entry -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$sxi_entry_source"
 	"$cc" --target="$target" --sysroot="$toolsysroot" -B"$toolbin" \
-	    -fuse-ld="$linker" -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
+	    --ld-path="$linker" -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
 	    "$compat_target_source" -o "$out/compat-freebsd-target"
 	build_native native-context-fault -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror \
@@ -309,7 +329,7 @@ build_machine()
 	cp "$out/native-valid" "$out/native-oversized-note"
 	"$mutator" oversize "$out/native-oversized-note"
 
-	"$cc" --target="$target" -B"$toolbin" -fuse-ld="$linker" \
+	"$cc" --target="$target" -B"$toolbin" --ld-path="$linker" \
 	    -I"$root/sys" -nostdlib \
 	    -Wl,--build-id=none -Wl,-e,_start \
 	    -Wl,--dynamic-linker,/libexec/ld-elf.so.1 "$source" \
@@ -325,7 +345,7 @@ build_machine()
 			fi
 		done
 		"$cc" --target="$target" -B"$toolbin" --sysroot="$stage" \
-		    -fuse-ld="$linker" -static -O2 -pipe -Wall -Wextra -Werror \
+		    --ld-path="$linker" -static -O2 -pipe -Wall -Wextra -Werror \
 		    -Wl,--build-id=none "$checker_source" -lrt \
 		    -o "$out/exec-check"
 	fi
@@ -336,6 +356,7 @@ build_machine()
 	"$readelf" -l "$out/native-valid" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-root" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-authority" | grep -q ' NOTE '
+	"$readelf" -l "$out/native-resources" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-atom" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-sxi-launch" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-compat-launch" | grep -q ' NOTE '
@@ -373,8 +394,12 @@ build_machine()
 		echo "$arch context-fault launch root contains an ELF interpreter" >&2
 		exit 1
 	fi
-	for sdk_binary in native-authority native-context-fault \
+	for sdk_binary in native-authority native-resources native-context-fault \
 	    native-sxi-entry; do
+		if "$readelf" -l "$out/$sdk_binary" | grep -q ' INTERP '; then
+			echo "$arch $sdk_binary contains an ELF interpreter" >&2
+			exit 1
+		fi
 		if "$readelf" -d "$out/$sdk_binary" | grep -q '(NEEDED)'; then
 			echo "$arch $sdk_binary has a dynamic dependency" >&2
 			exit 1
@@ -418,6 +443,8 @@ build_machine()
 		    "$(sha256sum "$sdk_archive" | awk '{ print $1 }')"
 		printf 'native_root_sha256=%s\n' \
 		    "$(sha256sum "$out/native-root" | awk '{ print $1 }')"
+		printf 'native_resources_sha256=%s\n' \
+		    "$(sha256sum "$out/native-resources" | awk '{ print $1 }')"
 		printf 'native_atom_sha256=%s\n' \
 		    "$(sha256sum "$out/native-atom" | awk '{ print $1 }')"
 		printf 'native_sxi_launch_sha256=%s\n' \

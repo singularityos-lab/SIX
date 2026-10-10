@@ -10,6 +10,7 @@ provenance=${SIX_PROVENANCE_MODE:-candidate}
 amd64_run=${SIX_AMD64_KERNEL_RUN:-allblocksv2disc1}
 arm64_run=${SIX_ARM64_KERNEL_RUN:-sealarm1}
 mts_run=${SIX_MTS_EVIDENCE_RUN:-candidate-mts1}
+resources_run=${SIX_RESOURCE_EVIDENCE_RUN:-candidate-resources1}
 sxi_run=${SIX_SXI_EVIDENCE_RUN:-candidate-sxi15}
 root_trust_run=${SIX_ROOT_TRUST_RUN:-runtime-gate-v2}
 
@@ -236,6 +237,10 @@ done
 mts_dir=$obj_root/images/amd64/$mts_run
 mts_evidence=$mts_dir/evidence.manifest
 mts_log=$mts_dir/measured-boot-mts/positive.normalized.log
+resources_dir=${SIX_RESOURCE_EVIDENCE_DIR:-$obj_root/images/amd64/$resources_run}
+resources_evidence=$resources_dir/evidence.manifest
+resources_log=$resources_dir/measured-boot-resources/positive.normalized.log
+resources_measured=$resources_dir/measured-boot-resources/evidence.manifest
 sxi_dir=$obj_root/images/amd64/$sxi_run/measured-boot-sxi
 sxi_evidence=$sxi_dir/evidence.manifest
 sxi_log=$sxi_dir/positive.normalized.log
@@ -245,6 +250,8 @@ root_trust_positive=$root_trust_dir/positive.normalized.log
 root_trust_tampered=$root_trust_dir/tampered.normalized.log
 
 for artifact in "$mts_evidence" "$mts_log" "$sxi_evidence" "$sxi_log" \
+    "$resources_evidence" "$resources_log" "$resources_measured" \
+    "$resources_dir/inputs/native-root" \
     "$root_trust_evidence" "$root_trust_positive" \
     "$root_trust_tampered"; do
 	test -f "$artifact" || {
@@ -252,7 +259,8 @@ for artifact in "$mts_evidence" "$mts_log" "$sxi_evidence" "$sxi_log" \
 		exit 1
 	}
 done
-for evidence in "$mts_evidence" "$sxi_evidence" "$root_trust_evidence"; do
+for evidence in "$mts_evidence" "$sxi_evidence" "$root_trust_evidence" \
+    "$resources_evidence"; do
 	test "$(manifest_value "$evidence" source_commit)" = "$source_commit"
 	test "$(manifest_value "$evidence" source_tree)" = "$source_tree"
 done
@@ -278,6 +286,23 @@ require_line 'SIX_NATIVE_ROOT_OK generation=2 authority=handles identity=preserv
 require_line 'SIX_TPM_LAUNCH_GATE_OK policy=7,8,9,10,11 cap=8-12' "$mts_log"
 require_line 'All buffers synced.' "$mts_log"
 
+test "$(manifest_value "$resources_evidence" certification_scope)" = \
+    kernel-native-resource-runtime
+test "$(manifest_value "$resources_evidence" source_status)" = clean
+test "$(manifest_value "$resources_evidence" native_resources_sha256)" = \
+    "$(sha256sum "$resources_dir/inputs/native-root" | awk '{ print $1 }')"
+test "$(manifest_value "$resources_evidence" positive_log_sha256)" = \
+    "$(sha256sum "$resources_log" | awk '{ print $1 }')"
+test "$(manifest_value "$resources_evidence" measured_boot_manifest_sha256)" = \
+    "$(sha256sum "$resources_measured" | awk '{ print $1 }')"
+for check in syscall5 clock_random_timer_wait channel_transfer_revocation \
+    memory_wxorx_thread_join; do
+	test "$(manifest_value "$resources_evidence" "$check")" = passed
+done
+require_line 'SIX_NATIVE_ROOT_OK generation=1 authority=handles identity=preserved power=capability personality=six_sysent' "$resources_log"
+require_line 'SIX_TPM_LAUNCH_GATE_OK policy=7,8,9,10,11 cap=8-12' "$resources_log"
+require_line 'All buffers synced.' "$resources_log"
+
 require_line 'SIX_SXI_LAUNCH_OK generation=2 authority=none confinement=managed-native-sxi image=admitted' "$sxi_log"
 require_line 'SIX_NATIVE_ATOM_OK generation=2 clones=2 waits=2 failures=1 power=capability personality=six_sysent' "$sxi_log"
 require_line 'All buffers synced.' "$sxi_log"
@@ -292,7 +317,7 @@ if grep -Eq 'SIX_NATIVE_ROOT_OK|SIX_TPM_LAUNCH_GATE_OK' \
 	exit 1
 fi
 
-for positive in "$mts_log" "$sxi_log" "$root_trust_positive"; do
+for positive in "$mts_log" "$sxi_log" "$root_trust_positive" "$resources_log"; do
 	if grep -Eiq 'panic:|Fatal trap|init: not found|SIX_[A-Z0-9_]*_FAIL' \
 	    "$positive"; then
 		echo "failure marker in positive runtime evidence: $positive" >&2
@@ -327,6 +352,7 @@ if [ "$available_kb" -lt "$minimum_kb" ]; then
 fi
 
 sha256sum "$mts_evidence" "$sxi_evidence" "$root_trust_evidence" \
+    "$resources_evidence" "$resources_measured" "$resources_log" \
     "$mts_log" "$sxi_log" "$root_trust_positive" \
     "$root_trust_tampered" > "$run_dir/runtime-evidence.sha256"
 {
@@ -344,6 +370,7 @@ sha256sum "$mts_evidence" "$sxi_evidence" "$root_trust_evidence" \
 	printf '%s\n' 'native_ambient_resource_syscalls=absent'
 	printf '%s\n' \
 	    'native_resource_surfaces=file,state,ipc,network,device,portal:typed'
+	printf '%s\n' 'native_memory_threads_channels_clock_random_timer=passed'
 	printf '%s\n' 'tpm_root_trust_g_verity=passed'
 	printf 'root_anchor_sequence=%s\n' "$root_trust_sequence"
 	printf '%s\n' 'sxi_launch=passed'

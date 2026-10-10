@@ -5617,6 +5617,9 @@ six_memory_protection(uint32_t protection, uint64_t *rightsp,
 
 	if ((protection & ~SIX_MEMORY_PROT_ALL) != 0)
 		return (EINVAL);
+	if ((protection & (SIX_MEMORY_PROT_WRITE | SIX_MEMORY_PROT_EXEC)) ==
+	    (SIX_MEMORY_PROT_WRITE | SIX_MEMORY_PROT_EXEC))
+		return (EACCES);
 	rights = SIX_RIGHT_MEMORY_MAP;
 	prot = VM_PROT_NONE;
 	if ((protection & SIX_MEMORY_PROT_READ) != 0) {

@@ -668,9 +668,9 @@ six_broker_network_scope(const struct six_handle *source, int fd,
     uint32_t listener, struct six_network_scope_info *info)
 {
 
-	return (__six_syscall4(SIX_SYS_six_broker_network_scope,
+	return (__six_syscall5(SIX_SYS_six_broker_network_scope,
 	    (uint64_t)(uintptr_t)source, (uint64_t)fd, listener,
-	    (uint64_t)(uintptr_t)info, SIX_NETWORK_SCOPE_INFO_SIZE));
+	    (uint64_t)(uintptr_t)info, SIX_NETWORK_SCOPE_INFO_SIZE, 0));
 }
 
 six_status_t
@@ -827,10 +827,10 @@ six_state_freeze(const struct six_handle *state,
     struct six_state_receipt *receipt)
 {
 
-	return (__six_syscall4(SIX_SYS_six_state_freeze,
+	return (__six_syscall5(SIX_SYS_six_state_freeze,
 	    (uint64_t)(uintptr_t)state, (uint64_t)(uintptr_t)desc,
 	    SIX_STATE_FREEZE_DESC_SIZE, (uint64_t)(uintptr_t)receipt,
-	    SIX_STATE_RECEIPT_SIZE));
+	    SIX_STATE_RECEIPT_SIZE, 0));
 }
 
 six_status_t
@@ -839,10 +839,10 @@ six_state_activate(const struct six_handle *state,
     struct six_state_receipt *receipt)
 {
 
-	return (__six_syscall4(SIX_SYS_six_state_activate,
+	return (__six_syscall5(SIX_SYS_six_state_activate,
 	    (uint64_t)(uintptr_t)state, (uint64_t)(uintptr_t)desc,
 	    SIX_STATE_ACTIVATE_DESC_SIZE, (uint64_t)(uintptr_t)receipt,
-	    SIX_STATE_RECEIPT_SIZE));
+	    SIX_STATE_RECEIPT_SIZE, 0));
 }
 
 six_status_t

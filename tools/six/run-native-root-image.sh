@@ -67,10 +67,10 @@ for setting in "$allow_tcg" "$compact_evidence" "$diagnostic"; do
 done
 
 case "$gate_scope" in
-	full|s4|s5s6|sxi|sxi-demo|mts)
+	full|s4|s5s6|sxi|sxi-demo|mts|resources)
 		;;
 	*)
-		echo "SIX_GATE_SCOPE must be full, s4, s5s6, sxi, sxi-demo, or mts" >&2
+		echo "SIX_GATE_SCOPE must be full, s4, s5s6, sxi, sxi-demo, mts, or resources" >&2
 		exit 2
 		;;
 esac
@@ -100,7 +100,7 @@ if [ "$diagnostic" -eq 1 ] && [ "$provenance" != candidate ]; then
 	exit 2
 fi
 case "$gate_scope" in
-s4|s5s6|sxi|sxi-demo|mts)
+s4|s5s6|sxi|sxi-demo|mts|resources)
 	if [ "$provenance" != candidate ]; then
 		echo "the focused $gate_scope gate requires candidate provenance" >&2
 		exit 2
@@ -121,7 +121,7 @@ for command_name in awk chmod cloud-localds cmp cp df du find genisoimage git \
 	}
 done
 case "$gate_scope" in
-s4|s5s6|mts|sxi)
+s4|s5s6|mts|sxi|resources)
 	test -x "$measured_boot" || {
 		echo "missing measured-boot harness: $measured_boot" >&2
 		exit 1
@@ -213,6 +213,7 @@ esac
 for artifact in "$kernel_stage/kernel" "$kernel_build" \
 	"$world_stage/boot/loader.efi" "$world_build" \
 	"$native_artifacts/native-root" \
+	"$native_artifacts/native-resources" \
 	"$native_artifacts/native-atom" \
 	"$native_artifacts/native-sxi-launch" \
 	"$native_artifacts/native-sxi-entry" \
@@ -250,7 +251,8 @@ if [ -z "$source_status" ]; then
 else
 	source_state=dirty
 fi
-if [ "$diagnostic" -eq 0 ] && [ "$gate_scope" = full ] &&
+if [ "$diagnostic" -eq 0 ] &&
+    { [ "$gate_scope" = full ] || [ "$gate_scope" = resources ]; } &&
     [ -n "$source_status" ]; then
 	echo "the SIX source tree is not clean" >&2
 	exit 1
@@ -304,7 +306,8 @@ case "$kernel_source_dirty" in
 		exit 1
 		;;
 esac
-if [ "$diagnostic" -eq 0 ] && [ "$gate_scope" = full ]; then
+if [ "$diagnostic" -eq 0 ] &&
+    { [ "$gate_scope" = full ] || [ "$gate_scope" = resources ]; }; then
 	test "$kernel_source_commit" = "$source_commit"
 	test "$kernel_source_tree" = "$source_tree"
 	test "$kernel_source_dirty" = 0
@@ -315,6 +318,7 @@ kernel_kernconf=$(manifest_value "$kernel_build" kernconf)
 if [ "$diagnostic" -eq 1 ] || [ "$gate_scope" = s4 ] ||
     [ "$gate_scope" = s5s6 ] ||
     [ "$gate_scope" = mts ] ||
+    [ "$gate_scope" = resources ] ||
     [ "$gate_scope" = sxi ] || [ "$gate_scope" = sxi-demo ]; then
 	test "$kernel_kernconf" = SIX-DEV
 else
@@ -349,7 +353,8 @@ case "$world_source_dirty" in
 		exit 1
 		;;
 esac
-if [ "$diagnostic" -eq 0 ] && [ "$gate_scope" = full ]; then
+if [ "$diagnostic" -eq 0 ] &&
+    { [ "$gate_scope" = full ] || [ "$gate_scope" = resources ]; }; then
 	test "$world_source_commit" = "$source_commit"
 	test "$world_source_tree" = "$source_tree"
 	test "$world_source_dirty" = 0
@@ -389,7 +394,8 @@ case "$native_source_dirty" in
 		exit 1
 		;;
 esac
-if [ "$diagnostic" -eq 0 ] && [ "$gate_scope" = full ]; then
+if [ "$diagnostic" -eq 0 ] &&
+    { [ "$gate_scope" = full ] || [ "$gate_scope" = resources ]; }; then
 	test "$native_source_commit" = "$source_commit"
 	test "$native_source_tree" = "$source_tree"
 	test "$native_source_dirty" = 0
@@ -495,6 +501,16 @@ mkdir "$inputs"
 cp "$kernel_build" "$inputs/six-kernel-build.manifest"
 cp "$world_build" "$inputs/six-world-build.manifest"
 cp "$native_artifacts/native-root" "$inputs/native-root"
+native_root_manifest_key=native_root_sha256
+if [ "$gate_scope" = resources ]; then
+	cp "$native_artifacts/native-resources" "$inputs/native-root"
+	native_root_manifest_key=native_resources_sha256
+	readelf -n "$inputs/native-root" | grep -q 'SIX'
+	if readelf -l "$inputs/native-root" | grep -q ' INTERP '; then
+		echo "the native resource test contains an ELF interpreter" >&2
+		exit 1
+	fi
+fi
 cp "$native_artifacts/native-atom" "$inputs/native-atom"
 cp "$native_artifacts/native-sxi-launch" "$inputs/native-sxi-launch"
 cp "$sxi_entry_source" "$inputs/native-sxi-entry"
@@ -640,7 +656,7 @@ test "$(manifest_value "$kernel_build" stage_links_sha256)" = \
 test "$(manifest_value "$world_build" stage_loader_sha256)" = \
     "$unsigned_loader_sha256"
 test "$(manifest_value "$native_artifacts/build.manifest" \
-    native_root_sha256)" = "$native_root_sha256"
+    "$native_root_manifest_key")" = "$native_root_sha256"
 test "$(manifest_value "$native_artifacts/build.manifest" \
     native_atom_sha256)" = "$native_atom_sha256"
 test "$(manifest_value "$native_artifacts/build.manifest" \
@@ -997,6 +1013,7 @@ run_mode()
 	require_free_floor
 	if [ "$gate_scope" = s4 ] || [ "$gate_scope" = s5s6 ] ||
 	    [ "$gate_scope" = mts ] ||
+	    [ "$gate_scope" = resources ] ||
 	    [ "$gate_scope" = sxi ] || [ "$gate_scope" = sxi-demo ]; then
 		return
 	fi
@@ -1038,6 +1055,10 @@ if [ "$gate_scope" = s4 ] || [ "$gate_scope" = s5s6 ]; then
 elif [ "$gate_scope" = mts ]; then
 	SIX_ALLOW_TCG=$allow_tcg SIX_TPM_TARGET_MODE=launch-root \
 	    "$measured_boot" "$run_dir" "$run_dir/measured-boot-mts"
+elif [ "$gate_scope" = resources ]; then
+	SIX_ALLOW_TCG=$allow_tcg SIX_TPM_TARGET_MODE=launch-root \
+	    SIX_TPM_SUCCESS_MARKER='SIX_NATIVE_ROOT_OK generation=1 authority=handles identity=preserved power=capability personality=six_sysent' \
+	    "$measured_boot" "$run_dir" "$run_dir/measured-boot-resources"
 elif [ "$gate_scope" = sxi ]; then
 	SIX_ALLOW_TCG=$allow_tcg SIX_TPM_TARGET_MODE=sxi-launch \
 	    SIX_TPM_SUCCESS_MARKER='SIX_SXI_LAUNCH_OK generation=2 authority=none confinement=managed-native-sxi image=admitted' \
@@ -1121,6 +1142,9 @@ s4|s5s6)
 	;;
 mts)
 	positive_log=$run_dir/measured-boot-mts/positive.normalized.log
+	;;
+resources)
+	positive_log=$run_dir/measured-boot-resources/positive.normalized.log
 	;;
 sxi)
 	positive_log=$run_dir/measured-boot-sxi/positive.normalized.log
@@ -1217,6 +1241,46 @@ if [ "$gate_scope" = s4 ] || [ "$gate_scope" = s5s6 ]; then
 	require_free_floor
 	printf 'SIX %s runtime gate passed in CANDIDATE mode: %s\n' \
 	    "$gate_scope" "$run_dir"
+	exit 0
+fi
+
+if [ "$gate_scope" = resources ]; then
+	require_secure_chain "$positive_log"
+	for marker in \
+	    'SIX_TPM_LAUNCH_GATE_OK policy=7,8,9,10,11 cap=8-12' \
+	    'SIX_NATIVE_ROOT_OK generation=1 authority=handles identity=preserved power=capability personality=six_sysent' \
+	    'All buffers synced.'; do
+		test "$(grep -Fc "$marker" "$positive_log")" = 1
+	done
+	if grep -Eiq 'panic:|Fatal trap|init: not found|SIX_[A-Z0-9_]*_FAIL' \
+	    "$positive_log"; then
+		echo "unexpected failure marker in native resource boot" >&2
+		exit 1
+	fi
+	test "$(git -C "$root" rev-parse HEAD)" = "$source_commit"
+	test "$(git -C "$root" rev-parse 'HEAD^{tree}')" = "$source_tree"
+	test -z "$(git -C "$root" status --porcelain --untracked-files=normal)"
+	{
+		printf '%s\n' 'certification=native-resources-candidate-incremental'
+		printf '%s\n' 'certification_scope=kernel-native-resource-runtime'
+		printf 'source_commit=%s\n' "$source_commit"
+		printf 'source_tree=%s\n' "$source_tree"
+		printf '%s\n' 'source_status=clean'
+		printf 'kernel_sha256=%s\n' "$kernel_sha256"
+		printf 'native_resources_sha256=%s\n' "$native_root_sha256"
+		printf '%s\n' 'syscall5=passed'
+		printf '%s\n' 'clock_random_timer_wait=passed'
+		printf '%s\n' 'channel_transfer_revocation=passed'
+		printf '%s\n' 'memory_wxorx_thread_join=passed'
+		printf 'positive_log_sha256=%s\n' \
+		    "$(sha256sum "$positive_log" | awk '{ print $1 }')"
+		printf 'measured_boot_manifest_sha256=%s\n' \
+		    "$(sha256sum "$run_dir/measured-boot-resources/evidence.manifest" | awk '{ print $1 }')"
+		printf 'acceleration=%s\n' "$acceleration"
+	} > "$run_dir/evidence.manifest"
+	require_free_floor
+	printf 'SIX native resource runtime gate passed in CANDIDATE mode: %s\n' \
+	    "$run_dir"
 	exit 0
 fi
 

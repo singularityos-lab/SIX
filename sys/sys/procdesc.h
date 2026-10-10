@@ -76,10 +76,8 @@ struct procdesc {
 	u_short		 pd_xstat;		/* (p) Exit status. */
 	struct selinfo	 pd_selinfo;		/* (p) Event notification. */
 	struct mtx	 pd_lock;		/* Protect data + events. */
-#ifdef SIX
 	struct mac_six_procdesc_tag *pd_six_tag;	/* (c) SIX authority. */
 	bool		 pd_six_managed;	/* (c) SIX target provenance. */
-#endif
 };
 
 /*

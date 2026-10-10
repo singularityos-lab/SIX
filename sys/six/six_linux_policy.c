@@ -43,6 +43,7 @@
 #include "opt_six.h"
 
 #include <sys/param.h>
+#include <sys/kernel.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/sysent.h>
@@ -52,6 +53,9 @@
 
 #include <machine/../linux/linux.h>
 #include <machine/../linux/linux_syscall.h>
+#ifdef __amd64__
+#include <amd64/linux32/linux32_syscall.h>
+#endif
 
 #include <compat/linux/linux_fork.h>
 #include <compat/linux/linux_ioctl.h>
@@ -249,3 +253,142 @@ six_linux_policy_check(struct thread *td)
 		six_linux_policy_report(td, sa->code);
 	return (error);
 }
+
+#ifdef __amd64__
+int
+six_linux32_policy_arg_decision(u_int code, uint32_t arg0, uint32_t arg1)
+{
+
+	switch (code) {
+	case LINUX32_SYS_linux_socketcall:
+	case LINUX32_SYS_linux_socket:
+	case LINUX32_SYS_linux_socketpair:
+	case LINUX32_SYS_linux_bind:
+	case LINUX32_SYS_linux_connect:
+	case LINUX32_SYS_linux_listen:
+	case LINUX32_SYS_linux_accept4:
+	case LINUX32_SYS_linux_getsockopt:
+	case LINUX32_SYS_linux_setsockopt:
+	case LINUX32_SYS_linux_getsockname:
+	case LINUX32_SYS_linux_getpeername:
+	case LINUX32_SYS_linux_sendto:
+	case LINUX32_SYS_linux_sendmsg:
+	case LINUX32_SYS_linux_recvfrom:
+	case LINUX32_SYS_linux_recvmsg:
+	case LINUX32_SYS_linux_shutdown:
+	case LINUX32_SYS_linux_recvmmsg:
+	case LINUX32_SYS_linux_recvmmsg_time64:
+	case LINUX32_SYS_linux_sendmmsg:
+	case LINUX32_SYS_linux_unshare:
+	case LINUX32_SYS_linux_setns:
+	case LINUX32_SYS_linux_seccomp:
+	case LINUX32_SYS_linux_bpf:
+	case LINUX32_SYS_linux_mount:
+	case LINUX32_SYS_linux_oldumount:
+	case LINUX32_SYS_linux_umount:
+	case LINUX32_SYS_linux_pivot_root:
+	case LINUX32_SYS_chroot:
+	case LINUX32_SYS_linux_kexec_load:
+	case LINUX32_SYS_linux_init_module:
+	case LINUX32_SYS_linux_finit_module:
+	case LINUX32_SYS_linux_delete_module:
+	case LINUX32_SYS_linux_ptrace:
+	case LINUX32_SYS_linux_process_vm_readv:
+	case LINUX32_SYS_linux_process_vm_writev:
+	case LINUX32_SYS_linux_userfaultfd:
+	case LINUX32_SYS_linux_io_uring_setup:
+		return (EPERM);
+	case LINUX32_SYS_linux_clone:
+		return (six_linux_policy_arg_decision(LINUX_SYS_linux_clone,
+		    arg0, arg1));
+	case LINUX32_SYS_linux_prctl:
+		return (six_linux_policy_arg_decision(LINUX_SYS_linux_prctl,
+		    arg0, arg1));
+	case LINUX32_SYS_linux_ioctl:
+		return (six_linux_policy_arg_decision(LINUX_SYS_linux_ioctl,
+		    arg0, arg1));
+	default:
+		return (0);
+	}
+}
+
+int
+six_linux32_policy_check(struct thread *td)
+{
+	struct syscall_args *sa;
+	register_t args[2];
+	int error;
+
+	if ((td->td_ucred->cr_flags & CRED_FLAG_SIX_SHADOW) == 0)
+		return (0);
+	sa = &td->td_sa;
+	if (sa->code == LINUX32_SYS_linux_clone3) {
+		args[0] = (uint32_t)sa->args[0];
+		args[1] = (uint32_t)sa->args[1];
+		error = six_linux_clone3_decision(args);
+	} else {
+		error = six_linux32_policy_arg_decision(sa->code,
+		    (uint32_t)sa->args[0], (uint32_t)sa->args[1]);
+	}
+	if (error != 0)
+		six_linux_policy_report(td, sa->code);
+	return (error);
+}
+
+#ifdef SIX_DEVELOPMENT_NATIVE
+static void
+six_linux32_policy_test(void *arg __unused)
+{
+	static const u_int denied[] = {
+		21, 22, 26, 52, 61, 102, 128, 129, 217, 283, 310,
+		337, 345, 346, 347, 348, 350, 354, 357, 359, 360,
+		361, 362, 363, 364, 365, 366, 367, 368, 369, 370,
+		371, 372, 373, 374, 417, 425
+	};
+	static const struct {
+		u_int code;
+		uint32_t arg0;
+		uint32_t arg1;
+	} allowed[] = {
+		{ 3, 0, 0 }, { 4, 0, 0 }, { 20, 0, 0 },
+		{ 295, 0, 0 }, { 240, 0, 0 }, { 329, 0, 0 },
+		{ 120, LINUX_CLONE_VM | LINUX_CLONE_THREAD, 0 },
+		{ 172, LINUX_PR_SET_NAME, 0 }, { 54, 0, LINUX_TCGETS }
+	};
+	uint32_t bit;
+	u_int ndeny;
+	size_t i;
+
+	for (i = 0; i < nitems(allowed); i++) {
+		if (six_linux32_policy_arg_decision(allowed[i].code,
+		    allowed[i].arg0, allowed[i].arg1) != 0)
+			goto fail;
+	}
+	for (i = 0; i < nitems(denied); i++) {
+		if (six_linux32_policy_arg_decision(denied[i], 0, 0) !=
+		    EPERM)
+			goto fail;
+	}
+	ndeny = nitems(denied);
+	for (bit = 1; bit != 0; bit <<= 1) {
+		if ((bit & SIX_LINUX_CLONE_NS_MASK) == 0)
+			continue;
+		if (six_linux32_policy_arg_decision(120, bit, 0) != EPERM)
+			goto fail;
+		ndeny++;
+	}
+	if (six_linux32_policy_arg_decision(172, LINUX_PR_SET_SECCOMP,
+	    0) != EPERM || six_linux32_policy_arg_decision(54, 0,
+	    0x8912) != EPERM)
+		goto fail;
+	ndeny += 2;
+	printf("SIX_L2_LINUX32_POLICY_OK allowed=%zu denied=%u\n",
+	    nitems(allowed), ndeny);
+	return;
+fail:
+	printf("SIX_L2_LINUX32_POLICY_FAIL case=%zu\n", i);
+}
+SYSINIT(six_linux32_policy, SI_SUB_KTHREAD_INIT, SI_ORDER_ANY,
+    six_linux32_policy_test, NULL);
+#endif
+#endif

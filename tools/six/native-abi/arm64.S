@@ -68,10 +68,12 @@ _start:
 	cmp	w2, #SIX_ABI_EPOCH
 	b.ne	.Lbad_epoch
 	ldr	x2, [x9, #SIX_ABI_INFO_FEATURES_OFFSET]
-	cmp	x2, #SIX_ABI_SUPPORTED_FEATURES
+	ldr	x3, =SIX_ABI_SUPPORTED_FEATURES
+	cmp	x2, x3
 	b.ne	.Lbad_features
 	ldr	x2, [x9, #SIX_ABI_INFO_BUILD_ID_OFFSET]
-	cmp	x2, #SIX_ABI_KERNEL_BUILD_ID
+	ldr	x3, =SIX_ABI_KERNEL_BUILD_ID
+	cmp	x2, x3
 	b.ne	.Lbad_build_id
 	ldr	w2, [x9, #SIX_ABI_INFO_PERSONALITY_OFFSET]
 	cmp	w2, #SIX_PERSONALITY_NATIVE

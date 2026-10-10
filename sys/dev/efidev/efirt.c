@@ -77,7 +77,7 @@ static eventhandler_tag efi_shutdown_tag;
 static struct efi_cfgtbl *efi_cfgtbl;
 static struct efi_rt *efi_runtime;
 
-static int efi_status2err[25] = {
+static int efi_status2err[] = {
 	0,		/* EFI_SUCCESS */
 	ENOEXEC,	/* EFI_LOAD_ERROR */
 	EINVAL,		/* EFI_INVALID_PARAMETER */
@@ -102,7 +102,9 @@ static int efi_status2err[25] = {
 	ECANCELED,	/* EFI_ABORTED */
 	EPROTO,		/* EFI_ICMP_ERROR */
 	EPROTO,		/* EFI_TFTP_ERROR */
-	EPROTO		/* EFI_PROTOCOL_ERROR */
+	EPROTO,		/* EFI_PROTOCOL_ERROR */
+	EINVAL,		/* EFI_INCOMPATIBLE_VERSION */
+	EAUTH		/* EFI_SECURITY_VIOLATION */
 };
 
 enum efi_table_type {

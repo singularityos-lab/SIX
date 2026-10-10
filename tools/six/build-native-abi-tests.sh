@@ -143,6 +143,9 @@ build_machine()
 	authority_source=$root/tools/six/native-abi/authority.c
 	context_fault_source=$root/tools/six/native-abi/context-fault.c
 	resources_source=$root/tools/six/native-abi/resources.c
+	memory_source=$root/tools/six/native-abi/memory.c
+	linux_source=$root/tools/six/native-abi/linux-$arch.S
+	linux_manifest=$root/tools/six/linux-abi/probe-manifest
 	task_source=$root/tools/six/native-abi/task-replace.c
 	atom_source=$root/tools/six/native-abi/native-atom.c
 	sdk_dir=$root/tools/six/native-sdk
@@ -155,7 +158,8 @@ build_machine()
 	sxi_entry_source=$root/tools/six/native-abi/sxi-entry.c
 
 	for artifact in "$source" "$authority_source" "$context_fault_source" \
-	    "$resources_source" \
+	    "$resources_source" "$memory_source" "$linux_source" \
+	    "$linux_manifest" \
 	    "$task_source" "$atom_source" "$compat_launch_source" \
 	    "$compat_target_source" "$sxi_entry_source" "$sdk_source" \
 	    "$sdk_internal" \
@@ -261,7 +265,8 @@ build_machine()
 		    -B"$toolbin" --ld-path="$linker" -I"$root/sys" -I"$kernel_obj" \
 		    -I"$sdk_include" \
 		    -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
-		    "$@" "$source" "$sdk_archive" -o "$out/$name"
+		    -ffreestanding -fno-stack-protector \
+		    "$@" "$source" "$memory_source" "$sdk_archive" -o "$out/$name"
 	}
 
 	build_native native-valid
@@ -279,6 +284,35 @@ build_machine()
 	build_native native-compat-launch -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror \
 	    "$compat_launch_source"
+	build_native native-linux-launch -DSIX_AUTHORITY_START \
+	    -DSIX_LINUX_COMPAT_TEST -Wall -Wextra -Werror \
+	    "$compat_launch_source"
+	awk '
+	/^#/ || NF == 0 { next }
+	NF != 8 { exit 1 }
+	{
+		name = $1
+		if (name == "prctl_seccomp") name = "prctl"
+		if (name == "ioctl_offlist" || name == "ioctl_tcgets")
+			name = "ioctl"
+		printf "\t.quad\tLINUX_SYS_linux_%s, %s, %s, %s, %s, %s\n", \
+		    name, $3, $4, $5, $7, $8
+		count++
+	}
+	END { if (count != 17) exit 1 }
+	' "$linux_manifest" > "$out/linux-matrix.inc"
+	"$cc" --target="$target" --sysroot="$toolsysroot" -B"$toolbin" \
+	    --ld-path="$linker" -I"$root/sys" -I"$kernel_obj" -I"$out" \
+	    -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
+	    "$linux_source" -o "$out/compat-linux-target"
+	printf '\003' | dd of="$out/compat-linux-target" bs=1 seek=7 \
+	    conv=notrunc status=none
+	"$readelf" -h "$out/compat-linux-target" | grep -Fq 'UNIX - GNU'
+	if "$readelf" -l -d "$out/compat-linux-target" |
+	    grep -Eq 'INTERP|NEEDED'; then
+		echo "$arch Linux matrix is not freestanding" >&2
+		exit 1
+	fi
 	build_native native-sxi-entry -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$sxi_entry_source"
 	"$cc" --target="$target" --sysroot="$toolsysroot" -B"$toolbin" \
@@ -352,6 +386,7 @@ build_machine()
 
 	chmod 0755 "$out"/native-*
 	chmod 0755 "$out/compat-freebsd-target"
+	chmod 0755 "$out/compat-linux-target"
 	[ ! -e "$out/exec-check" ] || chmod 0755 "$out/exec-check"
 	"$readelf" -l "$out/native-valid" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-root" | grep -q ' NOTE '
@@ -360,6 +395,7 @@ build_machine()
 	"$readelf" -l "$out/native-atom" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-sxi-launch" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-compat-launch" | grep -q ' NOTE '
+	"$readelf" -l "$out/native-linux-launch" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-sxi-entry" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-context-fault" | grep -q ' NOTE '
 	if "$readelf" -l "$out/native-authority" | grep -q ' INTERP '; then
@@ -380,6 +416,12 @@ build_machine()
 	fi
 	if "$readelf" -l "$out/native-compat-launch" | grep -q ' INTERP '; then
 		echo "$arch compatibility launch root contains an ELF interpreter" >&2
+		exit 1
+	fi
+	if "$readelf" -l -d "$out/native-linux-launch" |
+	    grep -Eq 'INTERP|NEEDED' ||
+	    [ -n "$("$nm" --undefined-only "$out/native-linux-launch")" ]; then
+		echo "$arch Linux launch root is not freestanding" >&2
 		exit 1
 	fi
 	if "$readelf" -l "$out/native-sxi-entry" | grep -q ' INTERP '; then
@@ -425,6 +467,7 @@ build_machine()
 		cd "$out"
 		sha256sum native-* > artifacts.sha256
 		sha256sum compat-freebsd-target >> artifacts.sha256
+		sha256sum compat-linux-target >> artifacts.sha256
 		[ ! -e exec-check ] || sha256sum exec-check >> artifacts.sha256
 	)
 	artifact_count=$(wc -l < "$out/artifacts.sha256" | tr -d ' ')
@@ -451,6 +494,11 @@ build_machine()
 		    "$(sha256sum "$out/native-sxi-launch" | awk '{ print $1 }')"
 		printf 'native_compat_launch_sha256=%s\n' \
 		    "$(sha256sum "$out/native-compat-launch" | awk '{ print $1 }')"
+		printf 'native_linux_launch_sha256=%s\n' \
+		    "$(sha256sum "$out/native-linux-launch" | awk '{ print $1 }')"
+		printf 'compat_linux_target_sha256=%s\n' \
+		    "$(sha256sum "$out/compat-linux-target" | awk '{ print $1 }')"
+		printf '%s\n' 'linux_matrix_cases=17'
 		printf 'native_sxi_entry_sha256=%s\n' \
 		    "$(sha256sum "$out/native-sxi-entry" | awk '{ print $1 }')"
 		printf 'compat_freebsd_target_sha256=%s\n' \

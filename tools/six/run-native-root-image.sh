@@ -219,6 +219,8 @@ for artifact in "$kernel_stage/kernel" "$kernel_build" \
 	"$native_artifacts/native-sxi-entry" \
 	"$native_artifacts/native-compat-launch" \
 	"$native_artifacts/compat-freebsd-target" \
+	"$native_artifacts/native-linux-launch" \
+	"$native_artifacts/compat-linux-target" \
 	"$native_artifacts/native-context-fault" \
 	"$native_artifacts/native-root-power-restricted" \
 	"$native_artifacts/native-root-power-revoked" \
@@ -518,6 +520,8 @@ cp "$native_artifacts/native-compat-launch" \
     "$inputs/native-compat-launch"
 cp "$native_artifacts/compat-freebsd-target" \
     "$inputs/compat-freebsd-target"
+cp "$native_artifacts/native-linux-launch" "$inputs/native-linux-launch"
+cp "$native_artifacts/compat-linux-target" "$inputs/compat-linux-target"
 cp "$native_artifacts/native-context-fault" "$inputs/native-context-fault"
 cp "$native_artifacts/native-root-power-restricted" \
     "$inputs/native-root-power-restricted"
@@ -623,6 +627,10 @@ native_compat_launch_sha256=$(sha256sum \
     "$inputs/native-compat-launch" | awk '{ print $1 }')
 compat_freebsd_target_sha256=$(sha256sum \
     "$inputs/compat-freebsd-target" | awk '{ print $1 }')
+native_linux_launch_sha256=$(sha256sum "$inputs/native-linux-launch" | \
+    awk '{ print $1 }')
+compat_linux_target_sha256=$(sha256sum "$inputs/compat-linux-target" | \
+    awk '{ print $1 }')
 native_context_fault_sha256=$(sha256sum "$inputs/native-context-fault" | \
     awk '{ print $1 }')
 restricted_root_sha256=$(sha256sum \
@@ -670,6 +678,12 @@ test "$(manifest_value "$native_artifacts/build.manifest" \
 test "$(manifest_value "$native_artifacts/build.manifest" \
     compat_freebsd_target_sha256)" = "$compat_freebsd_target_sha256"
 test "$(manifest_value "$native_artifacts/build.manifest" \
+    native_linux_launch_sha256)" = "$native_linux_launch_sha256"
+test "$(manifest_value "$native_artifacts/build.manifest" \
+    compat_linux_target_sha256)" = "$compat_linux_target_sha256"
+test "$(manifest_value "$native_artifacts/build.manifest" \
+    linux_matrix_cases)" = 17
+test "$(manifest_value "$native_artifacts/build.manifest" \
     native_context_fault_sha256)" = "$native_context_fault_sha256"
 test "$(manifest_value "$native_artifacts/build.manifest" \
     native_root_power_restricted_sha256)" = "$restricted_root_sha256"
@@ -714,6 +728,7 @@ positive_signed=$run_dir/signed-launch-root
 atom_signed=$run_dir/signed-atom
 sxi_signed=$run_dir/signed-sxi-launch
 compat_launch_signed=$run_dir/signed-compat-launch
+linux_launch_signed=$run_dir/signed-linux-launch
 context_fault_signed=$run_dir/signed-context-fault
 lookalike_signed=$run_dir/signed-lookalike
 compat_signed=$run_dir/signed-compatibility
@@ -739,6 +754,10 @@ closed_signed=$run_dir/signed-power-closed
     "$inputs/signer.certs" "$compat_launch_signed" compat-launch \
     "$inputs/compat-freebsd-target" \
     /usr/local/libexec/six-compat-target
+"$root/tools/six/sign-launch-manifest.sh" "$inputs/native-linux-launch" \
+    /usr/local/libexec/six-native-root "$signing_key" \
+    "$inputs/signer.certs" "$linux_launch_signed" compat-launch \
+    "$inputs/compat-linux-target" /usr/local/libexec/six-compat-target
 "$root/tools/six/sign-launch-manifest.sh" "$inputs/native-context-fault" \
     /usr/local/libexec/six-native-root "$signing_key" \
     "$inputs/signer.certs" "$context_fault_signed" launch-root
@@ -778,6 +797,10 @@ grep -Fx "/usr/local/libexec/six-native-root sha256=$native_compat_launch_sha256
     "$compat_launch_signed/six.manifest" >/dev/null
 grep -Fx "/usr/local/libexec/six-compat-target sha256=$compat_freebsd_target_sha256 six_compat_image" \
     "$compat_launch_signed/six.manifest" >/dev/null
+grep -Fx "/usr/local/libexec/six-native-root sha256=$native_linux_launch_sha256 six_launch_root" \
+    "$linux_launch_signed/six.manifest" >/dev/null
+grep -Fx "/usr/local/libexec/six-compat-target sha256=$compat_linux_target_sha256 six_compat_image" \
+    "$linux_launch_signed/six.manifest" >/dev/null
 grep -Fx "/usr/local/libexec/six-native-root sha256=$native_context_fault_sha256 six_launch_root" \
     "$context_fault_signed/six.manifest" >/dev/null
 grep -Fx "/usr/local/libexec/six-native-root sha256=$native_root_sha256 six_launch_root_suffix" \
@@ -852,6 +875,9 @@ write_mode_inputs()
 		if [ "$mode" = compat-launch ]; then
 			printf 'compat_image_sha256=%s\n' \
 			    "$compat_freebsd_target_sha256"
+		elif [ "$mode" = linux-launch ]; then
+			printf 'compat_image_sha256=%s\n' \
+			    "$compat_linux_target_sha256"
 		fi
 		if [ "$mode" = sxi-launch ]; then
 			printf 'sxi_admission_sha256=%s\n' "$sxi_admission_sha256"
@@ -882,6 +908,8 @@ build_payload()
 	sxi_grafts=
 	if [ "$mode" = compat-launch ]; then
 		compat_graft="compat-image=$inputs/compat-freebsd-target"
+	elif [ "$mode" = linux-launch ]; then
+		compat_graft="compat-image=$inputs/compat-linux-target"
 	fi
 	if [ "$mode" = sxi-launch ]; then
 		sxi_grafts="sxi-admission=$inputs/sxi-admission"
@@ -919,6 +947,8 @@ if [ "$diagnostic" -eq 0 ] && [ "$gate_scope" = full ]; then
 	build_payload sxi-launch "$sxi_signed" "$inputs/native-sxi-launch"
 	build_payload compat-launch "$compat_launch_signed" \
 	    "$inputs/native-compat-launch"
+	build_payload linux-launch "$linux_launch_signed" \
+	    "$inputs/native-linux-launch"
 	build_payload context-fault "$context_fault_signed" \
 	    "$inputs/native-context-fault"
 	build_payload lookalike "$lookalike_signed" "$inputs/native-root"
@@ -1127,6 +1157,7 @@ if [ "$gate_scope" = full ]; then
 	run_mode atom
 	run_mode sxi-launch
 	run_mode compat-launch
+	run_mode linux-launch
 	run_mode context-fault
 	run_mode lookalike
 	run_mode compatibility
@@ -1164,6 +1195,7 @@ else
 	sxi_log=$run_dir/sxi-launch/boot.normalized.log
 fi
 compat_launch_log=$run_dir/compat-launch/boot.normalized.log
+linux_launch_log=$run_dir/linux-launch/boot.normalized.log
 context_fault_log=$run_dir/context-fault/boot.normalized.log
 lookalike_log=$run_dir/lookalike/boot.normalized.log
 compat_log=$run_dir/compatibility/boot.normalized.log
@@ -1382,7 +1414,8 @@ if [ "$gate_scope" = sxi ]; then
 fi
 
 for chain_log in "$positive_log" "$atom_log" "$context_fault_log" \
-	"$sxi_log" "$compat_launch_log" "$lookalike_log" "$compat_log" \
+	"$sxi_log" "$compat_launch_log" "$linux_launch_log" \
+	"$lookalike_log" "$compat_log" \
     "$restricted_log" "$revoked_log" "$closed_log"; do
 	require_secure_chain "$chain_log"
 done
@@ -1406,6 +1439,27 @@ grep -F 'panic: Going nowhere without my init!' \
 if grep -Eiq 'Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
     "$compat_launch_log"; then
 	echo "unexpected compatibility launch failure marker" >&2
+	exit 1
+fi
+
+linux_marker='SIX_S3_COMPAT_LAUNCH_OK personality=3 ticket=consumed '
+linux_marker="${linux_marker}principal=preserved domain=preserved "
+linux_marker="${linux_marker}credentials=locked"
+test "$(grep -Fc "$linux_marker" "$linux_launch_log")" = 1
+test "$(grep -Fxc 'SIX_L2_LINUX_POLICY_OK allowed=9 denied=41' \
+    "$linux_launch_log")" = 1
+test "$(grep -Fxc 'SIX_L2_LINUX32_POLICY_OK allowed=9 denied=47' \
+    "$linux_launch_log")" = 1
+if grep -Eq 'SIX_L2_LINUX(32)?_POLICY_FAIL' "$linux_launch_log"; then
+	echo "Linux syscall policy selftest failed" >&2
+	exit 1
+fi
+grep -Fx 'init died (signal 0, exit 0)' "$linux_launch_log" >/dev/null
+test "$(grep -Fc 'panic: Going nowhere without my init!' \
+    "$linux_launch_log")" = 1
+if grep -Eiq 'Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
+    "$linux_launch_log"; then
+	echo "unexpected Linux matrix failure marker" >&2
 	exit 1
 fi
 
@@ -1533,7 +1587,7 @@ test -z "$final_status"
 ephemeral_manifest_sha256=none
 if [ "$compact_evidence" -eq 1 ]; then
 	ephemeral_manifest=$run_dir/ephemeral-artifacts.manifest
-	ephemeral_modes='launch-root atom sxi-launch compat-launch context-fault lookalike compatibility power-restricted power-revoked power-closed firmware-reject'
+	ephemeral_modes='launch-root atom sxi-launch compat-launch linux-launch context-fault lookalike compatibility power-restricted power-revoked power-closed firmware-reject'
 	{
 		printf '%s\n' 'retention=removed-after-successful-gate'
 		artifact=$run_dir/builder-template.qcow2
@@ -1624,6 +1678,9 @@ evidence=$run_dir/evidence.manifest
 	printf 'revoked_root_sha256=%s\n' "$revoked_root_sha256"
 	printf 'closed_root_sha256=%s\n' "$closed_root_sha256"
 	printf 'compat_root_sha256=%s\n' "$compat_root_sha256"
+	printf 'native_linux_launch_sha256=%s\n' "$native_linux_launch_sha256"
+	printf 'compat_linux_target_sha256=%s\n' "$compat_linux_target_sha256"
+	printf '%s\n' 'linux_matrix_confined_cases=17'
 	printf 'trust_anchor_sha256=%s\n' "$trust_anchor_sha256"
 	printf 'target_base_sha256=%s\n' "$target_base_sha256"
 	printf 'prepared_base_sha256=%s\n' "$prepared_base_sha256"

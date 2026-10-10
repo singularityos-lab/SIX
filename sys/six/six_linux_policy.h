@@ -26,4 +26,9 @@ int	six_linux_policy_arg_decision(u_int code, uint64_t arg0, uint64_t arg1);
  */
 int	six_linux_policy_check(struct thread *td);
 
+#ifdef __amd64__
+int	six_linux32_policy_arg_decision(u_int, uint32_t, uint32_t);
+int	six_linux32_policy_check(struct thread *);
+#endif
+
 #endif /* _SIX_SIX_LINUX_POLICY_H_ */

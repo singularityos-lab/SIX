@@ -386,6 +386,7 @@ run_world_make()
 {
 	if [ "$profile" = kernel ]; then
 		set -- "$@" -DWITHOUT_CLANG -DWITHOUT_LLD -DWITHOUT_LLDB \
+		    -DWITHOUT_LLVM_BINUTILS \
 		    -DWITHOUT_LIB32 -DWITHOUT_TESTS -DWITHOUT_MAN \
 		    -DWITHOUT_PROFILE
 	fi

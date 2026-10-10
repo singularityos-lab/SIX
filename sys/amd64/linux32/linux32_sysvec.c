@@ -38,6 +38,8 @@
 
 #define	__ELF_WORD_SIZE	32
 
+#include "opt_six.h"
+
 #include <sys/param.h>
 #include <sys/exec.h>
 #include <sys/imgact.h>
@@ -74,6 +76,10 @@
 #include <compat/linux/linux_vdso.h>
 
 #include <x86/linux/linux_x86_sigframe.h>
+
+#ifdef SIX
+#include <six/six_linux_policy.h>
+#endif
 
 MODULE_VERSION(linux, 1);
 
@@ -538,7 +544,11 @@ linux32_fetch_syscall_args(struct thread *td)
 	td->td_retval[0] = 0;
 	td->td_retval[1] = frame->tf_rdx;
 
+#ifdef SIX
+	return (six_linux32_policy_check(td));
+#else
 	return (0);
+#endif
 }
 
 static void

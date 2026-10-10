@@ -64,9 +64,11 @@ _start:
 	jne	.Lbad_size
 	cmpl	$SIX_ABI_EPOCH, SIX_ABI_INFO_EPOCH_OFFSET(%rdi)
 	jne	.Lbad_epoch
-	cmpq	$SIX_ABI_SUPPORTED_FEATURES, SIX_ABI_INFO_FEATURES_OFFSET(%rdi)
+	movabsq	$SIX_ABI_SUPPORTED_FEATURES, %rax
+	cmpq	%rax, SIX_ABI_INFO_FEATURES_OFFSET(%rdi)
 	jne	.Lbad_features
-	cmpq	$SIX_ABI_KERNEL_BUILD_ID, SIX_ABI_INFO_BUILD_ID_OFFSET(%rdi)
+	movabsq	$SIX_ABI_KERNEL_BUILD_ID, %rax
+	cmpq	%rax, SIX_ABI_INFO_BUILD_ID_OFFSET(%rdi)
 	jne	.Lbad_build_id
 	cmpl	$SIX_PERSONALITY_NATIVE, SIX_ABI_INFO_PERSONALITY_OFFSET(%rdi)
 	jne	.Lbad_personality

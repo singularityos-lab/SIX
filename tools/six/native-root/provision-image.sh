@@ -17,7 +17,7 @@ done
 
 . "$media/image-inputs"
 
-if [ "$gate_mode" = compat-launch ]; then
+if [ "$gate_mode" = compat-launch ] || [ "$gate_mode" = linux-launch ]; then
 	test -f "$media/compat-image"
 	test -n "$compat_image_sha256"
 fi
@@ -143,7 +143,7 @@ if [ "$gate_mode" = atom ]; then
 	: > "$root/var/db/six-state-test"
 	/bin/chmod 0600 "$root/var/db/six-state-test"
 fi
-if [ "$gate_mode" = compat-launch ]; then
+if [ "$gate_mode" = compat-launch ] || [ "$gate_mode" = linux-launch ]; then
 	/bin/cp -p "$media/compat-image" \
 	    "$root/usr/local/libexec/six-compat-target"
 	/bin/chmod 0555 "$root/usr/local/libexec/six-compat-target"
@@ -187,7 +187,7 @@ test "$(/sbin/sha256 -q "$efi/EFI/BOOT/BOOTX64.EFI")" = \
     "$efi_loader_sha256"
 test "$(/sbin/sha256 -q \
     "$root/usr/local/libexec/six-native-root")" = "$root_image_sha256"
-if [ "$gate_mode" = compat-launch ]; then
+if [ "$gate_mode" = compat-launch ] || [ "$gate_mode" = linux-launch ]; then
 	test "$(/sbin/sha256 -q \
 	    "$root/usr/local/libexec/six-compat-target")" = \
 	    "$compat_image_sha256"

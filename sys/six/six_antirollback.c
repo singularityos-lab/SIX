@@ -195,6 +195,7 @@ six_antirollback_raise(uint64_t seq, const void *authentication,
 	 * write a value below the persisted floor.
 	 */
 	mtx_lock(&six_antirollback_lock);
+	floor = 0;
 	error = six_antirollback_read(&floor);
 	if (error == 0)
 		state = SIX_AR_READ_OK;

@@ -5,7 +5,9 @@
 #endif
 
 #include <sys/param.h>
+#include <sys/capsicum.h>
 #include <sys/proc.h>
+#include <sys/procdesc.h>
 
 #include <vm/vm.h>
 #include <vm/pmap.h>
@@ -23,4 +25,5 @@ const size_t six_kernel_layout[] = {
 	sizeof(struct vm_object),
 	sizeof(struct thread),
 	sizeof(struct proc),
+	sizeof(struct procdesc),
 };

@@ -126,7 +126,11 @@ _start(void)
 		six_exit(125);
 	ticket_desc.sct_size = SIX_COMPAT_TICKET_DESC_SIZE;
 	ticket_desc.sct_expected_generation = task_info.sti_generation;
+#ifdef SIX_LINUX_COMPAT_TEST
+	ticket_desc.sct_personality = SIX_PERSONALITY_LINUX;
+#else
 	ticket_desc.sct_personality = SIX_PERSONALITY_BSD;
+#endif
 	ticket_desc.sct_authority_profile =
 	    SIX_COMPAT_AUTHORITY_PROFILE_MANAGED;
 	ticket_desc.sct_confinement_flags = SIX_COMPAT_CONFINEMENT_MANAGED;

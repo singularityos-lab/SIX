@@ -37,6 +37,7 @@ SIX_MTS_RACED(six_mts_page_inserted, "P1b insert phase and mixed phase");
 SIX_MTS_RACED(six_mts_page_removed, "P1b remove phase and mixed phase");
 SIX_MTS_RACED(six_mts_charged, "P1b mixed phase concurrent reader");
 SIX_MTS_RACED(six_mts_page_reserve, "P1b insert phase and mixed phase");
+SIX_MTS_RACED(six_mts_page_transfer, "P2e bidirectional charge transfer");
 
 #define	N_THREADS	8
 #define	N_OPS		2000
@@ -253,8 +254,11 @@ test_p1c(void)
 		six_mts_object_set_backed(object, i, 1);
 
 	six_mts_freespace(object, 0, 4);
-	CHECK(six_mts_charged(sc) == (charged - backed) * PAGE_SIZE,
-	    "P1c: freespace uncharged exactly the swap-freed page count");
+	CHECK(six_mts_charged(sc) == charged * PAGE_SIZE,
+	    "P1c: freeing swap preserves resident page charges");
+	CHECK(object->backed[0] == 0 && object->backed[1] == 0 &&
+	    object->backed[2] == 0,
+	    "P1c: freespace removes the requested swap backing");
 
 	six_mts_object_destroy(object);
 	six_mts_domain_destroy(domain);
@@ -356,7 +360,7 @@ test_p2b(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* P2c -- the double-count guard in page_inserted (P2-N3).             */
+/* P2c -- swap-in reserves resident memory (P2-N3).                    */
 /* ------------------------------------------------------------------ */
 static void
 test_p2c(void)
@@ -375,10 +379,14 @@ test_p2c(void)
 	six_mts_object_set_backed(object, 0, 1);
 	before = six_mts_charged(sc);
 	page.pindex = 0;
-	(void)six_mts_page_reserve(object, page.pindex);
+	CHECK(six_mts_page_reserve(object, page.pindex) == TRUE,
+	    "P2c: swap-in acquires a resident page reservation");
 	six_mts_page_inserted(object, &page);
+	CHECK(six_mts_charged(sc) == before + PAGE_SIZE,
+	    "P2c: swap backing does not exempt resident memory from charging");
+	six_mts_page_removed(object, &page);
 	CHECK(six_mts_charged(sc) == before,
-	    "P2c: inserting an already-backed page is not charged again");
+	    "P2c: removal releases the resident charge despite swap backing");
 
 	six_mts_object_destroy(object);
 	six_mts_domain_destroy(domain);
@@ -755,6 +763,137 @@ test_p4c(void)
 	vm_ndomains = saved_ndomains;
 }
 
+struct transfer_ctx {
+	vm_object_t		first;
+	vm_object_t		second;
+	pthread_barrier_t	*barrier;
+	_Atomic(int)		*failures;
+};
+
+static void *
+p2e_transfer_worker(void *arg)
+{
+	struct transfer_ctx *ctx;
+	struct six_mts_vm_page page;
+	int i;
+
+	ctx = arg;
+	page.pindex = 0;
+	(void)pthread_barrier_wait(ctx->barrier);
+	for (i = 0; i < N_OPS; i++) {
+		if (!six_mts_page_transfer(ctx->first, ctx->second)) {
+			atomic_fetch_add(ctx->failures, 1);
+			break;
+		}
+		six_mts_page_removed(ctx->first, &page);
+		six_mts_page_inserted(ctx->second, &page);
+		(void)six_mts_charged(ctx->second->un_pager.swp.swp_priv);
+		if (!six_mts_page_transfer(ctx->second, ctx->first)) {
+			atomic_fetch_add(ctx->failures, 1);
+			break;
+		}
+		six_mts_page_removed(ctx->second, &page);
+		six_mts_page_inserted(ctx->first, &page);
+	}
+	return (NULL);
+}
+
+/* Exercises pager mutexes; the kernel VM also serializes object renames. */
+static void
+test_p2e(void)
+{
+	struct six_domain *domain, *other_domain;
+	struct six_mts_softc *left_sc, *right_sc;
+	struct transfer_ctx ctx[N_THREADS];
+	struct six_mts_vm_page page;
+	pthread_barrier_t barrier;
+	pthread_t thread[N_THREADS];
+	vm_object_t left, right, other, unmanaged;
+	_Atomic(int) failures;
+	int admitted, i;
+
+	domain = six_mts_domain_create(10, 1, 2 * N_THREADS * PAGE_SIZE);
+	other_domain = six_mts_domain_create(11, 1, MEMORY_LIMIT);
+	left = six_mts_object_create(N_THREADS, domain, 1);
+	right = six_mts_object_create(N_THREADS, domain, 1);
+	other = six_mts_object_create(1, other_domain, 1);
+	unmanaged = six_mts_object_create(1, NULL, 0);
+	unmanaged->flags &= ~OBJ_SIX_MTS;
+	left_sc = left->un_pager.swp.swp_priv;
+	right_sc = right->un_pager.swp.swp_priv;
+	CHECK(six_mts_object_compatible(left, right),
+	    "P2e: same domain and generation are compatible");
+	CHECK(!six_mts_page_transfer(left, left),
+	    "P2e: self transfer refuses a recursive pager lock");
+	right_sc->sm_generation = 2;
+	CHECK(!six_mts_page_transfer(left, right),
+	    "P2e: generation mismatch refuses charge transfer");
+	right_sc->sm_generation = 1;
+	CHECK(!six_mts_page_transfer(left, other),
+	    "P2e: another domain cannot inherit the source charge");
+	CHECK(!six_mts_page_transfer(left, unmanaged),
+	    "P2e: unmanaged destination cannot inherit a charge");
+	CHECK(!six_mts_page_transfer(left, right),
+	    "P2e: empty source cannot transfer a charge");
+	admitted = 1;
+	for (i = 0; i < N_THREADS; i++) {
+		page.pindex = i;
+		if (!six_mts_page_reserve(left, i) ||
+		    !six_mts_page_reserve(right, i)) {
+			admitted = 0;
+			break;
+		}
+		six_mts_page_inserted(left, &page);
+		six_mts_page_inserted(right, &page);
+	}
+	CHECK(admitted, "P2e: resident reservations fill the exact quota");
+	page.pindex = 0;
+	CHECK(six_mts_page_transfer(left, right),
+	    "P2e: full quota permits transfer without a new charge");
+	CHECK(six_mts_charged(left_sc) == (N_THREADS - 1) * PAGE_SIZE &&
+	    six_mts_charged(right_sc) == (N_THREADS + 1) * PAGE_SIZE,
+	    "P2e: transfer moves one page of ownership");
+	CHECK(six_mts_domain_used_memory(domain) == 2 * N_THREADS * PAGE_SIZE,
+	    "P2e: transfer preserves domain memory usage");
+	six_mts_page_removed(left, &page);
+	six_mts_page_inserted(right, &page);
+	CHECK(left_sc->sm_transfer_out == 0 && right_sc->sm_reserved == 0,
+	    "P2e: rename callbacks consume both transfer counters");
+	CHECK(six_mts_page_transfer(right, left),
+	    "P2e: reverse transfer preserves the original reservation");
+	six_mts_page_removed(right, &page);
+	six_mts_page_inserted(left, &page);
+	atomic_init(&failures, 0);
+	(void)pthread_barrier_init(&barrier, NULL, N_THREADS);
+	for (i = 0; i < N_THREADS; i++) {
+		ctx[i].first = i % 2 == 0 ? left : right;
+		ctx[i].second = i % 2 == 0 ? right : left;
+		ctx[i].barrier = &barrier;
+		ctx[i].failures = &failures;
+		if (pthread_create(&thread[i], NULL, p2e_transfer_worker,
+		    &ctx[i]) != 0)
+			abort();
+	}
+	CHECK(i == N_THREADS, "P2e: every transfer worker was started");
+	join_workers(thread);
+	(void)pthread_barrier_destroy(&barrier);
+	CHECK(atomic_load(&failures) == 0,
+	    "P2e: all bidirectional transfers complete at full quota");
+	CHECK(six_mts_charged(left_sc) == N_THREADS * PAGE_SIZE &&
+	    six_mts_charged(right_sc) == N_THREADS * PAGE_SIZE,
+	    "P2e: concurrent round trips preserve per-object charges");
+	CHECK(six_mts_domain_used_memory(domain) == 2 * N_THREADS * PAGE_SIZE,
+	    "P2e: concurrent transfer never duplicates domain charges");
+	six_mts_object_destroy(left);
+	six_mts_object_destroy(right);
+	six_mts_object_destroy(other);
+	six_mts_object_destroy(unmanaged);
+	CHECK(six_mts_domain_used_memory(domain) == 0,
+	    "P2e: teardown releases every transferred charge");
+	six_mts_domain_destroy(domain);
+	six_mts_domain_destroy(other_domain);
+}
+
 /* ------------------------------------------------------------------ */
 int
 main(void)
@@ -767,6 +906,7 @@ main(void)
 	test_p2b();
 	test_p2c();
 	test_p2d();
+	test_p2e();
 	test_p3a();
 	test_p3b();
 	test_p4a();
@@ -785,7 +925,7 @@ main(void)
 		return (1);
 	}
 	(void)printf("SIX_MTS_PAGER_OK checks=%d p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 "
-	    "p2c=1 p2d=1 p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0\n",
+	    "p2c=1 p2d=1 p2e=1 p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0\n",
 	    six_mts_checks);
 	return (0);
 }

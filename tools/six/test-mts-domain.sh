@@ -98,8 +98,31 @@ new = """\terror = six_domain_request_claim(domain, request);
 \t\treturn (error);
 \tmtx_lock(&domain->sdm_lock);
 """
-if source.count(old) != 2:
+if source.count(old) != 1:
     raise SystemExit("request caller mutation anchor mismatch")
+source = source.replace(old, new)
+old = """\tmtx_lock(&domain->sdm_lock);
+\tif (domain->sdm_epoch_retiring) {
+\t\tmtx_unlock(&domain->sdm_lock);
+\t\treturn (EAGAIN);
+\t}
+\terror = six_domain_request_claim(domain, request);
+\tif (error != 0) {
+\t\tmtx_unlock(&domain->sdm_lock);
+\t\treturn (error);
+\t}
+"""
+new = """\terror = six_domain_request_claim(domain, request);
+\tif (error != 0)
+\t\treturn (error);
+\tmtx_lock(&domain->sdm_lock);
+\tif (domain->sdm_epoch_retiring) {
+\t\tmtx_unlock(&domain->sdm_lock);
+\t\treturn (EAGAIN);
+\t}
+"""
+if source.count(old) != 1:
+    raise SystemExit("request completion mutation anchor mismatch")
 pathlib.Path(sys.argv[2]).write_text(source.replace(old, new), encoding="ascii")
 PY
 SIX_MTS_DOMAIN_SOURCE=$mutant "$root/tools/six/build-mts-domain-tests.sh" \

@@ -329,7 +329,7 @@ start_ns=$(date +%s%N)
 "$root/tools/six/build-mts-pager-tests.sh" "$work/mts-pager" >/dev/null
 timeout 30 "$work/mts-pager" > "$run_dir/mts-pager.log"
 pager_ns=$(($(date +%s%N) - start_ns))
-require_line 'SIX_MTS_PAGER_OK checks=72 p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 p2c=1 p2d=1 p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0' "$run_dir/mts-pager.log"
+require_line 'SIX_MTS_PAGER_OK checks=92 p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 p2c=1 p2d=1 p2e=1 p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0' "$run_dir/mts-pager.log"
 
 start_ns=$(date +%s%N)
 "$root/tools/six/build-mts-domain-tests.sh" "$work/mts-domain" >/dev/null

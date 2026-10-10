@@ -2907,7 +2907,7 @@ vm_map_six_range_owned_locked(vm_map_t map, vm_offset_t start,
 	vm_map_entry_t entry;
 	vm_offset_t cursor;
 
-	vm_map_assert_locked(map);
+	VM_MAP_ASSERT_LOCKED(map);
 	if (grant == NULL || !vm_map_lookup_entry(map, start, &entry))
 		return (false);
 	cursor = start;

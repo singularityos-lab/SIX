@@ -104,6 +104,8 @@ void	six_mts_page_removed(vm_object_t object, vm_page_t m);
 void	six_mts_freespace(vm_object_t object, vm_pindex_t start, vm_size_t size);
 boolean_t six_mts_can_alloc_page(vm_object_t object, vm_pindex_t pindex);
 boolean_t six_mts_page_reserve(vm_object_t object, vm_pindex_t pindex);
+bool	six_mts_object_compatible(vm_object_t, vm_object_t);
+bool	six_mts_page_transfer(vm_object_t, vm_object_t);
 
 /*
  * Phase 3: tier placement.  six_mts_tier_for() is the pure tier-selection core
@@ -152,8 +154,6 @@ vm_object_t six_mts_object_alloc_domain(vm_ooffset_t, struct six_domain *,
 vm_object_t six_mts_object_alloc_anon(vm_pindex_t, vm_object_t, struct ucred *,
     struct six_domain *, uint64_t);
 struct six_domain *six_mts_object_domain(vm_object_t, uint64_t *, uint32_t *);
-bool	six_mts_object_compatible(vm_object_t, vm_object_t);
-bool	six_mts_page_transfer(vm_object_t, vm_object_t);
 
 /*
  * Phase 4 integration seam: migrate every resident page of an MTS object to a

@@ -37,7 +37,7 @@ build=$root/tools/six/build-mts-pager-tests.sh
 coverage=$root/tools/six/check-mts-lock-coverage.py
 reservation=$root/tools/six/check-mts-reservation.py
 
-expected='SIX_MTS_PAGER_OK checks=72 p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 p2c=1 p2d=1 '
+expected='SIX_MTS_PAGER_OK checks=92 p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 p2c=1 p2d=1 p2e=1 '
 expected="${expected}p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0"
 
 run_env()
@@ -234,21 +234,21 @@ mutant=$work/p1-n4.c
 python3 -B - "$pager" "$mutant" <<'PY'
 import pathlib, sys
 src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
-old = "\t\tsix_mts_uncharge(sc, 1);\n"
-new = "\t\t(void)m;\n"
+old = "\tsix_mts_uncharge(sc, 1);\n"
+new = "\t(void)m;\n"
 if src.count(old) != 1:
     raise SystemExit("P1-N4 anchor count != 1")
 pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")
 PY
 gate_mutant p1-n4 "$mutant" 0 SIX_MTS_CHECK_FAIL
 
-# P1-N5: freespace uncharges a fixed 1 instead of the swap-freed count.
+# P1-N5: freeing swap must not release a resident memory charge.
 mutant=$work/p1-n5.c
 python3 -B - "$pager" "$mutant" <<'PY'
 import pathlib, sys
 src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
-old = "\tsix_mts_uncharge(sc, (u_int)freed);\n"
-new = "\tsix_mts_uncharge(sc, 1);\n"
+old = "\tswap_pager_freespace(object, start, size, NULL);\n"
+new = old + "\tsix_mts_uncharge(object->un_pager.swp.swp_priv, 1);\n"
 if src.count(old) != 1:
     raise SystemExit("P1-N5 anchor count != 1")
 pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")
@@ -286,21 +286,36 @@ pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")
 PY
 gate_mutant p2-n2 "$mutant" 0 SIX_MTS_CHECK_FAIL
 
-# P2-N3: drop the swap-backing guard in the authoritative reservation.
+# P2-N3: wrongly exempt swap-backed pages from resident reservations.
 mutant=$work/p2-n3.c
 python3 -B - "$pager" "$mutant" <<'PY'
 import pathlib, sys
 src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
-old = """\tif (vm_pager_has_page(object, pindex, NULL, NULL))
+old = "\treturn (six_mts_charge_one(sc, M_NOWAIT, true));\n"
+new = """\tif (vm_pager_has_page(object, pindex, NULL, NULL))
 \t\treturn (TRUE);
-\treturn (six_mts_charge_one(sc, M_NOWAIT, true));
-"""
-new = "\treturn (six_mts_charge_one(sc, M_NOWAIT, true));\n"
+""" + old
 if src.count(old) != 1:
     raise SystemExit("P2-N3 anchor count != 1")
 pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")
 PY
-gate_mutant p2-n3 "$mutant" 0 SIX_MTS_CHECK_FAIL
+gate_mutant p2-n3 "$mutant" 0 'page inserted without a MEMORY reservation'
+
+# P2-N4/N5: remove either transfer mutex; ownership checks must reject both.
+for side in first second; do
+	mutant=$work/p2-transfer-$side.c
+	python3 -B - "$pager" "$mutant" "$side" <<'PY'
+import pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+side = sys.argv[3]
+old = f"\tmtx_lock(&{side}->sm_lock);\n"
+if src.count(old) != 1:
+    raise SystemExit("transfer lock mutation anchor mismatch")
+pathlib.Path(sys.argv[2]).write_text(src.replace(old, ""), encoding="ascii")
+PY
+	gate_mutant p2-transfer-$side "$mutant" 0 SIX_MTS_CHECK_FAIL
+	gate_mutant p2-transfer-$side "$mutant" 2 SIX_MTS_CHECK_FAIL
+done
 
 # P4-N1: drop the exclusive-busy acquire before the page is read.  The modelled
 # pmap_copy_page() refuses to read a page that is not exclusively busied.

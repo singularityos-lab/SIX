@@ -600,6 +600,8 @@ six_mts_object_alloc_anon(vm_pindex_t size, vm_object_t backing_object,
 	return (object);
 }
 
+#endif /* !SIX_MTS_HOST_HARNESS */
+
 bool
 six_mts_object_compatible(vm_object_t first, vm_object_t second)
 {
@@ -629,6 +631,8 @@ six_mts_page_transfer(vm_object_t old_object, vm_object_t new_object)
 		return (false);
 	old_sc = old_object->un_pager.swp.swp_priv;
 	new_sc = new_object->un_pager.swp.swp_priv;
+	if (old_sc == new_sc)
+		return (false);
 	if ((uintptr_t)old_sc < (uintptr_t)new_sc) {
 		first = old_sc;
 		second = new_sc;
@@ -638,6 +642,8 @@ six_mts_page_transfer(vm_object_t old_object, vm_object_t new_object)
 	}
 	mtx_lock(&first->sm_lock);
 	mtx_lock(&second->sm_lock);
+	mtx_assert(&first->sm_lock, MA_OWNED);
+	mtx_assert(&second->sm_lock, MA_OWNED);
 	node = SLIST_FIRST(&old_sc->sm_charges);
 	if (node == NULL) {
 		mtx_unlock(&second->sm_lock);
@@ -655,6 +661,7 @@ six_mts_page_transfer(vm_object_t old_object, vm_object_t new_object)
 	return (true);
 }
 
+#ifndef SIX_MTS_HOST_HARNESS
 /*
  * six_mts_object_migrate()
  *

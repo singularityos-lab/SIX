@@ -105,6 +105,7 @@ void	six_mts_mtx_assert(struct mtx *, int, const char *, int);
 		    __LINE__);						\
 		(void)printf msg;					\
 		(void)fputc('\n', stderr);				\
+		(void)fflush(stdout);					\
 		abort();						\
 	}								\
 } while (0)

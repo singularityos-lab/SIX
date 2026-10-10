@@ -84,9 +84,18 @@ for forbidden in ("M_WAITOK", "malloc(", "six_domain_charge_acquire"):
 allocate = function(mts_c, "six_mts_pager_alloc")
 require(allocate, "managed = mac_six_cred_is_managed(cred)",
         "managed allocation detection")
-require(allocate, "if (managed)\n\t\treturn (NULL)",
+require(allocate, "if (managed && domain == NULL)\n\t\t\treturn (NULL)",
         "managed COW fail-closed gate")
+require(allocate, "six_handle_domain_borrow(curproc, &generation)",
+        "legacy allocation domain binding")
+anonymous = function(mts_c, "six_mts_object_alloc_anon")
+require(anonymous, "allocation.sma_domain = domain",
+        "anonymous allocation explicit domain")
+require(anonymous, "allocation.sma_generation = generation",
+        "anonymous allocation explicit generation")
+require(anonymous, "domain == NULL || generation == 0",
+        "anonymous allocation missing binding denial")
 
 print("SIX_MTS_RESERVATION_SOURCE_OK fresh_rollback=1 rename_rollback=1 "
-      "optional=1 nowait=1 fail_closed=1 cow_managed=denied "
+      "optional=1 nowait=1 fail_closed=1 cow_managed=bound "
       "publish_fallible=0")

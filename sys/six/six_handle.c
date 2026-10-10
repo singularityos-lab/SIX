@@ -7658,6 +7658,7 @@ sys_six_compat_image_admit(struct thread *td,
 	struct six_grant *grant;
 	struct nameidata nd;
 	struct vattr attr;
+	const char *stage;
 	int error;
 
 	if (uap->size != sizeof(image))
@@ -7666,6 +7667,7 @@ sys_six_compat_image_admit(struct thread *td,
 	if (error != 0)
 		return (error);
 	memset(&effect_guard, 0, sizeof(effect_guard));
+	stage = "issuer";
 	error = six_compat_issuer_check(table);
 	if (error != 0)
 		goto out_table;
@@ -7674,17 +7676,21 @@ sys_six_compat_image_admit(struct thread *td,
 	    &effect_guard);
 	if (error != 0)
 		goto out_table;
-	NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF | AUDITVNODE1, UIO_USERSPACE,
-	    uap->path);
+	/* Admission checks the signed vnode, not an application file grant. */
+	stage = "lookup";
+	NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF | NOMACCHECK | AUDITVNODE1,
+	    UIO_USERSPACE, uap->path);
 	error = namei(&nd);
 	if (error != 0)
 		goto out_guard;
 	NDFREE_PNBUF(&nd);
+	stage = "policy";
 	error = six_compat_image_policy_check(td, nd.ni_vp, &attr, false);
 	if (error != 0)
 		goto out_vnode;
 	object = six_image_alloc(nd.ni_vp);
 	grant = six_grant_alloc_root(object, SIX_RIGHTS_COMPAT_IMAGE);
+	stage = "install";
 	mtx_lock(&table->sht_lock);
 	error = six_handle_install_locked(table, grant,
 	    SIX_RIGHTS_COMPAT_IMAGE, &image);
@@ -7701,6 +7707,11 @@ out_vnode:
 out_guard:
 	mac_six_effect_guard_exit(&effect_guard);
 out_table:
+#ifdef SIX_DEVELOPMENT_NATIVE
+	if (error != 0)
+		printf("SIX_COMPAT_ADMIT_ERROR stage=%s error=%d\n", stage,
+		    error);
+#endif
 	six_handle_table_drop(table);
 	return (error);
 }

@@ -135,6 +135,24 @@ require_fixed 'handle_info.shi_rights != SIX_RIGHTS_COMPAT_IMAGE' \
     "$compat_root"
 require_fixed 'status = six_compat_launch();' "$compat_root"
 
+compat_admit_body=$(sed -n '/^sys_six_compat_image_admit(/,/^}/p' "$handle")
+admit_issuer=$(printf '%s\n' "$compat_admit_body" | grep -Fn \
+    'six_compat_issuer_check(table);' | cut -d: -f1)
+admit_guard=$(printf '%s\n' "$compat_admit_body" | grep -Fn \
+    'mac_six_effect_guard_enter(table->sht_grant_set,' | cut -d: -f1)
+admit_lookup=$(printf '%s\n' "$compat_admit_body" | grep -Fn \
+    'NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF | NOMACCHECK | AUDITVNODE1,' | \
+    cut -d: -f1)
+admit_policy=$(printf '%s\n' "$compat_admit_body" | grep -Fn \
+    'six_compat_image_policy_check(td, nd.ni_vp, &attr, false);' | \
+    cut -d: -f1)
+admit_install=$(printf '%s\n' "$compat_admit_body" | grep -Fn \
+    'six_handle_install_locked(table, grant,' | cut -d: -f1)
+test "$admit_issuer" -lt "$admit_guard"
+test "$admit_guard" -lt "$admit_lookup"
+test "$admit_lookup" -lt "$admit_policy"
+test "$admit_policy" -lt "$admit_install"
+
 compat_launch_body=$(sed -n '/^sys_six_compat_launch(/,/^}/p' "$handle")
 ceiling_line=$(printf '%s\n' "$compat_launch_body" | grep -Fn \
     'six_rights_subset(SIX_RIGHT_COMPAT_LAUNCH,' | cut -d: -f1)

@@ -327,7 +327,11 @@ for forbidden in ("kern_psignal", "SIGKILL", "PDF_SIX_UNOWNED"):
     if forbidden in cleanup:
         raise SystemExit(f"cleanup changes live target lifecycle: {forbidden}")
 
-clone = function(handle, "sys_six_task_clone")
+require(function(handle, "sys_six_task_clone"), "six_task_fork(",
+        "native clone enters the shared fork helper")
+require(function(handle, "sys_six_domain_launch"), "six_task_fork(",
+        "domain clone enters the shared fork helper")
+clone = function(handle, "six_task_fork")
 require(clone, "fr.fr_pd_fp = &task_file", "direct procdesc output")
 for forbidden in ("fr.fr_pd_fd", "fget(td, pd_fd", "fdclose(td"):
     if forbidden in clone:
@@ -380,7 +384,14 @@ require(unregister, "mpt_grant_refs == 0", "last-grant close transition")
 require(unregister, "grant->mpg_rights & MAC_SIX_PROCDESC_CONTROL",
         "close control ownership")
 enter = function(mac, "mac_six_procdesc_guard_enter_impl")
-require(enter, "!internal && subject == NULL", "null subject denial")
+require(enter, "!internal && !native_close && subject == NULL",
+        "null subject denial")
+require_normalized(enter,
+    "native_close = close_td != NULL && tag->mpt_close_thread == close_td && "
+    "tag->mpt_close_native;", "native close thread binding")
+require_normalized(enter,
+    "allowed = close_td != NULL && tag->mpt_close_thread == close_td && "
+    "tag->mpt_close_native == native_close;", "close consume-time binding")
 require(enter, "grant != NULL", "exact procdesc grant")
 require(enter, "grant->mpg_registered", "installed procdesc grant")
 require(enter, "cursor = cursor->mpg_parent", "grant lineage")
@@ -390,7 +401,13 @@ require(enter, "*close_controlp = tag->mpt_close_control",
 require(enter, "mpt_revoked = true", "terminal close transition")
 require(enter, "mpt_close_active = true", "active close transition")
 require(enter, "guard->mpg_close = true", "close guard binding")
-arm_close = function(mac, "mac_six_procdesc_close_arm")
+arm_close = function(mac, "mac_six_procdesc_close_arm_impl")
+require(function(mac, "mac_six_procdesc_close_arm"),
+        "mac_six_procdesc_close_arm_impl(tag, td, false)",
+        "compatibility close provenance")
+require(function(mac, "mac_six_procdesc_close_arm_native"),
+        "mac_six_procdesc_close_arm_impl(tag, td, true)",
+        "native close provenance")
 require(arm_close, "mpt_grant_refs != 0", "grant-free close arm")
 require(arm_close, "mpt_close_active", "active close arm denial")
 require(arm_close, "mpt_close_control", "control cleanup distinction")
@@ -421,7 +438,7 @@ rights_check = enter.find("if (rights == 0")
 if guard_zero == -1 or rights_check == -1 or guard_zero > rights_check:
     raise SystemExit("procdesc guard is not initialized before rights denial")
 
-clone = function(handle, "sys_six_task_clone")
+clone = function(handle, "six_task_fork")
 authority_lock = clone.find("sx_xlock(&task_grant->sg_authority->sa_lock)",
                             clone.find("six_grant_hold(task_grant)"))
 publish = clone.find("six_handle_install_locked(parent_table, task_grant")
@@ -433,8 +450,8 @@ if (authority_lock == -1 or publish == -1 or authority_unlock == -1 or not (
 
 object_drop = function(handle, "six_object_drop")
 arm = object_drop.find("mac_six_procdesc_close_arm")
-drop = object_drop.find("fdrop")
-disarm = object_drop.find("mac_six_procdesc_close_disarm")
+drop = object_drop.find("fdrop(task_file, curthread)")
+disarm = object_drop.find("mac_six_procdesc_close_disarm", drop)
 if arm == -1 or drop == -1 or disarm == -1 or not arm < drop < disarm:
     raise SystemExit("task procdesc close is not scoped to its object drop")
 

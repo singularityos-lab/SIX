@@ -23,6 +23,16 @@ FILES = (
 
 MUTATIONS = (
     (
+        "sys/security/mac_six/mac_six.c",
+        "tag->mpt_close_thread == close_td && tag->mpt_close_native;",
+        "tag->mpt_close_thread != close_td && tag->mpt_close_native;",
+    ),
+    (
+        "sys/security/mac_six/mac_six.c",
+        "tag->mpt_close_native == native_close;",
+        "tag->mpt_close_native != native_close;",
+    ),
+    (
         "sys/kern/kern_procctl.c",
         "if (!LIST_EMPTY(&reap->p_reaplist)) {\n\t\tPROC_UNLOCK(p);",
         "if (LIST_EMPTY(&reap->p_reaplist)) {\n\t\tPROC_UNLOCK(p);",

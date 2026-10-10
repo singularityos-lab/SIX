@@ -452,12 +452,8 @@ subr_clockcalib.o		standard				\
 	no-implicit-rule						\
 	clean		"subr_clockcalib.o"
 #
-# Linuxulator (SIX Linux personality).  Statically compiled when the kernel
-# is configured with "options COMPAT_LINUX".  The source set mirrors the
-# linux_common and linux64 module SRCS; 32-bit-only sources (linux_elf32.c,
-# linux_uid16.c), the DTrace systrace glue included by linux_sysent.c
-# (linux_systrace_args.c), and the assym/vDSO build helpers are intentionally
-# excluded here.
+# Linuxulator (SIX Linux personality), including the linux64 vDSO and
+# futex support.  The vDSO uses the module's user-space compilation flags.
 #
 compat/linux/linux.c			optional	compat_linux
 compat/linux/linux_common.c		optional	compat_linux
@@ -492,6 +488,37 @@ amd64/linux/linux_machdep.c		optional	compat_linux
 amd64/linux/linux_syscalls.c		optional	compat_linux
 amd64/linux/linux_sysent.c		optional	compat_linux
 amd64/linux/linux_sysvec.c		optional	compat_linux
+amd64/linux/linux_support.S		optional	compat_linux \
+	dependency	"linux_assym.h assym.inc" \
+	compile-with	"${NORMAL_S} -DLOCORE"
+linux_genassym.o			optional	compat_linux \
+	dependency	"$S/amd64/linux/linux_genassym.c offset.inc" \
+	compile-with	"${CC} ${CFLAGS:N-flto*:N-fno-common:N-fsanitize*:N-fno-sanitize*} -fcommon -c ${.IMPSRC}" \
+	no-obj no-implicit-rule \
+	clean		"linux_genassym.o"
+linux_assym.h			optional	compat_linux \
+	dependency	"$S/kern/genassym.sh linux_genassym.o" \
+	compile-with	"env NM='${NM}' NMFLAGS='${NMFLAGS}' sh $S/kern/genassym.sh linux_genassym.o > ${.TARGET}" \
+	no-obj no-implicit-rule before-depend \
+	clean		"linux_assym.h"
+linux_locore.o			optional	compat_linux \
+	dependency	"$S/amd64/linux/linux_locore.asm linux_assym.h assym.inc" \
+	compile-with	"${CC} -c -x assembler-with-cpp -DLOCORE -fPIC -pipe -O2 -Werror -mcmodel=small -msoft-float -nostdinc -fasynchronous-unwind-tables -fno-omit-frame-pointer -foptimize-sibling-calls -fno-stack-protector -I. -I$S -I${SRCTOP}/include ${.IMPSRC} -o ${.TARGET}" \
+	no-obj no-implicit-rule \
+	clean		"linux_locore.o"
+linux_vdso_gtod.o		optional	compat_linux \
+	dependency	"$S/amd64/linux/linux_vdso_gtod.c $S/compat/linux/linux_vdso_gtod.inc $S/x86/linux/linux_vdso_gettc_x86.inc $S/x86/linux/linux_vdso_getcpu_x86.inc" \
+	compile-with	"${CC} -c -fPIC -pipe -O2 -Werror -mcmodel=small -msoft-float -nostdinc -fasynchronous-unwind-tables -fno-omit-frame-pointer -foptimize-sibling-calls -fno-stack-protector -I. -I$S -I${SRCTOP}/include ${.IMPSRC} -o ${.TARGET}" \
+	no-obj no-implicit-rule \
+	clean		"linux_vdso_gtod.o"
+linux_vdso.so.o			optional	compat_linux \
+	dependency	"linux_locore.o linux_vdso_gtod.o $S/amd64/linux/linux_vdso.lds.s" \
+	compile-with	"${LD} --shared --eh-frame-hdr -soname=linux-vdso.so.1 --no-undefined --hash-style=both -warn-common -nostdlib --strip-debug -s --build-id=sha1 -Bsymbolic -T$S/amd64/linux/linux_vdso.lds.s -o ${.TARGET} ${.ALLSRC:M*.o}" \
+	no-obj no-ctfconvert no-implicit-rule \
+	clean		"linux_vdso.so.o"
+compat/linux/linux_vdso_inc.S	optional	compat_linux \
+	dependency	"linux_vdso.so.o" \
+	no-ctfconvert
 x86/linux/linux_dummy_x86.c		optional	compat_linux
 x86/linux/linux_vdso_selector_x86.c	optional	compat_linux
 x86/linux/linux_x86.c			optional	compat_linux

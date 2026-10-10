@@ -313,6 +313,25 @@ build_machine()
 		echo "$arch Linux matrix is not freestanding" >&2
 		exit 1
 	fi
+	if [ "$arch" = amd64 ]; then
+		sed 's/\.quad/\.long/' "$out/linux-matrix.inc" > \
+		    "$out/linux32-matrix.inc"
+		"$cc" --target=i386-unknown-linux-gnu --ld-path="$linker" \
+		    -I"$root/sys" -I"$out" -nostdlib -static \
+		    -Wl,--build-id=none -Wl,-e,_start \
+		    "$root/tools/six/native-abi/linux-i386.S" \
+		    -o "$out/compat-linux32-target"
+		printf '\003' | dd of="$out/compat-linux32-target" bs=1 seek=7 \
+		    conv=notrunc status=none
+		"$readelf" -h "$out/compat-linux32-target" |
+		    grep -Fq 'Intel 80386'
+		if "$readelf" -l -d "$out/compat-linux32-target" |
+		    grep -Eq 'INTERP|NEEDED' ||
+		    [ -n "$("$nm" --undefined-only "$out/compat-linux32-target")" ]; then
+			echo "Linux32 matrix is not freestanding" >&2
+			exit 1
+		fi
+	fi
 	build_native native-sxi-entry -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$sxi_entry_source"
 	"$cc" --target="$target" --sysroot="$toolsysroot" -B"$toolbin" \
@@ -468,6 +487,8 @@ build_machine()
 		sha256sum native-* > artifacts.sha256
 		sha256sum compat-freebsd-target >> artifacts.sha256
 		sha256sum compat-linux-target >> artifacts.sha256
+		[ ! -e compat-linux32-target ] || \
+		    sha256sum compat-linux32-target >> artifacts.sha256
 		[ ! -e exec-check ] || sha256sum exec-check >> artifacts.sha256
 	)
 	artifact_count=$(wc -l < "$out/artifacts.sha256" | tr -d ' ')
@@ -499,6 +520,11 @@ build_machine()
 		printf 'compat_linux_target_sha256=%s\n' \
 		    "$(sha256sum "$out/compat-linux-target" | awk '{ print $1 }')"
 		printf '%s\n' 'linux_matrix_cases=17'
+		if [ "$arch" = amd64 ]; then
+			printf 'compat_linux32_target_sha256=%s\n' \
+			    "$(sha256sum "$out/compat-linux32-target" | awk '{ print $1 }')"
+			printf '%s\n' 'linux32_matrix_cases=17'
+		fi
 		printf 'native_sxi_entry_sha256=%s\n' \
 		    "$(sha256sum "$out/native-sxi-entry" | awk '{ print $1 }')"
 		printf 'compat_freebsd_target_sha256=%s\n' \

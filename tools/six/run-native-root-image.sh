@@ -67,10 +67,10 @@ for setting in "$allow_tcg" "$compact_evidence" "$diagnostic"; do
 done
 
 case "$gate_scope" in
-	full|s4|s5s6|sxi|sxi-demo|mts|resources)
+	full|s4|s5s6|sxi|sxi-demo|mts|resources|linux)
 		;;
 	*)
-		echo "SIX_GATE_SCOPE must be full, s4, s5s6, sxi, sxi-demo, mts, or resources" >&2
+		echo "SIX_GATE_SCOPE must be full, s4, s5s6, sxi, sxi-demo, mts, resources, or linux" >&2
 		exit 2
 		;;
 esac
@@ -100,7 +100,7 @@ if [ "$diagnostic" -eq 1 ] && [ "$provenance" != candidate ]; then
 	exit 2
 fi
 case "$gate_scope" in
-s4|s5s6|sxi|sxi-demo|mts|resources)
+s4|s5s6|sxi|sxi-demo|mts|resources|linux)
 	if [ "$provenance" != candidate ]; then
 		echo "the focused $gate_scope gate requires candidate provenance" >&2
 		exit 2
@@ -121,7 +121,7 @@ for command_name in awk chmod cloud-localds cmp cp df du find genisoimage git \
 	}
 done
 case "$gate_scope" in
-s4|s5s6|mts|sxi|resources)
+s4|s5s6|mts|sxi|resources|linux)
 	test -x "$measured_boot" || {
 		echo "missing measured-boot harness: $measured_boot" >&2
 		exit 1
@@ -221,6 +221,7 @@ for artifact in "$kernel_stage/kernel" "$kernel_build" \
 	"$native_artifacts/compat-freebsd-target" \
 	"$native_artifacts/native-linux-launch" \
 	"$native_artifacts/compat-linux-target" \
+	"$native_artifacts/compat-linux32-target" \
 	"$native_artifacts/native-context-fault" \
 	"$native_artifacts/native-root-power-restricted" \
 	"$native_artifacts/native-root-power-revoked" \
@@ -254,7 +255,8 @@ else
 	source_state=dirty
 fi
 if [ "$diagnostic" -eq 0 ] &&
-    { [ "$gate_scope" = full ] || [ "$gate_scope" = resources ]; } &&
+    { [ "$gate_scope" = full ] || [ "$gate_scope" = resources ] ||
+    [ "$gate_scope" = linux ]; } &&
     [ -n "$source_status" ]; then
 	echo "the SIX source tree is not clean" >&2
 	exit 1
@@ -309,7 +311,8 @@ case "$kernel_source_dirty" in
 		;;
 esac
 if [ "$diagnostic" -eq 0 ] &&
-    { [ "$gate_scope" = full ] || [ "$gate_scope" = resources ]; }; then
+    { [ "$gate_scope" = full ] || [ "$gate_scope" = resources ] ||
+    [ "$gate_scope" = linux ]; }; then
 	test "$kernel_source_commit" = "$source_commit"
 	test "$kernel_source_tree" = "$source_tree"
 	test "$kernel_source_dirty" = 0
@@ -321,6 +324,7 @@ if [ "$diagnostic" -eq 1 ] || [ "$gate_scope" = s4 ] ||
     [ "$gate_scope" = s5s6 ] ||
     [ "$gate_scope" = mts ] ||
     [ "$gate_scope" = resources ] ||
+    [ "$gate_scope" = linux ] ||
     [ "$gate_scope" = sxi ] || [ "$gate_scope" = sxi-demo ]; then
 	test "$kernel_kernconf" = SIX-DEV
 else
@@ -356,7 +360,8 @@ case "$world_source_dirty" in
 		;;
 esac
 if [ "$diagnostic" -eq 0 ] &&
-    { [ "$gate_scope" = full ] || [ "$gate_scope" = resources ]; }; then
+    { [ "$gate_scope" = full ] || [ "$gate_scope" = resources ] ||
+    [ "$gate_scope" = linux ]; }; then
 	test "$world_source_commit" = "$source_commit"
 	test "$world_source_tree" = "$source_tree"
 	test "$world_source_dirty" = 0
@@ -397,7 +402,8 @@ case "$native_source_dirty" in
 		;;
 esac
 if [ "$diagnostic" -eq 0 ] &&
-    { [ "$gate_scope" = full ] || [ "$gate_scope" = resources ]; }; then
+    { [ "$gate_scope" = full ] || [ "$gate_scope" = resources ] ||
+    [ "$gate_scope" = linux ]; }; then
 	test "$native_source_commit" = "$source_commit"
 	test "$native_source_tree" = "$source_tree"
 	test "$native_source_dirty" = 0
@@ -522,6 +528,7 @@ cp "$native_artifacts/compat-freebsd-target" \
     "$inputs/compat-freebsd-target"
 cp "$native_artifacts/native-linux-launch" "$inputs/native-linux-launch"
 cp "$native_artifacts/compat-linux-target" "$inputs/compat-linux-target"
+cp "$native_artifacts/compat-linux32-target" "$inputs/compat-linux32-target"
 cp "$native_artifacts/native-context-fault" "$inputs/native-context-fault"
 cp "$native_artifacts/native-root-power-restricted" \
     "$inputs/native-root-power-restricted"
@@ -631,6 +638,8 @@ native_linux_launch_sha256=$(sha256sum "$inputs/native-linux-launch" | \
     awk '{ print $1 }')
 compat_linux_target_sha256=$(sha256sum "$inputs/compat-linux-target" | \
     awk '{ print $1 }')
+compat_linux32_target_sha256=$(sha256sum "$inputs/compat-linux32-target" | \
+    awk '{ print $1 }')
 native_context_fault_sha256=$(sha256sum "$inputs/native-context-fault" | \
     awk '{ print $1 }')
 restricted_root_sha256=$(sha256sum \
@@ -684,6 +693,10 @@ test "$(manifest_value "$native_artifacts/build.manifest" \
 test "$(manifest_value "$native_artifacts/build.manifest" \
     linux_matrix_cases)" = 17
 test "$(manifest_value "$native_artifacts/build.manifest" \
+    compat_linux32_target_sha256)" = "$compat_linux32_target_sha256"
+test "$(manifest_value "$native_artifacts/build.manifest" \
+    linux32_matrix_cases)" = 17
+test "$(manifest_value "$native_artifacts/build.manifest" \
     native_context_fault_sha256)" = "$native_context_fault_sha256"
 test "$(manifest_value "$native_artifacts/build.manifest" \
     native_root_power_restricted_sha256)" = "$restricted_root_sha256"
@@ -729,6 +742,7 @@ atom_signed=$run_dir/signed-atom
 sxi_signed=$run_dir/signed-sxi-launch
 compat_launch_signed=$run_dir/signed-compat-launch
 linux_launch_signed=$run_dir/signed-linux-launch
+linux32_launch_signed=$run_dir/signed-linux32-launch
 context_fault_signed=$run_dir/signed-context-fault
 lookalike_signed=$run_dir/signed-lookalike
 compat_signed=$run_dir/signed-compatibility
@@ -758,6 +772,10 @@ closed_signed=$run_dir/signed-power-closed
     /usr/local/libexec/six-native-root "$signing_key" \
     "$inputs/signer.certs" "$linux_launch_signed" compat-launch \
     "$inputs/compat-linux-target" /usr/local/libexec/six-compat-target
+"$root/tools/six/sign-launch-manifest.sh" "$inputs/native-linux-launch" \
+    /usr/local/libexec/six-native-root "$signing_key" \
+    "$inputs/signer.certs" "$linux32_launch_signed" compat-launch \
+    "$inputs/compat-linux32-target" /usr/local/libexec/six-compat-target
 "$root/tools/six/sign-launch-manifest.sh" "$inputs/native-context-fault" \
     /usr/local/libexec/six-native-root "$signing_key" \
     "$inputs/signer.certs" "$context_fault_signed" launch-root
@@ -801,6 +819,10 @@ grep -Fx "/usr/local/libexec/six-native-root sha256=$native_linux_launch_sha256 
     "$linux_launch_signed/six.manifest" >/dev/null
 grep -Fx "/usr/local/libexec/six-compat-target sha256=$compat_linux_target_sha256 six_compat_image" \
     "$linux_launch_signed/six.manifest" >/dev/null
+grep -Fx "/usr/local/libexec/six-native-root sha256=$native_linux_launch_sha256 six_launch_root" \
+    "$linux32_launch_signed/six.manifest" >/dev/null
+grep -Fx "/usr/local/libexec/six-compat-target sha256=$compat_linux32_target_sha256 six_compat_image" \
+    "$linux32_launch_signed/six.manifest" >/dev/null
 grep -Fx "/usr/local/libexec/six-native-root sha256=$native_context_fault_sha256 six_launch_root" \
     "$context_fault_signed/six.manifest" >/dev/null
 grep -Fx "/usr/local/libexec/six-native-root sha256=$native_root_sha256 six_launch_root_suffix" \
@@ -878,6 +900,9 @@ write_mode_inputs()
 		elif [ "$mode" = linux-launch ]; then
 			printf 'compat_image_sha256=%s\n' \
 			    "$compat_linux_target_sha256"
+		elif [ "$mode" = linux32-launch ]; then
+			printf 'compat_image_sha256=%s\n' \
+			    "$compat_linux32_target_sha256"
 		fi
 		if [ "$mode" = sxi-launch ]; then
 			printf 'sxi_admission_sha256=%s\n' "$sxi_admission_sha256"
@@ -910,6 +935,8 @@ build_payload()
 		compat_graft="compat-image=$inputs/compat-freebsd-target"
 	elif [ "$mode" = linux-launch ]; then
 		compat_graft="compat-image=$inputs/compat-linux-target"
+	elif [ "$mode" = linux32-launch ]; then
+		compat_graft="compat-image=$inputs/compat-linux32-target"
 	fi
 	if [ "$mode" = sxi-launch ]; then
 		sxi_grafts="sxi-admission=$inputs/sxi-admission"
@@ -949,6 +976,8 @@ if [ "$diagnostic" -eq 0 ] && [ "$gate_scope" = full ]; then
 	    "$inputs/native-compat-launch"
 	build_payload linux-launch "$linux_launch_signed" \
 	    "$inputs/native-linux-launch"
+	build_payload linux32-launch "$linux32_launch_signed" \
+	    "$inputs/native-linux-launch"
 	build_payload context-fault "$context_fault_signed" \
 	    "$inputs/native-context-fault"
 	build_payload lookalike "$lookalike_signed" "$inputs/native-root"
@@ -960,6 +989,11 @@ if [ "$diagnostic" -eq 0 ] && [ "$gate_scope" = full ]; then
 	build_payload power-closed "$closed_signed" \
 	    "$inputs/native-root-power-closed"
 	build_payload firmware-reject "$positive_signed" "$inputs/native-root"
+elif [ "$gate_scope" = linux ]; then
+	build_payload linux-launch "$linux_launch_signed" \
+	    "$inputs/native-linux-launch"
+	build_payload linux32-launch "$linux32_launch_signed" \
+	    "$inputs/native-linux-launch"
 elif [ "$gate_scope" = sxi ] || [ "$gate_scope" = sxi-demo ]; then
 	build_payload sxi-launch "$sxi_signed" "$inputs/native-sxi-launch"
 elif [ "$gate_scope" = s4 ] || [ "$gate_scope" = s5s6 ]; then
@@ -1044,6 +1078,7 @@ run_mode()
 	if [ "$gate_scope" = s4 ] || [ "$gate_scope" = s5s6 ] ||
 	    [ "$gate_scope" = mts ] ||
 	    [ "$gate_scope" = resources ] ||
+	    [ "$gate_scope" = linux ] ||
 	    [ "$gate_scope" = sxi ] || [ "$gate_scope" = sxi-demo ]; then
 		return
 	fi
@@ -1074,6 +1109,10 @@ s4|s5s6)
 sxi|sxi-demo)
 	run_mode sxi-launch
 	;;
+linux)
+	run_mode linux-launch
+	run_mode linux32-launch
+	;;
 *)
 	run_mode launch-root
 	;;
@@ -1089,6 +1128,12 @@ elif [ "$gate_scope" = resources ]; then
 	SIX_ALLOW_TCG=$allow_tcg SIX_TPM_TARGET_MODE=launch-root \
 	    SIX_TPM_SUCCESS_MARKER='SIX_NATIVE_ROOT_OK generation=1 authority=handles identity=preserved power=capability personality=six_sysent' \
 	    "$measured_boot" "$run_dir" "$run_dir/measured-boot-resources"
+elif [ "$gate_scope" = linux ]; then
+	for mode in linux-launch linux32-launch; do
+		SIX_ALLOW_TCG=$allow_tcg SIX_TPM_TARGET_MODE=$mode \
+		    SIX_TPM_SUCCESS_MARKER='SIX_S3_COMPAT_LAUNCH_OK personality=3 ticket=consumed principal=preserved domain=preserved credentials=locked' \
+		    "$measured_boot" "$run_dir" "$run_dir/measured-boot-$mode"
+	done
 elif [ "$gate_scope" = sxi ]; then
 	SIX_ALLOW_TCG=$allow_tcg SIX_TPM_TARGET_MODE=sxi-launch \
 	    SIX_TPM_SUCCESS_MARKER='SIX_SXI_LAUNCH_OK generation=2 authority=none confinement=managed-native-sxi image=admitted' \
@@ -1158,6 +1203,7 @@ if [ "$gate_scope" = full ]; then
 	run_mode sxi-launch
 	run_mode compat-launch
 	run_mode linux-launch
+	run_mode linux32-launch
 	run_mode context-fault
 	run_mode lookalike
 	run_mode compatibility
@@ -1196,6 +1242,7 @@ else
 fi
 compat_launch_log=$run_dir/compat-launch/boot.normalized.log
 linux_launch_log=$run_dir/linux-launch/boot.normalized.log
+linux32_launch_log=$run_dir/linux32-launch/boot.normalized.log
 context_fault_log=$run_dir/context-fault/boot.normalized.log
 lookalike_log=$run_dir/lookalike/boot.normalized.log
 compat_log=$run_dir/compatibility/boot.normalized.log
@@ -1216,6 +1263,59 @@ require_secure_chain()
 		exit 1
 	fi
 }
+
+require_linux_matrix()
+{
+	matrix_log=$1
+	require_secure_chain "$matrix_log"
+	matrix_marker='SIX_S3_COMPAT_LAUNCH_OK personality=3 ticket=consumed '
+	matrix_marker="${matrix_marker}principal=preserved domain=preserved credentials=locked"
+	for marker in "$matrix_marker" \
+	    'SIX_L2_LINUX_POLICY_OK allowed=9 denied=41' \
+	    'SIX_L2_LINUX32_POLICY_OK allowed=9 denied=47' \
+	    'init died (signal 0, exit 0)' \
+	    'panic: Going nowhere without my init!'; do
+		test "$(grep -Fxc "$marker" "$matrix_log")" = 1
+	done
+	test "$(grep -Fc 'panic:' "$matrix_log")" = 1
+	if grep -Eiq 'Fatal trap|init: not found|unseal refused|SIX_[A-Z0-9_]*_FAIL' \
+	    "$matrix_log"; then
+		echo "unexpected Linux matrix failure marker" >&2
+		exit 1
+	fi
+}
+
+if [ "$gate_scope" = linux ]; then
+	linux_launch_log=$run_dir/measured-boot-linux-launch/positive.normalized.log
+	linux32_launch_log=$run_dir/measured-boot-linux32-launch/positive.normalized.log
+	require_linux_matrix "$linux_launch_log"
+	require_linux_matrix "$linux32_launch_log"
+	test "$(git -C "$root" rev-parse HEAD)" = "$source_commit"
+	test -z "$(git -C "$root" status --porcelain --untracked-files=normal)"
+	{
+		printf '%s\n' 'certification=linux-runtime-candidate-incremental'
+		printf '%s\n' 'certification_scope=confined-linux32-linux64'
+		printf 'source_commit=%s\n' "$source_commit"
+		printf 'source_tree=%s\n' "$source_tree"
+		printf '%s\n' 'source_status=clean'
+		printf 'kernel_sha256=%s\n' "$kernel_sha256"
+		printf 'compat_linux_target_sha256=%s\n' "$compat_linux_target_sha256"
+		printf 'compat_linux32_target_sha256=%s\n' "$compat_linux32_target_sha256"
+		printf '%s\n' 'linux64_confined_cases=17' 'linux32_confined_cases=17'
+		printf '%s\n' 'unconfined_control=not-tested'
+		printf '%s\n' 'termination=bounded-pid1-exit-fixture'
+		for mode in linux-launch linux32-launch; do
+			printf '%s_positive_log_sha256=%s\n' "$mode" \
+			    "$(sha256sum "$run_dir/measured-boot-$mode/positive.normalized.log" | awk '{ print $1 }')"
+			printf '%s_tpm_evidence_sha256=%s\n' "$mode" \
+			    "$(sha256sum "$run_dir/measured-boot-$mode/evidence.manifest" | awk '{ print $1 }')"
+		done
+		printf 'acceleration=%s\n' "$acceleration"
+	} > "$run_dir/evidence.manifest"
+	require_free_floor
+	printf 'SIX Linux32/Linux64 runtime gate passed in CANDIDATE mode: %s\n' "$run_dir"
+	exit 0
+fi
 
 if [ "$gate_scope" = s4 ] || [ "$gate_scope" = s5s6 ]; then
 	require_secure_chain "$atom_log"
@@ -1414,7 +1514,7 @@ if [ "$gate_scope" = sxi ]; then
 fi
 
 for chain_log in "$positive_log" "$atom_log" "$context_fault_log" \
-	"$sxi_log" "$compat_launch_log" "$linux_launch_log" \
+	"$sxi_log" "$compat_launch_log" "$linux_launch_log" "$linux32_launch_log" \
 	"$lookalike_log" "$compat_log" \
     "$restricted_log" "$revoked_log" "$closed_log"; do
 	require_secure_chain "$chain_log"
@@ -1442,26 +1542,8 @@ if grep -Eiq 'Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
 	exit 1
 fi
 
-linux_marker='SIX_S3_COMPAT_LAUNCH_OK personality=3 ticket=consumed '
-linux_marker="${linux_marker}principal=preserved domain=preserved "
-linux_marker="${linux_marker}credentials=locked"
-test "$(grep -Fc "$linux_marker" "$linux_launch_log")" = 1
-test "$(grep -Fxc 'SIX_L2_LINUX_POLICY_OK allowed=9 denied=41' \
-    "$linux_launch_log")" = 1
-test "$(grep -Fxc 'SIX_L2_LINUX32_POLICY_OK allowed=9 denied=47' \
-    "$linux_launch_log")" = 1
-if grep -Eq 'SIX_L2_LINUX(32)?_POLICY_FAIL' "$linux_launch_log"; then
-	echo "Linux syscall policy selftest failed" >&2
-	exit 1
-fi
-grep -Fx 'init died (signal 0, exit 0)' "$linux_launch_log" >/dev/null
-test "$(grep -Fc 'panic: Going nowhere without my init!' \
-    "$linux_launch_log")" = 1
-if grep -Eiq 'Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
-    "$linux_launch_log"; then
-	echo "unexpected Linux matrix failure marker" >&2
-	exit 1
-fi
+require_linux_matrix "$linux_launch_log"
+require_linux_matrix "$linux32_launch_log"
 
 test "$(grep -Fc 'SIX_NATIVE_ATOM_OK generation=2 clones=2 waits=2 failures=1 power=capability personality=six_sysent' \
     "$atom_log")" = 1
@@ -1587,7 +1669,7 @@ test -z "$final_status"
 ephemeral_manifest_sha256=none
 if [ "$compact_evidence" -eq 1 ]; then
 	ephemeral_manifest=$run_dir/ephemeral-artifacts.manifest
-	ephemeral_modes='launch-root atom sxi-launch compat-launch linux-launch context-fault lookalike compatibility power-restricted power-revoked power-closed firmware-reject'
+	ephemeral_modes='launch-root atom sxi-launch compat-launch linux-launch linux32-launch context-fault lookalike compatibility power-restricted power-revoked power-closed firmware-reject'
 	{
 		printf '%s\n' 'retention=removed-after-successful-gate'
 		artifact=$run_dir/builder-template.qcow2
@@ -1680,6 +1762,7 @@ evidence=$run_dir/evidence.manifest
 	printf 'compat_root_sha256=%s\n' "$compat_root_sha256"
 	printf 'native_linux_launch_sha256=%s\n' "$native_linux_launch_sha256"
 	printf 'compat_linux_target_sha256=%s\n' "$compat_linux_target_sha256"
+	printf 'compat_linux32_target_sha256=%s\n' "$compat_linux32_target_sha256"
 	printf '%s\n' 'linux_matrix_confined_cases=17'
 	printf 'trust_anchor_sha256=%s\n' "$trust_anchor_sha256"
 	printf 'target_base_sha256=%s\n' "$target_base_sha256"

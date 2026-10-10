@@ -1,4 +1,5 @@
 kernel="SIX"
+linux_load="YES"
 init_path="/usr/local/libexec/six-native-root"
 vfs.root.mountfrom="ufs:/dev/gpt/six-root"
 vfs.six.development_root_rw="1"

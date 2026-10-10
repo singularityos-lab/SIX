@@ -7261,6 +7261,8 @@ sys_six_system_poweroff(struct thread *td,
 		printf("SIX_NATIVE_ROOT_OK generation=%ju authority=handles "
 		    "identity=preserved power=capability "
 		    "personality=six_sysent\n", (uintmax_t)generation);
+	/* Only the terminal kernel shutdown uses these credentials. */
+	td->td_ucred = crhold(thread0.td_realucred);
 	kern_reboot(RB_POWEROFF);
 }
 

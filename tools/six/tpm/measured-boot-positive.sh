@@ -25,6 +25,25 @@ minimum_kb=$((20 * 1024 * 1024))
 success_marker=${SIX_TPM_SUCCESS_MARKER:-SIX_NATIVE_ROOT_OK generation=2 authority=handles identity=preserved power=capability personality=six_sysent}
 positive_pcr_mode=${SIX_TPM_POSITIVE_PCR_MODE:-observe}
 allow_tcg=${SIX_ALLOW_TCG:-0}
+compat_exit=0
+case "$target_mode" in
+compat-launch|linux-launch|linux32-launch)
+	compat_exit=1
+	personality=3
+	[ "$target_mode" != compat-launch ] || personality=2
+	expected_marker="SIX_S3_COMPAT_LAUNCH_OK personality=$personality ticket=consumed principal=preserved domain=preserved credentials=locked"
+	test "$success_marker" = "$expected_marker" || {
+		echo "compatibility mode requires its exact launch marker" >&2
+		exit 2
+	}
+	;;
+launch-root|atom|sxi-launch)
+	;;
+*)
+	echo "invalid measured-boot target mode" >&2
+	exit 2
+	;;
+esac
 
 case "$allow_tcg" in
 0|1) ;;
@@ -162,7 +181,8 @@ capture_log=$evidence/capture.normalized.log
 capture_pcrs "$capture_log" "$evidence/capture.pcrs" \
     "$evidence/pcr-values.bin"
 test "$(grep -Fc 'six_tpm: unseal refused, rc=0x18b' "$capture_log")" = 1
-if grep -Eq 'SIX_TPM_LAUNCH_GATE_OK|SIX_NATIVE_ROOT_OK' "$capture_log"; then
+if grep -Eq 'SIX_TPM_LAUNCH_GATE_OK|SIX_NATIVE_ROOT_OK' "$capture_log" ||
+    grep -Fq "$success_marker" "$capture_log"; then
 	echo "the unprovisioned capture boot reached the launch root" >&2
 	exit 1
 fi
@@ -194,7 +214,8 @@ capture_pcrs "$mismatch_log" "$evidence/mismatch.pcrs" \
     "$evidence/mismatch-observed-pcr-values.bin"
 cmp "$evidence/capture.pcrs" "$evidence/mismatch.pcrs"
 test "$(grep -Fc 'six_tpm: unseal refused, rc=0x99d' "$mismatch_log")" = 1
-if grep -Eq 'SIX_TPM_LAUNCH_GATE_OK|SIX_NATIVE_ROOT_OK' "$mismatch_log"; then
+if grep -Eq 'SIX_TPM_LAUNCH_GATE_OK|SIX_NATIVE_ROOT_OK' "$mismatch_log" ||
+    grep -Fq "$success_marker" "$mismatch_log"; then
 	echo "the mismatched PCR policy reached the launch root" >&2
 	exit 1
 fi
@@ -228,7 +249,15 @@ fi
 test "$(grep -Fc 'SIX_TPM_LAUNCH_GATE_OK policy=7,8,9,10,11 cap=8-12' \
     "$positive_log")" = 1
 test "$(grep -Fc "$success_marker" "$positive_log")" = 1
-if grep -Eiq 'unseal refused|panic:|Fatal trap' "$positive_log"; then
+if [ "$compat_exit" = 1 ]; then
+	test "$(grep -Fxc 'init died (signal 0, exit 0)' "$positive_log")" = 1
+	test "$(grep -Fxc 'panic: Going nowhere without my init!' "$positive_log")" = 1
+	test "$(grep -Fc 'panic:' "$positive_log")" = 1
+elif grep -Fq 'panic:' "$positive_log"; then
+	echo "the positive measured-boot log contains a panic" >&2
+	exit 1
+fi
+if grep -Eiq 'unseal refused|Fatal trap|unmount of .* failed|SIX_[A-Z0-9_]*_FAIL' "$positive_log"; then
 	echo "the positive measured-boot log contains a failure marker" >&2
 	exit 1
 fi
@@ -250,6 +279,7 @@ fi
 	printf 'positive_pcr_observation=%s\n' "$positive_pcr_observation"
 	printf '%s\n' 'sealed_handle=0x81010001'
 	printf 'success_marker=%s\n' "$success_marker"
+	printf 'compatibility_exit_fixture=%s\n' "$compat_exit"
 } > "$evidence/evidence.manifest"
 available_kb=$(df -Pk "$evidence" | awk 'NR == 2 { print $4 }')
 if [ "$available_kb" -lt "$minimum_kb" ]; then

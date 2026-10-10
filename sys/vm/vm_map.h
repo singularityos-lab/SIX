@@ -218,13 +218,12 @@ struct vm_map {
 	pmap_t pmap;			/* (c) Physical map */
 	vm_offset_t anon_loc;
 	int busy;
-#ifdef SIX
-	struct six_domain *six_domain;	/* (c) native memory owner */
-	uint64_t six_domain_generation;	/* (c) owner generation */
-#endif
 #ifdef DIAGNOSTIC
 	int nupdates;
 #endif
+	/* Keep vmspace layout independent of optional SIX headers. */
+	struct six_domain *six_domain;	/* (c) native memory owner */
+	uint64_t six_domain_generation;	/* (c) owner generation */
 };
 
 /*

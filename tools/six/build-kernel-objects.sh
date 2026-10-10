@@ -40,8 +40,9 @@ esac
 
 cc=${SIX_OBJECT_CC:-clang}
 nm=${SIX_OBJECT_NM:-llvm-nm}
+readelf=${SIX_OBJECT_READELF:-readelf}
 awk_command=${SIX_OBJECT_AWK:-awk}
-for tool in "$cc" "$nm" "$awk_command"; do
+for tool in "$cc" "$nm" "$readelf" "$awk_command"; do
 	command -v "$tool" >/dev/null 2>&1 || {
 		echo "missing build tool: $tool" >&2
 		exit 1
@@ -129,6 +130,40 @@ for mode in -q -p -h; do
 done
 
 status=0
+for pass in default invariants; do
+	case "$pass" in
+		default)
+			extra=
+			;;
+		invariants)
+			extra='-DINVARIANTS -DINVARIANT_SUPPORT'
+			;;
+	esac
+	for options in without with; do
+		layout_options=
+		if [ "$options" = with ]; then
+			layout_options=-DSIX_LAYOUT_WITH_OPTIONS
+		fi
+		object=$work/layout-$options.o
+		# shellcheck disable=SC2086
+		"$cc" $base $warnings $extra $layout_options -c -o "$object" \
+		    "$root/tools/six/kernel-layout.c"
+		"$readelf" -x .rodata "$object" > "$work/layout-$options.txt"
+		if ! grep -q '0x00000000' "$work/layout-$options.txt"; then
+			echo "missing kernel layout data: $object" >&2
+			exit 1
+		fi
+	done
+	if ! cmp -s "$work/layout-without.txt" "$work/layout-with.txt"; then
+		printf 'SIX_KERNEL_LAYOUT_FAIL machine=%s pass=%s\n' \
+		    "$machine" "$pass" >&2
+		diff -u "$work/layout-without.txt" "$work/layout-with.txt" >&2 || :
+		exit 1
+	fi
+	printf 'SIX_KERNEL_LAYOUT_OK machine=%s pass=%s optional_headers=consistent\n' \
+	    "$machine" "$pass"
+done
+
 for source in "$@"; do
 	if [ ! -f "$source" ]; then
 		echo "missing source: $source" >&2

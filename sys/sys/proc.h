@@ -190,6 +190,7 @@ struct procdesc;
 struct racct;
 struct sbuf;
 struct sleepqueue;
+struct six_domain;
 struct six_domain_charge;
 struct six_handle_table;
 struct socket;
@@ -1125,10 +1126,8 @@ struct	fork_req {
 	int 		fr_pd_flags;
 	struct filecaps	*fr_pd_fcaps;
 	int 		fr_flags2;
-#ifdef SIX
 	struct six_domain *fr_six_domain;
 	uint64_t	fr_six_domain_generation;
-#endif
 #define	FR2_DROPSIG_CAUGHT	0x00000001 /* Drop caught non-DFL signals */
 #define	FR2_SHARE_PATHS		0x00000002 /* Invert sense of RFFDG for paths */
 #define	FR2_KPROC		0x00000004 /* Create a kernel process */

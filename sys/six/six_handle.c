@@ -7158,10 +7158,14 @@ sys_six_task_wait(struct thread *td, struct six_task_wait_args *uap)
 	six_waiter_init(&waiter);
 	six_wait_link(&table_link, &waiter, table);
 	six_wait_link(&domain_link, &waiter, table->sht_grant_set);
-	six_wait_link(&slot.sws_links[0], &waiter, consumed.sch_object);
-	six_wait_link(&slot.sws_links[1], &waiter, consumed.sch_grant->sg_authority);
-	six_wait_link(&slot.sws_links[2], &waiter, task_file->f_data);
-	six_wait_link(&slot.sws_links[3], &waiter, consumed.sch_grant->sg_procdesc_tag);
+	six_wait_link(&slot.sws_links[slot.sws_link_count++], &waiter,
+	    consumed.sch_object);
+	six_wait_link(&slot.sws_links[slot.sws_link_count++], &waiter,
+	    consumed.sch_grant->sg_authority);
+	six_wait_link(&slot.sws_links[slot.sws_link_count++], &waiter,
+	    task_file->f_data);
+	six_wait_link(&slot.sws_links[slot.sws_link_count++], &waiter,
+	    consumed.sch_grant->sg_procdesc_tag);
 	error = six_wait_origins_link(table, &waiter, &slot);
 	while (error == 0) {
 		six_waiter_prepare(&waiter);
@@ -7186,7 +7190,11 @@ sys_six_task_wait(struct thread *td, struct six_task_wait_args *uap)
 		wakeup_active = false;
 		error = six_waiter_sleep(&waiter, 0);
 	}
-	for (i = 0; i < nitems(slot.sws_links); i++)
+#ifdef SIX_DEVELOPMENT_NATIVE
+	printf("SIX_TASK_WAIT_RESULT error=%d status=%d subscriptions=%u\n",
+	    error, status, slot.sws_link_count);
+#endif
+	for (i = 0; i < slot.sws_link_count; i++)
 		six_wait_unlink(&slot.sws_links[i]);
 	for (i = 0; i < slot.sws_origin_count; i++)
 		six_wait_unlink(&slot.sws_origins[i]);

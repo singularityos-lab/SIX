@@ -107,6 +107,10 @@ require(function("six_object_drop"), "SIX_OBJECT_DEVELOPER_IMAGE",
 require(function("six_handle_table_clone"), "sht_kernel_launch_root = false")
 if "SIX_RIGHT_DEVELOPER_SPAWN" in function("six_handle_table_clone"):
     raise SystemExit("managed clone inherits developer entry authority")
+wait = function("sys_six_task_wait")
+require(wait, "i < slot.sws_link_count")
+if wait.count("slot.sws_link_count++") != 4 or "nitems(slot.sws_links)" in wait:
+    raise SystemExit("task wait removes unregistered subscriptions")
 
 print("SIX_DEVELOPER_SOURCE_OK issuer=root ticket=separate spawn=stopped "
       "arguments=bounded fatal_exec=reported native=denied")

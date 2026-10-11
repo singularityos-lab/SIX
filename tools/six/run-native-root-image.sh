@@ -1104,9 +1104,11 @@ run_vm()
 	case "$firmware_mode" in
 		builder)
 			machine_args='-machine q35'
+			network_args='-net none'
 			;;
 		secure)
 			machine_args='-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on'
+			network_args='-netdev user,id=net0,restrict=on -device virtio-net-pci,netdev=net0'
 			;;
 		*)
 			echo "invalid firmware mode: $firmware_mode" >&2
@@ -1120,8 +1122,7 @@ run_vm()
 		    prlimit --fsize="$overlay_limit_bytes" \
 		    qemu-system-x86_64 $acceleration_args \
 		    $machine_args -m 2048 -smp 2 "$@" \
-		    -netdev user,id=net0,restrict=on \
-		    -device virtio-net-pci,netdev=net0 \
+		    $network_args \
 		    -display none -serial stdio -monitor none -no-reboot
 		printf '%s\n' "$?" > "$status_file"
 	) 2>&1 | prlimit --fsize="$log_limit_bytes" tee "$log_file"

@@ -226,6 +226,8 @@ six_boot_mount_worker(void *context, int pending __unused)
 		args = mount_arg(NULL, "fstype", six_linux_mounts[i].type, -1);
 		args = mount_arg(args, "fspath", six_linux_mounts[i].path, -1);
 		args = mount_arg(args, "from", "six-linux-runtime", -1);
+		if (strcmp(six_linux_mounts[i].type, "fdescfs") == 0)
+			args = mount_arg(args, "linrdlnk", NULL, 0);
 		if (six_linux_mounts[i].size != NULL) {
 			args = mount_arg(args, "size", six_linux_mounts[i].size, -1);
 			args = mount_arg(args, "inodes", "16384", -1);

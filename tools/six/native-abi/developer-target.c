@@ -68,6 +68,7 @@ bsd_boot_probe(void)
 		{ fspath, sizeof(fspath) }, { temporary, sizeof(temporary) },
 	};
 	static const char filename[] = "/tmp/six-boot-probe";
+	char link[sizeof(filename)];
 	u_int i;
 	long fd;
 
@@ -83,8 +84,15 @@ bsd_boot_probe(void)
 		return (186);
 	fd = bsd_call(SYS_open, (long)filename, O_CREAT | O_EXCL | O_RDWR,
 	    0600, 0);
-	if (fd < 0 || bsd_call(SYS_write, fd, (long)"data", 4, 0) != 4 ||
-	    bsd_call(SYS_close, fd, 0, 0, 0) != 0 ||
+	if (fd != 0 || bsd_call(SYS_write, fd, (long)"data", 4, 0) != 4)
+		return (187);
+	if (bsd_call(SYS_readlink, (long)"/dev/fd/0", (long)link,
+	    sizeof(link), 0) != sizeof(filename) - 1)
+		return (188);
+	for (i = 0; i < sizeof(filename) - 1; i++)
+		if (link[i] != filename[i])
+			return (188);
+	if (bsd_call(SYS_close, fd, 0, 0, 0) != 0 ||
 	    bsd_call(SYS_unlink, (long)filename, 0, 0, 0) != 0)
 		return (187);
 	return (0);

@@ -65,8 +65,9 @@ for command in (
     '/usr/bin/kdump -A -H -t cnst -f "$trace"',
     'SIX_STEAM_TRACE_BYTES bytes=%s limit=134217728',
     'test "$bytes" -le 134217728',
-    'SIX_STEAM_TRACE_SELECTION tail_bytes=1048576',
-    '/usr/bin/tail -c 1048576',
+    'SIX_STEAM_TRACE_SELECTION errors=12,22,30,38 failure_bytes=131072 tail_bytes=1048576',
+    '/usr/bin/awk',
+    'SIX_STEAM_FAILURES_SUMMARY',
     'test -f "$trace" && test ! -L "$trace"',
     'exec /bin/timeout --verbose --kill-after=5 90 /usr/bin/ktrace',
     '/bin/timeout --verbose --kill-after=2 180 /usr/local/bin/Xvfb',
@@ -163,7 +164,7 @@ portable_dump = dump.replace('/usr/bin/ktrace', 'trace_stop')
 portable_dump = portable_dump.replace("/usr/bin/stat -f '%z'", "/usr/bin/stat -c '%s'")
 portable_dump = portable_dump.replace('/bin/timeout --kill-after=2 20 /usr/bin/kdump',
                                       'trace_decode')
-for fault in (None, "trace-stop", "trace-size", "live-runner"):
+for fault in (None, "trace-stop", "trace-size", "live-runner", "decode-failure"):
     with tempfile.TemporaryDirectory(prefix="six-steam-evidence-") as temporary:
         work = Path(temporary)
         logs = work / "logs"
@@ -174,7 +175,7 @@ for fault in (None, "trace-stop", "trace-size", "live-runner"):
         with (logs / "client.ktrace").open("wb") as stream:
             stream.truncate(134217729 if fault == "trace-size" else 100)
         stub = ('trace_stop() { printf "STOP_CALLED\\n"; return "$stop_status"; }\n'
-                'trace_decode() { printf "DECODE_CALLED\\n"; }\n')
+                'trace_decode() { printf "DECODE_CALLED\\n"; return "$decode_result"; }\n')
         command = stub + portable_dump + (
             'logs_dumped=0 trace_dumped=0 status=0\n'
             'dump_logs || status=$?\ndump_logs\n'
@@ -182,15 +183,18 @@ for fault in (None, "trace-stop", "trace-size", "live-runner"):
         result = subprocess.run(["sh", "-eu", "-c", command], capture_output=True,
                                 env=dict(os.environ, state=str(work),
                                          steam="99" if fault == "live-runner" else "",
+                                         decode_result="1" if fault == "decode-failure" else "0",
                                          stop_status="1" if fault == "trace-stop" else "0"))
         assert (result.returncode == 0) == (fault is None), (fault, result.stderr)
         assert result.stdout.count(b"STOP_CALLED\n") == (0 if fault == "live-runner" else 1)
         assert result.stdout.count(b"SIX_STEAM_LOG_BEGIN") == 2
         assert b"A" * 131072 in result.stdout and b"A" * 131073 not in result.stdout
         assert b"path=" + str(logs / "console_log.txt").encode() not in result.stdout
-        assert (b"DECODE_CALLED\n" in result.stdout) == (fault is None)
-        assert result.stdout.count(b"SIX_STEAM_TRACE_BEGIN") == (1 if fault is None else 0)
-print("SIX_STEAM_EVIDENCE_TEST_OK positive=1 negatives=3 "
+        decoded = fault in (None, "decode-failure")
+        assert (b"DECODE_CALLED\n" in result.stdout) == decoded
+        assert result.stdout.count(b"SIX_STEAM_TRACE_BEGIN") == int(decoded)
+        assert result.stdout.count(b"SIX_STEAM_TRACE_END") == (1 if fault is None else 0)
+print("SIX_STEAM_EVIDENCE_TEST_OK positive=1 negatives=4 "
       "scope=extracted-shell mocked-tracing reaper=not-tested")
 for initial_status, wait_status, trace_status in (
         (0, 0, 0), (0, 143, 0), (37, 124, 1), (0, 124, 0), (0, 0, 1)):
@@ -218,6 +222,69 @@ for initial_status, wait_status, trace_status in (
         assert result.stdout.count(b"SIX_STEAM_LOG_BEGIN") == 1
         assert result.stdout.count(b"WAIT_CALLED") == 1
 print("SIX_STEAM_EXIT_TEST_OK cases=5 scope=extracted-shell mocked-wait-and-tracing")
+filter_start = script.index("/usr/bin/awk '\n") + len("/usr/bin/awk '\n")
+filter_end = script.index("\n' || return 1\n", filter_start)
+trace_filter = script[filter_start:filter_end]
+records = (
+    '85 100143 IOCP Thread 0 CALL  L32  linux_mmap2(0,0x100000,3,0x22,-1,0)\n'
+    '85 100144 CALL worker CALL  L32  linux_open(0x123,1,0)\n'
+    '86 100143 other CALL  L64  linux_signalfd4()\n'
+    '85 100144 CALL worker NAMI  L32  "/compat/linux/dev/null"\n'
+    '85 100143 IOCP Thread 0 RET  L32  linux_mmap2 -1 errno -12 Cannot allocate memory\n'
+    '86 100143 other RET  L64  linux_signalfd4 -1 errno -38 Function not implemented\n'
+    '85 100144 CALL worker RET  L32  linux_open -1 errno -30 Read-only file system\n'
+    '85 100143 IOCP Thread 0 CALL  L32  linux_poll(0x123,1,0)\n'
+    '85 100143 IOCP Thread 0 RET  L32  linux_poll -1 errno -11 Resource temporarily unavailable\n'
+    '85 100143 IOCP Thread 0 CALL  L32  linux_read(1,0x123,1)\n'
+    '85 100143 IOCP Thread 0 RET  L32  linux_read 1\n')
+cap_records = ''.join(
+    f'85 100143 thread CALL  L32  linux_mmap2({i},0x100000,3,0x22,-1,0)\n'
+    '85 100143 thread RET  L32  linux_mmap2 -1 errno -12 Cannot allocate memory\n'
+    for i in range(2000))
+noise = '85 100143 worker CALL  L32  linux_clock_gettime64(CLOCK_BOOTTIME,0x123)\n' * 20000
+for fixture, expected_status, expected_matched in (
+        (records, 0, 3), ('', 0, 0), (cap_records + noise, 0, 2000),
+        ('85 100143 thread CALL  L32  read(1,0x123,1)\n'
+         '85 100143 thread RET  L32  linux_mmap2 -1 errno -12 Cannot allocate memory\n', 0, 1),
+        ('85 100143 thread CALL  L32  linux_open(' + 'x' * 8192 + ')\n', 0, 0)):
+    result = subprocess.run(['/usr/bin/awk', trace_filter],
+                            input=(fixture + 'SIX_STEAM_TRACE_DECODE status=0\n').encode(),
+                            capture_output=True, timeout=10)
+    assert result.returncode == expected_status, result.stderr
+    output = result.stdout.decode()
+    failures = output.split('SIX_STEAM_FAILURES_BEGIN\n', 1)[1].split(
+        'SIX_STEAM_FAILURES_SUMMARY', 1)[0]
+    tail = output.split('SIX_STEAM_TRACE_TAIL_BEGIN\n', 1)[1].split(
+        'SIX_STEAM_TRACE_TAIL_END', 1)[0]
+    assert len(failures.encode()) <= 131072 and len(tail.encode()) <= 1048576
+    assert f'matched={expected_matched} ' in output
+    if fixture == records:
+        assert records.splitlines()[0] + '\n' + records.splitlines()[4] in failures
+        assert records.splitlines()[1] + '\n' + records.splitlines()[3] + '\n' + records.splitlines()[6] in failures
+        assert 'linux_poll' not in failures and 'linux_read' not in failures
+        assert 'unpaired=0 ' in output
+    elif fixture.startswith(cap_records):
+        assert re.search(r' dropped=[1-9][0-9]* ', output) and 'linux_mmap2' not in tail
+        assert tail.startswith('85 100143 worker CALL')
+    elif expected_matched == 1:
+        assert 'unpaired=1 ' in output and 'read(1' not in failures
+    elif len(fixture) > 8192:
+        assert 'overlong=1 ' in output
+for marker in ('SIX_STEAM_TRACE_DECODE status=124\n', ''):
+    result = subprocess.run(['/usr/bin/awk', trace_filter], input=marker.encode(), capture_output=True)
+    assert result.returncode == 1
+pending_records = ''.join(f'85 {tid} thread CALL  L32  linux_read(1,0x123,1)\n'
+                          for tid in range(100000, 101050))
+pending_records += '85 101049 thread RET  L32  linux_mmap2 -1 errno -12 Cannot allocate memory\n'
+path_records = ('85 100143 thread CALL  L32  linux_open(0x123,1,0)\n' +
+                ('85 100143 thread NAMI  L32  "' + 'x' * 1000 + '"\n') * 8 +
+                '85 100143 thread RET  L32  linux_open -1 errno -30 Read-only file system\n')
+for fixture, counter in ((pending_records, 'untracked=26 '), (path_records, 'path_dropped=5 ')):
+    result = subprocess.run(['/usr/bin/awk', trace_filter],
+                            input=(fixture + 'SIX_STEAM_TRACE_DECODE status=0\n').encode(),
+                            capture_output=True, timeout=10)
+    assert result.returncode == 0 and counter.encode() in result.stdout, result.stdout
+print('SIX_STEAM_TRACE_FILTER_OK cases=9 scope=extracted-awk synthetic-records')
 harness = (root / "tools/six/tpm/measured-boot-positive.sh").read_text()
 assert '\tboot_timeout=120\n\tif [ "$second_serial" = 1 ]; then' in harness
 assert '-net none -device e1000e\n\t\tboot_timeout=240\n\tfi' in harness

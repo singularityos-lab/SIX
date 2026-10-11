@@ -7615,10 +7615,13 @@ sys_six_sxi_image_admit(struct thread *td,
 	if (error == 0 && attr.va_size != SIX_SXI_ADMIT_DESC_SIZE)
 		error = EAUTH;
 	resid = 0;
-	if (error == 0)
+	if (error == 0) {
+		stage = "admission-read";
 		error = vn_rdwr(UIO_READ, admission_nd.ni_vp, desc,
-		    sizeof(*desc), 0, UIO_SYSSPACE, IO_NODELOCKED, td->td_ucred,
+		    sizeof(*desc), 0, UIO_SYSSPACE,
+		    IO_NODELOCKED | IO_NOMACCHECK, td->td_ucred,
 		    NOCRED, &resid, td);
+	}
 	VOP_UNLOCK(admission_nd.ni_vp);
 	if (error != 0)
 		goto out_vnodes;

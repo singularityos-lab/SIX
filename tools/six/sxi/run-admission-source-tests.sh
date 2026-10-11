@@ -118,6 +118,7 @@ require_fixed 'VERIEXEC_SIX_LAUNCH_SXI, desc->sad_entry_digest, 0' \
     "$handle"
 require_fixed 'error = vn_rdwr(UIO_READ, admission_nd.ni_vp, desc,' \
     "$handle"
+python3 -B "$root/tools/six/test-sxi-admission-read.py"
 
 bind_line=$(grep -Fn 'mac_six_cred_bind_guarded(child_cred,' "$handle" |
     cut -d: -f1)

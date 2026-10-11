@@ -73,11 +73,13 @@ bsd_boot_probe(void)
 	long fd;
 
 	for (i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-		if (bsd_call(SYS_statfs, (long)paths[i], (long)&fs, 0, 0) != 0 ||
-		    (fs.f_flags & (MNT_NOSUID | MNT_NOEXEC)) !=
-		    (MNT_NOSUID | MNT_NOEXEC) ||
-		    (fs.f_flags & MNT_RDONLY) != (i < 3 ? MNT_RDONLY : 0))
-			return (185);
+		if (bsd_call(SYS_statfs, (long)paths[i], (long)&fs, 0, 0) != 0)
+			return (190 + i);
+		if ((fs.f_flags & (MNT_NOSUID | MNT_NOEXEC)) !=
+		    (MNT_NOSUID | MNT_NOEXEC))
+			return (200 + i);
+		if ((fs.f_flags & MNT_RDONLY) != (i < 3 ? MNT_RDONLY : 0))
+			return (210 + i);
 	}
 	if (bsd_call(SYS_nmount, (long)mount_args,
 	    sizeof(mount_args) / sizeof(mount_args[0]), MNT_UPDATE, 0) != -EPERM)

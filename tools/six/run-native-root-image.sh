@@ -54,6 +54,7 @@ compact_evidence=${SIX_EVIDENCE_COMPACT:-0}
 diagnostic=${SIX_GATE_DIAGNOSTIC:-0}
 gate_scope=${SIX_GATE_SCOPE:-full}
 developer_target=${SIX_DEVELOPER_TARGET:-bsd}
+developer_runtime=${SIX_DEVELOPER_RUNTIME:-}
 boot_linux=${SIX_DEVELOPER_BOOT_LINUX:-0}
 case "$boot_linux" in
 	0|1) ;;
@@ -63,20 +64,35 @@ case "$boot_linux" in
 		;;
 esac
 if [ "$boot_linux" -eq 1 ] &&
-    { [ "$gate_scope" != developer ] || [ "$developer_target" != bsd ]; }; then
-	echo "the boot Linux probe requires the BSD developer gate" >&2
+    { [ "$gate_scope" != developer ] ||
+    { [ "$developer_target" != bsd ] && [ "$developer_target" != linuxdynamic64 ]; }; }; then
+	echo "the boot Linux probe requires a BSD or dynamic Linux developer gate" >&2
 	exit 2
 fi
 case "$developer_target" in
-	bsd|linux32|linux64)
+	bsd|linux32|linux64|linuxdynamic64)
 		;;
 	*)
-		echo "SIX_DEVELOPER_TARGET must be bsd, linux32, or linux64" >&2
+		echo "invalid SIX_DEVELOPER_TARGET" >&2
 		exit 2
 		;;
 esac
 if [ "$gate_scope" != developer ] && [ "$developer_target" != bsd ]; then
 	echo "a developer target requires the developer gate scope" >&2
+	exit 2
+fi
+if [ "$developer_target" = linuxdynamic64 ]; then
+	test "$boot_linux" = 1
+	case "$developer_runtime" in
+	/*)
+		;;
+	*)
+		echo "dynamic Linux requires an absolute runtime directory" >&2
+		exit 2
+		;;
+	esac
+elif [ -n "$developer_runtime" ]; then
+	echo "runtime inputs require linuxdynamic64" >&2
 	exit 2
 fi
 measured_boot=$root/tools/six/tpm/measured-boot-positive.sh
@@ -569,17 +585,43 @@ if [ "$gate_scope" = developer ]; then
 	linux64)
 		cp "$native_artifacts/native-developer-linux-spawn" "$inputs/native-root"
 		;;
+	linuxdynamic64)
+		native_root_manifest_key=native_developer_dynamic_linux_sha256
+		cp "$native_artifacts/native-developer-dynamic-linux" "$inputs/native-root"
+		;;
 	esac
-	if [ "$boot_linux" -eq 1 ]; then
+	if [ "$boot_linux" -eq 1 ] && [ "$developer_target" = bsd ]; then
 		native_root_manifest_key=native_developer_boot_linux_sha256
 		developer_manifest_key=developer_boot_target_sha256
 		developer_binary=developer-boot-target
 		cp "$native_artifacts/native-developer-boot-linux" "$inputs/native-root"
 	fi
-	cp "$native_artifacts/$developer_binary" "$inputs/developer-target"
+	if [ "$developer_target" = linuxdynamic64 ]; then
+		for name in entry interpreter libc; do
+			test -f "$developer_runtime/$name"
+			test ! -L "$developer_runtime/$name"
+			expected=$(manifest_value "$developer_runtime/runtime.manifest" "${name}_sha256")
+			test "${#expected}" = 64
+			test "$(sha256sum "$developer_runtime/$name" | awk '{ print $1 }')" = "$expected"
+			cp "$developer_runtime/$name" "$inputs/linux-$name"
+			test "$(sha256sum "$inputs/linux-$name" | awk '{ print $1 }')" = "$expected"
+			readelf -h "$inputs/linux-$name" | grep -Fq 'Advanced Micro Devices X86-64'
+			readelf -h "$inputs/linux-$name" | grep -Fq 'ELF64'
+		done
+		readelf -l "$inputs/linux-entry" | grep -Fq '[Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]'
+		readelf -d "$inputs/linux-entry" > "$inputs/linux-entry.dynamic"
+		test "$(grep -Fc '(NEEDED)' "$inputs/linux-entry.dynamic")" = 1
+		grep -Fq 'Shared library: [libc.so.6]' "$inputs/linux-entry.dynamic"
+		cp "$developer_runtime/runtime.manifest" "$inputs/linux-runtime.manifest"
+		cp "$inputs/linux-entry" "$inputs/developer-target"
+		linux_interpreter_sha256=$(sha256sum "$inputs/linux-interpreter" | awk '{ print $1 }')
+		linux_libc_sha256=$(sha256sum "$inputs/linux-libc" | awk '{ print $1 }')
+	else
+		cp "$native_artifacts/$developer_binary" "$inputs/developer-target"
+		test "$(sha256sum "$inputs/developer-target" | awk '{ print $1 }')" = \
+		    "$(manifest_value "$native_artifacts/build.manifest" "$developer_manifest_key")"
+	fi
 	developer_target_sha256=$(sha256sum "$inputs/developer-target" | awk '{ print $1 }')
-	test "$developer_target_sha256" = \
-	    "$(manifest_value "$native_artifacts/build.manifest" "$developer_manifest_key")"
 	readelf -n "$inputs/native-root" | grep -q 'SIX'
 	if readelf -l "$inputs/native-root" | grep -q ' INTERP '; then
 		echo "the native developer supervisor contains an ELF interpreter" >&2
@@ -837,7 +879,14 @@ compat_signed=$run_dir/signed-compatibility
 restricted_signed=$run_dir/signed-power-restricted
 revoked_signed=$run_dir/signed-power-revoked
 closed_signed=$run_dir/signed-power-closed
-if [ "$gate_scope" = developer ]; then
+if [ "$gate_scope" = developer ] && [ "$developer_target" = linuxdynamic64 ]; then
+	"$root/tools/six/sign-launch-manifest.sh" "$inputs/native-root" \
+	    /usr/local/libexec/six-native-root "$signing_key" \
+	    "$inputs/signer.certs" "$positive_signed" developer-dynamic-launch \
+	    "$inputs/developer-target" /usr/local/libexec/six-developer-target \
+	    "$inputs/linux-interpreter" /compat/linux/lib64/ld-linux-x86-64.so.2 \
+	    "$inputs/linux-libc" /compat/linux/lib64/libc.so.6
+elif [ "$gate_scope" = developer ]; then
 	"$root/tools/six/sign-launch-manifest.sh" "$inputs/native-root" \
 	    /usr/local/libexec/six-native-root "$signing_key" \
 	    "$inputs/signer.certs" "$positive_signed" developer-launch \
@@ -992,6 +1041,10 @@ write_mode_inputs()
 		if [ "$gate_scope" = developer ] && [ "$mode" = launch-root ]; then
 			printf 'developer_image_sha256=%s\n' "$developer_target_sha256"
 			printf 'boot_linux_prepare=%s\n' "$boot_linux"
+			if [ "$developer_target" = linuxdynamic64 ]; then
+				printf 'linux_interpreter_sha256=%s\n' "$linux_interpreter_sha256"
+				printf 'linux_libc_sha256=%s\n' "$linux_libc_sha256"
+			fi
 		fi
 		if [ "$mode" = compat-launch ]; then
 			printf 'compat_image_sha256=%s\n' \
@@ -1032,6 +1085,10 @@ build_payload()
 	sxi_grafts=
 	if [ "$gate_scope" = developer ] && [ "$mode" = launch-root ]; then
 		compat_graft="developer-image=$inputs/developer-target"
+		if [ "$developer_target" = linuxdynamic64 ]; then
+			compat_graft="$compat_graft linux-interpreter=$inputs/linux-interpreter"
+			compat_graft="$compat_graft linux-libc=$inputs/linux-libc"
+		fi
 	fi
 	if [ "$mode" = compat-launch ]; then
 		compat_graft="compat-image=$inputs/compat-freebsd-target"
@@ -1526,14 +1583,25 @@ if [ "$gate_scope" = resources ] || [ "$gate_scope" = developer ]; then
 			printf 'developer_personality=%s\n' "$developer_personality"
 			printf 'developer_target_sha256=%s\n' "$developer_target_sha256"
 			printf '%s\n' 'developer_spawn=passed' 'replay=denied'
-			printf '%s\n' 'native_reentry=denied' 'identity=unprivileged'
+			printf '%s\n' 'identity=unprivileged'
+			if [ "$developer_target" != linuxdynamic64 ]; then
+				printf '%s\n' 'native_reentry=denied'
+			fi
 			printf '%s\n' 'accounting_release=passed' 'steam=not-tested'
 			if [ "$boot_linux" -eq 1 ]; then
 				printf '%s\n' 'boot_linux_prepare=passed' 'boot_linux_repeat=passed'
 				printf '%s\n' 'boot_linux_child=denied' 'boot_linux_stale=denied'
-				printf '%s\n' 'boot_linux_mount_privilege=denied' 'boot_linux_temporary_io=passed'
+				if [ "$developer_target" = bsd ]; then
+					printf '%s\n' 'boot_linux_mount_privilege=denied' 'boot_linux_temporary_io=passed'
+				fi
 			fi
-			if [ "$developer_target" != bsd ]; then
+			if [ "$developer_target" = linuxdynamic64 ]; then
+				printf '%s\n' 'linux_dynamic_entry=passed'
+				printf 'linux_runtime_manifest_sha256=%s\n' \
+				    "$(sha256sum "$inputs/linux-runtime.manifest" | awk '{ print $1 }')"
+				printf 'linux_interpreter_sha256=%s\n' "$linux_interpreter_sha256"
+				printf 'linux_libc_sha256=%s\n' "$linux_libc_sha256"
+			elif [ "$developer_target" != bsd ]; then
 				printf '%s\n' 'linux_unconfined_control_cases=17'
 			fi
 		else

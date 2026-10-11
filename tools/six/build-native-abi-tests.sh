@@ -287,6 +287,10 @@ build_machine()
 	build_native native-developer-linux-spawn -DSIX_AUTHORITY_START \
 	    -DSIX_DEVELOPER_LINUX -ffreestanding -fno-stack-protector \
 	    -Wall -Wextra -Werror "$developer_source"
+	build_native native-developer-dynamic-linux -DSIX_AUTHORITY_START \
+	    -DSIX_DEVELOPER_LINUX -DSIX_DEVELOPER_DYNAMIC \
+	    -DSIX_DEVELOPER_BOOT_LINUX -ffreestanding -fno-stack-protector \
+	    -Wall -Wextra -Werror "$developer_source"
 	"$cc" --target="$target" --sysroot="$toolsysroot" --ld-path="$linker" \
 	    -B"$toolbin" -I"$root/sys" -I"$kernel_obj" \
 	    -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
@@ -511,7 +515,8 @@ build_machine()
 	fi
 	for sdk_binary in native-authority native-resources native-context-fault \
 	    native-developer-spawn native-developer-linux-spawn \
-	    native-developer-boot-linux developer-boot-target native-sxi-entry; do
+	    native-developer-boot-linux native-developer-dynamic-linux \
+	    developer-boot-target native-sxi-entry; do
 		if "$readelf" -l "$out/$sdk_binary" | grep -q ' INTERP '; then
 			echo "$arch $sdk_binary contains an ELF interpreter" >&2
 			exit 1
@@ -573,6 +578,8 @@ build_machine()
 		    "$(sha256sum "$out/native-developer-spawn" | awk '{ print $1 }')"
 		printf 'native_developer_boot_linux_sha256=%s\n' \
 		    "$(sha256sum "$out/native-developer-boot-linux" | awk '{ print $1 }')"
+		printf 'native_developer_dynamic_linux_sha256=%s\n' \
+		    "$(sha256sum "$out/native-developer-dynamic-linux" | awk '{ print $1 }')"
 		printf 'developer_boot_target_sha256=%s\n' \
 		    "$(sha256sum "$out/developer-boot-target" | awk '{ print $1 }')"
 		printf 'native_developer_linux_spawn_sha256=%s\n' \

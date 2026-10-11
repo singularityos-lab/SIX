@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: MPL-2.0
 set -eu
 
-if [ "$#" -ne 6 ] && [ "$#" -ne 8 ] && [ "$#" -ne 14 ]; then
+if [ "$#" -ne 6 ] && [ "$#" -ne 8 ] && [ "$#" -ne 12 ] && [ "$#" -ne 14 ]; then
 	echo "usage: $0 native-root image-path signing-key signer-certs" \
-	    "output-dir mode [compat-image compat-path | sxi-admission" \
+	    "output-dir mode [compat-image compat-path | entry entry-path" \
+	    "interpreter interpreter-path libc libc-path | sxi-admission" \
 	    "admission-path sxi-entry entry-path sxi-manifest manifest-path" \
 	    "sxi-publisher publisher-path]" >&2
 	exit 2
@@ -19,6 +20,8 @@ mode=$6
 compat_image=
 compat_flags=six_compat_image
 compat_path=
+linux_interpreter=
+linux_libc=
 sxi_admission=
 sxi_admission_path=
 sxi_entry=
@@ -27,9 +30,21 @@ sxi_manifest=
 sxi_manifest_path=
 sxi_publisher=
 sxi_publisher_path=
-if [ "$#" -eq 8 ]; then
+if [ "$#" -eq 8 ] || [ "$#" -eq 12 ]; then
 	compat_image=$7
 	compat_path=$8
+fi
+if [ "$#" -eq 12 ]; then
+	test "$mode" = developer-dynamic-launch
+	test "$image_path" = /usr/local/libexec/six-native-root
+	test "$compat_path" = /usr/local/libexec/six-developer-target
+	test "${10}" = /compat/linux/lib64/ld-linux-x86-64.so.2
+	test "${12}" = /compat/linux/lib64/libc.so.6
+	linux_interpreter=$9
+	linux_libc=${11}
+elif [ "$mode" = developer-dynamic-launch ]; then
+	echo "dynamic launch requires entry, interpreter and libc" >&2
+	exit 2
 fi
 if [ "$#" -eq 14 ]; then
 	sxi_admission=$7
@@ -46,13 +61,13 @@ case "$mode" in
 	launch-root)
 		manifest_flags=' six_launch_root'
 		;;
-	compat-launch|developer-launch)
+	compat-launch|developer-launch|developer-dynamic-launch)
 		manifest_flags=' six_launch_root'
 		[ -n "$compat_image" ] && [ -n "$compat_path" ] || {
 		echo "$mode mode requires an entry image and path" >&2
 			exit 2
 		}
-		if [ "$mode" = developer-launch ]; then
+		if [ "$mode" != compat-launch ]; then
 			compat_flags=six_developer_image
 		fi
 		;;
@@ -82,6 +97,7 @@ case "$mode" in
 		;;
 esac
 if [ "$mode" != compat-launch ] && [ "$mode" != developer-launch ] &&
+    [ "$mode" != developer-dynamic-launch ] &&
     [ "$mode" != sxi-launch ] &&
     [ "$#" -ne 6 ]; then
 	echo "extra image arguments require a launch mode" >&2
@@ -143,11 +159,12 @@ for input in "$native_root" "$signing_key" "$signer_certs"; do
 		exit 1
 	fi
 done
-for input in "$sxi_admission" "$sxi_entry" "$sxi_manifest" \
+for input in "$linux_interpreter" "$linux_libc" \
+    "$sxi_admission" "$sxi_entry" "$sxi_manifest" \
     "$sxi_publisher"; do
 	[ -z "$input" ] && continue
 	if [ ! -f "$input" ]; then
-		echo "missing SIX SXI manifest input: $input" >&2
+		echo "missing SIX extra manifest input: $input" >&2
 		exit 1
 	fi
 done
@@ -240,6 +257,10 @@ compat_sha256=
 if [ -n "$compat_image" ]; then
 	compat_sha256=$(sha256sum "$compat_image" | awk '{ print $1 }')
 fi
+if [ -n "$linux_interpreter" ]; then
+	linux_interpreter_sha256=$(sha256sum "$linux_interpreter" | awk '{ print $1 }')
+	linux_libc_sha256=$(sha256sum "$linux_libc" | awk '{ print $1 }')
+fi
 sxi_admission_sha256=
 sxi_entry_sha256=
 sxi_manifest_sha256=
@@ -261,6 +282,12 @@ printf '%s sha256=%s%s\n' "$image_path" "$native_sha256" \
 if [ -n "$compat_image" ]; then
 	printf '%s sha256=%s %s\n' "$compat_path" \
 	    "$compat_sha256" "$compat_flags" >> "$manifest"
+fi
+if [ -n "$linux_interpreter" ]; then
+	printf '/compat/linux/lib64/ld-linux-x86-64.so.2 sha256=%s\n' \
+	    "$linux_interpreter_sha256" >> "$manifest"
+	printf '/compat/linux/lib64/libc.so.6 sha256=%s\n' \
+	    "$linux_libc_sha256" >> "$manifest"
 fi
 if [ -n "$sxi_entry" ]; then
 	{
@@ -293,6 +320,10 @@ openssl dgst -sha256 -verify "$cert_public_pem" \
 	if [ -n "$compat_image" ]; then
 		printf 'compat_image_sha256=%s\n' "$compat_sha256"
 		printf 'compat_image_path=%s\n' "$compat_path"
+	fi
+	if [ -n "$linux_interpreter" ]; then
+		printf 'linux_interpreter_sha256=%s\n' "$linux_interpreter_sha256"
+		printf 'linux_libc_sha256=%s\n' "$linux_libc_sha256"
 	fi
 	if [ -n "$sxi_entry" ]; then
 		printf 'sxi_admission_sha256=%s\n' "$sxi_admission_sha256"

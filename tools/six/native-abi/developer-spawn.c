@@ -6,7 +6,11 @@
 
 #ifdef SIX_DEVELOPER_LINUX
 #define DEVELOPER_PERSONALITY SIX_PERSONALITY_LINUX
+#ifdef SIX_DEVELOPER_DYNAMIC
+#define DEVELOPER_ARGC 1
+#else
 #define DEVELOPER_ARGC 2
+#endif
 #else
 #define DEVELOPER_PERSONALITY SIX_PERSONALITY_BSD
 #define DEVELOPER_ARGC 1
@@ -17,7 +21,9 @@ static struct six_task_info root;
 __attribute__((noreturn)) void
 _start(void)
 {
-#ifdef SIX_DEVELOPER_LINUX
+#ifdef SIX_DEVELOPER_DYNAMIC
+	static const char strings[] = "true\0LC_ALL=C\0";
+#elif defined(SIX_DEVELOPER_LINUX)
 	static const char strings[] = "six-developer-probe\0control\0";
 #else
 	static const char strings[] = "six-developer-probe\0";
@@ -34,6 +40,9 @@ _start(void)
 		.sds_size = SIX_DEVELOPER_SPAWN_DESC_SIZE,
 		.sds_flags = SIX_DEVELOPER_UNCONFINED,
 		.sds_argc = DEVELOPER_ARGC,
+#ifdef SIX_DEVELOPER_DYNAMIC
+		.sds_envc = 1,
+#endif
 		.sds_strings = (uint64_t)(uintptr_t)strings,
 		.sds_strings_size = sizeof(strings) - 1,
 	};

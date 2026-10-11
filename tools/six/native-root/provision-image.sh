@@ -151,6 +151,19 @@ if [ -n "${developer_image_sha256:-}" ]; then
 	test "$(/sbin/sha256 -q "$root/usr/local/libexec/six-developer-target")" = \
 	    "$developer_image_sha256"
 fi
+if [ -n "${linux_interpreter_sha256:-}" ]; then
+	test "$gate_mode" = launch-root
+	test "${boot_linux_prepare:-0}" = 1
+	test "$(/sbin/sha256 -q "$media/linux-interpreter")" = "$linux_interpreter_sha256"
+	test "$(/sbin/sha256 -q "$media/linux-libc")" = "$linux_libc_sha256"
+	/bin/mkdir -p "$root/compat/linux/lib64"
+	/bin/cp "$media/linux-interpreter" "$root/compat/linux/lib64/ld-linux-x86-64.so.2"
+	/bin/cp "$media/linux-libc" "$root/compat/linux/lib64/libc.so.6"
+	/usr/sbin/chown 0:0 "$root/compat/linux/lib64/ld-linux-x86-64.so.2" \
+	    "$root/compat/linux/lib64/libc.so.6"
+	/bin/chmod 0555 "$root/compat/linux/lib64/ld-linux-x86-64.so.2" \
+	    "$root/compat/linux/lib64/libc.so.6"
+fi
 if [ "${boot_linux_prepare:-0}" = 1 ]; then
 	test "$gate_mode" = launch-root
 	test -n "${developer_image_sha256:-}"

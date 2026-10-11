@@ -7634,7 +7634,7 @@ six_compat_image_policy_check(struct thread *td, struct vnode *vp,
 	if ((attr->va_mode & (S_ISUID | S_ISGID)) != 0)
 		return (EAUTH);
 	error = mac_veriexec_metadata_fetch_fingerprint_status(vp, attr, td, 0,
-	    0);
+	    IO_NOMACCHECK);
 	if (error != 0 ||
 	    mac_veriexec_get_fingerprint_status(vp) != FINGERPRINT_VALID)
 		return (error != 0 ? error : EAUTH);

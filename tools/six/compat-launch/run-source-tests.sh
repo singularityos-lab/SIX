@@ -93,6 +93,11 @@ require_fixed 'six_compat_image_policy_check(struct thread *td,' "$handle"
 require_fixed 'VERIEXEC_STATE_LOCKED | VERIEXEC_STATE_ENFORCE' "$handle"
 require_fixed '(flags & VERIEXEC_SIX_COMPAT_IMAGE) == 0' "$handle"
 require_fixed 'SIX_RIGHTS_COMPAT_IMAGE, &image' "$handle"
+compat_policy_body=$(sed -n '/^six_compat_image_policy_check(/,/^}/p' "$handle")
+if ! printf '%s\n' "$compat_policy_body" | grep -Fq 'IO_NOMACCHECK);'; then
+	echo "signed compatibility admission must read without an application grant" >&2
+	exit 1
+fi
 
 for field in so_ticket_image so_ticket_principal so_ticket_domain \
     so_ticket_grant_set so_ticket_task_generation \

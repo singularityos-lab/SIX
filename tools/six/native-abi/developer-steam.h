@@ -135,7 +135,7 @@ static const char steam_strings[] =
     "  while (tail_bytes>1048576) { tail_bytes-=length(tail[first])+1; "
     "delete tail[first++] }\n"
     "  if ($1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/) next\n"
-    "  if (!match($0, / (CALL|RET|NAMI)  [FLU](32|64|00)  /)) next\n"
+    "  if (!match($0, / (CALL|RET|NAMI) +[FLU](32|64|00)  /)) next\n"
     "  record=substr($0,RSTART+1,RLENGTH-1); split(record, fields, / +/)\n"
     "  text=substr($0,RSTART+RLENGTH); function_name=text\n"
     "  sub(/[ (].*/, \"\", function_name)\n"

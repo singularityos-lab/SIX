@@ -225,6 +225,12 @@ print("SIX_STEAM_EXIT_TEST_OK cases=5 scope=extracted-shell mocked-wait-and-trac
 filter_start = script.index("/usr/bin/awk '\n") + len("/usr/bin/awk '\n")
 filter_end = script.index("\n' || return 1\n", filter_start)
 trace_filter = script[filter_start:filter_end]
+guest_records = (
+    '    84 100148 Controller Work CALL  L32  linux_socketcall(0x1,0x3befb3d0)\n'
+    '    84 100148 Controller Work RET   L32  linux_socketcall -1 errno -22 Invalid argument\n'
+    '    84 100148 Controller Work CALL  L32  linux_openat(AT_FDCWD,0x287ae54f,0x88100)\n'
+    '    84 100148 Controller Work NAMI  L32  "/dev/null"\n'
+    '    84 100148 Controller Work RET   L32  linux_openat -1 errno -30 Read-only file system\n')
 records = (
     '85 100143 IOCP Thread 0 CALL  L32  linux_mmap2(0,0x100000,3,0x22,-1,0)\n'
     '85 100144 CALL worker CALL  L32  linux_open(0x123,1,0)\n'
@@ -243,7 +249,7 @@ cap_records = ''.join(
     for i in range(2000))
 noise = '85 100143 worker CALL  L32  linux_clock_gettime64(CLOCK_BOOTTIME,0x123)\n' * 20000
 for fixture, expected_status, expected_matched in (
-        (records, 0, 3), ('', 0, 0), (cap_records + noise, 0, 2000),
+        (records, 0, 3), (guest_records, 0, 2), ('', 0, 0), (cap_records + noise, 0, 2000),
         ('85 100143 thread CALL  L32  read(1,0x123,1)\n'
          '85 100143 thread RET  L32  linux_mmap2 -1 errno -12 Cannot allocate memory\n', 0, 1),
         ('85 100143 thread CALL  L32  linux_open(' + 'x' * 8192 + ')\n', 0, 0)):
@@ -263,6 +269,8 @@ for fixture, expected_status, expected_matched in (
         assert records.splitlines()[1] + '\n' + records.splitlines()[3] + '\n' + records.splitlines()[6] in failures
         assert 'linux_poll' not in failures and 'linux_read' not in failures
         assert 'unpaired=0 ' in output
+    elif fixture == guest_records:
+        assert guest_records == failures and 'unpaired=0 ' in output
     elif fixture.startswith(cap_records):
         assert re.search(r' dropped=[1-9][0-9]* ', output) and 'linux_mmap2' not in tail
         assert tail.startswith('85 100143 worker CALL')
@@ -284,7 +292,7 @@ for fixture, counter in ((pending_records, 'untracked=26 '), (path_records, 'pat
                             input=(fixture + 'SIX_STEAM_TRACE_DECODE status=0\n').encode(),
                             capture_output=True, timeout=10)
     assert result.returncode == 0 and counter.encode() in result.stdout, result.stdout
-print('SIX_STEAM_TRACE_FILTER_OK cases=9 scope=extracted-awk synthetic-records')
+print('SIX_STEAM_TRACE_FILTER_OK cases=10 scope=extracted-awk synthetic-records')
 harness = (root / "tools/six/tpm/measured-boot-positive.sh").read_text()
 assert '\tboot_timeout=120\n\tif [ "$second_serial" = 1 ]; then' in harness
 assert '-net none -device e1000e\n\t\tboot_timeout=240\n\tfi' in harness

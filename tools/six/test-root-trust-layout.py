@@ -27,6 +27,14 @@ def check(config, data, image):
         return False
     if settings.get("vfs.root.mountfrom.options") != "ro":
         return False
+    for key, value in (
+            ("six_launch_manifest_load", "YES"),
+            ("six_launch_manifest_name", "/boot/six.manifest"),
+            ("six_launch_manifest_type", "pass_manifest"),
+            ("boot_serial", "YES"), ("console", "comconsole"),
+            ("comconsole_speed", "115200"), ("autoboot_delay", "-1")):
+        if settings.get(key) != value:
+            return False
     if "vfs.six.development_root_rw" in settings or ".mount.conf" in data:
         return False
     copy = 'cp "$root/tools/six/root-trust/loader.conf.local" "$boot/loader.conf.local"'
@@ -51,6 +59,13 @@ mutants = (
 for config, data, image in mutants:
     if check(config, data, image):
         raise SystemExit("unsafe root layout mutation accepted")
+for key in ("six_launch_manifest_load", "six_launch_manifest_name",
+            "six_launch_manifest_type", "boot_serial", "console",
+            "comconsole_speed", "autoboot_delay"):
+    config = "\n".join(line for line in loader.splitlines()
+                       if not line.startswith(key + "="))
+    if check(config, producer, driver):
+        raise SystemExit("incomplete root loader config accepted")
 with tempfile.TemporaryDirectory(prefix="six-root-layout-") as temporary:
     work = Path(temporary)
     signed = work / "signed"
@@ -69,4 +84,4 @@ with tempfile.TemporaryDirectory(prefix="six-root-layout-") as temporary:
                             capture_output=True)
     if result.returncode == 0:
         raise SystemExit("incomplete launch inventory copied")
-print("SIX_ROOT_TRUST_LAYOUT_OK direct=1 readonly=1 recursive=denied launch_copy=exact negatives=8 scope=source-copy-only")
+print("SIX_ROOT_TRUST_LAYOUT_OK direct=1 readonly=1 recursive=denied launch_copy=exact serial=1 negatives=15 scope=source-copy-only")

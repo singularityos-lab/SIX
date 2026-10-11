@@ -22,6 +22,8 @@ compat_flags=six_compat_image
 compat_path=
 linux_interpreter=
 linux_libc=
+linux_interpreter_path=
+linux_libc_path=
 sxi_admission=
 sxi_admission_path=
 sxi_entry=
@@ -38,10 +40,19 @@ if [ "$#" -eq 12 ]; then
 	test "$mode" = developer-dynamic-launch
 	test "$image_path" = /usr/local/libexec/six-native-root
 	test "$compat_path" = /usr/local/libexec/six-developer-target
-	test "${10}" = /compat/linux/lib64/ld-linux-x86-64.so.2
-	test "${12}" = /compat/linux/lib64/libc.so.6
+	case "${10}:${12}" in
+	/compat/linux/lib64/ld-linux-x86-64.so.2:/compat/linux/lib64/libc.so.6|\
+	/compat/linux/lib/ld-linux.so.2:/compat/linux/lib/libc.so.6)
+		;;
+	*)
+		echo "dynamic launch requires matching Linux runtime paths" >&2
+		exit 2
+		;;
+	esac
 	linux_interpreter=$9
 	linux_libc=${11}
+	linux_interpreter_path=${10}
+	linux_libc_path=${12}
 elif [ "$mode" = developer-dynamic-launch ]; then
 	echo "dynamic launch requires entry, interpreter and libc" >&2
 	exit 2
@@ -284,10 +295,10 @@ if [ -n "$compat_image" ]; then
 	    "$compat_sha256" "$compat_flags" >> "$manifest"
 fi
 if [ -n "$linux_interpreter" ]; then
-	printf '/compat/linux/lib64/ld-linux-x86-64.so.2 sha256=%s\n' \
-	    "$linux_interpreter_sha256" >> "$manifest"
-	printf '/compat/linux/lib64/libc.so.6 sha256=%s\n' \
-	    "$linux_libc_sha256" >> "$manifest"
+	printf '%s sha256=%s six_developer_image\n' \
+	    "$linux_interpreter_path" "$linux_interpreter_sha256" >> "$manifest"
+	printf '%s sha256=%s six_developer_image\n' \
+	    "$linux_libc_path" "$linux_libc_sha256" >> "$manifest"
 fi
 if [ -n "$sxi_entry" ]; then
 	{
@@ -324,6 +335,8 @@ openssl dgst -sha256 -verify "$cert_public_pem" \
 	if [ -n "$linux_interpreter" ]; then
 		printf 'linux_interpreter_sha256=%s\n' "$linux_interpreter_sha256"
 		printf 'linux_libc_sha256=%s\n' "$linux_libc_sha256"
+		printf 'linux_interpreter_path=%s\n' "$linux_interpreter_path"
+		printf 'linux_libc_path=%s\n' "$linux_libc_path"
 	fi
 	if [ -n "$sxi_entry" ]; then
 		printf 'sxi_admission_sha256=%s\n' "$sxi_admission_sha256"

@@ -156,13 +156,24 @@ if [ -n "${linux_interpreter_sha256:-}" ]; then
 	test "${boot_linux_prepare:-0}" = 1
 	test "$(/sbin/sha256 -q "$media/linux-interpreter")" = "$linux_interpreter_sha256"
 	test "$(/sbin/sha256 -q "$media/linux-libc")" = "$linux_libc_sha256"
-	/bin/mkdir -p "$root/compat/linux/lib64"
-	/bin/cp "$media/linux-interpreter" "$root/compat/linux/lib64/ld-linux-x86-64.so.2"
-	/bin/cp "$media/linux-libc" "$root/compat/linux/lib64/libc.so.6"
-	/usr/sbin/chown 0:0 "$root/compat/linux/lib64/ld-linux-x86-64.so.2" \
-	    "$root/compat/linux/lib64/libc.so.6"
-	/bin/chmod 0555 "$root/compat/linux/lib64/ld-linux-x86-64.so.2" \
-	    "$root/compat/linux/lib64/libc.so.6"
+	case "${linux_runtime_bits:-64}" in
+	32)
+		linux_library_dir=$root/compat/linux/lib
+		linux_interpreter=ld-linux.so.2
+		;;
+	64)
+		linux_library_dir=$root/compat/linux/lib64
+		linux_interpreter=ld-linux-x86-64.so.2
+		;;
+	*) exit 1 ;;
+	esac
+	/bin/mkdir -p "$linux_library_dir"
+	/bin/cp "$media/linux-interpreter" "$linux_library_dir/$linux_interpreter"
+	/bin/cp "$media/linux-libc" "$linux_library_dir/libc.so.6"
+	/usr/sbin/chown 0:0 "$linux_library_dir/$linux_interpreter" \
+	    "$linux_library_dir/libc.so.6"
+	/bin/chmod 0555 "$linux_library_dir/$linux_interpreter" \
+	    "$linux_library_dir/libc.so.6"
 fi
 if [ "${boot_linux_prepare:-0}" = 1 ]; then
 	test "$gate_mode" = launch-root

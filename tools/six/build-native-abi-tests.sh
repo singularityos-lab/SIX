@@ -16,6 +16,22 @@ ar=${SIX_AR:-$llvm_bindir/llvm-ar}
 nm=${SIX_NM:-$llvm_bindir/llvm-nm}
 objdump=${SIX_OBJDUMP:-$llvm_bindir/llvm-objdump}
 allow_dirty=${SIX_ALLOW_DIRTY:-0}
+rollback_auth=${SIX_ROLLBACK_AUTH:-}
+if [ -n "$rollback_auth" ]; then
+	case "$rollback_auth" in
+	/*) ;;
+	*) echo "SIX_ROLLBACK_AUTH must be an absolute directory" >&2; exit 2 ;;
+	esac
+	for input in rollback-auth.h valid.auth damaged.auth inputs; do
+		if [ ! -f "$rollback_auth/$input" ] || [ -L "$rollback_auth/$input" ]; then
+			echo "missing or linked rollback authentication input: $input" >&2
+			exit 2
+		fi
+	done
+	python3 -B "$root/tools/six/tpm/check-rollback-auth.py" "$rollback_auth"
+	rollback_inputs=$(cd "$rollback_auth" &&
+	    sha256sum rollback-auth.h valid.auth damaged.auth inputs)
+fi
 mac_six_source_gate=$root/tools/six/test-mac-six-enforcement.py
 mutator_source=$root/tools/six/native-abi/elf-note-mutate.c
 mutator=$(mktemp "${TMPDIR:-/tmp}/six-elf-note-mutate.XXXXXX")
@@ -89,6 +105,11 @@ source_diff_sha256=$(source_state)
 
 verify_source()
 {
+	if [ -n "$rollback_auth" ] && [ "$rollback_inputs" != \
+	    "$(cd "$rollback_auth" && sha256sum rollback-auth.h valid.auth damaged.auth inputs)" ]; then
+		echo "rollback authentication inputs changed during the build" >&2
+		exit 1
+	fi
 	if [ "$(git -C "$root" rev-parse HEAD)" != "$source_commit" ] ||
 	    [ "$(git -C "$root" rev-parse HEAD^{tree})" != "$source_tree" ]; then
 		echo "native ABI source changed during the build" >&2
@@ -110,6 +131,7 @@ for artifact in "$cc" "$readelf" "$ar" "$nm" "$objdump" \
 	fi
 done
 PYTHONDONTWRITEBYTECODE=1 python3 "$mac_six_source_gate"
+PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/six/test-development-options.py"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/six/test-developer-spawn.py"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/six/test-boot-linux.py"
 "$cc" -O2 -Wall -Wextra -Werror "$mutator_source" -o "$mutator"
@@ -279,6 +301,17 @@ build_machine()
 	    -fno-stack-protector -Wall -Wextra -Werror "$authority_source"
 	build_native native-resources -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$resources_source"
+	if [ -n "$rollback_auth" ]; then
+		build_native native-rollback -DSIX_AUTHORITY_START -ffreestanding \
+		    -fno-stack-protector -Wall -Wextra -Werror -I"$rollback_auth" \
+		    "$root/tools/six/native-abi/native-rollback.c"
+		"$readelf" -l "$out/native-rollback" | grep -q ' NOTE '
+		if "$readelf" -l "$out/native-rollback" | grep -q ' INTERP ' ||
+		    [ -n "$("$nm" -u "$out/native-rollback")" ]; then
+			echo "$arch rollback launch root is not freestanding" >&2
+			exit 1
+		fi
+	fi
 	build_native native-developer-spawn -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$developer_source"
 	build_native native-developer-boot-linux -DSIX_AUTHORITY_START \
@@ -574,6 +607,14 @@ build_machine()
 		    "$(sha256sum "$out/native-root" | awk '{ print $1 }')"
 		printf 'native_resources_sha256=%s\n' \
 		    "$(sha256sum "$out/native-resources" | awk '{ print $1 }')"
+		if [ -n "$rollback_auth" ]; then
+			printf 'native_rollback_sha256=%s\n' \
+			    "$(sha256sum "$out/native-rollback" | awk '{ print $1 }')"
+			printf 'rollback_auth_header_sha256=%s\n' \
+			    "$(sha256sum "$rollback_auth/rollback-auth.h" | awk '{ print $1 }')"
+			printf 'rollback_auth_inputs_sha256=%s\n' \
+			    "$(sha256sum "$rollback_auth/inputs" | awk '{ print $1 }')"
+		fi
 		printf 'native_developer_spawn_sha256=%s\n' \
 		    "$(sha256sum "$out/native-developer-spawn" | awk '{ print $1 }')"
 		printf 'native_developer_boot_linux_sha256=%s\n' \

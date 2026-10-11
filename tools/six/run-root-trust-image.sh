@@ -15,6 +15,20 @@ prepared_base=${SIX_PREPARED_BASE:-$lab_root/freebsd-boot/artifacts/prepared-bas
 kernel_root=$obj_root/amd64/$kernel_run
 native_root=$obj_root/native-abi/amd64/$native_run/native-root
 native_build=$obj_root/native-abi/amd64/$native_run/build.manifest
+root_gate_mode=${SIX_ROOT_GATE_MODE:-native-root}
+case "$root_gate_mode" in
+native-root)
+	success_marker='SIX_NATIVE_ROOT_OK generation=2 authority=handles identity=preserved power=capability personality=six_sysent'
+	;;
+antirollback)
+	native_root=$obj_root/native-abi/amd64/$native_run/native-rollback
+	success_marker='SIX_NATIVE_ROOT_OK generation=1 authority=handles identity=preserved power=capability personality=six_sysent'
+	;;
+*)
+	echo "invalid root trust gate mode: $root_gate_mode" >&2
+	exit 2
+	;;
+esac
 world_root=$obj_root/world/amd64/$world_run
 world_stage=${SIX_WORLD_STAGE:-$world_root/stage}
 world_build=${SIX_WORLD_BUILD:-$world_root/six-world-build.manifest}
@@ -211,6 +225,10 @@ source_tree=$(git -C "$root" rev-parse 'HEAD^{tree}')
 test "$(manifest_value "$native_build" source_commit)" = "$source_commit"
 test "$(manifest_value "$native_build" source_tree)" = "$source_tree"
 test "$(manifest_value "$native_build" source_dirty)" = 0
+if [ "$root_gate_mode" = antirollback ]; then
+	test "$(manifest_value "$native_build" native_rollback_sha256)" = \
+	    "$(sha256sum "$native_root" | awk '{ print $1 }')"
+fi
 world_source_commit=$(manifest_value "$world_build" source_commit)
 git -C "$root" merge-base --is-ancestor "$world_source_commit" \
     "$source_commit"
@@ -455,6 +473,7 @@ provision tampered-build "$run_dir/tampered.iso" "$tampered_target" \
 
 SIX_ALLOW_TCG="$allow_tcg" SIX_TPM_TARGET_MODE=positive \
 SIX_TPM_POSITIVE_PCR_MODE=unseal-proof \
+SIX_TPM_SUCCESS_MARKER="$success_marker" \
     "$root/tools/six/tpm/measured-boot-positive.sh" "$run_dir" \
     "$run_dir/measured-boot-positive"
 cp "$run_dir/measured-boot-positive/positive.normalized.log" \
@@ -490,6 +509,7 @@ for evidence_input in "$root_trust_manifest" "$root_trust_artifacts" \
 done
 {
 	printf 'source_commit=%s\n' "$source_commit"
+	printf 'root_gate_mode=%s\n' "$root_gate_mode"
 	printf 'source_tree=%s\n' "$source_tree"
 	printf 'release_sequence=%s\n' "$sequence"
 	printf 'kernel_run=%s\n' "$kernel_run"
@@ -497,6 +517,12 @@ done
 	printf 'arm64_kernel_run=%s\n' "$arm64_kernel_run"
 	printf 'arm64_kernel_incremental=%s\n' "$arm64_incremental"
 	printf 'kernel_sha256=%s\n' "$kernel_sha256"
+	printf 'positive_target_sha256=%s\n' \
+	    "$(sha256sum "$positive_target" | awk '{ print $1 }')"
+	printf 'secure_firmware_sha256=%s\n' \
+	    "$(sha256sum "$run_dir/OVMF_CODE_4M.secboot.fd" | awk '{ print $1 }')"
+	printf 'positive_vars_sha256=%s\n' \
+	    "$(sha256sum "$run_dir/measured-boot-positive/positive.vars.fd" | awk '{ print $1 }')"
 	printf 'root_payload_sha256=%s\n' "$root_payload_sha256"
 	printf 'root_anchor_json_sha256=%s\n' \
 	    "$(sha256sum "$root_anchor_json" | awk '{ print $1 }')"

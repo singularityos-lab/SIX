@@ -244,8 +244,8 @@ records = (
     '85 100143 IOCP Thread 0 CALL  L32  linux_read(1,0x123,1)\n'
     '85 100143 IOCP Thread 0 RET  L32  linux_read 1\n')
 cap_records = ''.join(
-    f'85 100143 thread CALL  L32  linux_mmap2({i},0x100000,3,0x22,-1,0)\n'
-    '85 100143 thread RET  L32  linux_mmap2 -1 errno -12 Cannot allocate memory\n'
+    f'85 100143 thread CALL  L32  linux_test_{i // 16}({i},0x100000,3,0x22,-1,0)\n'
+    f'85 100143 thread RET  L32  linux_test_{i // 16} -1 errno -12 Cannot allocate memory\n'
     for i in range(2000))
 noise = '85 100143 worker CALL  L32  linux_clock_gettime64(CLOCK_BOOTTIME,0x123)\n' * 20000
 for fixture, expected_status, expected_matched in (
@@ -272,7 +272,7 @@ for fixture, expected_status, expected_matched in (
     elif fixture == guest_records:
         assert guest_records == failures and 'unpaired=0 ' in output
     elif fixture.startswith(cap_records):
-        assert re.search(r' dropped=[1-9][0-9]* ', output) and 'linux_mmap2' not in tail
+        assert re.search(r' dropped=[1-9][0-9]* ', output) and 'linux_test_' not in tail
         assert tail.startswith('85 100143 worker CALL')
     elif expected_matched == 1:
         assert 'unpaired=1 ' in output and 'read(1' not in failures
@@ -292,7 +292,47 @@ for fixture, counter in ((pending_records, 'untracked=26 '), (path_records, 'pat
                             input=(fixture + 'SIX_STEAM_TRACE_DECODE status=0\n').encode(),
                             capture_output=True, timeout=10)
     assert result.returncode == 0 and counter.encode() in result.stdout, result.stdout
-print('SIX_STEAM_TRACE_FILTER_OK cases=10 scope=extracted-awk synthetic-records')
+repeated_records = (
+    '85 100143 thread CALL  L32  linux_readlink(0x123,0x456,1024)\n'
+    '85 100143 thread RET   L32  linux_readlink -1 errno -22 Invalid argument\n') * 2000
+late_records = (
+    '85 100143 thread CALL  L32  linux_mmap(0,4096,3,0x22,-1,0)\n'
+    '85 100143 thread RET   L32  linux_mmap -1 errno -12 Cannot allocate memory\n'
+    '86 100144 thread CALL  L64  linux_mmap(0,4096,3,0x22,-1,0)\n'
+    '86 100144 thread RET   L64  linux_mmap -1 errno -12 Cannot allocate memory\n'
+    '85 100143 thread CALL  L32  linux_mmap(0,4096,3,0x22,-1,0)\n'
+    '85 100143 thread RET   L32  linux_mmap -1 errno -22 Invalid argument\n'
+    '85 100143 thread CALL  L32  linux_signalfd4()\n'
+    '85 100143 thread RET   L32  linux_signalfd4 -1 errno -38 Function not implemented\n'
+    '85 100143 thread CALL  L32  linux_open(0x123,1,0)\n'
+    '85 100143 thread NAMI  L32  "/dev/null"\n'
+    '85 100143 thread RET   L32  linux_open -1 errno -30 Read-only file system\n')
+category_records = ''.join(
+    f'85 100143 thread CALL  L32  linux_test_{i}(0)\n'
+    f'85 100143 thread RET   L32  linux_test_{i} -1 errno -22 Invalid argument\n'
+    for i in range(1050))
+for fixture in (repeated_records + late_records, category_records):
+    result = subprocess.run(['/usr/bin/awk', trace_filter],
+                            input=(fixture + 'SIX_STEAM_TRACE_DECODE status=0\n').encode(),
+                            capture_output=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    output = result.stdout.decode()
+    failures = output.split('SIX_STEAM_FAILURES_BEGIN\n', 1)[1].split(
+        'SIX_STEAM_FAILURES_SUMMARY', 1)[0]
+    summary = output.split('SIX_STEAM_FAILURES_SUMMARY ', 1)[1].splitlines()[0]
+    counts = dict((key, int(value)) for key, value in
+                  re.findall(r'([a-z_]+)=([0-9]+)', summary))
+    assert counts['matched'] == sum(counts[key] for key in
+                                   ('emitted', 'dropped', 'repeated', 'category_dropped'))
+    assert counts['unpaired'] == 0 and len(failures.encode()) <= 131072
+    if fixture == repeated_records + late_records:
+        assert late_records in failures
+        assert counts['repeated'] == 1984 and counts['emitted'] == 21
+        assert counts['categories'] == 6 and counts['category_dropped'] == 0
+    else:
+        assert counts['categories'] == 512 and counts['category_dropped'] == 538
+        assert counts['repeated'] == 0
+print('SIX_STEAM_TRACE_FILTER_OK cases=12 scope=extracted-awk synthetic-records')
 harness = (root / "tools/six/tpm/measured-boot-positive.sh").read_text()
 assert '\tboot_timeout=120\n\tif [ "$second_serial" = 1 ]; then' in harness
 assert '-net none -device e1000e\n\t\tboot_timeout=240\n\tfi' in harness

@@ -60,7 +60,7 @@ for command in (
     'ulimit -S -f 10240',
     'ulimit -S -f 262144',
     '/usr/bin/ktrace -i -t cnst -f "$state/logs/client.ktrace"',
-    '/bin/sh -c \'ulimit -f 10240; exec "$1"\' six-steam-client',
+    '/bin/sh -c \'ulimit -f 262144; exec "$1"\' six-steam-client',
     '/usr/bin/ktrace -c -f "$trace"',
     '/usr/bin/kdump -A -H -t cnst -f "$trace"',
     'SIX_STEAM_TRACE_BYTES bytes=%s limit=134217728',
@@ -82,6 +82,7 @@ for command in (
     'SIX_STEAM_LINUX_RUNTIME_OK shm=write-read fd=process-substitution',
     "/compat/linux/usr/bin/python3.9 -c '",
     'SIX_STEAM_PACKET_PIPE_OK bits=64',
+    'SIX_STEAM_SHM_SIZE_OK bytes=67108904',
     "/usr/local/bin/xwininfo -root -tree",
     '/usr/local/bin/xwd -root -silent -out "$state/screen.xwd"',
     '/usr/bin/gzip -c "$state/screen.xwd" >"$state/screen.xwd.gz"',
@@ -96,12 +97,40 @@ packet_start = script.index("/compat/linux/usr/bin/python3.9 -c '\n")
 packet_start += len("/compat/linux/usr/bin/python3.9 -c '\n")
 packet_end = script.index("\n'\n", packet_start)
 packet_probe = script[packet_start:packet_end]
-subprocess.run(["python3", "-c", packet_probe], check=True)
-print("Steam packet probe: real host Linux only, not a SIX guest")
+assert "(\nulimit -S -f 262144\n/compat/linux/usr/bin/python3.9 -c '\n" in script
+for fault in (None, "limit", "existing", "link"):
+    with tempfile.TemporaryDirectory(prefix="six-steam-shm-") as temporary:
+        work = Path(temporary)
+        shm = work / "shm-size-probe"
+        sentinel = work / "sentinel"
+        sentinel.write_bytes(b"untouched")
+        if fault == "existing":
+            shm.write_bytes(b"untouched")
+        elif fault == "link":
+            shm.symlink_to(sentinel)
+        portable = packet_probe.replace('"/dev/shm/six-steam-size-probe"', repr(str(shm)))
+        limit = 5242880 if fault == "limit" else 134217728
+        bounded = f"import resource\nresource.setrlimit(resource.RLIMIT_FSIZE,({limit},{limit}))\n"
+        result = subprocess.run(["python3", "-c", bounded + portable], capture_output=True)
+        assert (result.returncode == 0) == (fault is None), (fault, result.stderr)
+        assert b"SIX_STEAM_PACKET_PIPE_OK bits=64" in result.stdout
+        assert (b"SIX_STEAM_SHM_SIZE_OK bytes=67108904" in result.stdout) == (fault is None)
+        if fault == "limit":
+            assert b"[Errno 27]" in result.stderr, result.stderr
+        elif fault in ("existing", "link"):
+            assert b"[Errno 17]" in result.stderr, result.stderr
+        if fault in (None, "limit"):
+            assert not shm.exists()
+        elif fault == "existing":
+            assert shm.read_bytes() == b"untouched"
+        else:
+            assert shm.is_symlink()
+        assert sentinel.read_bytes() == b"untouched"
+print("Steam packet and sparse shm probe: real host Linux, 1 positive, 3 negatives; not a SIX guest")
 assert script.index("ulimit -H -f 262144") < script.index("ulimit -S -f 10240")
-trace_start = script.index("(\nulimit -S -f 262144\n")
+trace_start = script.index("(\nulimit -S -f 262144\n", script.index('cd "$code"\n'))
 assert trace_start < script.index("exec /usr/bin/ktrace", trace_start) < script.index(
-    "/bin/sh -c 'ulimit -f 10240;", trace_start)
+    "/bin/sh -c 'ulimit -f 262144;", trace_start)
 assert script.index("seed=$code/.six-installed-manifest") < script.index("xvfb= steam=")
 assert script.index("runtime=$code/ubuntu12_32/steam-runtime") < script.index("xvfb= steam=")
 runtime_start = script.index("runtime=$code/ubuntu12_32/steam-runtime\n")

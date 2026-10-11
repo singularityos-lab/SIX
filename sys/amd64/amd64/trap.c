@@ -222,6 +222,37 @@ trap_uprintf_signal(struct thread *td, struct trapframe *frame, register_t addr,
 	    fubyte((void *)(frame->tf_rip + 7)));
 }
 
+#ifdef SIX_DEVELOPMENT_NATIVE
+static void
+trap_developer_map(struct thread *td, vm_offset_t addr)
+{
+	vm_map_t map;
+	vm_map_entry_t entry;
+	vm_offset_t start, end;
+	vm_prot_t prot, maxprot;
+	vm_eflags_t flags;
+	bool found;
+
+	map = &td->td_proc->p_vmspace->vm_map;
+	start = end = 0;
+	prot = maxprot = 0;
+	flags = 0;
+	vm_map_lock_read(map);
+	found = vm_map_lookup_entry(map, addr, &entry);
+	if (found) {
+		start = entry->start;
+		end = entry->end;
+		prot = entry->protection;
+		maxprot = entry->max_protection;
+		flags = entry->eflags;
+	}
+	vm_map_unlock_read(map);
+	printf("SIX_DEVELOPER_MAP addr=%#lx found=%d start=%#lx end=%#lx "
+	    "prot=%d maxprot=%d flags=%#x\n", addr, found, start, end,
+	    prot, maxprot, flags);
+}
+#endif
+
 static bool
 trap_check_pcb_onfault(struct thread *td, struct trapframe *frame)
 {
@@ -715,10 +746,15 @@ trap(struct trapframe *frame)
 	ksi.ksi_addr = (void *)addr;
 	trap_uprintf_signal(td, frame, addr, signo, ucode);
 #ifdef SIX_DEVELOPMENT_NATIVE
-	if (mac_six_cred_developer(td->td_ucred))
+	if (mac_six_cred_developer(td->td_ucred)) {
 		printf("SIX_DEVELOPER_TRAP signal=%d code=%d type=%d "
-		    "rip=%#lx rsp=%#lx addr=%#lx err=%#lx\n", signo, ucode,
-		    type, frame->tf_rip, frame->tf_rsp, addr, frame->tf_err);
+		    "rip=%#lx rsp=%#lx addr=%#lx err=%#lx rax=%#lx rdi=%#lx "
+		    "rsi=%#lx rdx=%#lx\n", signo, ucode, type, frame->tf_rip,
+		    frame->tf_rsp, addr, frame->tf_err, frame->tf_rax,
+		    frame->tf_rdi, frame->tf_rsi, frame->tf_rdx);
+		trap_developer_map(td, frame->tf_rip);
+		trap_developer_map(td, addr);
+	}
 #endif
 	KASSERT((read_rflags() & PSL_I) != 0, ("interrupts disabled"));
 	trapsignal(td, &ksi);

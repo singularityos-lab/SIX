@@ -325,7 +325,8 @@ fi
 
 incremental=0
 reuse_toolchain=0
-if [ -f "$kernel_root/six-kernel-build.manifest" ]; then
+if [ -f "$kernel_root/six-kernel-build.manifest" ] ||
+    [ -f "$kernel_root/six-kernel-build.manifest.tmp" ]; then
 	incremental=1
 	reuse_toolchain=1
 fi
@@ -352,7 +353,8 @@ test "$(manifest_value "$kernel_build" root_anchor_sequence)" = \
 arm64_kernel_root=$obj_root/arm64/$arm64_kernel_run
 arm64_incremental=0
 arm64_reuse_toolchain=0
-if [ -f "$arm64_kernel_root/six-kernel-build.manifest" ]; then
+if [ -f "$arm64_kernel_root/six-kernel-build.manifest" ] ||
+    [ -f "$arm64_kernel_root/six-kernel-build.manifest.tmp" ]; then
 	arm64_incremental=1
 	arm64_reuse_toolchain=1
 fi

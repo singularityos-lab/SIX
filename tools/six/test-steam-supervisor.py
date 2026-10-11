@@ -80,6 +80,8 @@ for command in (
     'probe=/dev/shm/six-steam-runtime-probe;',
     'test "$(cat <(printf fd))" = fd;',
     'SIX_STEAM_LINUX_RUNTIME_OK shm=write-read fd=process-substitution',
+    "/compat/linux/usr/bin/python3.9 -c '",
+    'SIX_STEAM_PACKET_PIPE_OK bits=64',
     "/usr/local/bin/xwininfo -root -tree",
     '/usr/local/bin/xwd -root -silent -out "$state/screen.xwd"',
     '/usr/bin/gzip -c "$state/screen.xwd" >"$state/screen.xwd.gz"',
@@ -90,6 +92,12 @@ for command in (
     assert command in script, command
 
 assert script.count("chmod") == 1
+packet_start = script.index("/compat/linux/usr/bin/python3.9 -c '\n")
+packet_start += len("/compat/linux/usr/bin/python3.9 -c '\n")
+packet_end = script.index("\n'\n", packet_start)
+packet_probe = script[packet_start:packet_end]
+subprocess.run(["python3", "-c", packet_probe], check=True)
+print("Steam packet probe: real host Linux only, not a SIX guest")
 assert script.index("ulimit -H -f 262144") < script.index("ulimit -S -f 10240")
 trace_start = script.index("(\nulimit -S -f 262144\n")
 assert trace_start < script.index("exec /usr/bin/ktrace", trace_start) < script.index(

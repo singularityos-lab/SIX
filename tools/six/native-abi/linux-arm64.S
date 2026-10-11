@@ -29,6 +29,8 @@ _start:
 	svc	#0
 	cmn	x0, #6
 	b.ne	.Lbad_identity
+	bl	six_linux_pipe_probe
+	cbnz	x0, .Lexit
 #endif
 	mov	x21, #32
 	ldr	x0, [sp]

@@ -1709,7 +1709,8 @@ linux_pipe2(struct thread *td, struct linux_pipe2_args *args)
 	int fildes[2];
 	int error, flags;
 
-	if ((args->flags & ~(LINUX_O_NONBLOCK | LINUX_O_CLOEXEC)) != 0)
+	if ((args->flags & ~(LINUX_O_NONBLOCK | LINUX_O_CLOEXEC |
+	    LINUX_O_DIRECT)) != 0)
 		return (EINVAL);
 
 	flags = 0;
@@ -1717,6 +1718,8 @@ linux_pipe2(struct thread *td, struct linux_pipe2_args *args)
 		flags |= O_NONBLOCK;
 	if ((args->flags & LINUX_O_CLOEXEC) != 0)
 		flags |= O_CLOEXEC;
+	if ((args->flags & LINUX_O_DIRECT) != 0)
+		flags |= O_DIRECT;
 	error = kern_pipe(td, fildes, flags, NULL, NULL);
 	if (error != 0)
 		return (error);

@@ -5,8 +5,8 @@
 #include <sys/types.h>
 #include <sys/errno.h>
 #include <sys/syscall.h>
-#ifdef SIX_DEVELOPER_BOOT_LINUX
 #include <sys/fcntl.h>
+#ifdef SIX_DEVELOPER_BOOT_LINUX
 #include <sys/mount.h>
 #include <sys/uio.h>
 #endif
@@ -50,6 +50,28 @@ bsd_exit(int status)
 	(void)bsd_call(SYS_exit, status, 0, 0, 0);
 	for (;;)
 		__asm volatile("");
+}
+
+static int
+bsd_pipe_probe(void)
+{
+	char buffer[8];
+	int fds[2], i;
+
+	if (bsd_call(SYS_pipe2, (long)fds, O_DIRECT, 0, 0) != -EINVAL ||
+	    bsd_call(SYS_pipe2, (long)fds, O_NONBLOCK | O_CLOEXEC, 0, 0) != 0)
+		return (170);
+	if (bsd_call(SYS_write, fds[0], (long)"ab", 2, 0) != 2 ||
+	    bsd_call(SYS_write, fds[0], (long)"cd", 2, 0) != 2 ||
+	    bsd_call(SYS_read, fds[1], (long)buffer, sizeof(buffer), 0) != 4)
+		return (171);
+	for (i = 0; i < 4; i++)
+		if (buffer[i] != "abcd"[i])
+			return (172);
+	if (bsd_call(SYS_close, fds[0], 0, 0, 0) != 0 ||
+	    bsd_call(SYS_close, fds[1], 0, 0, 0) != 0)
+		return (173);
+	return (0);
 }
 
 #ifdef SIX_DEVELOPER_BOOT_LINUX
@@ -122,6 +144,9 @@ _start(void)
 	    bsd_call(SYS_setuid, 1003, 0, 0, 0) != -EPERM ||
 	    bsd_call(SYS_execve, (long)native, (long)argv, (long)env, 0) != -EAUTH)
 		bsd_exit(181);
+	status = bsd_pipe_probe();
+	if (status != 0)
+		bsd_exit(status);
 #ifdef SIX_DEVELOPER_BOOT_LINUX
 	status = bsd_boot_probe();
 	if (status != 0)

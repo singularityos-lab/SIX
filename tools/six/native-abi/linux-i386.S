@@ -29,6 +29,15 @@ _start:
 	int	$0x80
 	cmpl	$-6, %eax
 	jne	.Lbad_identity
+	movl	%esp, %edi
+	andl	$-16, %esp
+	call	six_linux_pipe_probe
+	movl	%edi, %esp
+	testl	%eax, %eax
+	jz	.Lpipe_ready
+	movl	%eax, %ebx
+	jmp	.Lexit
+.Lpipe_ready:
 #endif
 	xorl	%eax, %eax
 	cmpl	$1, (%esp)

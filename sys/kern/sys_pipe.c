@@ -109,6 +109,7 @@
 #include <sys/syscallsubr.h>
 #include <sys/sysctl.h>
 #include <sys/sysproto.h>
+#include <sys/sysent.h>
 #include <sys/pipe.h>
 #include <sys/proc.h>
 #include <sys/vnode.h>
@@ -484,12 +485,18 @@ kern_pipe(struct thread *td, int fildes[2], int flags, struct filecaps *fcaps1,
 	struct pipe *rpipe, *wpipe;
 	struct pipepair *pp;
 	int fd, fflags, error;
+	bool linux_pipe;
 
+	linux_pipe = SV_PROC_ABI(td->td_proc) == SV_ABI_LINUX;
 	error = pipe_paircreate(td, &pp);
 	if (error != 0)
 		return (error);
 	rpipe = &pp->pp_rpipe;
 	wpipe = &pp->pp_wpipe;
+	if (linux_pipe) {
+		rpipe->pipe_type |= PIPE_TYPE_LINUX;
+		wpipe->pipe_type |= PIPE_TYPE_LINUX;
+	}
 	error = falloc_caps(td, &rf, &fd, flags, fcaps1);
 	if (error) {
 		pipeclose(rpipe);
@@ -499,7 +506,7 @@ kern_pipe(struct thread *td, int fildes[2], int flags, struct filecaps *fcaps1,
 	/* An extra reference on `rf' has been held for us by falloc_caps(). */
 	fildes[0] = fd;
 
-	fflags = FREAD | FWRITE;
+	fflags = linux_pipe ? FREAD : FREAD | FWRITE;
 	if ((flags & O_NONBLOCK) != 0)
 		fflags |= FNONBLOCK;
 
@@ -519,6 +526,10 @@ kern_pipe(struct thread *td, int fildes[2], int flags, struct filecaps *fcaps1,
 		return (error);
 	}
 	/* An extra reference on `wf' has been held for us by falloc_caps(). */
+	if (linux_pipe) {
+		fflags = (fflags & ~FREAD) | FWRITE;
+		fflags |= flags & O_DIRECT;
+	}
 	finit(wf, fflags, DTYPE_PIPE, wpipe, &pipeops);
 	fdrop(wf, td);
 	fildes[1] = fd;
@@ -574,7 +585,8 @@ static int
 pipespace_new(struct pipe *cpipe, int size)
 {
 	caddr_t buffer;
-	int error, cnt, firstseg;
+	uint16_t *packets;
+	int error, cnt, firstseg, allocsize;
 	static int curfail = 0;
 	static struct timeval lastfail;
 
@@ -587,10 +599,13 @@ retry:
 		size = cnt;
 
 	size = round_page(size);
+	allocsize = size;
+	if ((cpipe->pipe_state & PIPE_PACKET) != 0)
+		allocsize += size * sizeof(*packets);
 	buffer = (caddr_t) vm_map_min(pipe_map);
 
 	if (!chgpipecnt(cpipe->pipe_pair->pp_owner->cr_ruidinfo,
-	    size, lim_cur(curthread, RLIMIT_PIPEBUF))) {
+	    allocsize, lim_cur(curthread, RLIMIT_PIPEBUF))) {
 		if (cpipe->pipe_buffer.buffer == NULL &&
 		    size > SMALL_PIPE_SIZE) {
 			size = SMALL_PIPE_SIZE;
@@ -600,10 +615,11 @@ retry:
 	}
 
 	vm_map_lock(pipe_map);
-	if (maxpipekva / 100 * (100 - pipebuf_reserv) < amountpipekva + size &&
+	if (maxpipekva / 100 * (100 - pipebuf_reserv) <
+	    amountpipekva + allocsize &&
 	    priv_check(curthread, PRIV_PIPEBUF) != 0) {
 		vm_map_unlock(pipe_map);
-		chgpipecnt(cpipe->pipe_pair->pp_owner->cr_ruidinfo, -size, 0);
+		chgpipecnt(cpipe->pipe_pair->pp_owner->cr_ruidinfo, -allocsize, 0);
 		if (cpipe->pipe_buffer.buffer == NULL &&
 		    size > SMALL_PIPE_SIZE) {
 			size = SMALL_PIPE_SIZE;
@@ -613,10 +629,10 @@ retry:
 		return (ENOMEM);
 	}
 	error = vm_map_find_locked(pipe_map, NULL, 0, (vm_offset_t *)&buffer,
-	    size, 0, VMFS_ANY_SPACE, VM_PROT_RW, VM_PROT_RW, 0);
+	    allocsize, 0, VMFS_ANY_SPACE, VM_PROT_RW, VM_PROT_RW, 0);
 	vm_map_unlock(pipe_map);
 	if (error != KERN_SUCCESS) {
-		chgpipecnt(cpipe->pipe_pair->pp_owner->cr_ruidinfo, -size, 0);
+		chgpipecnt(cpipe->pipe_pair->pp_owner->cr_ruidinfo, -allocsize, 0);
 		if (cpipe->pipe_buffer.buffer == NULL &&
 		    size > SMALL_PIPE_SIZE) {
 			size = SMALL_PIPE_SIZE;
@@ -633,6 +649,21 @@ retry:
 		return (ENOMEM);
 	}
 
+	packets = NULL;
+	if ((cpipe->pipe_state & PIPE_PACKET) != 0) {
+		packets = (uint16_t *)(buffer + size);
+		bzero(packets, size * sizeof(*packets));
+	}
+	/* Copy markers in the same ring order as their buffered bytes. */
+	if (cnt > 0 && cpipe->pipe_packets != NULL) {
+		firstseg = min(cnt,
+		    cpipe->pipe_buffer.size - cpipe->pipe_buffer.out);
+		bcopy(cpipe->pipe_packets + cpipe->pipe_buffer.out, packets,
+		    firstseg * sizeof(*packets));
+		if (cnt > firstseg)
+			bcopy(cpipe->pipe_packets, packets + firstseg,
+			    (cnt - firstseg) * sizeof(*packets));
+	}
 	/* copy data, then free old resources if we're resizing */
 	if (cnt > 0) {
 		if (cpipe->pipe_buffer.in <= cpipe->pipe_buffer.out) {
@@ -648,12 +679,13 @@ retry:
 		}
 	}
 	pipe_free_kmem(cpipe);
+	cpipe->pipe_packets = packets;
 	cpipe->pipe_buffer.buffer = buffer;
 	cpipe->pipe_buffer.size = size;
-	cpipe->pipe_buffer.in = cnt;
+	cpipe->pipe_buffer.in = cnt % size;
 	cpipe->pipe_buffer.out = 0;
 	cpipe->pipe_buffer.cnt = cnt;
-	atomic_add_long(&amountpipekva, cpipe->pipe_buffer.size);
+	atomic_add_long(&amountpipekva, allocsize);
 	return (0);
 }
 
@@ -754,7 +786,7 @@ pipe_read(struct file *fp, struct uio *uio, struct ucred *active_cred,
 	struct pipe *rpipe;
 	int error;
 	int nread = 0;
-	int size;
+	int size, packet, firstseg, i;
 
 	rpipe = fp->f_data;
 
@@ -803,11 +835,50 @@ pipe_read(struct file *fp, struct uio *uio, struct ucred *active_cred,
 		 * normal pipe buffer receive
 		 */
 		if (rpipe->pipe_buffer.cnt > 0) {
+			packet = rpipe->pipe_packets == NULL ? 0 :
+			    rpipe->pipe_packets[rpipe->pipe_buffer.out];
+			if (packet != 0) {
+				KASSERT(packet <= PIPE_LINUX_BUF &&
+				    packet <= rpipe->pipe_buffer.cnt,
+				    ("Invalid pipe packet length %d", packet));
+				size = min(packet, uio->uio_resid);
+				firstseg = min(size, rpipe->pipe_buffer.size -
+				    rpipe->pipe_buffer.out);
+				PIPE_UNLOCK(rpipe);
+				error = uiomove(rpipe->pipe_buffer.buffer +
+				    rpipe->pipe_buffer.out, firstseg, uio);
+				if (error == 0 && size > firstseg)
+					error = uiomove(rpipe->pipe_buffer.buffer,
+					    size - firstseg, uio);
+				PIPE_LOCK(rpipe);
+				if (error != 0)
+					break;
+				rpipe->pipe_packets[rpipe->pipe_buffer.out] = 0;
+				rpipe->pipe_buffer.out =
+				    (rpipe->pipe_buffer.out + packet) %
+				    rpipe->pipe_buffer.size;
+				rpipe->pipe_buffer.cnt -= packet;
+				if (rpipe->pipe_buffer.cnt == 0) {
+					rpipe->pipe_buffer.in = 0;
+					rpipe->pipe_buffer.out = 0;
+				}
+				nread += size;
+				break;
+			}
 			size = rpipe->pipe_buffer.size - rpipe->pipe_buffer.out;
 			if (size > rpipe->pipe_buffer.cnt)
 				size = rpipe->pipe_buffer.cnt;
 			if (size > uio->uio_resid)
 				size = uio->uio_resid;
+			if (rpipe->pipe_packets != NULL) {
+				for (i = 1; i < size; i++) {
+					if (rpipe->pipe_packets[
+					    rpipe->pipe_buffer.out + i] != 0) {
+						size = i;
+						break;
+					}
+				}
+			}
 
 			PIPE_UNLOCK(rpipe);
 			error = uiomove(
@@ -1006,6 +1077,7 @@ pipe_destroy_write_buffer(struct pipe *wpipe)
 	wpipe->pipe_state &= ~PIPE_DIRECTW;
 	vm_page_unhold_pages(wpipe->pipe_pages.ms, wpipe->pipe_pages.npages);
 	wpipe->pipe_pages.npages = 0;
+	wakeup(wpipe);
 }
 
 /*
@@ -1062,6 +1134,9 @@ pipe_direct_write(struct pipe *wpipe, struct uio *uio)
 
 retry:
 	PIPE_LOCK_ASSERT(wpipe, MA_OWNED);
+	/* Another writer may have installed markers while we slept. */
+	if (wpipe->pipe_packets != NULL)
+		return (0);
 	if ((wpipe->pipe_state & PIPE_EOF) != 0) {
 		error = EPIPE;
 		goto error1;
@@ -1144,7 +1219,8 @@ pipe_write(struct file *fp, struct uio *uio, struct ucred *active_cred,
 {
 	struct pipe *wpipe, *rpipe;
 	ssize_t orig_resid;
-	int desiredsize, error;
+	int desiredsize, error, atomic_size;
+	bool packet;
 
 	rpipe = fp->f_data;
 	wpipe = PIPE_PEER(rpipe);
@@ -1172,6 +1248,12 @@ pipe_write(struct file *fp, struct uio *uio, struct ucred *active_cred,
 	}
 #endif
 	++wpipe->pipe_busy;
+	if (SV_PROC_ABI(td->td_proc) == SV_ABI_LINUX)
+		wpipe->pipe_type |= PIPE_TYPE_LINUX;
+	atomic_size = (wpipe->pipe_type & PIPE_TYPE_LINUX) != 0 ?
+	    PIPE_LINUX_BUF : PIPE_BUF;
+	packet = (wpipe->pipe_type & PIPE_TYPE_LINUX) != 0 &&
+	    (fp->f_flag & O_DIRECT) != 0;
 
 	/* Choose a larger size if it's advantageous */
 	desiredsize = max(SMALL_PIPE_SIZE, wpipe->pipe_buffer.size);
@@ -1220,7 +1302,8 @@ pipe_write(struct file *fp, struct uio *uio, struct ucred *active_cred,
 		 * The direct write mechanism will detect the reader going
 		 * away on us.
 		 */
-		if (uio->uio_segflg == UIO_USERSPACE &&
+		if (!packet && wpipe->pipe_packets == NULL &&
+		    uio->uio_segflg == UIO_USERSPACE &&
 		    uio->uio_iov->iov_len >= pipe_mindirect &&
 		    wpipe->pipe_buffer.size >= pipe_mindirect &&
 		    (fp->f_flag & FNONBLOCK) == 0) {
@@ -1238,7 +1321,11 @@ pipe_write(struct file *fp, struct uio *uio, struct ucred *active_cred,
 		 * pipe buffer.  We break out if a signal occurs or the
 		 * reader goes away.
 		 */
-		if (wpipe->pipe_pages.cnt != 0) {
+		if ((wpipe->pipe_state & PIPE_DIRECTW) != 0) {
+			if ((fp->f_flag & FNONBLOCK) != 0) {
+				error = EAGAIN;
+				break;
+			}
 			if (wpipe->pipe_state & PIPE_WANTR) {
 				wpipe->pipe_state &= ~PIPE_WANTR;
 				wakeup(wpipe);
@@ -1253,11 +1340,23 @@ pipe_write(struct file *fp, struct uio *uio, struct ucred *active_cred,
 				break;
 			continue;
 		}
+		if (packet && wpipe->pipe_packets == NULL) {
+			wpipe->pipe_state |= PIPE_PACKET;
+			PIPE_UNLOCK(wpipe);
+			error = pipespace(wpipe, wpipe->pipe_buffer.size);
+			PIPE_LOCK(wpipe);
+			if (error != 0) {
+				wpipe->pipe_state &= ~PIPE_PACKET;
+				break;
+			}
+		}
 
 		space = wpipe->pipe_buffer.size - wpipe->pipe_buffer.cnt;
 
 		/* Writes of size <= PIPE_BUF must be atomic. */
-		if ((space < uio->uio_resid) && (orig_resid <= PIPE_BUF))
+		if (packet && space < min(uio->uio_resid, PIPE_LINUX_BUF))
+			space = 0;
+		else if ((space < uio->uio_resid) && (orig_resid <= atomic_size))
 			space = 0;
 
 		if (space > 0) {
@@ -1272,6 +1371,8 @@ pipe_write(struct file *fp, struct uio *uio, struct ucred *active_cred,
 				size = uio->uio_resid;
 			else
 				size = space;
+			if (packet && size > PIPE_LINUX_BUF)
+				size = PIPE_LINUX_BUF;
 			/*
 			 * First segment to transfer is minimum of
 			 * transfer size and contiguous space in
@@ -1308,6 +1409,17 @@ pipe_write(struct file *fp, struct uio *uio, struct ucred *active_cred,
 				PIPE_LOCK(rpipe);
 			}
 			if (error == 0) {
+				if (wpipe->pipe_packets != NULL) {
+					bzero(wpipe->pipe_packets + wpipe->pipe_buffer.in,
+					    segsize * sizeof(*wpipe->pipe_packets));
+					if (size > segsize)
+						bzero(wpipe->pipe_packets,
+						    (size - segsize) *
+						    sizeof(*wpipe->pipe_packets));
+					if (packet)
+						wpipe->pipe_packets[
+						    wpipe->pipe_buffer.in] = size;
+				}
 				wpipe->pipe_buffer.in += size;
 				if (wpipe->pipe_buffer.in >=
 				    wpipe->pipe_buffer.size) {
@@ -1520,7 +1632,9 @@ pipe_poll(struct file *fp, int events, struct ucred *active_cred,
 		if (wpipe->pipe_present != PIPE_ACTIVE ||
 		    (wpipe->pipe_state & PIPE_EOF) ||
 		    ((wpipe->pipe_state & PIPE_DIRECTW) == 0 &&
-		     ((wpipe->pipe_buffer.size - wpipe->pipe_buffer.cnt) >= PIPE_BUF ||
+		     ((wpipe->pipe_buffer.size - wpipe->pipe_buffer.cnt) >=
+			 ((wpipe->pipe_type & PIPE_TYPE_LINUX) != 0 ?
+			 PIPE_LINUX_BUF : PIPE_BUF) ||
 			 wpipe->pipe_buffer.size == 0)))
 			revents |= events & (POLLOUT | POLLWRNORM);
 
@@ -1679,18 +1793,24 @@ pipe_fill_kinfo(struct file *fp, struct kinfo_file *kif, struct filedesc *fdp)
 static void
 pipe_free_kmem(struct pipe *cpipe)
 {
+	u_int allocsize;
 
 	KASSERT(!mtx_owned(PIPE_MTX(cpipe)),
 	    ("pipe_free_kmem: pipe mutex locked"));
 
 	if (cpipe->pipe_buffer.buffer != NULL) {
-		atomic_subtract_long(&amountpipekva, cpipe->pipe_buffer.size);
+		allocsize = cpipe->pipe_buffer.size;
+		if (cpipe->pipe_packets != NULL)
+			allocsize += cpipe->pipe_buffer.size *
+			    sizeof(*cpipe->pipe_packets);
+		atomic_subtract_long(&amountpipekva, allocsize);
 		chgpipecnt(cpipe->pipe_pair->pp_owner->cr_ruidinfo,
-		    -cpipe->pipe_buffer.size, 0);
+		    -(long)allocsize, 0);
 		vm_map_remove(pipe_map,
 		    (vm_offset_t)cpipe->pipe_buffer.buffer,
-		    (vm_offset_t)cpipe->pipe_buffer.buffer + cpipe->pipe_buffer.size);
+		    (vm_offset_t)cpipe->pipe_buffer.buffer + allocsize);
 		cpipe->pipe_buffer.buffer = NULL;
+		cpipe->pipe_packets = NULL;
 	}
 #ifndef PIPE_NODIRECT
 	{
@@ -1883,7 +2003,8 @@ filt_pipewrite(struct knote *kn, long hint)
 			kn->kn_data = wpipe->pipe_buffer.size -
 			    wpipe->pipe_buffer.cnt;
 		} else {
-			kn->kn_data = PIPE_BUF;
+			kn->kn_data = (wpipe->pipe_type & PIPE_TYPE_LINUX) != 0 ?
+			    PIPE_LINUX_BUF : PIPE_BUF;
 		}
 	}
 
@@ -1893,7 +2014,8 @@ filt_pipewrite(struct knote *kn, long hint)
 		return (1);
 	}
 	kn->kn_flags &= ~EV_EOF;
-	return (kn->kn_data >= PIPE_BUF);
+	return (kn->kn_data >= ((wpipe->pipe_type & PIPE_TYPE_LINUX) != 0 ?
+	    PIPE_LINUX_BUF : PIPE_BUF));
 }
 
 static void

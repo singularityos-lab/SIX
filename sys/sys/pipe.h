@@ -91,11 +91,14 @@ struct pipemapping {
 #define PIPE_LWANT	0x200	/* Process wants exclusive access to pointers/data. */
 #define PIPE_DIRECTW	0x400	/* Pipe direct write active. */
 #define PIPE_DIRECTOK	0x800	/* Direct mode ok. */
+#define PIPE_PACKET	0x1000	/* Buffer includes packet length markers. */
 
 /*
  * Bits in pipe_type.
  */
 #define PIPE_TYPE_NAMED	0x001	/* Is a named pipe. */
+#define PIPE_TYPE_LINUX	0x002	/* Linux atomic write size and packet mode. */
+#define PIPE_LINUX_BUF	4096
 
 /*
  * Per-pipe data structure.
@@ -103,6 +106,7 @@ struct pipemapping {
  */
 struct pipe {
 	struct	pipebuf pipe_buffer;	/* data storage */
+	uint16_t *pipe_packets;		/* length at each packet's first byte */
 	struct	pipemapping pipe_pages;	/* wired pages for direct I/O */
 	struct	selinfo pipe_sel;	/* for compat with select */
 	struct	timespec pipe_atime;	/* time of last access */

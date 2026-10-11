@@ -384,7 +384,10 @@ build_machine()
 	"$cc" --target="$target" --sysroot="$toolsysroot" -B"$toolbin" \
 	    --ld-path="$linker" -I"$root/sys" -I"$kernel_obj" -I"$out" \
 	    -DSIX_DEVELOPER_LINUX -nostdlib -static -Wl,--build-id=none \
-	    -Wl,-e,_start "$linux_source" -o "$out/developer-linux-target"
+	    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
+	    -Wl,-e,_start "$linux_source" \
+	    "$root/tools/six/native-abi/linux-pipe.c" \
+	    -o "$out/developer-linux-target"
 	printf '\003' | dd of="$out/developer-linux-target" bs=1 seek=7 \
 	    conv=notrunc status=none
 	"$readelf" -h "$out/compat-linux-target" | grep -Fq 'UNIX - GNU'
@@ -405,8 +408,10 @@ build_machine()
 		    conv=notrunc status=none
 		"$cc" --target=i386-unknown-linux-gnu --ld-path="$linker" \
 		    -I"$root/sys" -I"$out" -DSIX_DEVELOPER_LINUX -nostdlib -static \
+		    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
 		    -Wl,--build-id=none -Wl,-e,_start \
 		    "$root/tools/six/native-abi/linux-i386.S" \
+		    "$root/tools/six/native-abi/linux-pipe.c" \
 		    -o "$out/developer-linux32-target"
 		printf '\003' | dd of="$out/developer-linux32-target" bs=1 seek=7 \
 		    conv=notrunc status=none

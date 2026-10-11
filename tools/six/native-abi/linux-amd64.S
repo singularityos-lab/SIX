@@ -29,6 +29,15 @@ _start:
 	syscall
 	cmpq	$-6, %rax
 	jne	.Lbad_identity
+	movq	%rsp, %r15
+	andq	$-16, %rsp
+	call	six_linux_pipe_probe
+	movq	%r15, %rsp
+	testl	%eax, %eax
+	jz	.Lpipe_ready
+	movl	%eax, %edi
+	jmp	.Lexit
+.Lpipe_ready:
 #endif
 	/* The same ELF is the control when given a second argument. */
 	xorl	%r14d, %r14d

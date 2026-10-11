@@ -4,6 +4,7 @@
 from pathlib import Path
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -94,5 +95,33 @@ with tempfile.TemporaryDirectory(prefix="six-kernel-anchor-") as temporary:
     if (work / "journal").exists():
         raise SystemExit("phony negative control rebuilt the cached object")
 
+    files = (ROOT / "sys/conf/files").read_text()
+    compile_anchor = re.search(
+        r'six/six_root_anchor\.c\s+optional geom_verity \\\n'
+        r'\s*compile-with "([^"]+)"', files)
+    if compile_anchor is None:
+        raise SystemExit("forced anchor has no explicit compiler input")
+    source_tree = work / "sys"
+    (source_tree / "six").mkdir(parents=True)
+    (source_tree / "six/six_root_anchor.c").write_text(
+        "const unsigned char six_root_anchor[104] = {0};\n", encoding="ascii")
+    prefix = (f"CC=clang-21\nS={source_tree}\n"
+              "CFLAGS=--target=x86_64-unknown-freebsd15.1 -ffreestanding\n"
+              "WERROR=-Werror\nNORMAL_C=${CC} -c ${CFLAGS} ${WERROR} ${.IMPSRC}\n")
+    rule = "all: six_root_anchor.o\nsix_root_anchor.o: $S/six/six_root_anchor.c\n\t"
+    makefile.write_text(prefix + directive + "\n" + rule +
+                        "${NORMAL_C}\n", encoding="ascii")
+    result = subprocess.run([bmake, "-f", str(makefile), "all"], cwd=work,
+                            capture_output=True, text=True)
+    if result.returncode == 0 or "no input files" not in result.stderr:
+        raise SystemExit("phony implicit source negative control did not fail")
+    makefile.write_text(prefix + directive + "\n" + rule +
+                        compile_anchor.group(1) + "\n", encoding="ascii")
+    for _ in range(2):
+        subprocess.run([bmake, "-f", str(makefile), "all"], cwd=work, check=True)
+        subprocess.run(["readelf", "-W", "-s", str(work / "six_root_anchor.o")],
+                       capture_output=True, check=True)
+
 print(f"SIX_KERNEL_ANCHOR_TEST_OK architectures=2 positive={positive} "
-      f"negative={negative} rebuilds=2 scope=linked-fixtures-and-make-rule")
+      f"negative={negative} rebuilds=2 compiler_input=explicit "
+      "scope=linked-fixtures-and-make-rule")

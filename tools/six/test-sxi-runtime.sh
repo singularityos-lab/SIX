@@ -119,6 +119,27 @@ minimal = bytes.fromhex(
         encoding="ascii"
     )
 )
+for text in ("Caf\u00e9", "\ud55c\uae00", "\u65e5\u672c\u8a9e", "\U0001f680"):
+    value = fixtures.make_manifest()
+    value[3] = text
+    manifest.write_bytes(fixtures.cbor(value))
+    result = run()
+    if result.returncode or result.stderr or not result.stdout.startswith(
+        "SXI_V1_UNTRUSTED_OK "
+    ):
+        raise SystemExit(f"NFC display rejected: {text!r} {result}")
+    if f"release_id={vectors['release_id']}" in result.stdout:
+        raise SystemExit("Unicode display bytes lost from release hash")
+for text in ("Cafe\u0301", "\u1e0a\u0323", "\u1100\u1161", "\u0300\u0323"):
+    value = fixtures.make_manifest()
+    value[3] = text
+    expect_wire_reject(fixtures.cbor(value), "SXI_V1_TEXT_NFC", "non-NFC display")
+value = fixtures.make_manifest()
+value[2] = "org.caf\u00e9"
+expect_wire_reject(fixtures.cbor(value), "SXI_V1_APPLICATION_ID", "Unicode identity")
+value = fixtures.make_manifest()
+value[8][0][2] = "Images/amd64/Caf\u00e9"
+expect_wire_reject(fixtures.cbor(value), "SXI_V1_PATH", "Unicode payload path")
 manifest.write_bytes(b"\xb1" + minimal[1:] + b"\x11\x18\x17")
 result = run()
 if result.returncode != 2 or result.stderr != (
@@ -199,6 +220,7 @@ print(f"SXI_V1_RUNTIME_CASES_OK accepted={accepted} rejected={rejected}")
 print("SXI_V1_RUNTIME_IDENTITIES_OK vectors=4")
 print("SXI_V1_RUNTIME_PRECEDENCE_OK syntax=1")
 print("SXI_V1_RUNTIME_COMPOUND_OK cases=4")
+print("SXI_V1_RUNTIME_UNICODE_OK accepted=4 non_nfc=4 ascii_namespace=2")
 print("SXI_V1_RUNTIME_PROBE_OK bytes=262145")
 print("SXI_V1_RUNTIME_BUNDLE_GATES_OK hardlink=1 symlink=1")
 PY

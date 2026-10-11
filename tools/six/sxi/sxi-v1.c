@@ -42,6 +42,24 @@ struct sxi_span {
 	size_t		 length;
 };
 
+struct sxi_unicode_decomposition {
+	uint32_t point;
+	uint32_t offset;
+	uint32_t count;
+};
+
+struct sxi_unicode_class {
+	uint32_t point;
+	uint8_t combining;
+};
+
+struct sxi_unicode_composition {
+	uint64_t pair;
+	uint32_t point;
+};
+
+#include "sxi-unicode16.h"
+
 struct sxi_entry_point {
 	uint64_t	 architecture;
 	struct sxi_span image_path;
@@ -251,17 +269,234 @@ sxi_utf8(const struct sxi_span *span, bool *ascii)
 	return (true);
 }
 
+static uint8_t
+sxi_unicode_class(uint32_t point)
+{
+	size_t low, high, middle;
+
+	low = 0;
+	high = sizeof(sxi_unicode_classes) / sizeof(sxi_unicode_classes[0]);
+	while (low < high) {
+		middle = low + (high - low) / 2;
+		if (sxi_unicode_classes[middle].point < point)
+			low = middle + 1;
+		else
+			high = middle;
+	}
+	if (low < sizeof(sxi_unicode_classes) / sizeof(sxi_unicode_classes[0]) &&
+	    sxi_unicode_classes[low].point == point)
+		return (sxi_unicode_classes[low].combining);
+	return (0);
+}
+
+static const struct sxi_unicode_decomposition *
+sxi_unicode_decomposition(uint32_t point)
+{
+	size_t low, high, middle;
+
+	low = 0;
+	high = sizeof(sxi_unicode_decompositions) /
+	    sizeof(sxi_unicode_decompositions[0]);
+	while (low < high) {
+		middle = low + (high - low) / 2;
+		if (sxi_unicode_decompositions[middle].point < point)
+			low = middle + 1;
+		else
+			high = middle;
+	}
+	if (low < sizeof(sxi_unicode_decompositions) /
+	    sizeof(sxi_unicode_decompositions[0]) &&
+	    sxi_unicode_decompositions[low].point == point)
+		return (&sxi_unicode_decompositions[low]);
+	return (NULL);
+}
+
+static uint32_t
+sxi_unicode_compose(uint32_t first, uint32_t second)
+{
+	uint64_t pair;
+	size_t low, high, middle;
+
+	if (first >= 0x1100 && first < 0x1113 &&
+	    second >= 0x1161 && second < 0x1176)
+		return (0xac00 + (first - 0x1100) * 588 +
+		    (second - 0x1161) * 28);
+	if (first >= 0xac00 && first <= 0xd7a3 &&
+	    (first - 0xac00) % 28 == 0 && second > 0x11a7 && second < 0x11c3)
+		return (first + second - 0x11a7);
+	pair = ((uint64_t)first << 21) | second;
+	low = 0;
+	high = sizeof(sxi_unicode_compositions) / sizeof(sxi_unicode_compositions[0]);
+	while (low < high) {
+		middle = low + (high - low) / 2;
+		if (sxi_unicode_compositions[middle].pair < pair)
+			low = middle + 1;
+		else
+			high = middle;
+	}
+	if (low < sizeof(sxi_unicode_compositions) /
+	    sizeof(sxi_unicode_compositions[0]) &&
+	    sxi_unicode_compositions[low].pair == pair)
+		return (sxi_unicode_compositions[low].point);
+	return (0);
+}
+
+/* The caller has already checked the complete UTF-8 span. */
+static uint32_t
+sxi_unicode_point(const struct sxi_span *span, size_t *offset)
+{
+	uint32_t point;
+	unsigned remaining;
+
+	point = span->data[(*offset)++];
+	if (point < 0x80)
+		return (point);
+	if (point < 0xe0) {
+		point &= 0x1f;
+		remaining = 1;
+	} else if (point < 0xf0) {
+		point &= 0x0f;
+		remaining = 2;
+	} else {
+		point &= 0x07;
+		remaining = 3;
+	}
+	while (remaining-- != 0)
+		point = (point << 6) | (span->data[(*offset)++] & 0x3f);
+	return (point);
+}
+
+static void
+sxi_unicode_order(uint32_t *points, uint32_t *scratch, size_t count)
+{
+	size_t offsets[256] = { 0 };
+	size_t index, position, total, size;
+	uint32_t point;
+	uint8_t combining;
+	unsigned value;
+
+	if (count <= 8) {
+		for (index = 1; index < count; index++) {
+			point = points[index];
+			combining = sxi_unicode_class(point);
+			for (position = index; position > 0 &&
+			    sxi_unicode_class(points[position - 1]) > combining;
+			    position--)
+				points[position] = points[position - 1];
+			points[position] = point;
+		}
+		return;
+	}
+	for (index = 0; index < count; index++)
+		offsets[sxi_unicode_class(points[index])]++;
+	total = 0;
+	for (value = 1; value < 256; value++) {
+		size = offsets[value];
+		offsets[value] = total;
+		total += size;
+	}
+	for (index = 0; index < count; index++)
+		scratch[offsets[sxi_unicode_class(points[index])]++] = points[index];
+	memcpy(points, scratch, count * sizeof(*points));
+}
+
+static int
+sxi_unicode_nfc(const struct sxi_span *span)
+{
+	const struct sxi_unicode_decomposition *decomposition;
+	uint32_t *points, *scratch;
+	uint32_t point, composite, syllable;
+	size_t offset, count, index, start, end, output, starter;
+	uint8_t combining, previous;
+	int result;
+
+	if (span->length == 0)
+		return (1);
+	if (span->length > SXI_V1_DECODED_STRINGS_MAX)
+		return (-1);
+	points = malloc(span->length * 4 * sizeof(*points));
+	if (points == NULL)
+		return (-1);
+	count = 0;
+	for (offset = 0; offset < span->length;) {
+		point = sxi_unicode_point(span, &offset);
+		if (point >= 0xac00 && point <= 0xd7a3) {
+			syllable = point - 0xac00;
+			points[count++] = 0x1100 + syllable / 588;
+			points[count++] = 0x1161 + (syllable % 588) / 28;
+			if (syllable % 28 != 0)
+				points[count++] = 0x11a7 + syllable % 28;
+		} else if ((decomposition = sxi_unicode_decomposition(point)) != NULL) {
+			memcpy(points + count, sxi_unicode_points + decomposition->offset,
+			    decomposition->count * sizeof(*points));
+			count += decomposition->count;
+		} else
+			points[count++] = point;
+	}
+	scratch = malloc(count * sizeof(*scratch));
+	if (scratch == NULL) {
+		free(points);
+		return (-1);
+	}
+	for (start = 0; start < count;) {
+		if (sxi_unicode_class(points[start]) == 0)
+			start++;
+		for (end = start; end < count && sxi_unicode_class(points[end]) != 0; end++)
+			;
+		if (end - start > 1)
+			sxi_unicode_order(points + start, scratch + start, end - start);
+		start = end;
+	}
+	free(scratch);
+	output = 0;
+	starter = SIZE_MAX;
+	previous = 0;
+	for (index = 0; index < count; index++) {
+		point = points[index];
+		combining = sxi_unicode_class(point);
+		composite = starter != SIZE_MAX && (previous == 0 || previous < combining) ?
+		    sxi_unicode_compose(points[starter], point) : 0;
+		if (composite != 0)
+			points[starter] = composite;
+		else {
+			if (combining == 0)
+				starter = output;
+			points[output++] = point;
+			previous = combining;
+		}
+	}
+	result = 1;
+	offset = 0;
+	for (index = 0; index < output; index++) {
+		if (offset == span->length ||
+		    sxi_unicode_point(span, &offset) != points[index]) {
+			result = 0;
+			break;
+		}
+	}
+	if (offset != span->length)
+		result = 0;
+	free(points);
+	return (result);
+}
+
 static bool
 sxi_text(struct sxi_parser *parser, struct sxi_span *span)
 {
 	bool ascii;
+	int nfc;
 
 	if (!sxi_string_bytes(parser, 3, span))
 		return (false);
 	if (!sxi_utf8(span, &ascii))
 		return (sxi_fail(parser, SXI_V1_FAIL_UTF8));
-	if (!ascii)
-		return (sxi_fail(parser, SXI_V1_FAIL_TEXT_NFC));
+	if (!ascii) {
+		nfc = sxi_unicode_nfc(span);
+		if (nfc < 0)
+			return (sxi_fail(parser, SXI_V1_FAIL_RESOURCE_LIMIT));
+		if (nfc == 0)
+			return (sxi_fail(parser, SXI_V1_FAIL_TEXT_NFC));
+	}
 	return (true);
 }
 
@@ -383,7 +618,7 @@ sxi_scan_item(struct sxi_parser *parser, unsigned depth, uint8_t limited_major,
 	uint8_t major;
 	bool ascii;
 	size_t encoded_length, start;
-	int comparison;
+	int comparison, nfc;
 
 	memset(&map, 0, sizeof(map));
 	scanned = sxi_scan_argument(parser, &major, &count);
@@ -412,8 +647,13 @@ sxi_scan_item(struct sxi_parser *parser, unsigned depth, uint8_t limited_major,
 			return (SXI_SCAN_OK);
 		if (!sxi_utf8(&span, &ascii))
 			return (sxi_scan_fail(parser, SXI_V1_FAIL_UTF8));
-		if (!ascii)
-			return (sxi_scan_fail(parser, SXI_V1_FAIL_TEXT_NFC));
+		if (!ascii) {
+			nfc = sxi_unicode_nfc(&span);
+			if (nfc < 0)
+				return (sxi_scan_fail(parser, SXI_V1_FAIL_RESOURCE_LIMIT));
+			if (nfc == 0)
+				return (sxi_scan_fail(parser, SXI_V1_FAIL_TEXT_NFC));
+		}
 		return (SXI_SCAN_OK);
 	case 4:
 		if (depth > SXI_V1_DEPTH_MAX)

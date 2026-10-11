@@ -150,6 +150,44 @@ prepare_linux_mountpoint()
 	test -z "$entries"
 }
 
+prepare_steam_state()
+{
+	local directory name bundle digest
+
+	test "$gate_mode" = launch-root
+	test "${boot_linux_prepare:-0}" = 1
+	test -n "${runtime_inventory_sha256:-}"
+	for directory in etc etc/ssl compat compat/linux compat/linux/etc \
+	    compat/linux/etc/ssl compat/linux/etc/ssl/certs \
+	    home home/steam home/steam/.steam home/steam/.steam/steam; do
+		test -d "$root/$directory"
+		test ! -L "$root/$directory"
+	done
+	bundle=$root/etc/ssl/cert.pem
+	test -f "$bundle"
+	test ! -L "$bundle"
+	test "$(/usr/bin/stat -f '%u %g %Lp' "$bundle")" = '0 0 444'
+	/usr/bin/grep -q '^-----BEGIN CERTIFICATE-----$' "$bundle"
+	digest=$(/sbin/sha256 -q "$bundle")
+	directory=$root/compat/linux/etc/ssl/certs/ca-certificates.crt
+	test ! -e "$directory"
+	test ! -L "$directory"
+	/bin/cp "$bundle" "$directory"
+	/usr/sbin/chown 0:0 "$directory"
+	/bin/chmod 0444 "$directory"
+	test "$(/sbin/sha256 -q "$directory")" = "$digest"
+	for name in logs package tmp; do
+		directory=$root/home/steam/.steam/steam/$name
+		test ! -L "$directory"
+		if [ -e "$directory" ]; then
+			/bin/rmdir "$directory"
+		fi
+		/bin/ln -s "/tmp/six-steam/$name" "$directory"
+	done
+	printf 'SIX_STEAM_STATE_PREPARED ca_sha256=%s links=logs,package,tmp runtime=not-tested\n' \
+	    "$digest"
+}
+
 test "$(/sbin/sha256 -q "$media/boot/SIX/kernel")" = "$kernel_sha256"
 test "$(/sbin/sha256 -q "$media/kernel-stage.sha256")" = \
     "$kernel_stage_manifest_sha256"
@@ -245,6 +283,11 @@ if [ "${boot_linux_prepare:-0}" = 1 ]; then
 		/bin/chmod 0755 "$root/$directory"
 	done
 fi
+case "${developer_steam_state:-0}" in
+0) ;;
+1) prepare_steam_state ;;
+*) exit 1 ;;
+esac
 if [ "$gate_mode" = atom ]; then
 	/bin/mkdir -p "$root/var/db"
 	: > "$root/var/db/six-state-test"

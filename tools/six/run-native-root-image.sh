@@ -1111,6 +1111,9 @@ write_mode_inputs()
 			if [ "$developer_complete" -eq 1 ]; then
 				printf 'runtime_inventory_sha256=%s\n' "$runtime_inventory_sha256"
 				printf '%s\n' 'target_layout=cloud-ufs-p5-efi-p2'
+				if [ "$developer_target" = steam ]; then
+					printf '%s\n' 'developer_steam_state=1'
+				fi
 			fi
 			if [ "$developer_dynamic" -eq 1 ]; then
 				printf 'linux_runtime_bits=%s\n' "$linux_runtime_bits"

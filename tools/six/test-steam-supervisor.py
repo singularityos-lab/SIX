@@ -24,6 +24,11 @@ for command in (
     'test "$(/usr/bin/id -u)" = 1002',
     'test "$(/usr/bin/id -g)" = 68',
     "export SSL_CERT_FILE=/etc/ssl/cert.pem",
+    "linux_ca=/compat/linux/etc/ssl/certs/ca-certificates.crt",
+    'test -f "$linux_ca" && test ! -L "$linux_ca"',
+    'test "$(/sbin/sha256 -q "$linux_ca")" = "$(/sbin/sha256 -q "$SSL_CERT_FILE")"',
+    'test "$(/usr/bin/readlink "$code/$name")" = "$state/$name"',
+    '"$state/package" "$state/tmp"',
     'test -f "$SSL_CERT_FILE" && test ! -L "$SSL_CERT_FILE"',
     "test \"$(/usr/bin/stat -f '%u %g %Lp' \"$SSL_CERT_FILE\")\" = '0 0 444'",
     "/usr/bin/grep -q '^-----BEGIN CERTIFICATE-----$' \"$SSL_CERT_FILE\"",
@@ -62,6 +67,35 @@ assert "domain.sdi_used[SIX_DOMAIN_RESOURCE_MEMORY] != 0" in source
 assert source.count("SIX_DEVELOPER_STEAM") == 5
 
 driver = root / "tools/six/run-native-root-image.sh"
+driver_source = driver.read_text()
+assert 'if [ "$developer_target" = steam ]; then' in driver_source
+assert "'developer_steam_state=1'" in driver_source
+provision = (root / "tools/six/native-root/provision-image.sh").read_text()
+start = provision.index("prepare_steam_state()\n")
+prepare = provision[start:provision.index("\n}\n", start) + 3]
+for command in (
+    'test "$gate_mode" = launch-root',
+    'test "${boot_linux_prepare:-0}" = 1',
+    'test -n "${runtime_inventory_sha256:-}"',
+    'test ! -L "$root/$directory"',
+    'test -f "$bundle"',
+    'test ! -L "$bundle"',
+    "test \"$(/usr/bin/stat -f '%u %g %Lp' \"$bundle\")\" = '0 0 444'",
+    'test ! -e "$directory"',
+    'test ! -L "$directory"',
+    '/bin/cp "$bundle" "$directory"',
+    '/bin/chmod 0444 "$directory"',
+    'test "$(/sbin/sha256 -q "$directory")" = "$digest"',
+    'for name in logs package tmp; do',
+    '/bin/rmdir "$directory"',
+    '/bin/ln -s "/tmp/six-steam/$name" "$directory"',
+):
+    assert command in prepare, command
+assert '1) prepare_steam_state ;;' in provision
+assert provision.count("\tverify_runtime\n") == 2
+for forbidden in ("/bin/rm ", "mount ", ".writable", ".crash", "|| :"):
+    assert forbidden not in prepare, forbidden
+subprocess.run(["sh", "-n"], input=provision.encode("ascii"), check=True)
 for variables in (
     {"SIX_GATE_SCOPE": "full", "SIX_DEVELOPER_TARGET": "steam"},
     {"SIX_GATE_SCOPE": "developer", "SIX_DEVELOPER_TARGET": "steam",

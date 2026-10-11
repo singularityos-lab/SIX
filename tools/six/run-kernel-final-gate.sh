@@ -241,15 +241,17 @@ resources_dir=${SIX_RESOURCE_EVIDENCE_DIR:-$obj_root/images/amd64/$resources_run
 resources_evidence=$resources_dir/evidence.manifest
 resources_log=$resources_dir/measured-boot-resources/positive.normalized.log
 resources_measured=$resources_dir/measured-boot-resources/evidence.manifest
-sxi_dir=$obj_root/images/amd64/$sxi_run/measured-boot-sxi
+sxi_dir=$obj_root/images/amd64/$sxi_run
 sxi_evidence=$sxi_dir/evidence.manifest
-sxi_log=$sxi_dir/positive.normalized.log
+sxi_measured=$sxi_dir/measured-boot-sxi/evidence.manifest
+sxi_log=$sxi_dir/measured-boot-sxi/positive.normalized.log
 root_trust_dir=$obj_root/root-trust-gate/$root_trust_run
 root_trust_evidence=$root_trust_dir/evidence.manifest
 root_trust_positive=$root_trust_dir/positive.normalized.log
 root_trust_tampered=$root_trust_dir/tampered.normalized.log
 
 for artifact in "$mts_evidence" "$mts_log" "$sxi_evidence" "$sxi_log" \
+    "$sxi_measured" "$sxi_dir/sxi-launch/target.qcow2" \
     "$resources_evidence" "$resources_log" "$resources_measured" \
     "$resources_dir/inputs/native-root" \
     "$root_trust_evidence" "$root_trust_positive" \
@@ -303,6 +305,21 @@ require_line 'SIX_NATIVE_ROOT_OK generation=1 authority=handles identity=preserv
 require_line 'SIX_TPM_LAUNCH_GATE_OK policy=7,8,9,10,11 cap=8-12' "$resources_log"
 require_line 'All buffers synced.' "$resources_log"
 
+test "$(manifest_value "$sxi_evidence" certification_scope)" = kernel-sxi-launch
+test "$(manifest_value "$sxi_evidence" source_status)" = clean
+test "$(manifest_value "$sxi_measured" source_run)" = "$sxi_dir"
+test "$(manifest_value "$sxi_measured" target_mode)" = sxi-launch
+test "$(manifest_value "$sxi_measured" target_sha256)" = \
+    "$(sha256sum "$sxi_dir/sxi-launch/target.qcow2" | awk '{ print $1 }')"
+test "$(manifest_value "$sxi_measured" positive_log_sha256)" = \
+    "$(sha256sum "$sxi_log" | awk '{ print $1 }')"
+for pair in native_sxi_launch:native-sxi-launch native_sxi_entry:native-sxi-entry \
+    sxi_admission:sxi-admission sxi_manifest:sxi-manifest sxi_publisher:sxi-publisher; do
+	key=${pair%%:*}
+	name=${pair#*:}
+	test "$(manifest_value "$sxi_evidence" "${key}_sha256")" = \
+	    "$(sha256sum "$sxi_dir/inputs/$name" | awk '{ print $1 }')"
+done
 require_line 'SIX_SXI_LAUNCH_OK generation=2 authority=none confinement=managed-native-sxi image=admitted' "$sxi_log"
 require_line 'SIX_NATIVE_ATOM_OK generation=2 clones=2 waits=2 failures=1 power=capability personality=six_sysent' "$sxi_log"
 require_line 'All buffers synced.' "$sxi_log"
@@ -351,7 +368,7 @@ if [ "$available_kb" -lt "$minimum_kb" ]; then
 	exit 1
 fi
 
-sha256sum "$mts_evidence" "$sxi_evidence" "$root_trust_evidence" \
+sha256sum "$mts_evidence" "$sxi_evidence" "$sxi_measured" "$root_trust_evidence" \
     "$resources_evidence" "$resources_measured" "$resources_log" \
     "$mts_log" "$sxi_log" "$root_trust_positive" \
     "$root_trust_tampered" > "$run_dir/runtime-evidence.sha256"

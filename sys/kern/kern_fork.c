@@ -77,6 +77,8 @@
 #include <security/mac/mac_framework.h>
 
 #ifdef SIX
+#include <security/mac_six/mac_six.h>
+#include <security/mac_six/six_domain.h>
 #include <six/six_handle.h>
 #endif
 
@@ -417,7 +419,8 @@ fail:
 
 static void
 do_fork(struct thread *td, struct fork_req *fr, struct proc *p2, struct thread *td2,
-    struct vmspace *vm2, struct file *fp_procdesc)
+    struct vmspace *vm2, struct file *fp_procdesc,
+    struct six_domain_charge *task_charge)
 {
 	struct proc *p1, *pptr;
 	struct filedesc *fd;
@@ -436,7 +439,7 @@ do_fork(struct thread *td, struct fork_req *fr, struct proc *p2, struct thread *
 	bzero(&p2->p_startzero,
 	    __rangeof(struct proc, p_startzero, p_endzero));
 	p2->p_six_handles = NULL;
-	p2->p_six_task_charge = NULL;
+	p2->p_six_task_charge = task_charge;
 	p2->p_execblock = 0;
 
 	/* Tell the prison that we exist. */
@@ -907,6 +910,11 @@ again:
 int
 fork1(struct thread *td, struct fork_req *fr)
 {
+	struct six_domain_charge *task_charge;
+#ifdef SIX
+	struct six_domain *developer_domain;
+	struct six_domain_effect developer_effect;
+#endif
 	struct proc *p1, *newproc;
 	struct thread *td2;
 	struct vmspace *vm2;
@@ -984,6 +992,30 @@ fork1(struct thread *td, struct fork_req *fr)
 	vm2 = NULL;
 	killsx_locked = false;
 	singlethreaded = false;
+	task_charge = NULL;
+#ifdef SIX
+	memset(&developer_effect, 0, sizeof(developer_effect));
+	error = mac_six_developer_domain(td->td_ucred, &developer_domain);
+	if (error != 0)
+		return (error);
+	if (developer_domain != NULL) {
+		if (fr->fr_six_domain != NULL)
+			error = ENOTCAPABLE;
+		else
+			error = six_domain_effect_enter(developer_domain,
+			    six_domain_generation(developer_domain),
+			    six_domain_policy_epoch(developer_domain), &developer_effect);
+		if (error == 0)
+			error = six_domain_charge_acquire(developer_domain,
+			    SIX_DOMAIN_CHARGE_TASK, 1,
+			    developer_effect.sde_generation, &task_charge);
+		if (error != 0) {
+			six_domain_effect_exit(&developer_effect);
+			six_domain_drop(developer_domain);
+			return (error);
+		}
+	}
+#endif
 
 	/*
 	 * Increment the nprocs resource before allocations occur.
@@ -1100,7 +1132,10 @@ fork1(struct thread *td, struct fork_req *fr)
 
 	if ((flags & RFMEM) == 0) {
 #ifdef SIX
-		if (fr->fr_six_domain != NULL)
+		if (developer_domain != NULL)
+			vm2 = vmspace_fork_six(p1->p_vmspace, &mem_charged,
+			    developer_domain, developer_effect.sde_generation);
+		else if (fr->fr_six_domain != NULL)
 			vm2 = vmspace_fork_six(p1->p_vmspace, &mem_charged,
 			    fr->fr_six_domain, fr->fr_six_domain_generation);
 		else
@@ -1156,7 +1191,8 @@ fork1(struct thread *td, struct fork_req *fr)
 
 	newproc->p_klist = knlist_alloc(&newproc->p_mtx);
 
-	do_fork(td, fr, newproc, td2, vm2, fp_procdesc);
+	do_fork(td, fr, newproc, td2, vm2, fp_procdesc, task_charge);
+	task_charge = NULL;
 	error = 0;
 	goto cleanup;
 fail0:
@@ -1178,6 +1214,12 @@ fail2:
 	}
 	atomic_add_int(&nprocs, -1);
 cleanup:
+#ifdef SIX
+	six_domain_charge_release(task_charge);
+	six_domain_effect_exit(&developer_effect);
+	if (developer_domain != NULL)
+		six_domain_drop(developer_domain);
+#endif
 	if (killsx_locked)
 		sx_sunlock(&pg->pg_killsx);
 	if (singlethreaded) {

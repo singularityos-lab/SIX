@@ -1268,6 +1268,10 @@ require_linux_matrix()
 {
 	matrix_log=$1
 	require_secure_chain "$matrix_log"
+	if [ "$kernel_kernconf" = SIX-DEV ]; then
+		grep -Fx 'SIX_DEVELOPER_CONTEXT_OK opt_in=1 grants=separate identity=unprivileged copy=bound native=denied stale=denied' \
+		    "$matrix_log" >/dev/null
+	fi
 	matrix_marker='SIX_S3_COMPAT_LAUNCH_OK personality=3 ticket=consumed '
 	matrix_marker="${matrix_marker}principal=preserved domain=preserved credentials=locked"
 	for marker in "$matrix_marker" \
@@ -1378,6 +1382,10 @@ fi
 
 if [ "$gate_scope" = resources ]; then
 	require_secure_chain "$positive_log"
+	if [ "$kernel_kernconf" = SIX-DEV ]; then
+		grep -Fx 'SIX_DEVELOPER_CONTEXT_OK opt_in=1 grants=separate identity=unprivileged copy=bound native=denied stale=denied' \
+		    "$positive_log" >/dev/null
+	fi
 	for marker in \
 	    'SIX_TPM_LAUNCH_GATE_OK policy=7,8,9,10,11 cap=8-12' \
 	    'SIX_NATIVE_ROOT_OK generation=1 authority=handles identity=preserved power=capability personality=six_sysent' \

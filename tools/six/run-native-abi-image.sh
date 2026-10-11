@@ -481,6 +481,9 @@ effect_marker="${effect_marker}new_ops=denied post_return=denied"
 grep -Fx "$effect_marker" "$normalized"
 grep -Fx 'SIX_MAC_CONTEXT_OK immutable=1 credentials=locked subject=kernel' \
     "$normalized"
+developer_marker='SIX_DEVELOPER_CONTEXT_OK opt_in=1 grants=separate '
+developer_marker="${developer_marker}identity=unprivileged copy=bound native=denied stale=denied"
+grep -Fx "$developer_marker" "$normalized"
 mac_effect_marker='SIX_MAC_EFFECT_GUARD_OK bind-race=1 '
 mac_effect_marker="${mac_effect_marker}stale-generation=1 stale-epoch=1 "
 mac_effect_marker="${mac_effect_marker}revoking=1 revoked=1 drain=1"

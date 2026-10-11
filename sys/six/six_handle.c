@@ -3136,7 +3136,8 @@ six_handle_exec_activate(struct image_params *imgp,
 	if (imgp->args->exec_data_free != six_task_transition_free) {
 		if (mac_six_cred_managed(curthread->td_ucred))
 			return (EAUTH);
-		return (0);
+		return (mac_six_developer_exec(curthread->td_ucred,
+		    six_compat_personality(sv), imgp->credential_setid));
 	}
 	transition = imgp->args->exec_data;
 	if (!six_task_transition_valid(transition) || imgp->interpreted ||
@@ -3189,7 +3190,8 @@ six_handle_exec_check(struct image_params *imgp, const struct sysentvec *sv)
 	if (imgp->args->exec_data_free != six_task_transition_free) {
 		if (mac_six_cred_managed(curthread->td_ucred))
 			return (EAUTH);
-		return (0);
+		return (mac_six_developer_exec(curthread->td_ucred,
+		    six_compat_personality(sv), imgp->credential_setid));
 	}
 	transition = imgp->args->exec_data;
 	if (!six_task_transition_valid(transition) ||
@@ -3927,9 +3929,20 @@ int
 six_handle_compat_onexec(struct proc *p, struct image_params *imgp)
 {
 	struct six_task_transition *transition;
+	struct six_domain *domain;
+	int error;
 
-	if (imgp->args->exec_data_free != six_task_transition_free)
+	if (imgp->args->exec_data_free != six_task_transition_free) {
+		error = mac_six_developer_domain(curthread->td_ucred, &domain);
+		if (error != 0)
+			return (error);
+		if (domain != NULL) {
+			vmspace_six_bind(p->p_vmspace, domain,
+			    six_domain_generation(domain));
+			six_domain_drop(domain);
+		}
 		return (0);
+	}
 	transition = imgp->args->exec_data;
 	if (!six_task_transition_valid(transition))
 		return (EAUTH);

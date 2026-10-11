@@ -21,11 +21,14 @@
 #include <sys/module.h>
 #include <sys/mutex.h>
 #include <sys/mman.h>
+#include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/refcount.h>
+#include <sys/resourcevar.h>
 #include <sys/shm.h>
 #include <sys/socket.h>
 #include <sys/six_abi.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/ucred.h>
@@ -40,6 +43,7 @@
 #include <security/mac/mac_internal.h>
 #include <security/mac/mac_policy.h>
 #include <security/mac_six/mac_six.h>
+#include <security/mac_six/six_domain.h>
 #include <security/mac_six/six_resource.h>
 #include <six/six_wait.h>
 
@@ -56,6 +60,7 @@ struct six_grant_set {
 struct mac_six_context {
 	u_int		msc_refs;
 	struct six_grant_set *msc_grant_set;
+	struct six_domain *msc_developer_domain;
 	uint64_t	msc_principal_id;
 	uint64_t	msc_domain_id;
 	uint64_t	msc_domain_generation;
@@ -1129,12 +1134,49 @@ mac_six_context_get(const struct ucred *cred)
 }
 
 bool
+mac_six_cred_developer(const struct ucred *cred)
+{
+	struct mac_six_context *context;
+
+	if (cred == NULL || (cred->cr_flags & (CRED_FLAG_SIX_SHADOW |
+	    CRED_FLAG_SIX_DEVELOPER)) != CRED_FLAG_SIX_DEVELOPER ||
+	    cred->cr_uid == 0 || cred->cr_ruid != cred->cr_uid ||
+	    cred->cr_svuid != cred->cr_uid || cred->cr_ngroups != 1 ||
+	    cred->cr_gid == 0 || cred->cr_rgid != cred->cr_gid ||
+	    cred->cr_svgid != cred->cr_gid)
+		return (false);
+	context = mac_six_context_get(cred);
+	return (context != NULL && context->msc_developer_domain != NULL &&
+	    context->msc_confinement_flags == (MAC_SIX_CONTEXT_COMPAT |
+	    MAC_SIX_CONTEXT_DEVELOPER) &&
+	    (context->msc_personality == SIX_PERSONALITY_BSD ||
+	    context->msc_personality == SIX_PERSONALITY_LINUX) &&
+	    context->msc_principal_id != 0 &&
+	    context->msc_domain_id ==
+	    six_domain_id(context->msc_developer_domain) &&
+	    context->msc_domain_generation ==
+	    six_domain_generation(context->msc_developer_domain) &&
+	    context->msc_grant_set ==
+	    six_domain_grant_set(context->msc_developer_domain));
+}
+
+bool
 mac_six_cred_managed(const struct ucred *cred)
 {
 
 	return (cred != NULL &&
 	    ((cred->cr_flags & CRED_FLAG_SIX_SHADOW) != 0 ||
-	    mac_six_context_get(cred) != NULL));
+	    (((cred->cr_flags & CRED_FLAG_SIX_DEVELOPER) != 0 ||
+	    mac_six_context_get(cred) != NULL) &&
+	    !mac_six_cred_developer(cred))));
+}
+
+static bool
+mac_six_cred_locked(const struct ucred *cred)
+{
+
+	return (mac_six_cred_managed(cred) || (cred != NULL &&
+	    (cred->cr_flags & CRED_FLAG_SIX_DEVELOPER) != 0));
 }
 
 bool
@@ -1331,6 +1373,8 @@ mac_six_context_drop(struct mac_six_context *context)
 		return;
 	grant_set = context->msc_grant_set;
 	context->msc_grant_set = NULL;
+	if (context->msc_developer_domain != NULL)
+		six_domain_drop(context->msc_developer_domain);
 	free(context, M_MAC_SIX);
 	mac_six_grant_set_drop(grant_set);
 }
@@ -1382,6 +1426,7 @@ mac_six_context_valid(uint32_t personality, uint32_t confinement_flags)
 	uint32_t kind;
 
 	if ((confinement_flags & MAC_SIX_CONTEXT_MANAGED) == 0 ||
+	    (confinement_flags & MAC_SIX_CONTEXT_DEVELOPER) != 0 ||
 	    (confinement_flags & ~MAC_SIX_CONTEXT_FLAGS_ALL) != 0)
 		return (false);
 	if ((confinement_flags & MAC_SIX_CONTEXT_LAUNCH_ROOT) != 0 &&
@@ -1411,6 +1456,7 @@ mac_six_cred_bind_validate(struct ucred *cred,
 	    principal_id == 0 || domain_id == 0 || domain_generation == 0 ||
 	    policy_epoch == 0 ||
 	    !mac_six_context_valid(personality, confinement_flags) ||
+	    (cred->cr_flags & CRED_FLAG_SIX_DEVELOPER) != 0 ||
 	    (cred->cr_flags & CRED_FLAG_SIX_SHADOW) == 0)
 		return (EINVAL);
 	mtx_lock(&cred->cr_mtx);
@@ -1513,6 +1559,129 @@ mac_six_cred_clear_private(struct ucred *cred)
 #endif
 
 int
+mac_six_developer_bind(struct ucred *cred, const struct ucred *issuer,
+    struct six_domain *domain, uint64_t principal_id, uint32_t personality,
+    uid_t uid, gid_t gid)
+{
+	struct mac_six_context *context, *old_context;
+	struct mac_six_subject_token token;
+	struct mac_six_effect_guard issuer_guard, child_guard;
+	struct six_domain_effect effect;
+	struct six_grant_set *issuer_grants, *child_grants;
+	struct uidinfo *uip;
+	bool private;
+	int error;
+
+	if (cred == NULL || cred == issuer || cred->cr_label == NULL ||
+	    domain == NULL || principal_id == 0 || uid == 0 || gid == 0 ||
+	    (personality != SIX_PERSONALITY_BSD &&
+	    personality != SIX_PERSONALITY_LINUX) ||
+	    (cred->cr_flags & (CRED_FLAG_SIX_SHADOW |
+	    CRED_FLAG_SIX_DEVELOPER)) != CRED_FLAG_SIX_SHADOW)
+		return (EINVAL);
+	mtx_lock(&cred->cr_mtx);
+	private = cred->cr_ref == 1 && cred->cr_users == 0;
+	mtx_unlock(&cred->cr_mtx);
+	if (!private)
+		return (EBUSY);
+	error = mac_six_subject_acquire(issuer, &token, &issuer_grants);
+	if (error != 0)
+		return (error);
+	old_context = mac_six_context_get(cred);
+	child_grants = six_domain_grant_set(domain);
+	if (token.mst_personality != SIX_PERSONALITY_NATIVE ||
+	    token.mst_confinement_flags != (MAC_SIX_CONTEXT_MANAGED |
+	    MAC_SIX_CONTEXT_NATIVE | MAC_SIX_CONTEXT_LAUNCH_ROOT) ||
+	    old_context != mac_six_context_get(issuer) ||
+	    principal_id == token.mst_principal_id ||
+	    six_domain_id(domain) == token.mst_domain_id ||
+	    child_grants == issuer_grants) {
+		error = ENOTCAPABLE;
+		goto out_grants;
+	}
+	memset(&issuer_guard, 0, sizeof(issuer_guard));
+	memset(&child_guard, 0, sizeof(child_guard));
+	memset(&effect, 0, sizeof(effect));
+	error = mac_six_effect_guard_enter(issuer_grants,
+	    token.mst_domain_generation, token.mst_policy_epoch, &issuer_guard);
+	if (error == 0)
+		error = six_domain_effect_enter(domain, six_domain_generation(domain),
+		    six_domain_policy_epoch(domain), &effect);
+	if (error == 0)
+		error = mac_six_effect_guard_enter(child_grants, effect.sde_generation,
+		    effect.sde_policy_epoch, &child_guard);
+	if (error != 0)
+		goto out_guards;
+	context = mac_six_context_alloc(child_grants, principal_id,
+	    six_domain_id(domain), effect.sde_generation, effect.sde_policy_epoch,
+	    personality, MAC_SIX_CONTEXT_COMPAT | MAC_SIX_CONTEXT_DEVELOPER);
+	six_domain_hold(domain);
+	context->msc_developer_domain = domain;
+	uip = uifind(uid);
+	change_euid(cred, uip);
+	change_ruid(cred, uip);
+	change_svuid(cred, uid);
+	uifree(uip);
+	crsetgroups(cred, 1, &gid);
+	change_rgid(cred, gid);
+	change_svgid(cred, gid);
+	MAC_SIX_SLOT_SET(cred->cr_label, context);
+	cred->cr_flags &= ~CRED_FLAG_SIX_SHADOW;
+	cred->cr_flags |= CRED_FLAG_SIX_DEVELOPER;
+	mac_six_context_drop(old_context);
+out_guards:
+	mac_six_effect_guard_exit(&child_guard);
+	six_domain_effect_exit(&effect);
+	mac_six_effect_guard_exit(&issuer_guard);
+out_grants:
+	mac_six_grant_set_drop(issuer_grants);
+	return (error);
+}
+
+int
+mac_six_developer_domain(const struct ucred *cred, struct six_domain **domainp)
+{
+	struct mac_six_context *context;
+	int error;
+
+	if (domainp == NULL)
+		return (EINVAL);
+	*domainp = NULL;
+	if (cred == NULL || (cred->cr_flags & CRED_FLAG_SIX_DEVELOPER) == 0)
+		return (0);
+	if (!mac_six_cred_developer(cred))
+		return (EAUTH);
+	context = mac_six_context_get(cred);
+	error = mac_six_grant_set_check(context->msc_grant_set,
+	    context->msc_domain_generation, context->msc_policy_epoch);
+	if (error != 0)
+		return (error);
+	six_domain_hold(context->msc_developer_domain);
+	*domainp = context->msc_developer_domain;
+	return (0);
+}
+
+int
+mac_six_developer_exec(const struct ucred *cred, uint32_t personality,
+    bool credential_setid)
+{
+	struct six_domain *domain;
+	int error;
+
+	if (cred == NULL)
+		return (EINVAL);
+	if ((cred->cr_flags & CRED_FLAG_SIX_DEVELOPER) == 0)
+		return (0);
+	if (credential_setid || (personality != SIX_PERSONALITY_BSD &&
+	    personality != SIX_PERSONALITY_LINUX))
+		return (EAUTH);
+	error = mac_six_developer_domain(cred, &domain);
+	if (domain != NULL)
+		six_domain_drop(domain);
+	return (error);
+}
+
+int
 mac_six_cred_match(const struct ucred *cred,
     struct six_grant_set *grant_set, uint64_t principal_id,
     uint64_t domain_id, uint64_t domain_generation, uint64_t policy_epoch,
@@ -1564,7 +1733,8 @@ mac_six_subject_acquire(const struct ucred *cred,
 		return (EINVAL);
 	memset(token, 0, sizeof(*token));
 	*grant_setp = NULL;
-	if (cred == NULL || (cred->cr_flags & CRED_FLAG_SIX_SHADOW) == 0)
+	if (cred == NULL || ((cred->cr_flags & CRED_FLAG_SIX_SHADOW) == 0 &&
+	    !mac_six_cred_developer(cred)))
 		return (EAUTH);
 	context = mac_six_context_get(cred);
 	if (context == NULL)
@@ -2518,6 +2688,11 @@ mac_six_vnode_check_exec(struct ucred *cred, struct vnode *vp __unused,
 	struct label *execlabel __unused)
 {
 
+	if ((cred->cr_flags & CRED_FLAG_SIX_DEVELOPER) != 0 &&
+	    (!mac_six_cred_developer(cred) || imgp == NULL ||
+	    imgp->attr == NULL ||
+	    (imgp->attr->va_mode & (S_ISUID | S_ISGID)) != 0))
+		return (EAUTH);
 	if (imgp != NULL && imgp->args != NULL &&
 	    imgp->args->exec_vp_authorized)
 		return (0);
@@ -3018,7 +3193,7 @@ static int
 mac_six_cred_check_relabel(struct ucred *cred, struct label *newlabel)
 {
 
-	if (mac_six_cred_managed(cred) ||
+	if (mac_six_cred_locked(cred) ||
 	    (newlabel != NULL && MAC_SIX_SLOT(newlabel) != NULL))
 		return (EPERM);
 	return (0);
@@ -3029,7 +3204,7 @@ mac_six_cred_check_setcred(u_int flags __unused,
     const struct ucred *old_cred, struct ucred *new_cred)
 {
 
-	if (mac_six_cred_managed(old_cred) || mac_six_cred_managed(new_cred))
+	if (mac_six_cred_locked(old_cred) || mac_six_cred_locked(new_cred))
 		return (EPERM);
 	return (0);
 }
@@ -3038,21 +3213,21 @@ static int
 mac_six_cred_check_setegid(struct ucred *cred, gid_t egid __unused)
 {
 
-	return (mac_six_cred_managed(cred) ? EPERM : 0);
+	return (mac_six_cred_locked(cred) ? EPERM : 0);
 }
 
 static int
 mac_six_cred_check_seteuid(struct ucred *cred, uid_t euid __unused)
 {
 
-	return (mac_six_cred_managed(cred) ? EPERM : 0);
+	return (mac_six_cred_locked(cred) ? EPERM : 0);
 }
 
 static int
 mac_six_cred_check_setgid(struct ucred *cred, gid_t gid __unused)
 {
 
-	return (mac_six_cred_managed(cred) ? EPERM : 0);
+	return (mac_six_cred_locked(cred) ? EPERM : 0);
 }
 
 static int
@@ -3060,7 +3235,7 @@ mac_six_cred_check_setgroups(struct ucred *cred, int ngroups __unused,
     gid_t *gidset __unused)
 {
 
-	return (mac_six_cred_managed(cred) ? EPERM : 0);
+	return (mac_six_cred_locked(cred) ? EPERM : 0);
 }
 
 static int
@@ -3068,7 +3243,7 @@ mac_six_cred_check_setregid(struct ucred *cred, gid_t rgid __unused,
     gid_t egid __unused)
 {
 
-	return (mac_six_cred_managed(cred) ? EPERM : 0);
+	return (mac_six_cred_locked(cred) ? EPERM : 0);
 }
 
 static int
@@ -3076,7 +3251,7 @@ mac_six_cred_check_setresgid(struct ucred *cred, gid_t rgid __unused,
     gid_t egid __unused, gid_t sgid __unused)
 {
 
-	return (mac_six_cred_managed(cred) ? EPERM : 0);
+	return (mac_six_cred_locked(cred) ? EPERM : 0);
 }
 
 static int
@@ -3084,7 +3259,7 @@ mac_six_cred_check_setresuid(struct ucred *cred, uid_t ruid __unused,
     uid_t euid __unused, uid_t suid __unused)
 {
 
-	return (mac_six_cred_managed(cred) ? EPERM : 0);
+	return (mac_six_cred_locked(cred) ? EPERM : 0);
 }
 
 static int
@@ -3092,14 +3267,14 @@ mac_six_cred_check_setreuid(struct ucred *cred, uid_t ruid __unused,
     uid_t euid __unused)
 {
 
-	return (mac_six_cred_managed(cred) ? EPERM : 0);
+	return (mac_six_cred_locked(cred) ? EPERM : 0);
 }
 
 static int
 mac_six_cred_check_setuid(struct ucred *cred, uid_t uid __unused)
 {
 
-	return (mac_six_cred_managed(cred) ? EPERM : 0);
+	return (mac_six_cred_locked(cred) ? EPERM : 0);
 }
 
 static int
@@ -3113,7 +3288,7 @@ static int
 mac_six_priv_check(struct ucred *cred, int priv __unused)
 {
 
-	return (mac_six_cred_managed(cred) ? EPERM : 0);
+	return (mac_six_cred_locked(cred) ? EPERM : 0);
 }
 
 static int
@@ -3124,7 +3299,7 @@ mac_six_system_check_sysctl(struct ucred *cred,
 	struct mac_six_context *context;
 
 	context = mac_six_context_get(cred);
-	return (context != NULL &&
+	return (mac_six_cred_managed(cred) && context != NULL &&
 	    (context->msc_confinement_flags & MAC_SIX_CONTEXT_COMPAT) != 0 ?
 	    EPERM : 0);
 }
@@ -4157,6 +4332,147 @@ mac_six_device_selftest(void)
 	return (error);
 }
 
+static int
+mac_six_developer_selftest(void)
+{
+	struct six_domain_config config;
+	struct six_domain *domain, *held;
+	struct six_domain_charge *charge, *extra;
+	struct six_grant_set *root_grants, *child_grants;
+	struct mac_six_subject_token token;
+	struct ucred *issuer, *child, *copy, *corrupt;
+	int error;
+
+	root_grants = mac_six_grant_set_alloc(1, 1);
+	child_grants = mac_six_grant_set_alloc(1, 1);
+	memset(&config, 0, sizeof(config));
+	config.sdc_id = 0x503;
+	config.sdc_generation = config.sdc_policy_epoch = 1;
+	config.sdc_image_id = 0x504;
+	config.sdc_grant_set = child_grants;
+	six_domain_limits_default(&config.sdc_limits);
+	config.sdc_limits.sdl_limit[SIX_DOMAIN_CHARGE_TASK] = 1;
+	domain = six_domain_alloc(&config);
+	issuer = crdup(curthread->td_ucred);
+	issuer->cr_flags |= CRED_FLAG_SIX_SHADOW;
+	child = copy = corrupt = NULL;
+	held = NULL;
+	charge = extra = NULL;
+	error = mac_six_cred_bind(issuer, root_grants, 0x501, 0x502, 1, 1,
+	    SIX_PERSONALITY_NATIVE, MAC_SIX_CONTEXT_MANAGED |
+	    MAC_SIX_CONTEXT_NATIVE);
+	if (error != 0)
+		goto out;
+	child = crdup(issuer);
+	if (mac_six_developer_bind(child, issuer, domain, 0x505,
+	    SIX_PERSONALITY_LINUX, 1002, 1002) != ENOTCAPABLE) {
+		error = EIO;
+		goto out;
+	}
+	error = mac_six_cred_bind(issuer, root_grants, 0x501, 0x502, 1, 1,
+	    SIX_PERSONALITY_NATIVE, MAC_SIX_CONTEXT_MANAGED |
+	    MAC_SIX_CONTEXT_NATIVE | MAC_SIX_CONTEXT_LAUNCH_ROOT);
+	if (error != 0)
+		goto out;
+	crfree(child);
+	child = crdup(issuer);
+	if (mac_six_developer_bind(issuer, issuer, domain, 0x505,
+	    SIX_PERSONALITY_LINUX, 1002, 1002) != EINVAL ||
+	    mac_six_developer_bind(child, issuer, domain, 0x505,
+	    SIX_PERSONALITY_LINUX, 0, 1002) != EINVAL ||
+	    mac_six_developer_bind(child, issuer, domain, 0x505,
+	    SIX_PERSONALITY_LINUX, 1002, 0) != EINVAL ||
+	    mac_six_developer_bind(child, issuer, domain, 0x505,
+	    SIX_PERSONALITY_NATIVE, 1002, 1002) != EINVAL ||
+	    mac_six_developer_bind(child, issuer, domain, 0x501,
+	    SIX_PERSONALITY_LINUX, 1002, 1002) != ENOTCAPABLE) {
+		error = EIO;
+		goto out;
+	}
+	crhold(child);
+	error = mac_six_developer_bind(child, issuer, domain, 0x505,
+	    SIX_PERSONALITY_LINUX, 1002, 1002);
+	crfree(child);
+	if (error != EBUSY) {
+		error = EIO;
+		goto out;
+	}
+	error = mac_six_developer_bind(child, issuer, domain, 0x505,
+	    SIX_PERSONALITY_LINUX, 1002, 1002);
+	if (error != 0)
+		goto out;
+	if (!mac_six_cred_developer(child) || mac_six_cred_managed(child) ||
+	    mac_six_subject_token(child, &token) != 0 ||
+	    token.mst_confinement_flags != (MAC_SIX_CONTEXT_COMPAT |
+	    MAC_SIX_CONTEXT_DEVELOPER) || token.mst_domain_id != 0x503 ||
+	    token.mst_principal_id != 0x505 ||
+	    mac_six_process_check(child, issuer) != ESRCH ||
+	    mac_six_process_check(issuer, child) != ESRCH ||
+	    mac_six_cred_check_relabel(child, NULL) != EPERM ||
+	    mac_six_cred_check_setcred(0, child, issuer) != EPERM ||
+	    mac_six_cred_check_setuid(child, 0) != EPERM ||
+	    mac_six_cred_check_setgroups(child, 0, NULL) != EPERM ||
+	    priv_check_cred(child, PRIV_PROC_LIMIT) != EPERM ||
+	    mac_six_system_check_sysctl(child, NULL, NULL, 0, NULL) != 0 ||
+	    mac_six_developer_exec(child, SIX_PERSONALITY_LINUX, false) != 0 ||
+	    mac_six_developer_exec(child, SIX_PERSONALITY_BSD, false) != 0 ||
+	    mac_six_developer_exec(child, SIX_PERSONALITY_NATIVE, false) != EAUTH ||
+	    mac_six_developer_exec(child, SIX_PERSONALITY_LINUX, true) != EAUTH) {
+		error = EIO;
+		goto out;
+	}
+	copy = crdup(child);
+	if (!mac_six_cred_developer(copy) ||
+	    mac_six_developer_bind(copy, issuer, domain, 0x505,
+	    SIX_PERSONALITY_LINUX, 1002, 1002) != EINVAL) {
+		error = EIO;
+		goto out;
+	}
+	corrupt = crdup(child);
+	corrupt->cr_flags &= ~CRED_FLAG_SIX_DEVELOPER;
+	if (!mac_six_cred_managed(corrupt) ||
+	    mac_six_subject_token(corrupt, &token) != EAUTH) {
+		error = EIO;
+		goto out;
+	}
+	error = mac_six_developer_domain(copy, &held);
+	if (error != 0)
+		goto out;
+	if (held != domain) {
+		error = EIO;
+		goto out;
+	}
+	error = six_domain_charge_acquire(held, SIX_DOMAIN_CHARGE_TASK, 1, 1,
+	    &charge);
+	if (error != 0)
+		goto out;
+	if (six_domain_charge_acquire(held, SIX_DOMAIN_CHARGE_TASK, 1, 1,
+	    &extra) != EDQUOT || extra != NULL) {
+		error = EIO;
+		goto out;
+	}
+	error = mac_six_grant_set_advance_epoch(child_grants, 2);
+	if (error == 0 && mac_six_developer_exec(copy,
+	    SIX_PERSONALITY_LINUX, false) != ESTALE)
+		error = EIO;
+out:
+	six_domain_charge_release(extra);
+	six_domain_charge_release(charge);
+	if (held != NULL)
+		six_domain_drop(held);
+	if (corrupt != NULL)
+		crfree(corrupt);
+	if (copy != NULL)
+		crfree(copy);
+	if (child != NULL)
+		crfree(child);
+	crfree(issuer);
+	six_domain_drop(domain);
+	mac_six_grant_set_drop(child_grants);
+	mac_six_grant_set_drop(root_grants);
+	return (error);
+}
+
 static void
 mac_six_selftest_main(void)
 {
@@ -4171,9 +4487,13 @@ mac_six_selftest_main(void)
 		error = mac_six_ipc_network_selftest();
 	if (error == 0)
 		error = mac_six_device_selftest();
+	if (error == 0)
+		error = mac_six_developer_selftest();
 	if (error == 0) {
 		printf("SIX_MAC_CONTEXT_OK immutable=1 credentials=locked "
 		    "subject=kernel\n");
+		printf("SIX_DEVELOPER_CONTEXT_OK opt_in=1 grants=separate "
+		    "identity=unprivileged copy=bound native=denied stale=denied\n");
 		printf("SIX_MAC_EFFECT_GUARD_OK bind-race=1 "
 		    "stale-generation=1 stale-epoch=1 revoking=1 "
 		    "revoked=1 drain=1\n");

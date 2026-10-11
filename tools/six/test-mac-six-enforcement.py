@@ -9,20 +9,20 @@ SOURCE = (ROOT / "sys/security/mac_six/mac_six.c").read_text()
 HEADER = (ROOT / "sys/security/mac_six/mac_six.h").read_text()
 
 
-def function(name: str) -> str:
+def function(name: str, source: str = SOURCE) -> str:
     marker = f"\n{name}("
-    start = SOURCE.find(marker)
+    start = source.find(marker)
     if start < 0:
         raise SystemExit(f"missing function: {name}")
-    brace = SOURCE.find("{", start)
+    brace = source.find("{", start)
     depth = 0
-    for offset in range(brace, len(SOURCE)):
-        if SOURCE[offset] == "{":
+    for offset in range(brace, len(source)):
+        if source[offset] == "{":
             depth += 1
-        elif SOURCE[offset] == "}":
+        elif source[offset] == "}":
             depth -= 1
             if depth == 0:
-                return SOURCE[start : offset + 1]
+                return source[start : offset + 1]
     raise SystemExit(f"unterminated function: {name}")
 
 
@@ -100,4 +100,72 @@ for expected in (
     if expected not in runtime_runner:
         raise SystemExit(f"runtime marker is not gated: {expected}")
 
-print("SIX_MAC_SOURCE_GATE_OK bind-race=1 stale=2 revoke=2")
+developer_bind = function("mac_six_developer_bind")
+for expected in (
+    "cred == issuer",
+    "cred->cr_ref == 1 && cred->cr_users == 0",
+    "old_context != mac_six_context_get(issuer)",
+    "child_grants == issuer_grants",
+    "MAC_SIX_CONTEXT_NATIVE | MAC_SIX_CONTEXT_LAUNCH_ROOT",
+    "principal_id == token.mst_principal_id",
+    "uid == 0 || gid == 0",
+    "mac_six_effect_guard_enter(issuer_grants",
+    "six_domain_effect_enter(domain",
+    "mac_six_effect_guard_enter(child_grants",
+    "change_svuid(cred, uid)",
+    "crsetgroups(cred, 1, &gid)",
+    "change_svgid(cred, gid)",
+    "MAC_SIX_CONTEXT_COMPAT | MAC_SIX_CONTEXT_DEVELOPER",
+):
+    if expected not in developer_bind:
+        raise SystemExit(f"missing developer admission boundary: {expected}")
+
+publish = developer_bind.index("MAC_SIX_SLOT_SET(cred->cr_label, context)")
+if not developer_bind.index("mac_six_effect_guard_enter(child_grants") < publish:
+    raise SystemExit("unguarded developer context publication")
+if not publish < developer_bind.index("mac_six_effect_guard_exit(&child_guard)"):
+    raise SystemExit("developer context guard retired before publication")
+
+for name in (
+    "mac_six_cred_check_relabel", "mac_six_cred_check_setcred",
+    "mac_six_cred_check_setegid", "mac_six_cred_check_seteuid",
+    "mac_six_cred_check_setgid", "mac_six_cred_check_setgroups",
+    "mac_six_cred_check_setregid", "mac_six_cred_check_setresgid",
+    "mac_six_cred_check_setresuid", "mac_six_cred_check_setreuid",
+    "mac_six_cred_check_setuid", "mac_six_priv_check",
+):
+    if "mac_six_cred_locked(" not in function(name):
+        raise SystemExit(f"developer credentials are mutable through {name}")
+
+fork_source = (ROOT / "sys/kern/kern_fork.c").read_text()
+fork = function("fork1", fork_source)
+reserve = fork.index("six_domain_charge_acquire(developer_domain")
+allocate = fork.index("newproc = uma_zalloc")
+publish = fork.index("do_fork(td, fr, newproc")
+if not reserve < allocate < publish:
+    raise SystemExit("developer child is published before task admission")
+for expected in (
+    "vmspace_fork_six(p1->p_vmspace, &mem_charged,\n\t\t\t    developer_domain",
+    "six_domain_charge_release(task_charge)",
+    "six_domain_effect_exit(&developer_effect)",
+    "six_domain_drop(developer_domain)",
+):
+    if expected not in fork:
+        raise SystemExit(f"missing developer fork lifecycle: {expected}")
+if "p2->p_six_task_charge = task_charge" not in function("do_fork", fork_source):
+    raise SystemExit("developer task charge is not retained until reap")
+
+handle_source = (ROOT / "sys/six/six_handle.c").read_text()
+if "vmspace_six_bind(" not in function("six_handle_compat_onexec", handle_source):
+    raise SystemExit("developer exec loses accounting before mapping text")
+for name in ("six_handle_exec_activate", "six_handle_exec_check"):
+    if "mac_six_developer_exec(" not in function(name, handle_source):
+        raise SystemExit(f"developer native reentry is not checked in {name}")
+if "mac_six_developer_selftest();" not in selftest_main:
+    raise SystemExit("developer context selftest is disconnected")
+if "SIX_DEVELOPER_CONTEXT_OK opt_in=1 grants=separate" not in selftest_main:
+    raise SystemExit("developer context runtime marker is disconnected")
+if 'grep -Fx "$developer_marker" "$normalized"' not in runtime_runner:
+    raise SystemExit("developer context runtime marker is not gated")
+
+print("SIX_MAC_SOURCE_GATE_OK bind-race=1 stale=2 revoke=2 developer=bound")

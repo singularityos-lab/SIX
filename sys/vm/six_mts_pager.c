@@ -387,7 +387,12 @@ six_mts_pager_alloc(void *handle, vm_ooffset_t size, vm_prot_t prot,
 		allocation->sma_domain = NULL;
 	} else {
 		generation = 0;
-		domain = six_handle_domain_borrow(curproc, &generation);
+		if (mac_six_developer_domain(cred, &domain) != 0)
+			return (NULL);
+		if (domain != NULL)
+			generation = six_domain_generation(domain);
+		else
+			domain = six_handle_domain_borrow(curproc, &generation);
 		if (managed && domain == NULL)
 			return (NULL);
 		if (managed)

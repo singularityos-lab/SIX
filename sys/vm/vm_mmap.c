@@ -80,6 +80,7 @@
 
 #include <security/audit/audit.h>
 #ifdef SIX
+#include <six/six_handle.h>
 #include <security/mac_six/mac_six.h>
 #include <security/mac_six/six_resource.h>
 #endif
@@ -1357,6 +1358,18 @@ vm_mmap_vnode(struct thread *td, vm_size_t objsize,
 	error = mac_vnode_check_mmap(cred, vp, (int)prot, flags);
 	if (error != 0)
 		goto done;
+#endif
+#ifdef SIX
+	if ((*maxprotp & VM_PROT_EXECUTE) != 0) {
+		error = six_developer_vnode_exec_check(td, vp);
+		if (error != 0) {
+			if ((prot & VM_PROT_EXECUTE) != 0)
+				goto done;
+			/* An unsigned read mapping cannot later become executable. */
+			*maxprotp &= ~VM_PROT_EXECUTE;
+			error = 0;
+		}
+	}
 #endif
 	if ((flags & MAP_SHARED) != 0) {
 		if ((va.va_flags & (SF_SNAPSHOT|IMMUTABLE|APPEND)) != 0) {

@@ -42,6 +42,18 @@ require(policy, "MNT_RDONLY", "MNT_NOEXEC", "v_writecount", "S_ISUID | S_ISGID",
         "IO_NOMACCHECK", "FINGERPRINT_VALID", "VERIEXEC_STATE_ENFORCE",
         "VERIEXEC_STATE_LOCKED", "VERIEXEC_SIX_DEVELOPER_IMAGE",
         "VERIEXEC_SIX_LAUNCH_ROOT | VERIEXEC_SIX_COMPAT_IMAGE")
+require(function("six_developer_vnode_exec_check"),
+        "mac_six_cred_developer(td->td_ucred)",
+        "six_developer_image_policy_check(td, vp, &attr,",
+        "vp->v_writecount < 0", "error == 0 ? 0 : EACCES")
+mapping = function("vm_mmap_vnode",
+                   (ROOT / "sys/vm/vm_mmap.c").read_text())
+require(mapping, "six_developer_vnode_exec_check(td, vp)",
+        "*maxprotp & VM_PROT_EXECUTE", "prot & VM_PROT_EXECUTE",
+        "*maxprotp &= ~VM_PROT_EXECUTE")
+if not mapping.index("vget(vp, LK_SHARED)") < mapping.index(
+        "six_developer_vnode_exec_check") < mapping.index("vm_pager_allocate"):
+    raise SystemExit("developer executable mapping is not checked under vnode lock")
 mac = (ROOT / "sys/security/mac_six/mac_six.c").read_text()
 require(function("mac_six_developer_bind", mac),
         "crsetgroups_and_egid(cred, 0, NULL, gid)")

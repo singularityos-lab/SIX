@@ -18,6 +18,7 @@ struct six_portal_decision_desc;
 struct six_domain;
 struct sysentvec;
 struct thread;
+struct vnode;
 
 struct six_domain *six_handle_domain_borrow(struct proc *, uint64_t *);
 int	six_network_handle_import(struct proc *, struct file *,
@@ -51,6 +52,7 @@ void	six_handle_onexit(struct proc *);
 void	six_handle_onreap(struct proc *);
 int	six_handle_fork_check(struct thread *);
 int	six_setid_allowed(struct thread *, struct image_params *);
+int	six_developer_vnode_exec_check(struct thread *, struct vnode *);
 void	six_set_syscall_retval(struct thread *, int);
 
 #endif /* !_SIX_SIX_HANDLE_H_ */

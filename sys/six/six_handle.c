@@ -8107,6 +8107,19 @@ six_developer_image_policy_check(struct thread *td, struct vnode *vp,
 }
 
 int
+six_developer_vnode_exec_check(struct thread *td, struct vnode *vp)
+{
+	struct vattr attr;
+	int error;
+
+	if (!mac_six_cred_developer(td->td_ucred))
+		return (0);
+	error = six_developer_image_policy_check(td, vp, &attr,
+	    vp->v_writecount < 0);
+	return (error == 0 ? 0 : EACCES);
+}
+
+int
 sys_six_boot_linux_prepare(struct thread *td,
     struct six_boot_linux_prepare_args *uap)
 {

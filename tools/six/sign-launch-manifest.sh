@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: MPL-2.0
 set -eu
 
-if [ "$#" -ne 6 ] && [ "$#" -ne 8 ] && [ "$#" -ne 12 ] && [ "$#" -ne 14 ]; then
+if [ "$#" -ne 6 ] && [ "$#" -ne 8 ] && [ "$#" -ne 10 ] &&
+    [ "$#" -ne 12 ] && [ "$#" -ne 14 ]; then
 	echo "usage: $0 native-root image-path signing-key signer-certs" \
 	    "output-dir mode [compat-image compat-path | entry entry-path" \
-	    "interpreter interpreter-path libc libc-path | sxi-admission" \
+	    "interpreter interpreter-path libc libc-path | entry entry-path" \
+	    "runtime-inventory inventory-sha256 | sxi-admission" \
 	    "admission-path sxi-entry entry-path sxi-manifest manifest-path" \
 	    "sxi-publisher publisher-path]" >&2
 	exit 2
@@ -24,6 +26,8 @@ linux_interpreter=
 linux_libc=
 linux_interpreter_path=
 linux_libc_path=
+runtime_inventory=
+runtime_inventory_sha256=
 sxi_admission=
 sxi_admission_path=
 sxi_entry=
@@ -32,9 +36,23 @@ sxi_manifest=
 sxi_manifest_path=
 sxi_publisher=
 sxi_publisher_path=
-if [ "$#" -eq 8 ] || [ "$#" -eq 12 ]; then
+if [ "$#" -eq 8 ] || [ "$#" -eq 10 ] || [ "$#" -eq 12 ]; then
 	compat_image=$7
 	compat_path=$8
+fi
+if [ "$#" -eq 10 ]; then
+	test "$mode" = developer-runtime-launch
+	test "$image_path" = /usr/local/libexec/six-native-root
+	test "$compat_path" = /usr/local/libexec/six-developer-target
+	runtime_inventory=$9
+	runtime_inventory_sha256=${10}
+	case "$runtime_inventory_sha256" in
+	*[!0-9a-f]*) exit 2 ;;
+	esac
+	test "${#runtime_inventory_sha256}" = 64
+elif [ "$mode" = developer-runtime-launch ]; then
+	echo "runtime launch requires entry and a pinned ELF inventory" >&2
+	exit 2
 fi
 if [ "$#" -eq 12 ]; then
 	test "$mode" = developer-dynamic-launch
@@ -72,7 +90,7 @@ case "$mode" in
 	launch-root)
 		manifest_flags=' six_launch_root'
 		;;
-	compat-launch|developer-launch|developer-dynamic-launch)
+	compat-launch|developer-launch|developer-dynamic-launch|developer-runtime-launch)
 		manifest_flags=' six_launch_root'
 		[ -n "$compat_image" ] && [ -n "$compat_path" ] || {
 		echo "$mode mode requires an entry image and path" >&2
@@ -109,6 +127,7 @@ case "$mode" in
 esac
 if [ "$mode" != compat-launch ] && [ "$mode" != developer-launch ] &&
     [ "$mode" != developer-dynamic-launch ] &&
+    [ "$mode" != developer-runtime-launch ] &&
     [ "$mode" != sxi-launch ] &&
     [ "$#" -ne 6 ]; then
 	echo "extra image arguments require a launch mode" >&2
@@ -183,8 +202,8 @@ if [ -n "$compat_image" ] && [ ! -f "$compat_image" ]; then
 	echo "missing SIX compatibility image: $compat_image" >&2
 	exit 1
 fi
-for command_name in awk basename chmod cmp cp dirname grep head mkdir mktemp \
-    mv openssl rm sed sha256sum tail; do
+for command_name in awk basename cat chmod cmp cp dirname grep head mkdir mktemp \
+    mv openssl rm sed sha256sum tail tr wc; do
 	command -v "$command_name" >/dev/null 2>&1 || {
 		echo "missing command: $command_name" >&2
 		exit 1
@@ -213,6 +232,17 @@ cleanup()
 	fi
 }
 trap cleanup EXIT HUP INT TERM
+
+if [ -n "$runtime_inventory" ]; then
+	test -f "$runtime_inventory" && test ! -L "$runtime_inventory"
+	test "$(wc -c < "$runtime_inventory")" -le 8388608
+	cp "$runtime_inventory" "$staging/runtime-elf.inventory"
+	test "$(sha256sum "$staging/runtime-elf.inventory" | awk '{ print $1 }')" = \
+	    "$runtime_inventory_sha256"
+	LC_ALL=C awk -v entry="$compat_path" -v root="$image_path" \
+	    -f "$(dirname "$0")/developer-runtime-inventory.awk" \
+	    "$staging/runtime-elf.inventory" > "$scratch/runtime-entries"
+fi
 
 openssl x509 -in "$signer_certs" -noout >/dev/null 2>&1 || {
 	echo "the SIX signer chain does not start with an X.509 certificate" >&2
@@ -300,6 +330,9 @@ if [ -n "$linux_interpreter" ]; then
 	printf '%s sha256=%s six_developer_image\n' \
 	    "$linux_libc_path" "$linux_libc_sha256" >> "$manifest"
 fi
+if [ -n "$runtime_inventory" ]; then
+	cat "$scratch/runtime-entries" >> "$manifest"
+fi
 if [ -n "$sxi_entry" ]; then
 	{
 		printf '%s sha256=%s six_sxi_admission\n' \
@@ -337,6 +370,11 @@ openssl dgst -sha256 -verify "$cert_public_pem" \
 		printf 'linux_libc_sha256=%s\n' "$linux_libc_sha256"
 		printf 'linux_interpreter_path=%s\n' "$linux_interpreter_path"
 		printf 'linux_libc_path=%s\n' "$linux_libc_path"
+	fi
+	if [ -n "$runtime_inventory" ]; then
+		printf 'runtime_inventory_sha256=%s\n' "$runtime_inventory_sha256"
+		printf 'runtime_inventory_entries=%s\n' \
+		    "$(wc -l < "$scratch/runtime-entries" | tr -d ' ')"
 	fi
 	if [ -n "$sxi_entry" ]; then
 		printf 'sxi_admission_sha256=%s\n' "$sxi_admission_sha256"

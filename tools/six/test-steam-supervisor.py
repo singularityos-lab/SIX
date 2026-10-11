@@ -25,6 +25,15 @@ for command in (
     "exec </dev/null >/dev/cuau1 2>&1",
     'test "$(/usr/bin/id -u)" = 1002',
     'test "$(/usr/bin/id -g)" = 68',
+    'runtime=$code/ubuntu12_32/steam-runtime',
+    'test -d "$runtime"',
+    'test ! -L "$runtime"',
+    'test -f "$runtime/$name"',
+    'test ! -L "$runtime/$name"',
+    'test -x "$runtime/$name"',
+    'export STEAM_RUNTIME_SCOUT=$runtime STEAM_RUNTIME=$runtime',
+    'export STEAM_RUNTIME_LIBRARY_PATH="/compat/linux/usr/lib:/compat/linux/usr/lib64:',
+    'LD_LIBRARY_PATH="$code/ubuntu12_32:$code/ubuntu12_32/panorama:$STEAM_RUNTIME_LIBRARY_PATH"',
     "export SSL_CERT_FILE=/etc/ssl/cert.pem",
     "linux_ca=/compat/linux/etc/ssl/certs/ca-certificates.crt",
     'test -f "$linux_ca" && test ! -L "$linux_ca"',
@@ -69,9 +78,53 @@ for command in (
 
 assert script.count("chmod") == 1
 assert script.index("seed=$code/.six-installed-manifest") < script.index("xvfb= steam=")
+assert script.index("runtime=$code/ubuntu12_32/steam-runtime") < script.index("xvfb= steam=")
+runtime_start = script.index("runtime=$code/ubuntu12_32/steam-runtime\n")
+runtime_end = script.index("export SSL_CERT_FILE=", runtime_start)
+runtime_script = script[runtime_start:runtime_end]
+directories = ("lib", "lib/i386-linux-gnu", "lib/x86_64-linux-gnu",
+               "usr", "usr/lib", "usr/lib/i386-linux-gnu", "usr/lib/x86_64-linux-gnu")
+for fault in (None, "missing-runtime", "linked-runtime", "missing-script",
+              "linked-script", "nonexecutable-script", "missing-library-dir",
+              "linked-library-dir"):
+    with tempfile.TemporaryDirectory(prefix="six-steam-scout-") as temporary:
+        work = Path(temporary)
+        code = work / "code"
+        runtime = code / "ubuntu12_32/steam-runtime"
+        runtime.mkdir(parents=True)
+        for directory in directories:
+            (runtime / directory).mkdir(parents=True, exist_ok=True)
+        for name in ("run.sh", "setup.sh"):
+            (runtime / name).write_text("exit 97\n")
+            (runtime / name).chmod(0o755)
+        if fault == "missing-runtime":
+            runtime.rename(work / "outside")
+        elif fault == "linked-runtime":
+            runtime.rename(work / "outside")
+            runtime.symlink_to(work / "outside", target_is_directory=True)
+        elif fault == "missing-script":
+            (runtime / "run.sh").unlink()
+        elif fault == "linked-script":
+            (runtime / "run.sh").rename(work / "outside-script")
+            (runtime / "run.sh").symlink_to(work / "outside-script")
+        elif fault == "nonexecutable-script":
+            (runtime / "run.sh").chmod(0o644)
+        elif fault == "missing-library-dir":
+            (runtime / "usr/lib/i386-linux-gnu").rmdir()
+        elif fault == "linked-library-dir":
+            (runtime / "usr/lib/i386-linux-gnu").rmdir()
+            (runtime / "usr/lib/i386-linux-gnu").symlink_to(work, target_is_directory=True)
+        environment = dict(os.environ, code=str(code))
+        result = subprocess.run(["sh", "-eu"], input=runtime_script.encode("ascii"),
+                                env=environment, capture_output=True)
+        assert (result.returncode == 0) == (fault is None), (fault, result.stderr)
+        if fault is None:
+            assert b"SIX_STEAM_SCOUT_READY" in result.stdout
+            assert b"/compat/linux/usr/lib:/compat/linux/usr/lib64:" in result.stdout
+print("Steam scout environment: 1 positive, 7 negatives")
 for forbidden in ("--no-sandbox", "-noverifyfiles", ".writable", "mount ",
                   "sudo", "su ", "http://", "https://", "--insecure",
-                  "SSL_VERIFY=0", "ktrace -C", "-t cnsi", "-t cnsae"):
+                  "SSL_VERIFY=0", "STEAM_RUNTIME=0", "ktrace -C", "-t cnsi", "-t cnsae"):
     assert forbidden not in script, forbidden
 
 source = (root / "tools/six/native-abi/developer-spawn.c").read_text()

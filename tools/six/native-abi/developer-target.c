@@ -112,7 +112,12 @@ _start(void)
 
 	if (bsd_call(SYS_getuid, 0, 0, 0, 0) != 1002 ||
 	    bsd_call(SYS_getgid, 0, 0, 0, 0) != 1002 ||
+	    bsd_call(SYS_setgid, 1002, 0, 0, 0) != 0 ||
+	    bsd_call(SYS_setuid, 1002, 0, 0, 0) != 0 ||
+	    bsd_call(SYS_setgid, 0, 0, 0, 0) != -EPERM ||
 	    bsd_call(SYS_setuid, 0, 0, 0, 0) != -EPERM ||
+	    bsd_call(SYS_setgid, 1003, 0, 0, 0) != -EPERM ||
+	    bsd_call(SYS_setuid, 1003, 0, 0, 0) != -EPERM ||
 	    bsd_call(SYS_execve, (long)native, (long)argv, (long)env, 0) != -EAUTH)
 		bsd_exit(181);
 #ifdef SIX_DEVELOPER_BOOT_LINUX
@@ -125,6 +130,8 @@ _start(void)
 		bsd_exit(182);
 	if (child == 0) {
 		if (bsd_call(SYS_getuid, 0, 0, 0, 0) != 1002 ||
+		    bsd_call(SYS_setgid, 1002, 0, 0, 0) != 0 ||
+		    bsd_call(SYS_setuid, 1002, 0, 0, 0) != 0 ||
 		    bsd_call(SYS_setuid, 0, 0, 0, 0) != -EPERM)
 			bsd_exit(183);
 		bsd_exit(0);

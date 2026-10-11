@@ -131,6 +131,7 @@ for artifact in "$cc" "$readelf" "$ar" "$nm" "$objdump" \
 	fi
 done
 PYTHONDONTWRITEBYTECODE=1 python3 "$mac_six_source_gate"
+PYTHONDONTWRITEBYTECODE=1 CC="$cc" python3 "$root/tools/six/test-developer-setid.py"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/six/test-development-options.py"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/six/test-developer-spawn.py"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/six/test-boot-linux.py"

@@ -3224,9 +3224,11 @@ mac_six_cred_check_seteuid(struct ucred *cred, uid_t euid __unused)
 }
 
 static int
-mac_six_cred_check_setgid(struct ucred *cred, gid_t gid __unused)
+mac_six_cred_check_setgid(struct ucred *cred, gid_t gid)
 {
 
+	if (mac_six_cred_developer(cred) && gid == cred->cr_gid)
+		return (0);
 	return (mac_six_cred_locked(cred) ? EPERM : 0);
 }
 
@@ -3271,9 +3273,11 @@ mac_six_cred_check_setreuid(struct ucred *cred, uid_t ruid __unused,
 }
 
 static int
-mac_six_cred_check_setuid(struct ucred *cred, uid_t uid __unused)
+mac_six_cred_check_setuid(struct ucred *cred, uid_t uid)
 {
 
+	if (mac_six_cred_developer(cred) && uid == cred->cr_uid)
+		return (0);
 	return (mac_six_cred_locked(cred) ? EPERM : 0);
 }
 
@@ -4417,7 +4421,14 @@ mac_six_developer_selftest(void)
 	    mac_six_process_check(issuer, child) != ESRCH ||
 	    mac_six_cred_check_relabel(child, NULL) != EPERM ||
 	    mac_six_cred_check_setcred(0, child, issuer) != EPERM ||
+	    mac_six_cred_check_setuid(child, 1002) != 0 ||
+	    mac_six_cred_check_setgid(child, 1002) != 0 ||
 	    mac_six_cred_check_setuid(child, 0) != EPERM ||
+	    mac_six_cred_check_setgid(child, 0) != EPERM ||
+	    mac_six_cred_check_setuid(child, 1003) != EPERM ||
+	    mac_six_cred_check_setgid(child, 1003) != EPERM ||
+	    mac_six_cred_check_setuid(issuer, issuer->cr_uid) != EPERM ||
+	    mac_six_cred_check_setgid(issuer, issuer->cr_gid) != EPERM ||
 	    mac_six_cred_check_setgroups(child, 0, NULL) != EPERM ||
 	    priv_check_cred(child, PRIV_PROC_LIMIT) != EPERM ||
 	    mac_six_system_check_sysctl(child, NULL, NULL, 0, NULL) != 0 ||
@@ -4441,6 +4452,8 @@ mac_six_developer_selftest(void)
 	crsetgroups(corrupt, 1, &child->cr_gid);
 	if (mac_six_cred_developer(corrupt) ||
 	    !mac_six_cred_managed(corrupt) ||
+	    mac_six_cred_check_setuid(corrupt, corrupt->cr_uid) != EPERM ||
+	    mac_six_cred_check_setgid(corrupt, corrupt->cr_gid) != EPERM ||
 	    mac_six_subject_token(corrupt, &token) != EAUTH) {
 		error = EIO;
 		goto out;
@@ -4450,6 +4463,8 @@ mac_six_developer_selftest(void)
 	stage = "corrupt";
 	corrupt->cr_flags &= ~CRED_FLAG_SIX_DEVELOPER;
 	if (!mac_six_cred_managed(corrupt) ||
+	    mac_six_cred_check_setuid(corrupt, corrupt->cr_uid) != EPERM ||
+	    mac_six_cred_check_setgid(corrupt, corrupt->cr_gid) != EPERM ||
 	    mac_six_subject_token(corrupt, &token) != EAUTH) {
 		error = EIO;
 		goto out;

@@ -912,10 +912,17 @@ vfs_mountroot_conf0(struct sbuf *sb)
 {
 	char *s, *tok, *mnt, *opt;
 	int error;
+	bool anchored;
+
+#ifdef GEOM_VERITY
+	anchored = six_root_anchor_configured();
+#else
+	anchored = false;
+#endif
 
 	sbuf_cat(sb, ".onfail panic\n");
 	sbuf_printf(sb, ".timeout %d\n", root_mount_timeout);
-	if (boothowto & RB_ASKNAME)
+	if (!anchored && (boothowto & RB_ASKNAME))
 		sbuf_cat(sb, ".ask\n");
 #ifdef ROOTDEVNAME
 	if (boothowto & RB_DFLTROOT)
@@ -950,7 +957,7 @@ vfs_mountroot_conf0(struct sbuf *sb)
 	if (!(boothowto & RB_DFLTROOT))
 		sbuf_printf(sb, "%s\n", ROOTDEVNAME);
 #endif
-	if (!(boothowto & RB_ASKNAME))
+	if (!anchored && !(boothowto & RB_ASKNAME))
 		sbuf_cat(sb, ".ask\n");
 }
 

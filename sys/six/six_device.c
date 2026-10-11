@@ -2,6 +2,8 @@
  * SPDX-License-Identifier: MPL-2.0
  */
 
+#include "opt_six.h"
+
 #include <sys/param.h>
 #include <sys/conf.h>
 #include <sys/condvar.h>

@@ -37,8 +37,12 @@ _start(void)
 	clone_desc.stc_size = SIX_TASK_CLONE_DESC_SIZE;
 	replace_desc.str_size = SIX_TASK_REPLACE_DESC_SIZE;
 	replace_desc.str_expected_generation = 2;
-	if (six_event_create(0, SIX_RIGHTS_EVENT_ALL, &handle) !=
-	    SIX_STATUS_RIGHTS_DENIED)
+	if (six_event_create(0, SIX_RIGHTS_EVENT_ALL, &handle) != 0 ||
+	    six_handle_query(&handle, &handle_info) != 0 ||
+	    handle_info.shi_type != SIX_OBJECT_EVENT ||
+	    handle_info.shi_rights != SIX_RIGHTS_EVENT_ALL ||
+	    six_event_signal(&handle, 1) != 0 ||
+	    six_handle_close(&handle) != 0)
 		six_task_exit(130);
 	if (six_image_seal(&task_info.sti_image, &handle) !=
 	    SIX_STATUS_WRONG_OBJECT)

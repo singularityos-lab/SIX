@@ -3247,6 +3247,7 @@ six_handle_exec_check(struct image_params *imgp, const struct sysentvec *sv)
 	struct six_developer_start *start;
 	struct six_task_transition *transition;
 	uint32_t personality;
+	int error;
 
 	if (imgp->args->exec_data_free == six_developer_exec_free) {
 		start = imgp->args->exec_data;
@@ -3260,6 +3261,20 @@ six_handle_exec_check(struct image_params *imgp, const struct sysentvec *sv)
 	if (imgp->args->exec_data_free != six_task_transition_free) {
 		if (mac_six_cred_managed(curthread->td_ucred))
 			return (EAUTH);
+		/* The shell activator has not selected the interpreter ABI yet. */
+		if (imgp->interpreted == IMGACT_SHELL && sv == NULL &&
+		    mac_six_cred_developer(curthread->td_ucred)) {
+			error = mac_six_developer_exec(curthread->td_ucred,
+			    six_compat_personality(curthread->td_proc->p_sysent),
+			    imgp->credential_setid);
+			if (error == 0)
+				error = six_developer_vnode_exec_check(curthread,
+				    imgp->vp);
+#ifdef SIX_DEVELOPMENT_NATIVE
+			printf("SIX_DEVELOPER_SCRIPT_CHECK error=%d\n", error);
+#endif
+			return (error);
+		}
 		return (mac_six_developer_exec(curthread->td_ucred,
 		    six_compat_personality(sv), imgp->credential_setid));
 	}

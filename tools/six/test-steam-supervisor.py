@@ -56,9 +56,15 @@ for command in (
     "test \"$(/usr/bin/stat -f '%u %g %Lp' \"$SSL_CERT_FILE\")\" = '0 0 444'",
     "/usr/bin/grep -q '^-----BEGIN CERTIFICATE-----$' \"$SSL_CERT_FILE\"",
     '/usr/bin/head -c 131072 "$log"',
-    '/usr/bin/ktrace -i -t cns -f "$state/logs/client.ktrace"',
+    'ulimit -H -f 262144',
+    'ulimit -S -f 10240',
+    'ulimit -S -f 262144',
+    '/usr/bin/ktrace -i -t cnst -f "$state/logs/client.ktrace"',
+    '/bin/sh -c \'ulimit -f 10240; exec "$1"\' six-steam-client',
     '/usr/bin/ktrace -c -f "$trace"',
-    '/usr/bin/kdump -A -H -t cns -f "$trace"',
+    '/usr/bin/kdump -A -H -t cnst -f "$trace"',
+    'SIX_STEAM_TRACE_BYTES bytes=%s limit=134217728',
+    'test "$bytes" -le 134217728',
     'SIX_STEAM_TRACE_SELECTION tail_bytes=1048576',
     '/usr/bin/tail -c 1048576',
     'test -f "$trace" && test ! -L "$trace"',
@@ -68,6 +74,8 @@ for command in (
     'read display <"$state/display"',
     "export DISPLAY=:$display",
     'kill -0 "$steam"',
+    '/sbin/ifconfig lo0',
+    "SIX_STEAM_SHM mode=%Lp uid=%u gid=%g",
     "/usr/local/bin/xwininfo -root -tree",
     '/usr/local/bin/xwd -root -silent -out "$state/screen.xwd"',
     '/usr/bin/gzip -c "$state/screen.xwd" >"$state/screen.xwd.gz"',
@@ -78,6 +86,10 @@ for command in (
     assert command in script, command
 
 assert script.count("chmod") == 1
+assert script.index("ulimit -H -f 262144") < script.index("ulimit -S -f 10240")
+trace_start = script.index("(\nulimit -S -f 262144\n")
+assert trace_start < script.index("exec /usr/bin/ktrace", trace_start) < script.index(
+    "/bin/sh -c 'ulimit -f 10240;", trace_start)
 assert script.index("seed=$code/.six-installed-manifest") < script.index("xvfb= steam=")
 assert script.index("runtime=$code/ubuntu12_32/steam-runtime") < script.index("xvfb= steam=")
 runtime_start = script.index("runtime=$code/ubuntu12_32/steam-runtime\n")

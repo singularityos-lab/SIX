@@ -461,6 +461,49 @@ test_p2d(void)
 	six_mts_domain_destroy(domain);
 }
 
+static void
+test_p2f(void)
+{
+	struct six_domain *domain;
+	struct six_mts_softc *sc;
+	struct six_mts_vm_page page;
+	vm_object_t object;
+	boolean_t reserved;
+
+	domain = six_mts_domain_create(72, 1, 4 * PAGE_SIZE);
+	object = six_mts_object_create(1, domain, 1);
+	sc = object->un_pager.swp.swp_priv;
+	CHECK(six_mts_can_alloc_page(object, 0) == TRUE,
+	    "P2f: initial object page is admitted");
+	/* Model the size update made by vm_object_coalesce. */
+	object->size = 3;
+	CHECK(six_mts_can_alloc_page(object, 2) == TRUE,
+	    "P2f: coalesced extension uses the current object size");
+	reserved = six_mts_page_reserve(object, 2);
+	CHECK(reserved == TRUE,
+	    "P2f: coalesced extension can reserve a resident page");
+	page.pindex = 2;
+	if (reserved)
+		six_mts_page_inserted(object, &page);
+	CHECK(six_mts_charged(sc) == PAGE_SIZE,
+	    "P2f: extended page remains charged to its domain");
+	CHECK(six_mts_can_alloc_page(object, 3) == FALSE,
+	    "P2f: current size remains an exclusive admission bound");
+	CHECK(six_mts_page_reserve(object, 3) == FALSE,
+	    "P2f: current size remains an exclusive reservation bound");
+	if (reserved)
+		six_mts_page_removed(object, &page);
+	CHECK(six_mts_charged(sc) == 0,
+	    "P2f: extended page removal releases its charge");
+	object->size = 1;
+	CHECK(six_mts_can_alloc_page(object, 1) == FALSE,
+	    "P2f: shrink removes admission beyond the current object");
+	CHECK(six_mts_page_reserve(object, 1) == FALSE,
+	    "P2f: shrink removes reservations beyond the current object");
+	six_mts_object_destroy(object);
+	six_mts_domain_destroy(domain);
+}
+
 /* ------------------------------------------------------------------ */
 /* P3a / P3-N1 / P3-N2 -- tier selection and placement.                */
 /* ------------------------------------------------------------------ */
@@ -906,6 +949,7 @@ main(void)
 	test_p2b();
 	test_p2c();
 	test_p2d();
+	test_p2f();
 	test_p2e();
 	test_p3a();
 	test_p3b();
@@ -925,7 +969,7 @@ main(void)
 		return (1);
 	}
 	(void)printf("SIX_MTS_PAGER_OK checks=%d p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 "
-	    "p2c=1 p2d=1 p2e=1 p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0\n",
+	    "p2c=1 p2d=1 p2e=1 p2f=1 p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0\n",
 	    six_mts_checks);
 	return (0);
 }

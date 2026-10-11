@@ -37,7 +37,7 @@ build=$root/tools/six/build-mts-pager-tests.sh
 coverage=$root/tools/six/check-mts-lock-coverage.py
 reservation=$root/tools/six/check-mts-reservation.py
 
-expected='SIX_MTS_PAGER_OK checks=92 p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 p2c=1 p2d=1 p2e=1 '
+expected='SIX_MTS_PAGER_OK checks=101 p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 p2c=1 p2d=1 p2e=1 p2f=1 '
 expected="${expected}p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0"
 
 run_env()
@@ -300,6 +300,19 @@ if src.count(old) != 1:
 pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")
 PY
 gate_mutant p2-n3 "$mutant" 0 'page inserted without a MEMORY reservation'
+
+# P2-N6: restore the allocation-time bound after object growth.
+mutant=$work/p2-growth.c
+python3 -B - "$pager" "$mutant" <<'PY'
+import pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+old = "\tif (sc == NULL || pindex >= object->size)\n"
+new = "\tif (sc == NULL || pindex >= sc->sm_size)\n"
+if src.count(old) != 2:
+    raise SystemExit("P2 growth bound anchor count != 2")
+pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")
+PY
+gate_mutant p2-growth "$mutant" 1 'P2f: coalesced extension'
 
 # P2-N4/N5: remove either transfer mutex; ownership checks must reject both.
 for side in first second; do

@@ -277,7 +277,8 @@ six_mts_can_alloc_page(vm_object_t object, vm_pindex_t pindex)
 	if ((object->flags & OBJ_SIX_MTS) == 0)
 		return (TRUE);
 	sc = object->un_pager.swp.swp_priv;
-	if (sc == NULL || pindex >= sc->sm_size)
+	/* Coalescing can extend the object beyond its allocation-time size. */
+	if (sc == NULL || pindex >= object->size)
 		return (FALSE);
 	if (sc->sm_domain == NULL)
 		return ((sc->sm_flags & SIX_MTS_SOFTC_MANAGED) == 0);
@@ -302,7 +303,7 @@ six_mts_page_reserve(vm_object_t object, vm_pindex_t pindex)
 	if ((object->flags & OBJ_SIX_MTS) == 0)
 		return (TRUE);
 	sc = object->un_pager.swp.swp_priv;
-	if (sc == NULL || pindex >= sc->sm_size)
+	if (sc == NULL || pindex >= object->size)
 		return (FALSE);
 	if (sc->sm_domain == NULL)
 		return ((sc->sm_flags & SIX_MTS_SOFTC_MANAGED) == 0);

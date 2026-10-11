@@ -34,9 +34,11 @@ def extract(log):
     if "SIX_STEAM_SUPERVISOR_START uid=1002 gid=68\n" not in log:
         raise ValueError("missing nonroot issuer marker")
     tree = section(log, "WINDOW_TREE")
-    if not re.search(r'^\s*0x[0-9a-fA-F]+ "[^"\n]*steam[^"\n]*":',
-                     tree, re.MULTILINE | re.IGNORECASE):
-        raise ValueError("no Steam window in the captured tree")
+    windows = re.findall(
+        r'^\s*0x[0-9a-fA-F]+ "[^"\n]*steam[^"\n]*":[^\n]*? '
+        r'(\d+)x(\d+)[+-]\d+[+-]\d+', tree, re.MULTILINE | re.IGNORECASE)
+    if not any(int(w) >= 320 and int(h) >= 200 for w, h in windows):
+        raise ValueError("no Steam window of at least 320x200 in the captured tree")
     lines = section(log, "SCREEN").splitlines()
     if (len(lines) < 3 or
             not re.fullmatch(r"begin-base64 [0-7]{3} screen.xwd.gz", lines[0]) or
@@ -65,13 +67,18 @@ def extract(log):
         raise ValueError("truncated or trailing XWD data")
     rows = bytearray()
     pixels = memoryview(xwd)
+    visible = False
     for y in range(height):
         rows.append(0)
         row = start + y * stride
         for x in range(width):
             pixel = pixels[row + x * 4:row + x * 4 + 4]
-            rows.extend((pixel[2], pixel[1], pixel[0]) if order == 0 else
-                        (pixel[1], pixel[2], pixel[3]))
+            rgb = (pixel[2], pixel[1], pixel[0]) if order == 0 else (
+                pixel[1], pixel[2], pixel[3])
+            visible |= any(rgb)
+            rows.extend(rgb)
+    if not visible:
+        raise ValueError("entirely black screen")
     png = b"\x89PNG\r\n\x1a\n"
     png += chunk(b"IHDR", struct.pack("!2I5B", width, height, 8, 2, 0, 0, 0))
     png += chunk(b"IDAT", zlib.compress(rows))

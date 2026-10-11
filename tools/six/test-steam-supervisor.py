@@ -68,6 +68,14 @@ for command in (
     'SIX_STEAM_TRACE_SELECTION tail_bytes=1048576',
     '/usr/bin/tail -c 1048576',
     'test -f "$trace" && test ! -L "$trace"',
+    'exec /bin/timeout --verbose --kill-after=5 90 /usr/bin/ktrace',
+    '/bin/timeout --verbose --kill-after=2 180 /usr/local/bin/Xvfb',
+    '/bin/timeout --kill-after=2 20 /usr/bin/kdump',
+    'SIX_STEAM_TRACE_DECODE status=%s',
+    'SIX_STEAM_RUNNER_STARTED pid=%s',
+    '/bin/sleep 60',
+    'SIX_STEAM_STOP_BEGIN runner=%s',
+    'SIX_STEAM_STOP_END status=%s',
     'wait "$steam"',
     'wait "$xvfb"',
     "-nolisten tcp -displayfd 3",
@@ -129,10 +137,59 @@ for fault in (None, "limit", "existing", "link"):
 print("Steam packet and sparse shm probe: real host Linux, 1 positive, 3 negatives; not a SIX guest")
 assert script.index("ulimit -H -f 262144") < script.index("ulimit -S -f 10240")
 trace_start = script.index("(\nulimit -S -f 262144\n", script.index('cd "$code"\n'))
-assert trace_start < script.index("exec /usr/bin/ktrace", trace_start) < script.index(
+assert trace_start < script.index("exec /bin/timeout", trace_start) < script.index(
     "/bin/sh -c 'ulimit -f 262144;", trace_start)
 assert script.index("seed=$code/.six-installed-manifest") < script.index("xvfb= steam=")
 assert script.index("runtime=$code/ubuntu12_32/steam-runtime") < script.index("xvfb= steam=")
+dump_start = script.index("dump_evidence()\n")
+dump_end = script.index("\n}\n", dump_start) + 3
+dump = script[dump_start:dump_end]
+assert 'test "$dumped" = 0 || return 0\n  dumped=1\n' in dump
+assert dump.count('SIX_STEAM_TRACE_BEGIN') == script.count('SIX_STEAM_TRACE_BEGIN') == 1
+trap = script[script.index("trap 'exit_status="):script.index("' EXIT\n")]
+assert trap.index("dump_evidence") < trap.index('wait "$steam"')
+assert 'trap - EXIT' in trap and 'exit "$exit_status"' in trap
+stop = script[script.index("printf 'SIX_STEAM_SCREEN_END"):]
+assert stop.index("dump_evidence\n") < stop.index('kill "$steam"') < stop.index('wait "$steam"')
+assert 'case "$status" in 0|143) ;; *) exit "$status";; esac' in stop
+assert "--foreground" not in script and "--preserve-status" not in script
+assert "SIX_STEAM_CLIENT_STARTED" not in script
+portable_dump = dump.replace('/usr/bin/ktrace', 'trace_stop')
+portable_dump = portable_dump.replace("/usr/bin/stat -f '%z'", "/usr/bin/stat -c '%s'")
+portable_dump = portable_dump.replace('/bin/timeout --kill-after=2 20 /usr/bin/kdump',
+                                      'trace_decode')
+for fault in (None, "trace-stop", "trace-size"):
+    with tempfile.TemporaryDirectory(prefix="six-steam-evidence-") as temporary:
+        work = Path(temporary)
+        logs = work / "logs"
+        logs.mkdir()
+        (logs / "client-console.log").write_bytes(b"A" * 131080)
+        (logs / "bootstrap_log.txt").write_text("bootstrap evidence\n")
+        (logs / "console_log.txt").symlink_to(logs / "bootstrap_log.txt")
+        with (logs / "client.ktrace").open("wb") as stream:
+            stream.truncate(134217729 if fault == "trace-size" else 100)
+        stub = ('trace_stop() { printf "STOP_CALLED\\n"; return "$stop_status"; }\n'
+                'trace_decode() { printf "DECODE_CALLED\\n"; }\n')
+        command = stub + portable_dump + (
+            'dumped=0\nstatus=0\ndump_evidence || status=$?\n'
+            'dump_evidence\nexit "$status"\n')
+        result = subprocess.run(["sh", "-eu", "-c", command], capture_output=True,
+                                env=dict(os.environ, state=str(work),
+                                         stop_status="1" if fault == "trace-stop" else "0"))
+        assert (result.returncode == 0) == (fault is None), (fault, result.stderr)
+        assert result.stdout.count(b"STOP_CALLED\n") == 1
+        assert result.stdout.count(b"SIX_STEAM_LOG_BEGIN") == 2
+        assert b"A" * 131072 in result.stdout and b"A" * 131073 not in result.stdout
+        assert b"path=" + str(logs / "console_log.txt").encode() not in result.stdout
+        assert (b"DECODE_CALLED\n" in result.stdout) == (fault is None)
+        assert result.stdout.count(b"SIX_STEAM_TRACE_BEGIN") == (1 if fault is None else 0)
+print("SIX_STEAM_EVIDENCE_TEST_OK positive=1 negatives=2 "
+      "scope=extracted-shell mocked-tracing reaper=not-tested")
+harness = (root / "tools/six/tpm/measured-boot-positive.sh").read_text()
+assert '\tboot_timeout=120\n\tif [ "$second_serial" = 1 ]; then' in harness
+assert '-net none -device e1000e\n\t\tboot_timeout=240\n\tfi' in harness
+assert 'timeout --signal=TERM --kill-after=10 "$boot_timeout"' in harness
+subprocess.run(["sh", "-n"], input=harness.encode("ascii"), check=True)
 runtime_start = script.index("runtime=$code/ubuntu12_32/steam-runtime\n")
 runtime_end = script.index("export SSL_CERT_FILE=", runtime_start)
 runtime_script = script[runtime_start:runtime_end]
@@ -327,7 +384,7 @@ for fault in (None, "existing", "seed-missing", "seed-link", "seed-mode",
 print("SIX_STEAM_INSTALL_DIRECTORIES_OK positive=2 negatives=13 "
       "scope=host-pathnames-receipt ownership=not-tested")
 start = script.index("seed=$code/.six-installed-manifest\n")
-seed_script = script[start:script.index("xvfb= steam=\n", start)]
+seed_script = script[start:script.index("xvfb= steam= dumped=0\n", start)]
 # Translate BSD utilities; the guest run must prove root ownership itself.
 portable = seed_script.replace("/usr/bin/stat -f '%u %g %Lp'", "/usr/bin/stat -c '%u %g %a'")
 portable = portable.replace("/usr/bin/stat -f '%z'", "/usr/bin/stat -c '%s'")

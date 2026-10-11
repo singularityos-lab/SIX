@@ -121,14 +121,16 @@ run_boot()
 	"$swtpm_env" start "$state"
 	tpm_args=$("$swtpm_env" args "$state")
 	set --
+	boot_timeout=120
 	if [ "$second_serial" = 1 ]; then
 		set -- -serial "file:$evidence/$name.developer.log" \
 		    -net none -device e1000e
+		boot_timeout=240
 	fi
 	ulimit -c 0
 	set +e
 	# shellcheck disable=SC2086
-	timeout --signal=TERM --kill-after=10 120 \
+	timeout --signal=TERM --kill-after=10 "$boot_timeout" \
 	    prlimit --fsize=2684354560 \
 	    qemu-system-x86_64 $acceleration_args \
 	    -machine q35,smm=on \

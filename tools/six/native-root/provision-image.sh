@@ -152,7 +152,7 @@ prepare_linux_mountpoint()
 
 prepare_steam_state()
 {
-	local directory name bundle digest
+	local directory name bundle digest code seed bytes
 
 	test "$gate_mode" = launch-root
 	test "${boot_linux_prepare:-0}" = 1
@@ -162,6 +162,29 @@ prepare_steam_state()
 		test -d "$root/$directory"
 		test ! -L "$root/$directory"
 	done
+	code=$root/home/steam/.steam/steam
+	seed=$code/.six-installed-manifest
+	test -f "$seed"
+	test ! -L "$seed"
+	test "$(/usr/bin/stat -f '%u %g %Lp' "$seed")" = '0 0 444'
+	bytes=$(/usr/bin/stat -f '%z' "$seed")
+	test "$bytes" -gt 0
+	test "$bytes" -le 4194304
+	for name in public/html resource/streaming_client; do
+		test "$(/usr/bin/grep -Ec "^$name/,-1;[0-9]+;0$" "$seed")" = 1
+		test -d "$code/${name%/*}"
+		test ! -L "$code/${name%/*}"
+		directory=$code/$name
+		test ! -L "$directory"
+		if [ -e "$directory" ]; then
+			test -d "$directory"
+		else
+			/bin/mkdir "$directory"
+			/usr/sbin/chown 0:0 "$directory"
+			/bin/chmod 0755 "$directory"
+		fi
+	done
+	printf 'SIX_STEAM_INSTALL_DIRECTORIES_PREPARED count=2 runtime=not-tested\n'
 	for directory in compat/linux/etc/ssl compat/linux/etc/ssl/certs; do
 		test ! -L "$root/$directory"
 		if [ -e "$root/$directory" ]; then

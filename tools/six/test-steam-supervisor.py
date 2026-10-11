@@ -94,6 +94,10 @@ for command in (
     'test "${boot_linux_prepare:-0}" = 1',
     'test -n "${runtime_inventory_sha256:-}"',
     'test ! -L "$root/$directory"',
+    'for name in public/html resource/streaming_client; do',
+    'test "$(/usr/bin/grep -Ec "^$name/,-1;[0-9]+;0$" "$seed")" = 1',
+    'test -d "$code/${name%/*}"',
+    'test ! -L "$code/${name%/*}"',
     'test -f "$bundle"',
     'test ! -L "$bundle"',
     "test \"$(/usr/bin/stat -f '%u %g %Lp' \"$bundle\")\" = '0 0 444'",
@@ -148,6 +152,73 @@ for fault in (None, "existing", "parent-file", "parent-link", "leaf-file", "leaf
             assert (ssl if fault == "parent-file" else certs).read_bytes() == b"sentinel"
 print("SIX_STEAM_CA_CONTAINERS_OK positive=2 negatives=4 "
       "scope=host-pathnames ownership=not-tested")
+start = prepare.index("\tcode=$root/home/steam/.steam/steam\n")
+directories = prepare[start:prepare.index("\tfor directory in compat/linux/etc/ssl ", start)]
+portable = directories.replace("/usr/bin/stat -f '%u %g %Lp'", "/usr/bin/stat -c '%u %g %a'")
+portable = portable.replace("/usr/bin/stat -f '%z'", "/usr/bin/stat -c '%s'")
+portable = portable.replace("'0 0 444'", f"'{os.getuid()} {os.getgid()} 444'")
+portable = portable.replace('/usr/sbin/chown 0:0', 'true')
+names = ("public/html", "resource/streaming_client")
+for fault in (None, "existing", "seed-missing", "seed-link", "seed-mode",
+              "seed-empty", "seed-large", "missing-record", "duplicate-record",
+              "bad-record", "parent-file", "parent-link", "parent-missing",
+              "leaf-file", "leaf-link"):
+    with tempfile.TemporaryDirectory(prefix="six-steam-directories-") as temporary:
+        work = Path(temporary)
+        code = work / "home/steam/.steam/steam"
+        code.mkdir(parents=True)
+        outside = work / "outside"
+        outside.mkdir()
+        sentinel = outside / "sentinel"
+        sentinel.write_bytes(b"untouched")
+        for name in names:
+            (code / name).parent.mkdir(exist_ok=True)
+        seed = code / ".six-installed-manifest"
+        records = "".join(f"{name}/,-1;1786566332;0\n" for name in names)
+        if fault == "missing-record":
+            records = records.splitlines(keepends=True)[0]
+        elif fault == "duplicate-record":
+            records += records.splitlines(keepends=True)[0]
+        elif fault == "bad-record":
+            records = records.replace(",-1;", ",0;")
+        if fault == "seed-link":
+            seed.symlink_to(sentinel)
+        elif fault != "seed-missing":
+            seed.write_text("" if fault == "seed-empty" else records)
+            if fault == "seed-large":
+                with seed.open("r+b") as stream:
+                    stream.truncate(4194305)
+            seed.chmod(0o600 if fault == "seed-mode" else 0o444)
+        leaf = code / names[1]
+        parent = leaf.parent
+        if fault in ("parent-file", "parent-link", "parent-missing"):
+            parent.rmdir()
+            if fault == "parent-file":
+                parent.write_bytes(b"untouched")
+            elif fault == "parent-link":
+                parent.symlink_to(outside, target_is_directory=True)
+        elif fault == "leaf-file":
+            leaf.write_bytes(b"untouched")
+        elif fault == "leaf-link":
+            leaf.symlink_to(outside, target_is_directory=True)
+        elif fault == "existing":
+            leaf.mkdir()
+            (leaf / "sentinel").write_bytes(b"untouched")
+        result = subprocess.run(["sh", "-eu", "-c", portable], capture_output=True,
+                                env=dict(os.environ, root=str(work)))
+        assert (result.returncode == 0) == (fault in (None, "existing")), fault
+        assert sentinel.read_bytes() == b"untouched" and len(list(outside.iterdir())) == 1
+        if result.returncode == 0:
+            assert all((code / name).is_dir() for name in names)
+            assert b"SIX_STEAM_INSTALL_DIRECTORIES_PREPARED count=2" in result.stdout
+        if fault == "existing":
+            assert (leaf / "sentinel").read_bytes() == b"untouched"
+        elif fault in ("parent-file", "leaf-file"):
+            assert (parent if fault == "parent-file" else leaf).read_bytes() == b"untouched"
+        elif fault in ("parent-link", "leaf-link"):
+            assert (parent if fault == "parent-link" else leaf).is_symlink()
+print("SIX_STEAM_INSTALL_DIRECTORIES_OK positive=2 negatives=13 "
+      "scope=host-pathnames-receipt ownership=not-tested")
 start = script.index("seed=$code/.six-installed-manifest\n")
 seed_script = script[start:script.index("xvfb= steam=\n", start)]
 # Translate BSD utilities; the guest run must prove root ownership itself.

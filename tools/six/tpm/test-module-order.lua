@@ -13,7 +13,9 @@ local expected = "load fdescfs,load linprocfs,load linsysfs,load linux,load tmpf
 local function run(text, order, setup, fail)
 	local commands = {}
 	local env = {}
-	local sandbox = setmetatable({}, {__index = _G})
+	local sandbox = setmetatable({}, {__index = function(_, name)
+		if name ~= "table" then return _G[name] end
+	end})
 	sandbox.loader = {
 		getenv = function(key) return env[key] end,
 		printc = function() end,
@@ -54,7 +56,10 @@ for shift = 0, #names - 1 do
 	assert(ok and commands == expected, "module order depends on table iteration")
 end
 
-local mutant, count = source:gsub("table%.sort%(names%)", "", 1)
+local mutant, count = source:gsub(
+	"\t\twhile position > 1 and name < names%[position %- 1%] do\n" ..
+	"\t\t\tnames%[position%] = names%[position %- 1%]\n" ..
+	"\t\t\tposition = position %- 1\n\t\tend\n", "", 1)
 assert(count == 1, "module sort is absent or ambiguous")
 local _, unordered = run(mutant, {"tmpfs", "linux", "linsysfs", "linprocfs", "fdescfs"})
 assert(unordered ~= expected, "test does not detect an unordered loader")
@@ -84,4 +89,5 @@ assert(not ok and commands == "load fdescfs,load linprocfs,load linsysfs," ..
 	"load linux,linux-error,load tmpfs")
 
 print("SIX_LOADER_MODULE_ORDER_OK permutations=5 unordered=denied " ..
-	"blacklist=preserved force=preserved callbacks=preserved proof=host-mocked")
+	"blacklist=preserved force=preserved callbacks=preserved " ..
+	"table_library=absent proof=host-mocked")

@@ -379,11 +379,15 @@ local function loadModule(mod, silent)
 	local blacklist = getBlacklist()
 	local pstatus
 	local names = {}
-	for name in pairs(mod) do
-		names[#names + 1] = name
-	end
 	-- VE_MUST measurements depend on module load order.
-	table.sort(names)
+	for name in pairs(mod) do
+		local position = #names + 1
+		while position > 1 and name < names[position - 1] do
+			names[position] = names[position - 1]
+			position = position - 1
+		end
+		names[position] = name
+	end
 	for _, k in ipairs(names) do
 		local v = mod[k]
 		if v ~= nil and v.load ~= nil and v.load:lower() == "yes" then

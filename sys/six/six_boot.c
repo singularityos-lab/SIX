@@ -2,6 +2,8 @@
  * SPDX-License-Identifier: MPL-2.0
  */
 
+#include "opt_six.h"
+
 #include <sys/param.h>
 #include <sys/errno.h>
 #include <sys/eventhandler.h>
@@ -101,6 +103,7 @@ six_boot_mountpoint(const char *path, struct vnode **vpp)
 			return (error);
 		NDFREE_PNBUF(&nd);
 		vp = nd.ni_vp;
+		VATTR_NULL(&attr);
 		error = VOP_GETATTR(vp, &attr, curthread->td_ucred);
 		if (error == 0 && (vp->v_type != VDIR || attr.va_uid != 0))
 			error = EAUTH;
@@ -126,6 +129,16 @@ six_boot_mountpoint(const char *path, struct vnode **vpp)
 			VI_UNLOCK(vp);
 		}
 		if (error != 0 || end != length) {
+#ifdef SIX_DEVELOPMENT_NATIVE
+			if (error == EAUTH)
+				printf("SIX_BOOT_LINUX_POINT_ERROR path=%s "
+				    "prefix=%zu uid=%u mode=%o type=%u readonly=%u "
+				    "root=%u fs=%s\n", path, end, attr.va_uid,
+				    attr.va_mode, vp->v_type,
+				    (vp->v_mount->mnt_flag & MNT_RDONLY) != 0,
+				    vp->v_mount == rootvnode->v_mount,
+				    vp->v_mount->mnt_stat.f_fstypename);
+#endif
 			vput(vp);
 			if (error != 0)
 				return (error);
@@ -197,6 +210,10 @@ six_boot_mount_worker(void *context, int pending __unused)
 	if ((curthread->td_proc->p_flag & P_KPROC) == 0 ||
 	    curthread->td_ucred->cr_uid != 0 ||
 	    mac_six_cred_managed(curthread->td_ucred)) {
+#ifdef SIX_DEVELOPMENT_NATIVE
+		printf("SIX_BOOT_LINUX_ERROR stage=worker-identity error=%d\n",
+		    EAUTH);
+#endif
 		request->error = EAUTH;
 		return;
 	}
@@ -215,12 +232,21 @@ six_boot_mount_worker(void *context, int pending __unused)
 		types[i] = vfs_byname(six_linux_mounts[i].type);
 		if (types[i] == NULL) {
 			error = ENODEV;
+#ifdef SIX_DEVELOPMENT_NATIVE
+			printf("SIX_BOOT_LINUX_ERROR stage=vfs-type path=%s "
+			    "error=%d\n", six_linux_mounts[i].path, error);
+#endif
 			goto unwind;
 		}
 		error = six_boot_mountpoint(six_linux_mounts[i].path,
 		    &six_boot_covered[i]);
-		if (error != 0)
+		if (error != 0) {
+#ifdef SIX_DEVELOPMENT_NATIVE
+			printf("SIX_BOOT_LINUX_ERROR stage=mountpoint path=%s "
+			    "error=%d\n", six_linux_mounts[i].path, error);
+#endif
 			goto unwind;
+		}
 	}
 	for (i = 0; i < nitems(six_linux_mounts); i++) {
 		args = mount_arg(NULL, "fstype", six_linux_mounts[i].type, -1);
@@ -237,8 +263,13 @@ six_boot_mount_worker(void *context, int pending __unused)
 		}
 		error = kernel_mount(args, six_linux_mounts[i].flags |
 		    MNT_NOSUID | MNT_NOEXEC | MNT_NOCOVER);
-		if (error != 0)
+		if (error != 0) {
+#ifdef SIX_DEVELOPMENT_NATIVE
+			printf("SIX_BOOT_LINUX_ERROR stage=mount path=%s "
+			    "error=%d\n", six_linux_mounts[i].path, error);
+#endif
 			goto unwind;
+		}
 		VI_LOCK(six_boot_covered[i]);
 		mp = six_boot_covered[i]->v_mountedhere;
 		if (mp != NULL)
@@ -255,8 +286,12 @@ six_boot_mount_worker(void *context, int pending __unused)
 	six_boot_generation = request->generation;
 	six_boot_epoch = request->epoch;
 	error = six_boot_graph_check(request);
-	if (error != 0)
+	if (error != 0) {
+#ifdef SIX_DEVELOPMENT_NATIVE
+		printf("SIX_BOOT_LINUX_ERROR stage=graph error=%d\n", error);
+#endif
 		goto unwind;
+	}
 	six_boot_ready = true;
 	goto release_types;
 unwind:

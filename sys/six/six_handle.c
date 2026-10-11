@@ -8161,6 +8161,8 @@ sys_six_boot_linux_prepare(struct thread *td,
 	if (error == 0)
 		printf("SIX_BOOT_LINUX_PREPARE_OK volumes=5 noexec=1 nosuid=1 "
 		    "temporary=bounded caller=native-launch-root\n");
+	else
+		printf("SIX_BOOT_LINUX_PREPARE_ERROR error=%d\n", error);
 #endif
 out:
 	mac_six_effect_guard_exit(&guard);

@@ -25,6 +25,12 @@ minimum_kb=$((20 * 1024 * 1024))
 success_marker=${SIX_TPM_SUCCESS_MARKER:-SIX_NATIVE_ROOT_OK generation=2 authority=handles identity=preserved power=capability personality=six_sysent}
 positive_pcr_mode=${SIX_TPM_POSITIVE_PCR_MODE:-observe}
 allow_tcg=${SIX_ALLOW_TCG:-0}
+second_serial=${SIX_TPM_SECOND_SERIAL:-0}
+case "$second_serial" in
+0) ;;
+1) test "$target_mode" = launch-root ;;
+*) echo "SIX_TPM_SECOND_SERIAL must be 0 or 1" >&2; exit 2 ;;
+esac
 compat_exit=0
 case "$target_mode" in
 compat-launch|linux-launch|linux32-launch)
@@ -60,7 +66,7 @@ observe|unseal-proof) ;;
 	;;
 esac
 
-for command_name in awk cmp cp df dirname grep mkdir python3 qemu-img \
+for command_name in awk cmp cp df dirname grep mkdir prlimit python3 qemu-img \
     qemu-system-x86_64 realpath sed sha256sum sort timeout \
     tpm2_pcrread tpm2_readpublic tr; do
 	command -v "$command_name" >/dev/null 2>&1 || {
@@ -114,9 +120,16 @@ run_boot()
 	qemu-img create -q -f qcow2 -F qcow2 -b "$target" "$disk"
 	"$swtpm_env" start "$state"
 	tpm_args=$("$swtpm_env" args "$state")
+	set --
+	if [ "$second_serial" = 1 ]; then
+		set -- -serial "file:$evidence/$name.developer.log" \
+		    -net none -device e1000e
+	fi
+	ulimit -c 0
 	set +e
 	# shellcheck disable=SC2086
 	timeout --signal=TERM --kill-after=10 120 \
+	    prlimit --fsize=2684354560 \
 	    qemu-system-x86_64 $acceleration_args \
 	    -machine q35,smm=on \
 	    -global driver=cfi.pflash01,property=secure,value=on \
@@ -124,7 +137,7 @@ run_boot()
 	    -drive "if=pflash,format=raw,unit=0,readonly=on,file=$code" \
 	    -drive "if=pflash,format=raw,unit=1,file=$vars" \
 	    -drive "if=virtio,format=qcow2,file=$disk" \
-	    $tpm_args -display none -serial stdio -monitor none -no-reboot \
+	    $tpm_args -display none -serial stdio "$@" -monitor none -no-reboot \
 	    > "$log" 2>&1
 	boot_status=$?
 	set -e

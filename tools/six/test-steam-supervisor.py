@@ -29,7 +29,10 @@ for command in (
     'kill -0 "$steam"',
     "/usr/local/bin/xwininfo -root -tree",
     '/usr/local/bin/xwd -root -silent -out "$state/screen.xwd"',
-    '/usr/bin/b64encode "$state/screen.xwd" screen.xwd',
+    '/usr/bin/gzip -c "$state/screen.xwd" >"$state/screen.xwd.gz"',
+    '/usr/bin/b64encode "$state/screen.xwd.gz" screen.xwd.gz',
+    '>"$state/logs/xvfb-console.log" 2>&1 &',
+    '>"$state/logs/client-console.log" 2>&1 &',
 ):
     assert command in script, command
 
@@ -44,6 +47,18 @@ assert ".sdd_gid = 68" in source
 assert "domain.sdi_used[SIX_DOMAIN_RESOURCE_TASK] != 0" in source
 assert "domain.sdi_used[SIX_DOMAIN_RESOURCE_MEMORY] != 0" in source
 assert source.count("SIX_DEVELOPER_STEAM") == 5
+
+driver = root / "tools/six/run-native-root-image.sh"
+for variables in (
+    {"SIX_GATE_SCOPE": "full", "SIX_DEVELOPER_TARGET": "steam"},
+    {"SIX_GATE_SCOPE": "developer", "SIX_DEVELOPER_TARGET": "steam",
+     "SIX_DEVELOPER_BOOT_LINUX": "0"},
+    {"SIX_GATE_SCOPE": "developer", "SIX_DEVELOPER_TARGET": "steam",
+     "SIX_DEVELOPER_BOOT_LINUX": "1", "SIX_DEVELOPER_RUNTIME": "relative"},
+):
+    result = subprocess.run(["sh", str(driver), "steam-invalid-input"],
+                            env=variables, capture_output=True)
+    assert result.returncode != 0, variables
 
 print("SIX_STEAM_SUPERVISOR_SOURCE_OK scope=packed-argv-and-shell-syntax "
       "runtime=not-tested")

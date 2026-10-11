@@ -6,6 +6,8 @@ media=/mnt/six-media
 root=/mnt/six-native-root
 efi=/mnt/six-native-efi
 target=vtbd1
+root_device=/dev/gpt/six-root
+efi_device=/dev/gpt/six-efi
 
 for artifact in boot/SIX/kernel boot/loader.efi boot/manifest \
     boot/manifest.sig boot/manifest.certs boot-tree.sha256 \
@@ -17,6 +19,21 @@ done
 
 . "$media/image-inputs"
 
+if [ -n "${runtime_inventory_sha256:-}" ]; then
+	test "$gate_mode" = launch-root
+	test "${boot_linux_prepare:-0}" = 1
+	test "${target_layout:-}" = cloud-ufs-p5-efi-p2
+	test -f "$media/runtime-elf.inventory"
+	test ! -L "$media/runtime-elf.inventory"
+	test "$(/sbin/sha256 -q "$media/runtime-elf.inventory")" = \
+	    "$runtime_inventory_sha256"
+	test "$(/sbin/gpart show -p "$target" | \
+	    /usr/bin/awk '$4 == "freebsd-ufs" { print $3 }')" = vtbd1p5
+	test "$(/sbin/gpart show -p "$target" | \
+	    /usr/bin/awk '$4 == "efi" { print $3 }')" = vtbd1p2
+	root_device=/dev/vtbd1p5
+	efi_device=/dev/vtbd1p2
+fi
 if [ -n "${developer_image_sha256:-}" ]; then
 	test "$gate_mode" = launch-root
 	test -f "$media/developer-image"
@@ -96,6 +113,23 @@ verify_boot_links()
 	done < "$media/boot-tree.links"
 }
 
+verify_runtime()
+{
+	local relative expected extra count
+
+	count=0
+	while read -r relative expected extra; do
+		test -z "$extra"
+		test -f "$root$relative"
+		test ! -L "$root$relative"
+		test "sha256=$(/sbin/sha256 -q "$root$relative")" = "$expected"
+		count=$((count + 1))
+	done < "$media/runtime-elf.inventory"
+	test "$count" -gt 0
+	test "$count" -le 8192
+	printf 'SIX_DEVELOPER_RUNTIME_FILES_OK count=%s\n' "$count"
+}
+
 test "$(/sbin/sha256 -q "$media/boot/SIX/kernel")" = "$kernel_sha256"
 test "$(/sbin/sha256 -q "$media/kernel-stage.sha256")" = \
     "$kernel_stage_manifest_sha256"
@@ -126,11 +160,18 @@ verify_boot_links "$media/boot"
 
 test "$(/usr/sbin/diskinfo "/dev/$target" | \
     /usr/bin/awk '{ print $3 }')" = "$target_size_bytes"
-/sbin/fsck_ufs -p /dev/gpt/six-root
-/sbin/fsck_msdosfs -p /dev/gpt/six-efi
+/sbin/fsck_ufs -p "$root_device"
+/sbin/fsck_msdosfs -p "$efi_device"
 /bin/mkdir -p "$root" "$efi"
-/sbin/mount -t ufs /dev/gpt/six-root "$root"
-/sbin/mount_msdosfs /dev/gpt/six-efi "$efi"
+if [ -n "${runtime_inventory_sha256:-}" ]; then
+	/sbin/mount -r -o nosuid,noexec -t ufs "$root_device" "$root"
+	verify_runtime
+	/sbin/umount "$root"
+	/sbin/gpart modify -i 5 -l six-root "$target"
+	/sbin/gpart modify -i 2 -l six-efi "$target"
+fi
+/sbin/mount -t ufs "$root_device" "$root"
+/sbin/mount_msdosfs "$efi_device" "$efi"
 
 /bin/mkdir -p "$root/.attribute/system"
 if [ ! -e "$root/.attribute/system/six" ]; then
@@ -260,12 +301,15 @@ test "$(/sbin/sha256 -q "$root/boot/six.manifest")" = \
 module_count=$(/usr/bin/find "$root/boot/SIX" -type f -name '*.ko' | \
     /usr/bin/wc -l | /usr/bin/tr -d ' ')
 test "$module_count" = "$kernel_module_count"
+if [ -n "${runtime_inventory_sha256:-}" ]; then
+	verify_runtime
+fi
 
 /bin/sync
 /sbin/umount "$efi"
 /sbin/umount "$root"
-/sbin/fsck_ufs -fy /dev/gpt/six-root
-/sbin/fsck_msdosfs -p /dev/gpt/six-efi
+/sbin/fsck_ufs -fy "$root_device"
+/sbin/fsck_msdosfs -p "$efi_device"
 
 /usr/sbin/sysrc six_native_root_provision_enable=NO >/dev/null
 test "$(/usr/sbin/sysrc -n six_native_root_provision_enable)" = NO

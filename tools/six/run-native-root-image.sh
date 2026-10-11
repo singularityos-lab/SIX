@@ -56,7 +56,11 @@ gate_scope=${SIX_GATE_SCOPE:-full}
 developer_target=${SIX_DEVELOPER_TARGET:-bsd}
 developer_runtime=${SIX_DEVELOPER_RUNTIME:-}
 developer_dynamic=0
+developer_complete=0
 case "$developer_target" in
+	steam)
+		developer_complete=1
+		;;
 	linuxdynamic32)
 		developer_dynamic=1
 		linux_runtime_bits=32
@@ -84,12 +88,13 @@ case "$boot_linux" in
 esac
 if [ "$boot_linux" -eq 1 ] &&
     { [ "$gate_scope" != developer ] ||
-    { [ "$developer_target" != bsd ] && [ "$developer_dynamic" -ne 1 ]; }; }; then
-	echo "the boot Linux probe requires a BSD or dynamic Linux developer gate" >&2
+    { [ "$developer_target" != bsd ] && [ "$developer_dynamic" -ne 1 ] &&
+    [ "$developer_complete" -ne 1 ]; }; }; then
+	echo "the boot Linux probe requires a BSD, dynamic Linux or Steam developer gate" >&2
 	exit 2
 fi
 case "$developer_target" in
-	bsd|linux32|linux64|linuxdynamic32|linuxdynamic64)
+	bsd|linux32|linux64|linuxdynamic32|linuxdynamic64|steam)
 		;;
 	*)
 		echo "invalid SIX_DEVELOPER_TARGET" >&2
@@ -100,18 +105,18 @@ if [ "$gate_scope" != developer ] && [ "$developer_target" != bsd ]; then
 	echo "a developer target requires the developer gate scope" >&2
 	exit 2
 fi
-if [ "$developer_dynamic" -eq 1 ]; then
+if [ "$developer_dynamic" -eq 1 ] || [ "$developer_complete" -eq 1 ]; then
 	test "$boot_linux" = 1
 	case "$developer_runtime" in
 	/*)
 		;;
 	*)
-		echo "dynamic Linux requires an absolute runtime directory" >&2
+		echo "external runtime requires an absolute runtime directory" >&2
 		exit 2
 		;;
 	esac
 elif [ -n "$developer_runtime" ]; then
-	echo "runtime inputs require a dynamic Linux target" >&2
+	echo "runtime inputs require a dynamic Linux or Steam target" >&2
 	exit 2
 fi
 measured_boot=$root/tools/six/tpm/measured-boot-positive.sh
@@ -589,6 +594,11 @@ if [ "$gate_scope" = developer ]; then
 	developer_manifest_key=developer_linux_target_sha256
 	developer_binary=developer-linux-target
 	case "$developer_target" in
+	steam)
+		developer_personality=2
+		native_root_manifest_key=native_developer_steam_sha256
+		cp "$native_artifacts/native-developer-steam" "$inputs/native-root"
+		;;
 	bsd)
 		developer_personality=2
 		native_root_manifest_key=native_developer_spawn_sha256
@@ -615,7 +625,28 @@ if [ "$gate_scope" = developer ]; then
 		developer_binary=developer-boot-target
 		cp "$native_artifacts/native-developer-boot-linux" "$inputs/native-root"
 	fi
-	if [ "$developer_dynamic" -eq 1 ]; then
+	if [ "$developer_complete" -eq 1 ]; then
+		for name in runtime.manifest runtime-elf.inventory; do
+			test -f "$developer_runtime/$name"
+			test ! -L "$developer_runtime/$name"
+		done
+		cp "$developer_runtime/runtime.manifest" "$inputs/runtime.manifest"
+		cp "$developer_runtime/runtime-elf.inventory" "$inputs/runtime-elf.inventory"
+		runtime_inventory_sha256=$(manifest_value "$inputs/runtime.manifest" inventory_sha256)
+		test "$(sha256sum "$inputs/runtime-elf.inventory" | awk '{ print $1 }')" = "$runtime_inventory_sha256"
+		test "$(manifest_value "$inputs/runtime.manifest" target_base_sha256)" = \
+		    "$(sha256sum "$target_base" | awk '{ print $1 }')"
+		test "$(manifest_value "$inputs/runtime.manifest" target_size_bytes)" = \
+		    "$(manifest_value "$target_inputs" target_size_bytes)"
+		test "$(manifest_value "$inputs/runtime.manifest" target_layout)" = cloud-ufs-p5-efi-p2
+		test -f "$world_stage/bin/sh"
+		test ! -L "$world_stage/bin/sh"
+		cp "$world_stage/bin/sh" "$inputs/developer-target"
+		readelf -h "$inputs/developer-target" | grep -Fq 'Advanced Micro Devices X86-64'
+		readelf -h "$inputs/developer-target" | grep -Fq 'FreeBSD'
+		readelf -l "$inputs/developer-target" | grep -Fq \
+		    '[Requesting program interpreter: /libexec/ld-elf.so.1]'
+	elif [ "$developer_dynamic" -eq 1 ]; then
 		for name in entry interpreter libc; do
 			test -f "$developer_runtime/$name"
 			test ! -L "$developer_runtime/$name"
@@ -705,6 +736,10 @@ if [ "$gate_scope" = developer ]; then
 	    "$inputs/boot/loader.conf.local"
 	grep -Fxq 'vfs.six.development_root_rw="0"' \
 	    "$inputs/boot/loader.conf.local"
+fi
+if [ "$developer_complete" -eq 1 ]; then
+	printf '%s\n' 'hint.uart.1.at="isa"' 'hint.uart.1.port="0x2f8"' \
+	    'hint.uart.1.irq="3"' >> "$inputs/boot/loader.conf.local"
 fi
 if [ "$boot_linux" -eq 1 ]; then
 	readelf -sW "$inputs/boot/SIX/kernel" > "$inputs/kernel.symbols"
@@ -898,7 +933,13 @@ compat_signed=$run_dir/signed-compatibility
 restricted_signed=$run_dir/signed-power-restricted
 revoked_signed=$run_dir/signed-power-revoked
 closed_signed=$run_dir/signed-power-closed
-if [ "$gate_scope" = developer ] && [ "$developer_dynamic" -eq 1 ]; then
+if [ "$developer_complete" -eq 1 ]; then
+	"$root/tools/six/sign-launch-manifest.sh" "$inputs/native-root" \
+	    /usr/local/libexec/six-native-root "$signing_key" \
+	    "$inputs/signer.certs" "$positive_signed" developer-runtime-launch \
+	    "$inputs/developer-target" /usr/local/libexec/six-developer-target \
+	    "$inputs/runtime-elf.inventory" "$runtime_inventory_sha256"
+elif [ "$gate_scope" = developer ] && [ "$developer_dynamic" -eq 1 ]; then
 	"$root/tools/six/sign-launch-manifest.sh" "$inputs/native-root" \
 	    /usr/local/libexec/six-native-root "$signing_key" \
 	    "$inputs/signer.certs" "$positive_signed" developer-dynamic-launch \
@@ -1012,6 +1053,13 @@ fi
 
 cp "$native_dir/image-user-data" "$run_dir/user-data"
 cp "$native_dir/image-meta-data" "$run_dir/meta-data"
+provision_local=$native_dir/image-provision.local
+if [ "$developer_complete" -eq 1 ]; then
+	sed -i 's#/dev/cd0#/dev/vtbd2#g' "$run_dir/user-data"
+	sed 's#/dev/cd0#/dev/vtbd2#g' "$native_dir/image-provision.local" \
+	    > "$inputs/image-provision.local"
+	provision_local=$inputs/image-provision.local
+fi
 cp /usr/share/OVMF/OVMF_CODE_4M.fd "$run_dir/OVMF_CODE_4M.fd"
 cp /usr/share/OVMF/OVMF_VARS_4M.fd "$run_dir/OVMF_VARS_4M.template.fd"
 cp "$secure_ovmf_code" "$run_dir/OVMF_CODE_4M.secboot.fd"
@@ -1060,6 +1108,10 @@ write_mode_inputs()
 		if [ "$gate_scope" = developer ] && [ "$mode" = launch-root ]; then
 			printf 'developer_image_sha256=%s\n' "$developer_target_sha256"
 			printf 'boot_linux_prepare=%s\n' "$boot_linux"
+			if [ "$developer_complete" -eq 1 ]; then
+				printf 'runtime_inventory_sha256=%s\n' "$runtime_inventory_sha256"
+				printf '%s\n' 'target_layout=cloud-ufs-p5-efi-p2'
+			fi
 			if [ "$developer_dynamic" -eq 1 ]; then
 				printf 'linux_runtime_bits=%s\n' "$linux_runtime_bits"
 				printf 'linux_interpreter_sha256=%s\n' "$linux_interpreter_sha256"
@@ -1105,6 +1157,9 @@ build_payload()
 	sxi_grafts=
 	if [ "$gate_scope" = developer ] && [ "$mode" = launch-root ]; then
 		compat_graft="developer-image=$inputs/developer-target"
+		if [ "$developer_complete" -eq 1 ]; then
+			compat_graft="$compat_graft runtime-elf.inventory=$inputs/runtime-elf.inventory"
+		fi
 		if [ "$developer_dynamic" -eq 1 ]; then
 			compat_graft="$compat_graft linux-interpreter=$inputs/linux-interpreter"
 			compat_graft="$compat_graft linux-libc=$inputs/linux-libc"
@@ -1143,7 +1198,7 @@ build_payload()
 	    "six.manifest.certs=$signed/six.manifest.certs" \
 	    "six-launch-manifest.inputs=$signed/six-launch-manifest.inputs" \
 	    "image-inputs=$mode_inputs" \
-	    "image-provision.local=$native_dir/image-provision.local" \
+	    "image-provision.local=$provision_local" \
 	    "provision-image.sh=$native_dir/provision-image.sh"
 }
 
@@ -1218,12 +1273,16 @@ builder_template=$run_dir/builder-template.qcow2
 qemu-img create -q -f qcow2 -F qcow2 -b "$prepared_base" \
     "$builder_template"
 cp "$run_dir/OVMF_VARS_4M.template.fd" "$run_dir/setup-vars.fd"
+payload_drive='format=raw,media=cdrom,readonly=on'
+if [ "$developer_complete" -eq 1 ]; then
+	payload_drive='if=virtio,format=raw,readonly=on'
+fi
 run_vm "$run_dir/setup.status" "$run_dir/setup.log" 180 builder \
     -drive "if=pflash,format=raw,unit=0,readonly=on,file=$run_dir/OVMF_CODE_4M.fd" \
     -drive "if=pflash,format=raw,unit=1,file=$run_dir/setup-vars.fd" \
     -drive "if=virtio,format=qcow2,file=$builder_template" \
     -drive "if=virtio,format=raw,readonly=on,file=$run_dir/seed.iso" \
-    -drive "format=raw,media=cdrom,readonly=on,file=$run_dir/launch-root/payload.iso"
+    -drive "$payload_drive,file=$run_dir/launch-root/payload.iso"
 test "$(sed -n '1p' "$run_dir/setup.status")" = 0
 tr -d '\r' < "$run_dir/setup.log" > "$run_dir/setup.normalized.log"
 grep -Fx 'SIX_NATIVE_ROOT_BUILDER_SETUP_OK' \
@@ -1246,7 +1305,7 @@ run_mode()
 	    -drive "if=pflash,format=raw,unit=1,file=$builder_vars" \
 	    -drive "if=virtio,format=qcow2,file=$builder" \
 	    -drive "if=virtio,format=qcow2,file=$target" \
-	    -drive "format=raw,media=cdrom,readonly=on,file=$mode_dir/payload.iso"
+	    -drive "$payload_drive,file=$mode_dir/payload.iso"
 	test "$(sed -n '1p' "$mode_dir/provision.status")" = 0
 	tr -d '\r' < "$mode_dir/provision.log" > \
 	    "$mode_dir/provision.normalized.log"
@@ -1306,6 +1365,7 @@ elif [ "$gate_scope" = mts ]; then
 	    "$measured_boot" "$run_dir" "$run_dir/measured-boot-mts"
 elif [ "$gate_scope" = resources ] || [ "$gate_scope" = developer ]; then
 	SIX_ALLOW_TCG=$allow_tcg SIX_TPM_TARGET_MODE=launch-root \
+	    SIX_TPM_SECOND_SERIAL=$developer_complete \
 	    SIX_TPM_SUCCESS_MARKER='SIX_NATIVE_ROOT_OK generation=1 authority=handles identity=preserved power=capability personality=six_sysent' \
 	    "$measured_boot" "$run_dir" "$run_dir/measured-boot-$gate_scope"
 elif [ "$gate_scope" = linux ]; then
@@ -1561,6 +1621,36 @@ if [ "$gate_scope" = s4 ] || [ "$gate_scope" = s5s6 ]; then
 fi
 
 if [ "$gate_scope" = resources ] || [ "$gate_scope" = developer ]; then
+	if [ "$developer_complete" -eq 1 ]; then
+		require_secure_chain "$positive_log"
+		test "$(sha256sum "$target_base" | awk '{ print $1 }')" = \
+		    "$target_base_sha256"
+		test "$(sha256sum "$prepared_base" | awk '{ print $1 }')" = \
+		    "$prepared_base_sha256"
+		test "$(sha256sum "$builder_base" | awk '{ print $1 }')" = \
+		    "$builder_base_sha256"
+		test "$(git -C "$root" rev-parse HEAD)" = "$source_commit"
+		test "$(git -C "$root" rev-parse 'HEAD^{tree}')" = "$source_tree"
+		test -z "$(git -C "$root" status --porcelain --untracked-files=normal)"
+		python3 -B "$root/tools/six/extract-steam-screen.py" \
+		    "$run_dir/measured-boot-developer/positive.developer.log" \
+		    "$run_dir/steam-screen.png"
+		{
+			printf '%s\n' 'certification=none' 'scope=steam-window-observation'
+			printf 'source_commit=%s\n' "$source_commit"
+			printf 'source_tree=%s\n' "$source_tree"
+			printf '%s\n' 'source_status=clean' 'visual_review=required'
+			printf 'kernel_sha256=%s\n' "$kernel_sha256"
+			printf 'runtime_inventory_sha256=%s\n' "$runtime_inventory_sha256"
+			printf 'screen_sha256=%s\n' \
+			    "$(sha256sum "$run_dir/steam-screen.png" | awk '{ print $1 }')"
+			printf 'measured_boot_manifest_sha256=%s\n' \
+			    "$(sha256sum "$run_dir/measured-boot-developer/evidence.manifest" | awk '{ print $1 }')"
+		} > "$run_dir/observation.manifest"
+		require_free_floor
+		printf 'SIX Steam window observation requires visual review: %s\n' "$run_dir/steam-screen.png"
+		exit 0
+	fi
 	require_secure_chain "$positive_log"
 	if [ "$kernel_kernconf" = SIX-DEV ]; then
 		grep -Fx 'SIX_DEVELOPER_CONTEXT_OK opt_in=1 grants=separate identity=unprivileged copy=bound native=denied stale=denied' \

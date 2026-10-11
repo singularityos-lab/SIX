@@ -46,6 +46,7 @@
 #include "opt_hwpmc_hooks.h"
 #include "opt_isa.h"
 #include "opt_kdb.h"
+#include "opt_six.h"
 
 #include <sys/param.h>
 #include <sys/asan.h>
@@ -66,6 +67,9 @@
 #include <sys/sysent.h>
 #include <sys/uio.h>
 #include <sys/vmmeter.h>
+#ifdef SIX_DEVELOPMENT_NATIVE
+#include <security/mac_six/mac_six.h>
+#endif
 #ifdef HWPMC_HOOKS
 #include <sys/pmckern.h>
 PMC_SOFT_DEFINE( , , page_fault, all);
@@ -710,6 +714,12 @@ trap(struct trapframe *frame)
 	ksi.ksi_trapno = type;
 	ksi.ksi_addr = (void *)addr;
 	trap_uprintf_signal(td, frame, addr, signo, ucode);
+#ifdef SIX_DEVELOPMENT_NATIVE
+	if (mac_six_cred_developer(td->td_ucred))
+		printf("SIX_DEVELOPER_TRAP signal=%d code=%d type=%d "
+		    "rip=%#lx rsp=%#lx addr=%#lx err=%#lx\n", signo, ucode,
+		    type, frame->tf_rip, frame->tf_rsp, addr, frame->tf_err);
+#endif
 	KASSERT((read_rflags() & PSL_I) != 0, ("interrupts disabled"));
 	trapsignal(td, &ksi);
 

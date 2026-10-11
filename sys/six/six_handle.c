@@ -7581,7 +7581,7 @@ sys_six_sxi_image_admit(struct thread *td,
 	struct vattr attr;
 	ssize_t resid;
 	uint8_t admission_digest[SIX_SXI_DIGEST_SIZE];
-	const char *stage;
+	const char *stage __unused;
 	int error;
 
 	if (uap->size != sizeof(image))
@@ -7751,7 +7751,7 @@ sys_six_compat_image_admit(struct thread *td,
 	struct six_grant *grant;
 	struct nameidata nd;
 	struct vattr attr;
-	const char *stage;
+	const char *stage __unused;
 	int error;
 
 	if (uap->size != sizeof(image))

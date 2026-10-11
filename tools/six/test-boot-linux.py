@@ -10,6 +10,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 HANDLE = (ROOT / "sys/six/six_handle.c").read_text()
 BOOT = (ROOT / "sys/six/six_boot.c").read_text()
+FDESC = (ROOT / "sys/fs/fdescfs/fdesc_vfsops.c").read_text()
 
 
 def function(name: str, source: str) -> str:
@@ -79,6 +80,8 @@ if "dounmount" in shutdown or "vfs_rel" in shutdown:
 dispatch = function("six_boot_linux_mounts", BOOT)
 require(dispatch, "guard->meg_active", "guard->meg_grant_set == NULL",
         "taskqueue_enqueue(taskqueue_thread", "taskqueue_drain(taskqueue_thread")
+require(function("fdesc_statfs", FDESC),
+        "sbp->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;")
 
 image = (ROOT / "tools/six/run-native-root-image.sh").read_text()
 start = image.index('if [ "$boot_linux" -eq 1 ]; then\n\treadelf -sW')

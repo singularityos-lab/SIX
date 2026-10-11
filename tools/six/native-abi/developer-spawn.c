@@ -4,6 +4,10 @@
 
 #include <six/six.h>
 
+#ifdef SIX_DEVELOPER_STEAM
+#include "developer-steam.h"
+#endif
+
 #ifdef SIX_DEVELOPER_LINUX
 #define DEVELOPER_PERSONALITY SIX_PERSONALITY_LINUX
 #ifdef SIX_DEVELOPER_DYNAMIC
@@ -13,7 +17,11 @@
 #endif
 #else
 #define DEVELOPER_PERSONALITY SIX_PERSONALITY_BSD
+#ifdef SIX_DEVELOPER_STEAM
+#define DEVELOPER_ARGC 3
+#else
 #define DEVELOPER_ARGC 1
+#endif
 #endif
 
 static struct six_task_info root;
@@ -21,6 +29,7 @@ static struct six_task_info root;
 __attribute__((noreturn)) void
 _start(void)
 {
+#ifndef SIX_DEVELOPER_STEAM
 #ifdef SIX_DEVELOPER_DYNAMIC
 	static const char strings[] = "true\0LC_ALL=C\0";
 #elif defined(SIX_DEVELOPER_LINUX)
@@ -28,12 +37,17 @@ _start(void)
 #else
 	static const char strings[] = "six-developer-probe\0";
 #endif
+#endif
 	struct six_developer_ticket_desc desc = {
 		.sdd_size = SIX_DEVELOPER_TICKET_DESC_SIZE,
 		.sdd_flags = SIX_DEVELOPER_UNCONFINED,
 		.sdd_personality = DEVELOPER_PERSONALITY,
 		.sdd_uid = 1002,
+#ifdef SIX_DEVELOPER_STEAM
+		.sdd_gid = 68,
+#else
 		.sdd_gid = 1002,
+#endif
 		.sdd_limits = { 64, 1024ULL * 1024 * 1024, 4096, 256, 64 },
 	};
 	struct six_developer_spawn_desc spawn = {
@@ -43,8 +57,13 @@ _start(void)
 #ifdef SIX_DEVELOPER_DYNAMIC
 		.sds_envc = 1,
 #endif
+#ifdef SIX_DEVELOPER_STEAM
+		.sds_strings = (uint64_t)(uintptr_t)steam_strings,
+		.sds_strings_size = sizeof(steam_strings) - 1,
+#else
 		.sds_strings = (uint64_t)(uintptr_t)strings,
 		.sds_strings_size = sizeof(strings) - 1,
+#endif
 	};
 	struct six_developer_ticket_info info;
 	struct six_handle image, child;

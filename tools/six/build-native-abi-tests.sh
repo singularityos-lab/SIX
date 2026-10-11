@@ -134,6 +134,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 "$mac_six_source_gate"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/six/test-development-options.py"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/six/test-developer-spawn.py"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/six/test-boot-linux.py"
+PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/six/test-steam-supervisor.py"
 "$cc" -O2 -Wall -Wextra -Werror "$mutator_source" -o "$mutator"
 
 build_machine()
@@ -317,6 +318,10 @@ build_machine()
 	build_native native-developer-boot-linux -DSIX_AUTHORITY_START \
 	    -DSIX_DEVELOPER_BOOT_LINUX -ffreestanding -fno-stack-protector \
 	    -Wall -Wextra -Werror "$developer_source"
+	build_native native-developer-steam -DSIX_AUTHORITY_START \
+	    -DSIX_DEVELOPER_STEAM -DSIX_DEVELOPER_BOOT_LINUX \
+	    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
+	    "$developer_source"
 	build_native native-developer-linux-spawn -DSIX_AUTHORITY_START \
 	    -DSIX_DEVELOPER_LINUX -ffreestanding -fno-stack-protector \
 	    -Wall -Wextra -Werror "$developer_source"
@@ -549,6 +554,7 @@ build_machine()
 	for sdk_binary in native-authority native-resources native-context-fault \
 	    native-developer-spawn native-developer-linux-spawn \
 	    native-developer-boot-linux native-developer-dynamic-linux \
+	    native-developer-steam \
 	    developer-boot-target native-sxi-entry; do
 		if "$readelf" -l "$out/$sdk_binary" | grep -q ' INTERP '; then
 			echo "$arch $sdk_binary contains an ELF interpreter" >&2
@@ -619,6 +625,8 @@ build_machine()
 		    "$(sha256sum "$out/native-developer-spawn" | awk '{ print $1 }')"
 		printf 'native_developer_boot_linux_sha256=%s\n' \
 		    "$(sha256sum "$out/native-developer-boot-linux" | awk '{ print $1 }')"
+		printf 'native_developer_steam_sha256=%s\n' \
+		    "$(sha256sum "$out/native-developer-steam" | awk '{ print $1 }')"
 		printf 'native_developer_dynamic_linux_sha256=%s\n' \
 		    "$(sha256sum "$out/native-developer-dynamic-linux" | awk '{ print $1 }')"
 		printf 'developer_boot_target_sha256=%s\n' \

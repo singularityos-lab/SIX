@@ -454,6 +454,7 @@ provision tampered-build "$run_dir/tampered.iso" "$tampered_target" \
     "-drive if=virtio,format=raw,readonly=on,file=$tampered_payload"
 
 SIX_ALLOW_TCG="$allow_tcg" SIX_TPM_TARGET_MODE=positive \
+SIX_TPM_POSITIVE_PCR_MODE=unseal-proof \
     "$root/tools/six/tpm/measured-boot-positive.sh" "$run_dir" \
     "$run_dir/measured-boot-positive"
 cp "$run_dir/measured-boot-positive/positive.normalized.log" \

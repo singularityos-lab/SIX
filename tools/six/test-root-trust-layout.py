@@ -39,6 +39,8 @@ def check(config, data, image):
         return False
     copy = 'cp "$root/tools/six/root-trust/loader.conf.local" "$boot/loader.conf.local"'
     signing = '"$root/tools/six/sign-boot-manifest.sh"'
+    if image.count("SIX_TPM_POSITIVE_PCR_MODE=unseal-proof") != 1:
+        return False
     return (image.count(copy) == 1 and image.count(manifest_copy) == 1 and
             image.index(copy) < image.index(signing) and
             image.index(manifest_copy) < image.index(signing))
@@ -55,6 +57,7 @@ mutants = (
     (loader, producer, driver.replace('cp "$root/tools/six/root-trust/loader.conf.local"',
                                      'cp "$root/tools/six/native-root/loader.conf.local"')),
     (loader, producer, driver.replace(manifest_copy, "")),
+    (loader, producer, driver.replace("SIX_TPM_POSITIVE_PCR_MODE=unseal-proof", "")),
 )
 for config, data, image in mutants:
     if check(config, data, image):
@@ -84,4 +87,4 @@ with tempfile.TemporaryDirectory(prefix="six-root-layout-") as temporary:
                             capture_output=True)
     if result.returncode == 0:
         raise SystemExit("incomplete launch inventory copied")
-print("SIX_ROOT_TRUST_LAYOUT_OK direct=1 readonly=1 recursive=denied launch_copy=exact serial=1 negatives=15 scope=source-copy-only")
+print("SIX_ROOT_TRUST_LAYOUT_OK direct=1 readonly=1 recursive=denied launch_copy=exact serial=1 negatives=16 scope=source-copy-only")

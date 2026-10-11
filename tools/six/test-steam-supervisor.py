@@ -30,6 +30,18 @@ for command in (
     'test -f "$linux_ca" && test ! -L "$linux_ca"',
     'test "$(/sbin/sha256 -q "$linux_ca")" = "$(/sbin/sha256 -q "$SSL_CERT_FILE")"',
     'test "$(/usr/bin/readlink "$code/$name")" = "$state/$name"',
+    'seed=$code/.six-installed-manifest',
+    'installed=$state/package/steam_client_ubuntu12.installed',
+    'test -f "$seed"',
+    'test ! -L "$seed"',
+    "test \"$(/usr/bin/stat -f '%u %g %Lp' \"$seed\")\" = '0 0 444'",
+    'test "$bytes" -gt 0',
+    'test "$bytes" -le 4194304',
+    'test ! -e "$installed"',
+    'test ! -L "$installed"',
+    '/bin/cp "$seed" "$installed"',
+    '/bin/chmod 0600 "$installed"',
+    'test "$(/sbin/sha256 -q "$installed")" = "$(/sbin/sha256 -q "$seed")"',
     '"$state/package" "$state/tmp"',
     'test -f "$SSL_CERT_FILE" && test ! -L "$SSL_CERT_FILE"',
     "test \"$(/usr/bin/stat -f '%u %g %Lp' \"$SSL_CERT_FILE\")\" = '0 0 444'",
@@ -55,7 +67,9 @@ for command in (
 ):
     assert command in script, command
 
-for forbidden in ("--no-sandbox", "-noverifyfiles", "chmod", "mount ",
+assert script.count("chmod") == 1
+assert script.index("seed=$code/.six-installed-manifest") < script.index("xvfb= steam=")
+for forbidden in ("--no-sandbox", "-noverifyfiles", ".writable", "mount ",
                   "sudo", "su ", "http://", "https://", "--insecure",
                   "SSL_VERIFY=0", "ktrace -C", "-t cnsi", "-t cnsae"):
     assert forbidden not in script, forbidden
@@ -134,6 +148,57 @@ for fault in (None, "existing", "parent-file", "parent-link", "leaf-file", "leaf
             assert (ssl if fault == "parent-file" else certs).read_bytes() == b"sentinel"
 print("SIX_STEAM_CA_CONTAINERS_OK positive=2 negatives=4 "
       "scope=host-pathnames ownership=not-tested")
+start = script.index("seed=$code/.six-installed-manifest\n")
+seed_script = script[start:script.index("xvfb= steam=\n", start)]
+# Translate BSD utilities; the guest run must prove root ownership itself.
+portable = seed_script.replace("/usr/bin/stat -f '%u %g %Lp'", "/usr/bin/stat -c '%u %g %a'")
+portable = portable.replace("/usr/bin/stat -f '%z'", "/usr/bin/stat -c '%s'")
+portable = portable.replace("'0 0 444'", f"'{os.getuid()} {os.getgid()} 444'")
+for name in ("seed", "installed"):
+    portable = portable.replace(f'/sbin/sha256 -q "${name}"',
+                                f'sha256sum "${name}" | cut -d " " -f 1')
+for fault in (None, "missing", "link", "empty", "large", "mode",
+              "destination-file", "destination-link"):
+    with tempfile.TemporaryDirectory(prefix="six-steam-seed-") as temporary:
+        work = Path(temporary)
+        code = work / "code"
+        code.mkdir()
+        state = work / "state"
+        package = state / "package"
+        package.mkdir(parents=True)
+        seed = code / ".six-installed-manifest"
+        installed = package / "steam_client_ubuntu12.installed"
+        sentinel = work / "sentinel"
+        sentinel.write_bytes(b"untouched")
+        data = b"actual receipt bytes\n"
+        if fault == "link":
+            seed.symlink_to(sentinel)
+        elif fault != "missing":
+            seed.write_bytes(b"" if fault == "empty" else data)
+            if fault == "large":
+                with seed.open("r+b") as stream:
+                    stream.truncate(4194305)
+            seed.chmod(0o600 if fault == "mode" else 0o444)
+        if fault == "destination-file":
+            installed.write_bytes(b"untouched")
+        elif fault == "destination-link":
+            installed.symlink_to(sentinel)
+        result = subprocess.run(["sh", "-eu", "-c", portable], capture_output=True,
+                                env=dict(os.environ, code=str(code), state=str(state)))
+        assert (result.returncode == 0) == (fault is None), fault
+        assert sentinel.read_bytes() == b"untouched", fault
+        if fault is None:
+            assert installed.read_bytes() == data
+            assert installed.stat().st_mode & 0o777 == 0o600
+            assert b"SIX_STEAM_INSTALLED_SEED" in result.stdout
+        elif fault == "destination-file":
+            assert installed.read_bytes() == b"untouched"
+        elif fault == "destination-link":
+            assert installed.is_symlink()
+        else:
+            assert not installed.exists()
+print("SIX_STEAM_INSTALLED_SEED_OK positive=1 negatives=7 "
+      "scope=host-pathnames-copy ownership=not-tested")
 for variables in (
     {"SIX_GATE_SCOPE": "full", "SIX_DEVELOPER_TARGET": "steam"},
     {"SIX_GATE_SCOPE": "developer", "SIX_DEVELOPER_TARGET": "steam",

@@ -35,6 +35,8 @@ int	six_handle_bootstrap_args(struct thread *, struct image_args *);
 int	six_handle_exec_activate(struct image_params *,
 	    const struct sysentvec *, bool);
 int	six_handle_exec_check(struct image_params *, const struct sysentvec *);
+void	*six_handle_exec_cookie(const struct image_args *);
+void	six_handle_exec_abort(void *, int);
 int	six_handle_onexec(struct proc *, struct image_params *);
 int	six_handle_onexec_pre(struct proc *, struct image_params *);
 int	six_handle_compat_onexec_pre(struct proc *, struct image_params *);

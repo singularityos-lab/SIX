@@ -65,6 +65,7 @@
 #include <vm/six_mts_pager.h>
 
 #include <machine/atomic.h>
+#include <machine/frame.h>
 
 #include <crypto/sha2/sha256.h>
 
@@ -108,7 +109,7 @@ _Static_assert((SIX_DOMAIN_RIGHTS_CONTROLLER & (SIX_RIGHT_QUERY |
 	    SIX_RIGHTS_TIMER | SIX_RIGHTS_CHANNEL_SEND |
 	    SIX_RIGHTS_CHANNEL_RECEIVE | SIX_RIGHTS_MEMORY |
 	    SIX_RIGHTS_THREAD | SIX_RIGHTS_RESOLUTION |
-	    SIX_RIGHT_BROKER_IMPORT)) == 0,
+	    SIX_RIGHT_BROKER_IMPORT | SIX_RIGHT_DEVELOPER_SPAWN)) == 0,
     "MTS domain control rights overlap the public SIX right namespace");
 
 _Static_assert(sizeof(struct six_clock_info) == SIX_CLOCK_INFO_SIZE,
@@ -332,6 +333,10 @@ struct six_object {
 	struct six_object *so_ticket_principal;
 	struct six_object *so_ticket_domain;
 	struct six_grant_set *so_ticket_grant_set;
+	struct six_launch_domain *so_developer_launch;
+	uint64_t	so_developer_principal;
+	uid_t		so_developer_uid;
+	gid_t		so_developer_gid;
 	uint64_t	so_ticket_task_generation;
 	uint64_t	so_ticket_domain_generation;
 	uint64_t	so_ticket_policy_epoch;
@@ -496,6 +501,20 @@ struct six_task_target {
 	struct mac_six_procdesc_guard stt_guard;
 	struct proc	*stt_proc;
 	struct file	*stt_file;
+};
+
+struct six_developer_start {
+	struct mtx	sds_lock;
+	struct cv	sds_cv;
+	u_int		sds_refs;
+	struct image_args sds_args;
+	struct vnode	*sds_vp;
+	uint32_t	sds_personality;
+	int		sds_error;
+	bool		sds_activated;
+	bool		sds_complete;
+	bool		sds_released;
+	bool		sds_abort;
 };
 
 struct six_channel_transfer {
@@ -733,6 +752,19 @@ MTX_SYSINIT(six_resolution, &six_resolution_lock, "SIX resolution", MTX_DEF);
 static void	six_handle_table_drop(struct six_handle_table *);
 static int	six_compat_image_policy_check(struct thread *, struct vnode *,
 	    struct vattr *, bool);
+static void	six_launch_domain_free(struct six_launch_domain *);
+static int	six_developer_image_policy_check(struct thread *, struct vnode *,
+	    struct vattr *, bool);
+static void	six_developer_exec_free(void *);
+
+_Static_assert(sizeof(struct six_developer_ticket_desc) ==
+    SIX_DEVELOPER_TICKET_DESC_SIZE, "SIX developer ticket size changed");
+_Static_assert(sizeof(struct six_developer_ticket_info) ==
+    SIX_DEVELOPER_TICKET_INFO_SIZE, "SIX developer result size changed");
+_Static_assert(sizeof(struct six_developer_spawn_desc) ==
+    SIX_DEVELOPER_SPAWN_DESC_SIZE, "SIX developer spawn size changed");
+_Static_assert(offsetof(struct six_developer_spawn_desc, sds_strings) == 32,
+    "SIX developer string address offset changed");
 
 _Static_assert(sizeof(struct six_handle) == SIX_HANDLE_SIZE,
     "SIX handle size changed");
@@ -2100,17 +2132,21 @@ six_object_drop(struct six_object *object)
 	if (object->so_thread_state != NULL)
 		six_thread_state_drop(object->so_thread_state);
 	if (object->so_type == SIX_OBJECT_IMAGE ||
+	    object->so_type == SIX_OBJECT_DEVELOPER_IMAGE ||
 	    object->so_type == SIX_OBJECT_SXI_IMAGE ||
 	    object->so_type == SIX_OBJECT_SEAL ||
 	    object->so_type == SIX_OBJECT_FILE ||
 	    object->so_type == SIX_OBJECT_STATE)
 		vrele(object->so_image_vp);
-	if (object->so_type == SIX_OBJECT_COMPAT_TICKET) {
+	if (object->so_type == SIX_OBJECT_COMPAT_TICKET ||
+	    object->so_type == SIX_OBJECT_DEVELOPER_TICKET) {
 		six_object_drop(object->so_ticket_image);
 		six_object_drop(object->so_ticket_principal);
 		six_object_drop(object->so_ticket_domain);
 		mac_six_grant_set_drop(object->so_ticket_grant_set);
 	}
+	if (object->so_developer_launch != NULL)
+		six_launch_domain_free(object->so_developer_launch);
 	if (object->so_type == SIX_OBJECT_PORTAL_REQUEST &&
 	    object->so_portal_request.sdr_domain != NULL)
 		(void)six_domain_request_cancel(
@@ -2396,6 +2432,10 @@ six_object_rights(const struct six_object *object)
 		return (SIX_RIGHTS_SEAL_ALL);
 	case SIX_OBJECT_COMPAT_TICKET:
 		return (SIX_RIGHTS_COMPAT_TICKET_ALL);
+	case SIX_OBJECT_DEVELOPER_IMAGE:
+		return (SIX_RIGHTS_DEVELOPER_IMAGE);
+	case SIX_OBJECT_DEVELOPER_TICKET:
+		return (SIX_RIGHTS_DEVELOPER_TICKET);
 	case SIX_OBJECT_SXI_IMAGE:
 		return (SIX_RIGHTS_SXI_IMAGE);
 	case SIX_OBJECT_FILE:
@@ -3128,11 +3168,29 @@ int
 six_handle_exec_activate(struct image_params *imgp,
     const struct sysentvec *sv, bool has_interp)
 {
+	struct six_developer_start *start;
 	struct six_object *ticket;
 	struct six_task_transition *transition;
 	uint32_t personality;
 	int error;
 
+	if (imgp->args->exec_data_free == six_developer_exec_free) {
+		start = imgp->args->exec_data;
+		if (start == NULL || start->sds_activated || imgp->interpreted ||
+		    !imgp->args->exec_vp_authorized ||
+		    imgp->vp != start->sds_vp ||
+		    six_compat_personality(sv) != start->sds_personality ||
+		    !mac_six_cred_developer(curthread->td_ucred))
+			return (EAUTH);
+		error = six_developer_image_policy_check(curthread, imgp->vp,
+		    imgp->attr, true);
+		if (error == 0)
+			error = mac_six_developer_exec(curthread->td_ucred,
+			    start->sds_personality, imgp->credential_setid);
+		if (error == 0)
+			start->sds_activated = true;
+		return (error);
+	}
 	if (imgp->args->exec_data_free != six_task_transition_free) {
 		if (mac_six_cred_managed(curthread->td_ucred))
 			return (EAUTH);
@@ -3184,9 +3242,19 @@ six_handle_exec_activate(struct image_params *imgp,
 int
 six_handle_exec_check(struct image_params *imgp, const struct sysentvec *sv)
 {
+	struct six_developer_start *start;
 	struct six_task_transition *transition;
 	uint32_t personality;
 
+	if (imgp->args->exec_data_free == six_developer_exec_free) {
+		start = imgp->args->exec_data;
+		if (start == NULL || !start->sds_activated ||
+		    imgp->vp != start->sds_vp || imgp->interpreted ||
+		    six_compat_personality(sv) != start->sds_personality)
+			return (EAUTH);
+		return (mac_six_developer_exec(curthread->td_ucred,
+		    start->sds_personality, imgp->credential_setid));
+	}
 	if (imgp->args->exec_data_free != six_task_transition_free) {
 		if (mac_six_cred_managed(curthread->td_ucred))
 			return (EAUTH);
@@ -3259,7 +3327,7 @@ six_kernel_launch_policy_check(struct image_params *imgp)
 	if ((flags & VERIEXEC_SIX_LAUNCH_ROOT) == 0 ||
 	    (flags & (VERIEXEC_SIX_COMPAT_IMAGE | VERIEXEC_SIX_LAUNCH_SXI |
 	    VERIEXEC_SIX_SXI_MANIFEST | VERIEXEC_SIX_SXI_PUBLISHER |
-	    VERIEXEC_SIX_SXI_ADMISSION)) != 0)
+	    VERIEXEC_SIX_SXI_ADMISSION | VERIEXEC_SIX_DEVELOPER_IMAGE)) != 0)
 		return (EAUTH);
 #ifdef SIX_TPM
 	/*
@@ -3651,7 +3719,8 @@ six_handle_onexec(struct proc *p, struct image_params *imgp)
 		table->sht_power_object = six_power_alloc();
 		table->sht_authority_ceiling = SIX_RIGHT_TASK_REPLACE |
 		    SIX_RIGHT_TASK_CLONE | SIX_RIGHT_COMPAT_LAUNCH |
-		    SIX_RIGHT_SXI_LAUNCH | SIX_RIGHT_THREAD_CREATE;
+		    SIX_RIGHT_SXI_LAUNCH | SIX_RIGHT_THREAD_CREATE |
+		    SIX_RIGHT_DEVELOPER_SPAWN;
 		error = six_handle_domain_bootstrap(table);
 		if (error != 0) {
 			six_handle_table_drop(table);
@@ -7655,7 +7724,8 @@ six_compat_image_policy_check(struct thread *td, struct vnode *vp,
 	    attr->va_fileid, attr->va_gen, &flags, 0);
 	if (error != 0)
 		return (error);
-	if ((flags & VERIEXEC_SIX_COMPAT_IMAGE) == 0)
+	if ((flags & VERIEXEC_SIX_COMPAT_IMAGE) == 0 ||
+	    (flags & VERIEXEC_SIX_DEVELOPER_IMAGE) != 0)
 		return (EAUTH);
 	return (0);
 }
@@ -7962,6 +8032,646 @@ out_table:
 	six_handle_table_drop(table);
 out_post:
 	post_execve(td, error, oldvmspace);
+	return (error);
+}
+
+static int
+six_developer_issuer_check(struct six_handle_table *table)
+{
+	int error;
+
+	error = six_compat_issuer_check(table);
+	if (error != 0)
+		return (error);
+	if (!table->sht_domain_controller_held ||
+	    !six_rights_subset(SIX_RIGHT_DEVELOPER_SPAWN,
+	    table->sht_authority_ceiling))
+		return (ENOTCAPABLE);
+	return (0);
+}
+
+static int
+six_developer_image_policy_check(struct thread *td, struct vnode *vp,
+    struct vattr *attr, bool text_active)
+{
+	const int state = VERIEXEC_STATE_ACTIVE | VERIEXEC_STATE_LOCKED |
+	    VERIEXEC_STATE_ENFORCE;
+	int error, flags;
+
+	ASSERT_VOP_LOCKED(vp, "developer image admission");
+	if (vp->v_type != VREG || (vp->v_mount->mnt_flag & MNT_RDONLY) == 0 ||
+	    (vp->v_mount->mnt_flag & MNT_NOEXEC) != 0 ||
+	    (text_active ? vp->v_writecount >= 0 : vp->v_writecount != 0) ||
+	    (mac_veriexec_in_state(state) & state) != state)
+		return (EAUTH);
+	error = VOP_GETATTR(vp, attr, td->td_ucred);
+	if (error != 0)
+		return (error);
+	if ((attr->va_mode & (S_ISUID | S_ISGID)) != 0)
+		return (EAUTH);
+	error = mac_veriexec_metadata_fetch_fingerprint_status(vp, attr, td, 0,
+	    IO_NOMACCHECK);
+	if (error != 0 ||
+	    mac_veriexec_get_fingerprint_status(vp) != FINGERPRINT_VALID)
+		return (error != 0 ? error : EAUTH);
+	error = mac_veriexec_metadata_get_file_flags(attr->va_fsid,
+	    attr->va_fileid, attr->va_gen, &flags, 0);
+	if (error != 0)
+		return (error);
+	if ((flags & VERIEXEC_SIX_DEVELOPER_IMAGE) == 0 ||
+	    (flags & (VERIEXEC_SIX_LAUNCH_ROOT | VERIEXEC_SIX_COMPAT_IMAGE |
+	    VERIEXEC_SIX_LAUNCH_SXI | VERIEXEC_SIX_SXI_MANIFEST |
+	    VERIEXEC_SIX_SXI_PUBLISHER | VERIEXEC_SIX_SXI_ADMISSION)) != 0)
+		return (EAUTH);
+	return (0);
+}
+
+int
+sys_six_developer_image_admit(struct thread *td,
+    struct six_developer_image_admit_args *uap)
+{
+	struct mac_six_effect_guard guard;
+	struct six_handle_table *table;
+	struct six_handle image;
+	struct six_object *object;
+	struct six_grant *grant;
+	struct nameidata nd;
+	struct vattr attr;
+	int error;
+
+	if (uap->size != sizeof(image))
+		return (EINVAL);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	memset(&guard, 0, sizeof(guard));
+	error = six_developer_issuer_check(table);
+	if (error == 0)
+		error = mac_six_effect_guard_enter(table->sht_grant_set,
+		    table->sht_domain_generation, table->sht_policy_epoch, &guard);
+	if (error != 0)
+		goto out;
+	NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF | NOMACCHECK | AUDITVNODE1,
+	    UIO_USERSPACE, uap->path);
+	error = namei(&nd);
+	if (error != 0)
+		goto out;
+	NDFREE_PNBUF(&nd);
+	error = six_developer_image_policy_check(td, nd.ni_vp, &attr, false);
+	if (error == 0) {
+		object = six_image_alloc(nd.ni_vp);
+		object->so_type = SIX_OBJECT_DEVELOPER_IMAGE;
+		grant = six_grant_alloc_root(object, SIX_RIGHTS_DEVELOPER_IMAGE);
+		mtx_lock(&table->sht_lock);
+		error = six_handle_install_locked(table, grant,
+		    SIX_RIGHTS_DEVELOPER_IMAGE, &image);
+		mtx_unlock(&table->sht_lock);
+		if (error != 0)
+			six_grant_drop(grant);
+		else {
+			error = copyout(&image, uap->image, sizeof(image));
+			if (error != 0)
+				(void)six_handle_close_value(table, &image);
+		}
+	}
+	vput(nd.ni_vp);
+out:
+	mac_six_effect_guard_exit(&guard);
+	six_handle_table_drop(table);
+	return (error);
+}
+
+static int
+six_developer_ticket_desc_check(struct six_handle_table *table,
+    const struct six_developer_ticket_desc *desc)
+{
+	u_int class;
+	int error;
+
+	if (desc->sdd_size != sizeof(*desc) ||
+	    desc->sdd_flags != SIX_DEVELOPER_UNCONFINED ||
+	    desc->sdd_expected_generation == 0 || desc->sdd_uid == 0 ||
+	    desc->sdd_uid == UINT32_MAX || desc->sdd_gid == 0 ||
+	    desc->sdd_gid == UINT32_MAX || desc->sdd_reserved0 != 0 ||
+	    desc->sdd_reserved != 0 ||
+	    (desc->sdd_personality != SIX_PERSONALITY_BSD &&
+	    desc->sdd_personality != SIX_PERSONALITY_LINUX))
+		return (EINVAL);
+	for (class = 0; class < SIX_DOMAIN_RESOURCE_COUNT; class++)
+		if (desc->sdd_limits[class] == 0)
+			return (EINVAL);
+	error = six_developer_issuer_check(table);
+	if (error != 0)
+		return (error);
+	if (desc->sdd_expected_generation != table->sht_task_generation)
+		return (ESTALE);
+	return (0);
+}
+
+int
+sys_six_developer_ticket_create(struct thread *td,
+    struct six_developer_ticket_create_args *uap)
+{
+	struct six_developer_ticket_desc desc;
+	struct six_developer_ticket_info info;
+	struct six_compat_ticket_desc binding;
+	struct six_domain_config config;
+	struct six_domain_effect effect;
+	struct six_domain_charge *memory;
+	struct six_consumed_handle image;
+	struct six_handle image_handle;
+	struct six_handle_table *table;
+	struct six_launch_domain *launch;
+	struct six_grant_set *grants;
+	struct six_object *object;
+	struct six_grant *grant;
+	struct vattr attr;
+	uint64_t principal;
+	int error;
+
+	if (uap->size != sizeof(desc))
+		return (EINVAL);
+	error = copyin(uap->desc, &desc, sizeof(desc));
+	if (error == 0)
+		error = six_handle_copyin(uap->image, &image_handle);
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	launch = NULL;
+	memset(&image, 0, sizeof(image));
+	memset(&effect, 0, sizeof(effect));
+	error = six_developer_ticket_desc_check(table, &desc);
+	if (error != 0)
+		goto out;
+	error = six_handle_consume(table, &image_handle, SIX_RIGHT_QUERY,
+	    SIX_OBJECT_DEVELOPER_IMAGE, &image);
+	if (error == 0)
+		error = six_domain_effect_enter(table->sht_domain_control,
+		    table->sht_domain_generation, table->sht_policy_epoch, &effect);
+	if (error != 0)
+		goto out;
+	vn_lock(image.sch_object->so_image_vp, LK_SHARED | LK_RETRY);
+	error = six_developer_image_policy_check(td,
+	    image.sch_object->so_image_vp, &attr, false);
+	VOP_UNLOCK(image.sch_object->so_image_vp);
+	if (error != 0)
+		goto out;
+	principal = six_identity_id();
+	if (principal == 0) {
+		error = EOVERFLOW;
+		goto out;
+	}
+	error = six_domain_charge_try_acquire(table->sht_domain_control,
+	    SIX_DOMAIN_CHARGE_MEMORY, sizeof(*launch) + sizeof(struct six_object),
+	    table->sht_domain_generation, &memory);
+	if (error != 0)
+		goto out;
+	launch = malloc(sizeof(*launch), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	launch->sld_memory = memory;
+	refcount_init(&launch->sld_refs, 1);
+	launch->sld_identity = six_identity_alloc(SIX_OBJECT_DOMAIN, 1);
+	if (launch->sld_identity == NULL) {
+		error = EOVERFLOW;
+		goto out;
+	}
+	grants = mac_six_grant_set_alloc(1, table->sht_policy_epoch);
+	if (grants == NULL) {
+		error = ENOMEM;
+		goto out;
+	}
+	memset(&config, 0, sizeof(config));
+	config.sdc_id = launch->sld_identity->so_id;
+	config.sdc_generation = 1;
+	config.sdc_policy_epoch = table->sht_policy_epoch;
+	config.sdc_image_id = image.sch_object->so_id;
+	config.sdc_grant_set = grants;
+	memcpy(config.sdc_limits.sdl_limit, desc.sdd_limits,
+	    sizeof(config.sdc_limits.sdl_limit));
+	error = six_domain_create(&table->sht_domain_controller, &config,
+	    &launch->sld_domain, &launch->sld_controller);
+	mac_six_grant_set_drop(grants);
+	if (error != 0)
+		goto out;
+	launch->sld_image = image.sch_grant;
+	six_grant_hold(launch->sld_image);
+	memset(&binding, 0, sizeof(binding));
+	binding.sct_expected_generation = desc.sdd_expected_generation;
+	binding.sct_personality = desc.sdd_personality;
+	object = six_compat_ticket_alloc(table, image.sch_object, &binding);
+	object->so_type = SIX_OBJECT_DEVELOPER_TICKET;
+	object->so_developer_launch = launch;
+	refcount_acquire(&launch->sld_refs);
+	object->so_developer_principal = principal;
+	object->so_developer_uid = desc.sdd_uid;
+	object->so_developer_gid = desc.sdd_gid;
+	object->so_ticket_confinement_flags = SIX_DEVELOPER_UNCONFINED;
+	grant = six_grant_alloc_root(object, SIX_RIGHTS_DEVELOPER_TICKET);
+	memset(&info, 0, sizeof(info));
+	info.sdti_domain.sdt_owner = table->sht_domain_object->so_id;
+	info.sdti_domain.sdt_domain = config.sdc_id;
+	mtx_lock(&table->sht_lock);
+	error = six_handle_install_locked(table, grant,
+	    SIX_RIGHTS_DEVELOPER_TICKET, &info.sdti_ticket);
+	mtx_unlock(&table->sht_lock);
+	if (error != 0) {
+		six_grant_drop(grant);
+		goto out;
+	}
+	error = copyout(&info, uap->info, sizeof(info));
+	if (error != 0) {
+		(void)six_handle_close_value(table, &info.sdti_ticket);
+		goto out;
+	}
+	PROC_LOCK(td->td_proc);
+	if (td->td_proc->p_six_handles != table ||
+	    (td->td_proc->p_flag & (P_WEXIT | P_SIX_TRANSITION)) != 0)
+		error = ESTALE;
+	else {
+		mtx_lock(&table->sht_lock);
+		LIST_INSERT_HEAD(&table->sht_launch_domains, launch, sld_link);
+		mtx_unlock(&table->sht_lock);
+		launch = NULL;
+	}
+	PROC_UNLOCK(td->td_proc);
+	if (error != 0)
+		(void)six_handle_close_value(table, &info.sdti_ticket);
+out:
+	if (launch != NULL)
+		six_launch_domain_free(launch);
+	six_domain_effect_exit(&effect);
+	if (image.sch_grant != NULL)
+		six_handle_release(&image);
+	six_handle_table_drop(table);
+	return (error);
+}
+
+static int
+six_developer_ticket_mark(struct six_handle_table *table,
+    struct six_object *ticket)
+{
+	struct six_launch_domain *launch;
+	int error;
+
+	mtx_lock(&ticket->so_lock);
+	launch = ticket->so_developer_launch;
+	if (ticket->so_ticket_consumed)
+		error = EALREADY;
+	else if (ticket->so_type != SIX_OBJECT_DEVELOPER_TICKET ||
+	    ticket->so_ticket_image == NULL ||
+	    ticket->so_ticket_image->so_type != SIX_OBJECT_DEVELOPER_IMAGE ||
+	    ticket->so_ticket_image->so_image_vp == NULL || launch == NULL ||
+	    launch->sld_domain == NULL ||
+	    launch->sld_image == NULL || launch->sld_image->sg_authority->sa_object !=
+	    ticket->so_ticket_image ||
+	    six_domain_grant_set(launch->sld_domain) == table->sht_grant_set ||
+	    ticket->so_ticket_principal != table->sht_principal_object ||
+	    ticket->so_ticket_domain != table->sht_domain_object ||
+	    ticket->so_ticket_grant_set != table->sht_grant_set ||
+	    ticket->so_ticket_task_generation != table->sht_task_generation ||
+	    ticket->so_ticket_domain_generation != table->sht_domain_generation ||
+	    ticket->so_ticket_policy_epoch != table->sht_policy_epoch ||
+	    six_domain_generation(launch->sld_domain) != 1 ||
+	    six_domain_policy_epoch(launch->sld_domain) !=
+	    ticket->so_ticket_policy_epoch ||
+	    ticket->so_ticket_confinement_flags != SIX_DEVELOPER_UNCONFINED ||
+	    ticket->so_developer_principal == 0 || ticket->so_developer_uid == 0 ||
+	    ticket->so_developer_gid == 0 ||
+	    (ticket->so_ticket_personality != SIX_PERSONALITY_BSD &&
+	    ticket->so_ticket_personality != SIX_PERSONALITY_LINUX))
+		error = ESTALE;
+	else {
+		ticket->so_ticket_consumed = true;
+		error = 0;
+	}
+	mtx_unlock(&ticket->so_lock);
+	return (error);
+}
+
+/* The callout owns the argument storage through the publication handshake. */
+static void
+six_developer_exec_free(void *data __unused)
+{
+}
+
+static void
+six_developer_start_drop(struct six_developer_start *start)
+{
+
+	if (!refcount_release(&start->sds_refs))
+		return;
+	exec_free_args(&start->sds_args);
+	if (start->sds_vp != NULL)
+		vrele(start->sds_vp);
+	cv_destroy(&start->sds_cv);
+	mtx_destroy(&start->sds_lock);
+	free(start, M_SIX_HANDLE);
+}
+
+void *
+six_handle_exec_cookie(const struct image_args *args)
+{
+
+	return (args->exec_data_free == six_developer_exec_free ?
+	    args->exec_data : NULL);
+}
+
+/* Fatal exec errors bypass the callout return after destroying its VM. */
+void
+six_handle_exec_abort(void *cookie, int error)
+{
+	struct six_developer_start *start;
+
+	start = cookie;
+	if (start == NULL)
+		return;
+	mtx_lock(&start->sds_lock);
+	start->sds_error = error;
+	start->sds_complete = true;
+	start->sds_abort = true;
+	cv_broadcast(&start->sds_cv);
+	mtx_unlock(&start->sds_lock);
+	six_developer_start_drop(start);
+}
+
+static int
+six_developer_args(struct six_developer_start *start,
+    const struct six_developer_spawn_desc *desc)
+{
+	char *strings, *entry, *end;
+	uint32_t i, count;
+	int error;
+
+	if (desc->sds_size != sizeof(*desc) ||
+	    desc->sds_flags != SIX_DEVELOPER_UNCONFINED ||
+	    desc->sds_argc == 0 || desc->sds_argc > SIX_DEVELOPER_VECTOR_MAX ||
+	    desc->sds_envc > SIX_DEVELOPER_VECTOR_MAX ||
+	    desc->sds_strings == 0 || desc->sds_strings_size == 0 ||
+	    desc->sds_strings_size > SIX_DEVELOPER_STRINGS_MAX ||
+	    desc->sds_reserved != 0)
+		return (EINVAL);
+	strings = malloc(desc->sds_strings_size, M_SIX_HANDLE, M_WAITOK);
+	error = copyin((const void *)(uintptr_t)desc->sds_strings, strings,
+	    desc->sds_strings_size);
+	if (error != 0)
+		goto out;
+	error = exec_alloc_args(&start->sds_args);
+	if (error == 0)
+		error = exec_args_add_fname(&start->sds_args, NULL, UIO_SYSSPACE);
+	entry = strings;
+	end = strings + desc->sds_strings_size;
+	count = desc->sds_argc + desc->sds_envc;
+	for (i = 0; error == 0 && i < count; i++) {
+		if (entry == end || memchr(entry, '\0', end - entry) == NULL ||
+		    (i == 0 && *entry == '\0')) {
+			error = EINVAL;
+			break;
+		}
+		if (i < desc->sds_argc)
+			error = exec_args_add_arg(&start->sds_args, entry, UIO_SYSSPACE);
+		else if (strchr(entry, '=') == NULL || *entry == '=')
+			error = EINVAL;
+		else
+			error = exec_args_add_env(&start->sds_args, entry, UIO_SYSSPACE);
+		entry += strlen(entry) + 1;
+	}
+	if (error == 0 && entry != end)
+		error = EINVAL;
+out:
+	free(strings, M_SIX_HANDLE);
+	return (error);
+}
+
+static void
+six_developer_start(void *arg)
+{
+	struct six_developer_start *start;
+	struct thread *td;
+	struct vmspace *oldvmspace;
+	bool abort;
+	int error;
+
+	start = arg;
+	td = curthread;
+	mtx_lock(&start->sds_lock);
+	abort = start->sds_abort;
+	mtx_unlock(&start->sds_lock);
+	if (abort) {
+		six_developer_start_drop(start);
+		exit1(td, 127, 0);
+	}
+	memset(td->td_frame, 0, sizeof(*td->td_frame));
+	oldvmspace = td->td_proc->p_vmspace;
+	error = kern_execve(td, &start->sds_args, NULL, oldvmspace);
+	KASSERT(error != 0, ("developer exec did not return EJUSTRETURN"));
+	if (error == EJUSTRETURN)
+		exec_cleanup(td, oldvmspace);
+	mtx_lock(&start->sds_lock);
+	start->sds_error = error == EJUSTRETURN ? 0 : error;
+	start->sds_complete = true;
+	cv_broadcast(&start->sds_cv);
+	while (!start->sds_released)
+		cv_wait(&start->sds_cv, &start->sds_lock);
+	abort = start->sds_abort || start->sds_error != 0;
+	mtx_unlock(&start->sds_lock);
+	six_developer_start_drop(start);
+	if (abort)
+		exit1(td, 127, 0);
+}
+
+int
+sys_six_developer_spawn(struct thread *td,
+    struct six_developer_spawn_args *uap)
+{
+	const uint64_t task_rights = SIX_RIGHT_QUERY | SIX_RIGHT_REVOKE |
+	    SIX_RIGHT_TASK_WAIT;
+	struct six_developer_spawn_desc desc;
+	struct six_developer_start *start;
+	struct six_consumed_handle consumed;
+	struct six_domain_effect effect;
+	struct mac_six_effect_guard guard;
+	struct six_domain_charge *charge;
+	struct six_handle_table *table;
+	struct six_object *ticket, *task_object;
+	struct six_grant *task_grant;
+	struct six_handle task;
+	struct fork_req fr;
+	struct proc *child;
+	struct thread *child_td;
+	struct ucred *cred, *oldcred;
+	struct file *fp;
+	struct vattr attr;
+	bool installed, scheduled;
+	int error;
+
+	if (uap->size != sizeof(desc))
+		return (EINVAL);
+	error = copyin(uap->desc, &desc, sizeof(desc));
+	if (error != 0)
+		return (error);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	start = NULL;
+	charge = NULL;
+	cred = NULL;
+	task_grant = NULL;
+	task_object = NULL;
+	child = NULL;
+	installed = scheduled = false;
+	memset(&consumed, 0, sizeof(consumed));
+	memset(&effect, 0, sizeof(effect));
+	memset(&guard, 0, sizeof(guard));
+	error = six_developer_issuer_check(table);
+	if (error != 0)
+		goto out;
+	start = malloc(sizeof(*start), M_SIX_HANDLE, M_WAITOK | M_ZERO);
+	refcount_init(&start->sds_refs, 1);
+	mtx_init(&start->sds_lock, "six developer start", NULL, MTX_DEF);
+	cv_init(&start->sds_cv, "sixdev");
+	error = six_developer_args(start, &desc);
+	if (error != 0)
+		goto out;
+	error = six_handle_consume(table, &desc.sds_ticket,
+	    SIX_RIGHT_DEVELOPER_SPAWN, SIX_OBJECT_DEVELOPER_TICKET, &consumed);
+	if (error != 0)
+		goto out;
+	ticket = consumed.sch_object;
+	error = six_developer_ticket_mark(table, ticket);
+	if (error == 0)
+		error = six_domain_effect_enter(ticket->so_developer_launch->sld_domain,
+		    1, ticket->so_ticket_policy_epoch, &effect);
+	if (error == 0)
+		error = mac_six_effect_guard_enter(six_domain_grant_set(
+		    effect.sde_domain), effect.sde_generation,
+		    effect.sde_policy_epoch, &guard);
+	if (error != 0)
+		goto out;
+	start->sds_vp = ticket->so_ticket_image->so_image_vp;
+	vrefact(start->sds_vp);
+	vn_lock(start->sds_vp, LK_SHARED | LK_RETRY);
+	error = six_developer_image_policy_check(td, start->sds_vp, &attr, false);
+	VOP_UNLOCK(start->sds_vp);
+	if (error != 0)
+		goto out;
+	cred = crdup(td->td_ucred);
+	error = mac_six_developer_bind(cred, td->td_ucred, effect.sde_domain,
+	    ticket->so_developer_principal, ticket->so_ticket_personality,
+	    ticket->so_developer_uid, ticket->so_developer_gid);
+	if (error == 0)
+		error = six_domain_charge_try_acquire(effect.sde_domain,
+		    SIX_DOMAIN_CHARGE_TASK, 1, effect.sde_generation, &charge);
+	if (error != 0)
+		goto out;
+	start->sds_personality = ticket->so_ticket_personality;
+	start->sds_args.exec_vp = start->sds_vp;
+	vrefact(start->sds_args.exec_vp);
+	start->sds_args.exec_vp_authorized = true;
+	start->sds_args.exec_data = start;
+	start->sds_args.exec_data_free = six_developer_exec_free;
+	task_object = six_task_alloc();
+	six_object_hold(task_object);
+	task_object->so_task_charge = charge;
+	charge = NULL;
+	task_grant = six_grant_alloc_root(task_object, task_rights);
+	memset(&fr, 0, sizeof(fr));
+	fp = NULL;
+	fr.fr_flags = RFCFDG | RFPROC | RFSTOPPED | RFPROCDESC;
+	fr.fr_procp = &child;
+	fr.fr_pd_fp = &fp;
+	fr.fr_six_domain = effect.sde_domain;
+	fr.fr_six_domain_generation = effect.sde_generation;
+	error = fork1(td, &fr);
+	if (error != 0)
+		goto out;
+	refcount_acquire(&start->sds_refs);
+	child_td = FIRST_THREAD_IN_PROC(child);
+	cpu_fork_kthread_handler(child_td, six_developer_start, start);
+	task_object->so_task_file = fp;
+	sx_xlock(&task_grant->sg_authority->sa_lock);
+	PROC_LOCK(child);
+	KASSERT(child->p_six_handles == NULL && child->p_six_task_charge == NULL,
+	    ("developer child inherited native authority"));
+	child->p_six_task_charge = task_object->so_task_charge;
+	six_domain_charge_ref(child->p_six_task_charge);
+	oldcred = child->p_ucred;
+	if (!proc_set_cred_enforce_proc_lim(child, cred)) {
+		PROC_UNLOCK(child);
+		sx_xunlock(&task_grant->sg_authority->sa_lock);
+		error = EAGAIN;
+		goto out;
+	}
+	cred = NULL;
+	crcowfree(child_td);
+	child_td->td_realucred = crcowget(child->p_ucred);
+	child_td->td_ucred = child_td->td_realucred;
+	error = six_task_procdesc_bind(task_grant, child);
+	PROC_UNLOCK(child);
+	crfree(oldcred);
+	sx_xunlock(&task_grant->sg_authority->sa_lock);
+	if (error != 0)
+		goto out;
+	six_task_schedule(child);
+	scheduled = true;
+	mtx_lock(&start->sds_lock);
+	while (!start->sds_complete)
+		cv_wait(&start->sds_cv, &start->sds_lock);
+	error = start->sds_error;
+	mtx_unlock(&start->sds_lock);
+	if (error != 0)
+		goto out;
+	PROC_LOCK(td->td_proc);
+	if (td->td_proc->p_six_handles != table ||
+	    (td->td_proc->p_flag & (P_WEXIT | P_SIX_TRANSITION)) != 0)
+		error = ESTALE;
+	PROC_UNLOCK(td->td_proc);
+	if (error != 0)
+		goto out;
+	six_grant_hold(task_grant);
+	sx_xlock(&task_grant->sg_authority->sa_lock);
+	mtx_lock(&table->sht_lock);
+	error = six_handle_install_locked(table, task_grant, task_rights, &task);
+	mtx_unlock(&table->sht_lock);
+	sx_xunlock(&task_grant->sg_authority->sa_lock);
+	if (error != 0) {
+		six_grant_drop(task_grant);
+		goto out;
+	}
+	installed = true;
+	error = copyout(&task, uap->task, sizeof(task));
+#ifdef SIX_DEVELOPMENT_NATIVE
+	if (error == 0)
+		printf("SIX_DEVELOPER_SPAWN_OK personality=%u unconfined=1 "
+		    "identity=unprivileged native_pid1=retained\n",
+		    start->sds_personality);
+#endif
+out:
+	if (child != NULL) {
+		mtx_lock(&start->sds_lock);
+		start->sds_abort = error != 0;
+		start->sds_released = true;
+		cv_broadcast(&start->sds_cv);
+		mtx_unlock(&start->sds_lock);
+		if (!scheduled)
+			six_task_schedule(child);
+	}
+	if (error != 0 && installed)
+		(void)six_handle_close_value(table, &task);
+	if (task_grant != NULL)
+		six_grant_drop(task_grant);
+	if (task_object != NULL)
+		six_object_drop(task_object);
+	if (cred != NULL)
+		crfree(cred);
+	six_domain_charge_release(charge);
+	if (start != NULL)
+		six_developer_start_drop(start);
+	mac_six_effect_guard_exit(&guard);
+	six_domain_effect_exit(&effect);
+	if (consumed.sch_grant != NULL)
+		six_handle_release(&consumed);
+	six_handle_table_drop(table);
 	return (error);
 }
 

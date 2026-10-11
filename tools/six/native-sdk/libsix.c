@@ -768,6 +768,36 @@ six_compat_launch(const struct six_handle *ticket)
 }
 
 six_status_t
+six_developer_image_admit(const char *path, struct six_handle *image)
+{
+
+	return (__six_syscall4(SIX_SYS_six_developer_image_admit,
+	    (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)image,
+	    SIX_HANDLE_SIZE, 0, 0));
+}
+
+six_status_t
+six_developer_ticket_create(const struct six_handle *image,
+    const struct six_developer_ticket_desc *desc,
+    struct six_developer_ticket_info *info)
+{
+
+	return (__six_syscall4(SIX_SYS_six_developer_ticket_create,
+	    (uint64_t)(uintptr_t)image, (uint64_t)(uintptr_t)desc,
+	    (uint64_t)(uintptr_t)info, SIX_DEVELOPER_TICKET_DESC_SIZE, 0));
+}
+
+six_status_t
+six_developer_spawn(const struct six_developer_spawn_desc *desc,
+    struct six_handle *task)
+{
+
+	return (__six_syscall4(SIX_SYS_six_developer_spawn,
+	    (uint64_t)(uintptr_t)desc, SIX_DEVELOPER_SPAWN_DESC_SIZE,
+	    (uint64_t)(uintptr_t)task, 0, 0));
+}
+
+six_status_t
 six_sxi_image_admit(const char *admission_path, struct six_handle *image)
 {
 

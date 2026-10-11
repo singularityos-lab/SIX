@@ -86,4 +86,7 @@ const char *six_syscallnames[] = {
 	"six_state_activate",			/* 78 = six_state_activate */
 	"six_state_grant",			/* 79 = six_state_grant */
 	"six_antirollback_commit",			/* 80 = six_antirollback_commit */
+	"six_developer_image_admit",			/* 81 = six_developer_image_admit */
+	"six_developer_ticket_create",			/* 82 = six_developer_ticket_create */
+	"six_developer_spawn",			/* 83 = six_developer_spawn */
 };

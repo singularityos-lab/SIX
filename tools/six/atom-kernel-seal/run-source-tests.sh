@@ -16,7 +16,7 @@ require_fixed()
 	grep -F "$1" "$2" >/dev/null
 }
 
-require_fixed '#define	SIX_ABI_KERNEL_BUILD_ID		32' "$abi"
+require_fixed '#define	SIX_ABI_KERNEL_BUILD_ID		33' "$abi"
 require_fixed \
     '#define	SIX_ABI_FEATURE_IMAGE_SEAL	0x0000000000000020' "$abi"
 require_fixed '#define	SIX_OBJECT_SEAL			7' "$abi"
@@ -79,7 +79,11 @@ require_fixed 'six_handle_consume(table, image, SIX_RIGHT_IMAGE_SEAL,' \
 require_fixed 'six_handle_consume(table, seal, SIX_RIGHT_SEAL_CONSUME,' \
     "$handle"
 require_fixed 'vrefact(vp);' "$handle"
-require_fixed 'object->so_type == SIX_OBJECT_SEAL)' "$handle"
+seal_drop=$(sed -n '/^six_object_drop(/,/^}/p' "$handle" |
+    sed -n '/if (object->so_type == SIX_OBJECT_IMAGE ||/,/vrele(object->so_image_vp);/p')
+printf '%s\n' "$seal_drop" | grep -F 'object->so_type == SIX_OBJECT_SEAL ||' \
+    >/dev/null
+printf '%s\n' "$seal_drop" | grep -F 'vrele(object->so_image_vp);' >/dev/null
 require_fixed 'object->so_seal_source_grant = source_grant;' "$handle"
 require_fixed '*authorityp = authority;' "$handle"
 require_fixed 'if (!six_seal_source_lock(object,' "$handle"
@@ -118,8 +122,12 @@ require_fixed 'six_handle_derive(&seal_handle, SIX_RIGHT_SEAL_CONSUME,' \
 require_fixed 'six_image_seal(&restricted_image_handle, &seal_handle,' \
     "$native"
 seal_test=$(sed -n '/^six_atom_seal_test(/,/^}/p' "$native")
-test "$(printf '%s\n' "$seal_test" | grep -c 'SIX_STATUS_')" = 12
+test "$(printf '%s\n' "$seal_test" | grep -c 'SIX_STATUS_')" = 18
+printf '%s\n' "$seal_test" | grep -F 'six_file_from_seal(&seal_handle,' \
+    >/dev/null
+printf '%s\n' "$seal_test" | grep -F 'six_file_read(&derived_file_handle,' \
+    >/dev/null
 
 printf '%s%s\n' \
     'SIX_ATOM_KERNEL_SEAL_SOURCE_OK syscalls=2 generated=4 ' \
-    'identity=4 context=4 digest=1 lifetime=5 least=5 negative=12'
+    'identity=4 context=4 digest=1 lifetime=5 least=5 negative=18'

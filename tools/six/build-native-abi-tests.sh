@@ -110,6 +110,7 @@ for artifact in "$cc" "$readelf" "$ar" "$nm" "$objdump" \
 	fi
 done
 PYTHONDONTWRITEBYTECODE=1 python3 "$mac_six_source_gate"
+PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/six/test-developer-spawn.py"
 "$cc" -O2 -Wall -Wextra -Werror "$mutator_source" -o "$mutator"
 
 build_machine()
@@ -143,6 +144,8 @@ build_machine()
 	authority_source=$root/tools/six/native-abi/authority.c
 	context_fault_source=$root/tools/six/native-abi/context-fault.c
 	resources_source=$root/tools/six/native-abi/resources.c
+	developer_source=$root/tools/six/native-abi/developer-spawn.c
+	developer_target=$root/tools/six/native-abi/developer-target.c
 	memory_source=$root/tools/six/native-abi/memory.c
 	linux_source=$root/tools/six/native-abi/linux-$arch.S
 	linux_manifest=$root/tools/six/linux-abi/probe-manifest
@@ -158,7 +161,8 @@ build_machine()
 	sxi_entry_source=$root/tools/six/native-abi/sxi-entry.c
 
 	for artifact in "$source" "$authority_source" "$context_fault_source" \
-	    "$resources_source" "$memory_source" "$linux_source" \
+	    "$resources_source" "$developer_source" "$developer_target" \
+	    "$memory_source" "$linux_source" \
 	    "$linux_manifest" \
 	    "$task_source" "$atom_source" "$compat_launch_source" \
 	    "$compat_target_source" "$sxi_entry_source" "$sdk_source" \
@@ -274,6 +278,19 @@ build_machine()
 	    -fno-stack-protector -Wall -Wextra -Werror "$authority_source"
 	build_native native-resources -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$resources_source"
+	build_native native-developer-spawn -DSIX_AUTHORITY_START -ffreestanding \
+	    -fno-stack-protector -Wall -Wextra -Werror "$developer_source"
+	"$cc" --target="$target" --sysroot="$toolsysroot" --ld-path="$linker" \
+	    -I"$root/sys" -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
+	    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
+	    "$developer_target" -o "$out/developer-target"
+	"$readelf" -h "$out/developer-target" |
+	    grep -Fq "Machine:                           $elf_machine"
+	if "$readelf" -l "$out/developer-target" | grep -q ' INTERP ' ||
+	    [ -n "$("$nm" -u "$out/developer-target")" ]; then
+		echo "$arch developer probe is not freestanding" >&2
+		exit 1
+	fi
 	build_native native-task-replace -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$task_source"
 	build_native native-atom -DSIX_AUTHORITY_START -ffreestanding \
@@ -486,6 +503,7 @@ build_machine()
 		cd "$out"
 		sha256sum native-* > artifacts.sha256
 		sha256sum compat-freebsd-target >> artifacts.sha256
+		sha256sum developer-target >> artifacts.sha256
 		sha256sum compat-linux-target >> artifacts.sha256
 		[ ! -e compat-linux32-target ] || \
 		    sha256sum compat-linux32-target >> artifacts.sha256
@@ -509,6 +527,10 @@ build_machine()
 		    "$(sha256sum "$out/native-root" | awk '{ print $1 }')"
 		printf 'native_resources_sha256=%s\n' \
 		    "$(sha256sum "$out/native-resources" | awk '{ print $1 }')"
+		printf 'native_developer_spawn_sha256=%s\n' \
+		    "$(sha256sum "$out/native-developer-spawn" | awk '{ print $1 }')"
+		printf 'developer_target_sha256=%s\n' \
+		    "$(sha256sum "$out/developer-target" | awk '{ print $1 }')"
 		printf 'native_atom_sha256=%s\n' \
 		    "$(sha256sum "$out/native-atom" | awk '{ print $1 }')"
 		printf 'native_sxi_launch_sha256=%s\n' \

@@ -94,4 +94,7 @@ struct sysent six_sysent[] = {
 	{ .sy_narg = AS(six_state_activate_args), .sy_call = (sy_call_t *)sys_six_state_activate, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 78 = six_state_activate */
 	{ .sy_narg = AS(six_state_grant_args), .sy_call = (sy_call_t *)sys_six_state_grant, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 79 = six_state_grant */
 	{ .sy_narg = AS(six_antirollback_commit_args), .sy_call = (sy_call_t *)sys_six_antirollback_commit, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 80 = six_antirollback_commit */
+	{ .sy_narg = AS(six_developer_image_admit_args), .sy_call = (sy_call_t *)sys_six_developer_image_admit, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 81 = six_developer_image_admit */
+	{ .sy_narg = AS(six_developer_ticket_create_args), .sy_call = (sy_call_t *)sys_six_developer_ticket_create, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 82 = six_developer_ticket_create */
+	{ .sy_narg = AS(six_developer_spawn_args), .sy_call = (sy_call_t *)sys_six_developer_spawn, .sy_auevent = AUE_EXECVE, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 83 = six_developer_spawn */
 };

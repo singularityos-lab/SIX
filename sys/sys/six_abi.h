@@ -11,7 +11,7 @@
 #define	NT_SIX_ABI			1
 
 #define	SIX_ABI_EPOCH			1
-#define	SIX_ABI_KERNEL_BUILD_ID		32
+#define	SIX_ABI_KERNEL_BUILD_ID		33
 #define	SIX_ABI_FEATURE_AUTHORITY	0x0000000000000001
 #define	SIX_ABI_FEATURE_TASK_REPLACE	0x0000000000000002
 #define	SIX_ABI_FEATURE_IDENTITY	0x0000000000000004
@@ -50,6 +50,7 @@
 #define	SIX_ABI_FEATURE_NAME_RESOLUTION 0x0000000800000000
 #define	SIX_ABI_FEATURE_STATE_LIFECYCLE 0x0000001000000000
 #define	SIX_ABI_FEATURE_ANTIROLLBACK_COMMIT 0x0000002000000000
+#define	SIX_ABI_FEATURE_DEVELOPER_SPAWN	0x0000004000000000
 #define	SIX_ABI_SUPPORTED_FEATURES	(SIX_ABI_FEATURE_AUTHORITY | \
 					 SIX_ABI_FEATURE_TASK_REPLACE | \
 					 SIX_ABI_FEATURE_IDENTITY | \
@@ -87,7 +88,8 @@
 					 SIX_ABI_FEATURE_BROKER_IMPORT | \
 					 SIX_ABI_FEATURE_NAME_RESOLUTION | \
 					 SIX_ABI_FEATURE_STATE_LIFECYCLE | \
-					 SIX_ABI_FEATURE_ANTIROLLBACK_COMMIT)
+					 SIX_ABI_FEATURE_ANTIROLLBACK_COMMIT | \
+					 SIX_ABI_FEATURE_DEVELOPER_SPAWN)
 
 #define	SIX_DOMAIN_INFO_SIZE		112
 #define	SIX_DOMAIN_INFO_SIZE_OFFSET	0
@@ -235,6 +237,13 @@
 #define	SIX_COMPAT_AUTHORITY_PROFILE_MANAGED 1
 #define	SIX_COMPAT_CONFINEMENT_MANAGED	0x00000001
 
+#define	SIX_DEVELOPER_UNCONFINED		0x00000001
+#define	SIX_DEVELOPER_TICKET_DESC_SIZE	80
+#define	SIX_DEVELOPER_TICKET_INFO_SIZE	32
+#define	SIX_DEVELOPER_SPAWN_DESC_SIZE	48
+#define	SIX_DEVELOPER_STRINGS_MAX	16384
+#define	SIX_DEVELOPER_VECTOR_MAX		64
+
 #define	SIX_TASK_CONTEXT_ATOM_MAGIC	0x53495841544f4d31ULL
 #define	SIX_TASK_CONTEXT_ATOM_WORKER	0x534958574f524b31ULL
 #define	SIX_TASK_CONTEXT_ATOM_SERVICES	1
@@ -265,6 +274,8 @@
 #define	SIX_OBJECT_MEMORY		23
 #define	SIX_OBJECT_THREAD		24
 #define	SIX_OBJECT_RESOLUTION		25
+#define	SIX_OBJECT_DEVELOPER_IMAGE	26
+#define	SIX_OBJECT_DEVELOPER_TICKET	27
 
 #define	SIX_THREAD_CREATE_DESC_SIZE	96
 #define	SIX_THREAD_INFO_SIZE		24
@@ -393,6 +404,10 @@
 #define	SIX_RIGHT_BROKER_IMPORT		0x1000000000000000
 #define	SIX_RIGHT_TASK_IMPORT		0x2000000000000000
 #define	SIX_RIGHT_RESOLUTION_USE	0x4000000000000000
+#define	SIX_RIGHT_DEVELOPER_SPAWN	0x8000000000000000
+#define	SIX_RIGHTS_DEVELOPER_IMAGE	SIX_RIGHT_QUERY
+#define	SIX_RIGHTS_DEVELOPER_TICKET	(SIX_RIGHT_DEVELOPER_SPAWN | \
+					 SIX_RIGHT_QUERY | SIX_RIGHT_REVOKE)
 #define	SIX_RIGHTS_THREAD		0x0800000000000007
 #define	SIX_RIGHTS_RESOLUTION		0x4000000000000007
 #define	SIX_RIGHTS_CLOCK			0x0000400000000007
@@ -1164,6 +1179,35 @@ struct six_compat_ticket_desc {
 	uint32_t	sct_confinement_flags;
 	uint32_t	sct_reserved0;
 	uint64_t	sct_reserved[2];
+};
+
+struct six_developer_ticket_desc {
+	uint32_t	sdd_size;
+	uint32_t	sdd_flags;
+	uint64_t	sdd_expected_generation;
+	uint32_t	sdd_personality;
+	uint32_t	sdd_uid;
+	uint32_t	sdd_gid;
+	uint32_t	sdd_reserved0;
+	uint64_t	sdd_limits[SIX_DOMAIN_RESOURCE_COUNT];
+	uint64_t	sdd_reserved;
+};
+
+struct six_developer_ticket_info {
+	struct six_handle sdti_ticket;
+	struct six_domain_token sdti_domain;
+};
+
+/* argv then env, packed as NUL-terminated strings with no trailing bytes. */
+struct six_developer_spawn_desc {
+	uint32_t	sds_size;
+	uint32_t	sds_flags;
+	struct six_handle sds_ticket;
+	uint32_t	sds_argc;
+	uint32_t	sds_envc;
+	uint64_t	sds_strings;
+	uint32_t	sds_strings_size;
+	uint32_t	sds_reserved;
 };
 
 struct six_sxi_admit_desc {

@@ -478,6 +478,9 @@ do_execve(struct thread *td, struct image_args *args, struct mac *mac_p,
 	struct ucred *rctl_cred = NULL;
 #endif
 	struct uidinfo *euip = NULL;
+#ifdef SIX
+	void *six_exec_cookie;
+#endif
 	uintptr_t stack_base;
 	struct image_params image_params, *imgp;
 	struct vattr attr;
@@ -509,6 +512,9 @@ do_execve(struct thread *td, struct image_args *args, struct mac *mac_p,
 	newtextvp = newtextdvp = NULL;
 	newbinname = oldbinname = NULL;
 	direct_vnode = args->exec_vp != NULL;
+#ifdef SIX
+	six_exec_cookie = six_handle_exec_cookie(args);
+#endif
 #ifdef KTRACE
 	kiop = NULL;
 #endif
@@ -1181,6 +1187,9 @@ exec_fail:
 	if (error && imgp->vmspace_destroyed) {
 		/* sorry, no more process anymore. exit gracefully */
 		exec_cleanup(td, oldvmspace);
+#ifdef SIX
+		six_handle_exec_abort(six_exec_cookie, error);
+#endif
 		exit1(td, 0, SIGABRT);
 		/* NOT REACHED */
 	}

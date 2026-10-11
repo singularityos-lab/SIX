@@ -17,6 +17,7 @@ signer_certs=$4
 output_dir=$5
 mode=$6
 compat_image=
+compat_flags=six_compat_image
 compat_path=
 sxi_admission=
 sxi_admission_path=
@@ -45,12 +46,15 @@ case "$mode" in
 	launch-root)
 		manifest_flags=' six_launch_root'
 		;;
-	compat-launch)
+	compat-launch|developer-launch)
 		manifest_flags=' six_launch_root'
 		[ -n "$compat_image" ] && [ -n "$compat_path" ] || {
-			echo "compat-launch mode requires a compatibility image and path" >&2
+		echo "$mode mode requires an entry image and path" >&2
 			exit 2
 		}
+		if [ "$mode" = developer-launch ]; then
+			compat_flags=six_developer_image
+		fi
 		;;
 	compat-image)
 		manifest_flags=' six_compat_image'
@@ -77,9 +81,10 @@ case "$mode" in
 		exit 2
 		;;
 esac
-if [ "$mode" != compat-launch ] && [ "$mode" != sxi-launch ] &&
+if [ "$mode" != compat-launch ] && [ "$mode" != developer-launch ] &&
+    [ "$mode" != sxi-launch ] &&
     [ "$#" -ne 6 ]; then
-	echo "extra compatibility image arguments require compat-launch mode" >&2
+	echo "extra image arguments require a launch mode" >&2
 	exit 2
 fi
 for sxi_path in "$sxi_admission_path" "$sxi_entry_path" "$sxi_manifest_path" \
@@ -254,8 +259,8 @@ raw_signature=$scratch/six.manifest.sig.raw
 printf '%s sha256=%s%s\n' "$image_path" "$native_sha256" \
     "$manifest_flags" > "$manifest"
 if [ -n "$compat_image" ]; then
-	printf '%s sha256=%s six_compat_image\n' "$compat_path" \
-	    "$compat_sha256" >> "$manifest"
+	printf '%s sha256=%s %s\n' "$compat_path" \
+	    "$compat_sha256" "$compat_flags" >> "$manifest"
 fi
 if [ -n "$sxi_entry" ]; then
 	{

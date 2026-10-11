@@ -84,4 +84,7 @@
 #define	SIX_SYS_six_state_activate	78
 #define	SIX_SYS_six_state_grant	79
 #define	SIX_SYS_six_antirollback_commit	80
-#define	SIX_SYS_MAXSYSCALL	81
+#define	SIX_SYS_six_developer_image_admit	81
+#define	SIX_SYS_six_developer_ticket_create	82
+#define	SIX_SYS_six_developer_spawn	83
+#define	SIX_SYS_MAXSYSCALL	84

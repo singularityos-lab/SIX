@@ -72,6 +72,7 @@
 #define VERIEXEC_SIX_SXI_MANIFEST (1<<9) /**< Verified SXI manifest */
 #define VERIEXEC_SIX_SXI_PUBLISHER (1<<10) /**< Verified SXI publisher */
 #define VERIEXEC_SIX_SXI_ADMISSION (1<<11) /**< Verified SXI admission */
+#define VERIEXEC_SIX_DEVELOPER_IMAGE (1<<12) /**< Opted-in developer entry */
 
 #define VERIEXEC_STATE_INACTIVE	0	/**< Ignore */
 #define VERIEXEC_STATE_LOADED	(1<<0)	/**< Sigs have been loaded */

@@ -17,6 +17,11 @@ done
 
 . "$media/image-inputs"
 
+if [ -n "${developer_image_sha256:-}" ]; then
+	test "$gate_mode" = launch-root
+	test -f "$media/developer-image"
+fi
+
 if [ "$gate_mode" = compat-launch ] || [ "$gate_mode" = linux-launch ] ||
     [ "$gate_mode" = linux32-launch ]; then
 	test -f "$media/compat-image"
@@ -139,6 +144,13 @@ fi
 /bin/cp -p "$media/root-image" \
     "$root/usr/local/libexec/six-native-root"
 /bin/chmod 0555 "$root/usr/local/libexec/six-native-root"
+if [ -n "${developer_image_sha256:-}" ]; then
+	/bin/cp -p "$media/developer-image" \
+	    "$root/usr/local/libexec/six-developer-target"
+	/bin/chmod 0555 "$root/usr/local/libexec/six-developer-target"
+	test "$(/sbin/sha256 -q "$root/usr/local/libexec/six-developer-target")" = \
+	    "$developer_image_sha256"
+fi
 if [ "$gate_mode" = atom ]; then
 	/bin/mkdir -p "$root/var/db"
 	: > "$root/var/db/six-state-test"

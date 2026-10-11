@@ -22,7 +22,7 @@ require_fixed()
 	grep -F "$1" "$2" >/dev/null
 }
 
-require_fixed '#define	SIX_ABI_KERNEL_BUILD_ID		32' "$abi"
+require_fixed '#define	SIX_ABI_KERNEL_BUILD_ID		33' "$abi"
 require_fixed \
     '#define	SIX_ABI_FEATURE_COMPAT_LAUNCH	0x0000000000000040' "$abi"
 require_fixed '#define	SIX_OBJECT_COMPAT_TICKET	8' "$abi"
@@ -114,8 +114,11 @@ require_fixed 'imgp->vp != NULL && imgp->textset &&' "$handle"
 require_fixed \
     '(text_active ? vp->v_writecount >= 0 : vp->v_writecount != 0)' \
     "$handle"
-test "$(grep -Fc 'vp->v_writecount != 0' "$handle")" = 1
-test "$(grep -Fc '&attr, false);' "$handle")" = 2
+test "$(printf '%s\n' "$compat_policy_body" | grep -Fc 'vp->v_writecount != 0')" = 1
+compat_admission_bodies=$(sed -n \
+    '/^sys_six_compat_image_admit(/,/^}/p; /^sys_six_compat_ticket_create(/,/^}/p' \
+    "$handle")
+test "$(printf '%s\n' "$compat_admission_bodies" | grep -Fc '&attr, false);')" = 2
 test "$(grep -Fc '&attr, true) == 0' "$handle")" = 1
 require_fixed 'personality != transition->stt_personality' "$handle"
 require_fixed 'has_interp ||' "$handle"

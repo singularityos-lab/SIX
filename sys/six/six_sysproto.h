@@ -435,6 +435,22 @@ struct six_antirollback_commit_args {
 	char desc_l_[PADL_(const struct six_antirollback_commit_desc *)]; const struct six_antirollback_commit_desc * desc; char desc_r_[PADR_(const struct six_antirollback_commit_desc *)];
 	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
 };
+struct six_developer_image_admit_args {
+	char path_l_[PADL_(const char *)]; const char * path; char path_r_[PADR_(const char *)];
+	char image_l_[PADL_(struct six_handle *)]; struct six_handle * image; char image_r_[PADR_(struct six_handle *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_developer_ticket_create_args {
+	char image_l_[PADL_(const struct six_handle *)]; const struct six_handle * image; char image_r_[PADR_(const struct six_handle *)];
+	char desc_l_[PADL_(const struct six_developer_ticket_desc *)]; const struct six_developer_ticket_desc * desc; char desc_r_[PADR_(const struct six_developer_ticket_desc *)];
+	char info_l_[PADL_(struct six_developer_ticket_info *)]; struct six_developer_ticket_info * info; char info_r_[PADR_(struct six_developer_ticket_info *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
+struct six_developer_spawn_args {
+	char desc_l_[PADL_(const struct six_developer_spawn_desc *)]; const struct six_developer_spawn_desc * desc; char desc_r_[PADR_(const struct six_developer_spawn_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+	char task_l_[PADL_(struct six_handle *)]; struct six_handle * task; char task_r_[PADR_(struct six_handle *)];
+};
 int	sys_six_abi_query(struct thread *, struct six_abi_query_args *);
 int	sys_six_task_exit(struct thread *, struct six_task_exit_args *);
 int	sys_six_event_create(struct thread *, struct six_event_create_args *);
@@ -515,6 +531,9 @@ int	sys_six_state_freeze(struct thread *, struct six_state_freeze_args *);
 int	sys_six_state_activate(struct thread *, struct six_state_activate_args *);
 int	sys_six_state_grant(struct thread *, struct six_state_grant_args *);
 int	sys_six_antirollback_commit(struct thread *, struct six_antirollback_commit_args *);
+int	sys_six_developer_image_admit(struct thread *, struct six_developer_image_admit_args *);
+int	sys_six_developer_ticket_create(struct thread *, struct six_developer_ticket_create_args *);
+int	sys_six_developer_spawn(struct thread *, struct six_developer_spawn_args *);
 #define	SIX_SYS_AUE_six_abi_query	AUE_NULL
 #define	SIX_SYS_AUE_six_task_exit	AUE_EXIT
 #define	SIX_SYS_AUE_six_event_create	AUE_NULL
@@ -595,6 +614,9 @@ int	sys_six_antirollback_commit(struct thread *, struct six_antirollback_commit_
 #define	SIX_SYS_AUE_six_state_activate	AUE_NULL
 #define	SIX_SYS_AUE_six_state_grant	AUE_NULL
 #define	SIX_SYS_AUE_six_antirollback_commit	AUE_NULL
+#define	SIX_SYS_AUE_six_developer_image_admit	AUE_NULL
+#define	SIX_SYS_AUE_six_developer_ticket_create	AUE_NULL
+#define	SIX_SYS_AUE_six_developer_spawn	AUE_EXECVE
 
 #undef PAD_
 #undef PADL_

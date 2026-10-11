@@ -1,0 +1,99 @@
+/*-
+ * SPDX-License-Identifier: MPL-2.0
+ */
+
+#include <six/six.h>
+
+static struct six_task_info root;
+
+__attribute__((noreturn)) void
+_start(void)
+{
+	static const char strings[] = "six-developer-probe\0";
+	struct six_developer_ticket_desc desc = {
+		.sdd_size = SIX_DEVELOPER_TICKET_DESC_SIZE,
+		.sdd_flags = SIX_DEVELOPER_UNCONFINED,
+		.sdd_personality = SIX_PERSONALITY_BSD,
+		.sdd_uid = 1002,
+		.sdd_gid = 1002,
+		.sdd_limits = { 64, 1024ULL * 1024 * 1024, 4096, 256, 64 },
+	};
+	struct six_developer_spawn_desc spawn = {
+		.sds_size = SIX_DEVELOPER_SPAWN_DESC_SIZE,
+		.sds_flags = SIX_DEVELOPER_UNCONFINED,
+		.sds_argc = 1,
+		.sds_strings = (uint64_t)(uintptr_t)strings,
+		.sds_strings_size = sizeof(strings) - 1,
+	};
+	struct six_developer_ticket_info info;
+	struct six_handle image, child;
+	struct six_handle_info query;
+	struct six_task_wait_info wait;
+	struct six_domain_info domain;
+	struct six_domain_control_desc control = {
+		.sco_size = SIX_DOMAIN_CONTROL_DESC_SIZE,
+		.sco_operation = SIX_DOMAIN_CONTROL_QUERY,
+	};
+
+	if (six_task_query(&root) != 0 || root.sti_generation != 1)
+		six_task_exit(161);
+	desc.sdd_expected_generation = root.sti_generation;
+	if (six_developer_image_admit("/usr/local/libexec/six-native-root",
+	    &image) != SIX_STATUS_RIGHTS_DENIED)
+		six_task_exit(162);
+	if (six_developer_image_admit("/usr/local/libexec/six-developer-target",
+	    &image) != 0 || six_handle_query(&image, &query) != 0 ||
+	    query.shi_type != SIX_OBJECT_DEVELOPER_IMAGE ||
+	    query.shi_rights != SIX_RIGHTS_DEVELOPER_IMAGE)
+		six_task_exit(163);
+	desc.sdd_flags = 0;
+	if (six_developer_ticket_create(&image, &desc, &info) !=
+	    SIX_STATUS_INVALID_ARGUMENT)
+		six_task_exit(164);
+	desc.sdd_flags = SIX_DEVELOPER_UNCONFINED;
+	desc.sdd_uid = 0;
+	if (six_developer_ticket_create(&image, &desc, &info) !=
+	    SIX_STATUS_INVALID_ARGUMENT)
+		six_task_exit(165);
+	desc.sdd_uid = 1002;
+	desc.sdd_personality = SIX_PERSONALITY_NATIVE;
+	if (six_developer_ticket_create(&image, &desc, &info) !=
+	    SIX_STATUS_INVALID_ARGUMENT)
+		six_task_exit(166);
+	desc.sdd_personality = SIX_PERSONALITY_BSD;
+	desc.sdd_expected_generation++;
+	if (six_developer_ticket_create(&image, &desc, &info) !=
+	    SIX_STATUS_STALE_HANDLE)
+		six_task_exit(167);
+	desc.sdd_expected_generation--;
+	if (six_developer_ticket_create(&image, &desc, &info) != 0 ||
+	    six_handle_query(&info.sdti_ticket, &query) != 0 ||
+	    query.shi_type != SIX_OBJECT_DEVELOPER_TICKET ||
+	    query.shi_rights != SIX_RIGHTS_DEVELOPER_TICKET)
+		six_task_exit(168);
+	spawn.sds_ticket = info.sdti_ticket;
+	spawn.sds_strings_size++;
+	if (six_developer_spawn(&spawn, &child) != SIX_STATUS_INVALID_ARGUMENT)
+		six_task_exit(169);
+	spawn.sds_strings_size--;
+	spawn.sds_argc = SIX_DEVELOPER_VECTOR_MAX + 1;
+	if (six_developer_spawn(&spawn, &child) != SIX_STATUS_INVALID_ARGUMENT)
+		six_task_exit(170);
+	spawn.sds_argc = 1;
+	if (six_developer_spawn(&spawn, &child) != 0 ||
+	    six_developer_spawn(&spawn, &image) != SIX_STATUS_TICKET_USED)
+		six_task_exit(171);
+	if (six_task_wait(&child, &wait) != 0 ||
+	    wait.swi_reason != SIX_TASK_WAIT_EXITED || wait.swi_status != 0)
+		six_task_exit(172);
+	control.sco_domain = info.sdti_domain;
+	if (six_handle_close(&child) != 0 ||
+	    six_handle_close(&info.sdti_ticket) != 0 ||
+	    six_handle_close(&image) != 0 ||
+	    six_domain_control(&control, &domain) != 0 ||
+	    domain.sdi_used[SIX_DOMAIN_RESOURCE_TASK] != 0 ||
+	    domain.sdi_used[SIX_DOMAIN_RESOURCE_MEMORY] != 0)
+		six_task_exit(173);
+	(void)six_system_poweroff(&root.sti_power);
+	six_task_exit(174);
+}

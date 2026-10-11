@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+HANDLE = (ROOT / "sys/six/six_handle.c").read_text()
+EXEC = (ROOT / "sys/kern/kern_exec.c").read_text()
+
+
+def function(name: str, source: str = HANDLE) -> str:
+    start = source.index(f"\n{name}(")
+    brace = source.index("{", start)
+    depth = 0
+    for offset in range(brace, len(source)):
+        if source[offset] == "{":
+            depth += 1
+        elif source[offset] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start:offset + 1]
+    raise SystemExit(f"unterminated function: {name}")
+
+
+def require(body: str, *values: str) -> None:
+    for value in values:
+        if value not in body:
+            raise SystemExit(f"missing developer boundary: {value}")
+
+
+issuer = function("six_developer_issuer_check")
+require(issuer, "six_compat_issuer_check(table)",
+        "sht_domain_controller_held", "SIX_RIGHT_DEVELOPER_SPAWN")
+admit = function("sys_six_developer_image_admit")
+if not admit.index("six_developer_issuer_check") < admit.index(
+        "mac_six_effect_guard_enter") < admit.index("NDINIT(") < admit.index(
+        "six_developer_image_policy_check") < admit.index("six_handle_install_locked"):
+    raise SystemExit("developer admission occurs outside its issuer guard")
+policy = function("six_developer_image_policy_check")
+require(policy, "MNT_RDONLY", "MNT_NOEXEC", "v_writecount", "S_ISUID | S_ISGID",
+        "IO_NOMACCHECK", "FINGERPRINT_VALID", "VERIEXEC_STATE_ENFORCE",
+        "VERIEXEC_STATE_LOCKED", "VERIEXEC_SIX_DEVELOPER_IMAGE",
+        "VERIEXEC_SIX_LAUNCH_ROOT | VERIEXEC_SIX_COMPAT_IMAGE")
+desc = function("six_developer_ticket_desc_check")
+require(desc, "sdd_flags != SIX_DEVELOPER_UNCONFINED", "sdd_uid == 0",
+        "sdd_gid == 0", "sdd_reserved != 0", "sdd_limits[class] == 0",
+        "sdd_expected_generation != table->sht_task_generation",
+        "SIX_PERSONALITY_BSD", "SIX_PERSONALITY_LINUX")
+create = function("sys_six_developer_ticket_create")
+require(create, "SIX_OBJECT_DEVELOPER_IMAGE", "six_domain_create(",
+        "mac_six_grant_set_alloc(1, table->sht_policy_epoch)", "six_identity_id()",
+        "SIX_OBJECT_DEVELOPER_TICKET", "p_six_handles != table",
+        "LIST_INSERT_HEAD", "six_launch_domain_free(launch)")
+mark = function("six_developer_ticket_mark")
+require(mark, "so_ticket_consumed", "EALREADY", "ESTALE",
+        "SIX_OBJECT_DEVELOPER_IMAGE", "launch->sld_image->sg_authority->sa_object",
+        "so_ticket_principal != table->sht_principal_object",
+        "so_ticket_domain != table->sht_domain_object",
+        "so_ticket_grant_set != table->sht_grant_set",
+        "so_ticket_task_generation != table->sht_task_generation",
+        "so_ticket_domain_generation != table->sht_domain_generation",
+        "so_ticket_policy_epoch != table->sht_policy_epoch",
+        "six_domain_policy_epoch(launch->sld_domain)",
+        "so_ticket_confinement_flags != SIX_DEVELOPER_UNCONFINED")
+args = function("six_developer_args")
+require(args, "SIX_DEVELOPER_VECTOR_MAX", "SIX_DEVELOPER_STRINGS_MAX",
+        "copyin(", "memchr(entry, '\\0', end - entry)", "entry != end",
+        "exec_args_add_arg", "exec_args_add_env")
+spawn = function("sys_six_developer_spawn")
+require(spawn, "six_developer_args(start, &desc)", "six_developer_ticket_mark",
+        "six_domain_effect_enter", "mac_six_effect_guard_enter",
+        "mac_six_developer_bind", "SIX_DOMAIN_CHARGE_TASK",
+        "RFCFDG | RFPROC | RFSTOPPED | RFPROCDESC",
+        "fr.fr_six_domain = effect.sde_domain", "cpu_fork_kthread_handler",
+        "p_six_handles == NULL", "proc_set_cred_enforce_proc_lim",
+        "six_task_procdesc_bind", "while (!start->sds_complete)",
+        "start->sds_abort = error != 0", "start->sds_released = true")
+if not spawn.index("SIX_DOMAIN_CHARGE_TASK") < spawn.index("fork1(") < spawn.index(
+        "cpu_fork_kthread_handler") < spawn.index("six_task_schedule") < spawn.index(
+        "while (!start->sds_complete)") < spawn.index("six_handle_install_locked"):
+    raise SystemExit("developer task can escape its startup handshake")
+if "SIX_RIGHT_TASK_SEND" in spawn or "SIX_RIGHT_TASK_IMPORT" in spawn:
+    raise SystemExit("developer task descriptor can import application grants")
+start = function("six_developer_start")
+require(start, "kern_execve", "exec_cleanup", "start->sds_error",
+        "while (!start->sds_released)", "exit1(td, 127, 0)")
+require(function("six_handle_exec_abort"), "sds_complete = true",
+        "sds_abort = true", "cv_broadcast", "six_developer_start_drop")
+fatal = EXEC.index("if (error && imgp->vmspace_destroyed)")
+if not EXEC.index("exec_free_args(args)") < fatal < EXEC.index(
+        "six_handle_exec_abort(six_exec_cookie, error)", fatal) < EXEC.index(
+        "exit1(td, 0, SIGABRT)", fatal):
+    raise SystemExit("fatal exec can strand the developer issuer")
+for name in ("six_handle_exec_activate", "six_handle_exec_check"):
+    body = function(name)
+    require(body, "six_developer_exec_free", "start->sds_vp",
+            "start->sds_personality", "mac_six_developer_exec")
+require(function("six_object_drop"), "SIX_OBJECT_DEVELOPER_IMAGE",
+        "SIX_OBJECT_DEVELOPER_TICKET", "six_launch_domain_free")
+require(function("six_handle_table_clone"), "sht_kernel_launch_root = false")
+if "SIX_RIGHT_DEVELOPER_SPAWN" in function("six_handle_table_clone"):
+    raise SystemExit("managed clone inherits developer entry authority")
+
+print("SIX_DEVELOPER_SOURCE_OK issuer=root ticket=separate spawn=stopped "
+      "arguments=bounded fatal_exec=reported native=denied")

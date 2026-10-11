@@ -150,7 +150,7 @@ six_sxi_admit_file_check(struct thread *td, struct vnode *vp,
     uint8_t actual[SIX_SXI_DIGEST_SIZE])
 {
 	const int forbidden = VERIEXEC_SIX_LAUNCH_ROOT |
-	    VERIEXEC_SIX_COMPAT_IMAGE;
+	    VERIEXEC_SIX_COMPAT_IMAGE | VERIEXEC_SIX_DEVELOPER_IMAGE;
 	const int classes = VERIEXEC_SIX_LAUNCH_SXI |
 	    VERIEXEC_SIX_SXI_MANIFEST | VERIEXEC_SIX_SXI_PUBLISHER |
 	    VERIEXEC_SIX_SXI_ADMISSION;
@@ -226,7 +226,7 @@ six_sxi_launch_policy_check(struct image_params *imgp)
 	if ((flags & VERIEXEC_SIX_LAUNCH_SXI) == 0 ||
 	    (flags & (VERIEXEC_SIX_LAUNCH_ROOT | VERIEXEC_SIX_COMPAT_IMAGE |
 	    VERIEXEC_SIX_SXI_MANIFEST | VERIEXEC_SIX_SXI_PUBLISHER |
-	    VERIEXEC_SIX_SXI_ADMISSION)) != 0)
+	    VERIEXEC_SIX_SXI_ADMISSION | VERIEXEC_SIX_DEVELOPER_IMAGE)) != 0)
 		return (EAUTH);
 	return (0);
 }

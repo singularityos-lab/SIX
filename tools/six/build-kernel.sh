@@ -104,6 +104,7 @@ if [ "$stage" -eq 1 ] && [ -d "$stage_dir" ] &&
 fi
 
 root_anchor_enabled=0
+staged_root_anchor_json=none
 root_anchor_sha256=none
 root_anchor_json_sha256=none
 root_payload_sha256=none
@@ -399,6 +400,8 @@ if [ ! -d "$kernel_obj/modules" ]; then
 	echo "missing kernel module directory: $kernel_obj/modules" >&2
 	exit 1
 fi
+python3 "$root/tools/six/verify-kernel-anchor.py" "$kernel_obj/kernel" \
+    "${staged_root_anchor_json:-none}"
 module_count=$(find "$kernel_obj/modules" -type f -name '*.ko' | \
 	wc -l | tr -d ' ')
 if [ "$module_count" -eq 0 ]; then
@@ -418,6 +421,8 @@ if [ "$stage" -eq 1 ]; then
 		echo "missing staged SIX kernel: $stage_kernel" >&2
 		exit 1
 	fi
+	python3 "$root/tools/six/verify-kernel-anchor.py" "$stage_kernel" \
+	    "$staged_root_anchor_json"
 	stage_module_count=$(find "$stage_dir/boot/$kernconf" -type f \
 	    -name '*.ko' | wc -l | tr -d ' ')
 	if [ "$stage_module_count" -ne "$module_count" ]; then

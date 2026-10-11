@@ -507,4 +507,7 @@ embedfs_${MFS_IMAGE:T:R}.o: ${MFS_IMAGE} $S/dev/md/embedfs.S
 .endif
 .endif
 
+# The anchor input and compile flags can change between incremental builds.
+.PHONY: six_root_anchor.o
+
 .include "kern.mk"

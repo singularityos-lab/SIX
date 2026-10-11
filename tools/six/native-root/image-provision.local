@@ -3,7 +3,11 @@
 if [ "$(/usr/sbin/sysrc -n six_native_root_provision_enable 2>/dev/null || \
     /bin/echo NO)" = YES ]; then
 	(
+		exec >/dev/ttyu0 2>&1
 		set -eu
+		trap 'status=$?; if [ "$status" != 0 ]; then
+			printf "SIX_NATIVE_ROOT_PROVISION_FAILED status=%s\n" "$status"
+		fi' EXIT
 		/bin/mkdir -p /mnt/six-media
 		/sbin/mount -t cd9660 /dev/cd0 /mnt/six-media
 		/bin/sh /mnt/six-media/provision-image.sh

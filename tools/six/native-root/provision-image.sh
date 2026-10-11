@@ -130,6 +130,26 @@ verify_runtime()
 	printf 'SIX_DEVELOPER_RUNTIME_FILES_OK count=%s\n' "$count"
 }
 
+prepare_linux_mountpoint()
+{
+	local directory entries name
+
+	directory=$1
+	test ! -L "$root/$directory"
+	/bin/mkdir -p "$root/$directory"
+	if [ "$directory" = tmp ] &&
+	    [ -n "${runtime_inventory_sha256:-}" ]; then
+		for name in .X11-unix .XIM-unix .ICE-unix .font-unix; do
+			test ! -L "$root/tmp/$name"
+			if [ -e "$root/tmp/$name" ]; then
+				/bin/rmdir "$root/tmp/$name"
+			fi
+		done
+	fi
+	entries=$(/usr/bin/find "$root/$directory" -mindepth 1 -maxdepth 1 -print)
+	test -z "$entries"
+}
+
 test "$(/sbin/sha256 -q "$media/boot/SIX/kernel")" = "$kernel_sha256"
 test "$(/sbin/sha256 -q "$media/kernel-stage.sha256")" = \
     "$kernel_stage_manifest_sha256"
@@ -220,8 +240,7 @@ if [ "${boot_linux_prepare:-0}" = 1 ]; then
 	test "$gate_mode" = launch-root
 	test -n "${developer_image_sha256:-}"
 	for directory in compat/linux/proc compat/linux/sys tmp; do
-		/bin/mkdir -p "$root/$directory"
-		test -z "$(/usr/bin/find "$root/$directory" -mindepth 1 -maxdepth 1 -print)"
+		prepare_linux_mountpoint "$directory"
 		/usr/sbin/chown 0:0 "$root/$directory"
 		/bin/chmod 0755 "$root/$directory"
 	done

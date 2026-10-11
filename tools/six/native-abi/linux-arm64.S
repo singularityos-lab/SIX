@@ -8,6 +8,28 @@
 	.globl	_start
 	.type	_start,%function
 _start:
+#ifdef SIX_DEVELOPER_LINUX
+	mov	x8, #LINUX_SYS_linux_getuid
+	svc	#0
+	cmp	x0, #1002
+	b.ne	.Lbad_identity
+	mov	x8, #LINUX_SYS_linux_getgid
+	svc	#0
+	cmp	x0, #1002
+	b.ne	.Lbad_identity
+	mov	x8, #LINUX_SYS_setuid
+	mov	x0, #0
+	svc	#0
+	cmn	x0, #1
+	b.ne	.Lbad_identity
+	mov	x8, #LINUX_SYS_linux_execve
+	adr	x0, .Lnative
+	adr	x1, .Lnative_argv
+	adr	x2, .Lnative_env
+	svc	#0
+	cmn	x0, #6
+	b.ne	.Lbad_identity
+#endif
 	mov	x21, #32
 	ldr	x0, [sp]
 	cmp	x0, #1
@@ -50,6 +72,11 @@ _start:
 	b	.Lexit
 .Lbad_arguments:
 	mov	x0, #100
+	b	.Lexit
+#ifdef SIX_DEVELOPER_LINUX
+.Lbad_identity:
+	mov	x0, #101
+#endif
 .Lexit:
 	mov	x8, #LINUX_SYS_linux_exit
 	svc	#0
@@ -61,4 +88,13 @@ _start:
 .Lcases:
 #include "linux-matrix.inc"
 .Lend:
+#ifdef SIX_DEVELOPER_LINUX
+.Lnative:
+	.asciz	"/usr/local/libexec/six-native-root"
+	.balign	8
+.Lnative_argv:
+	.quad	.Lnative, 0
+.Lnative_env:
+	.quad	0
+#endif
 	.section .note.GNU-stack,"",%progbits

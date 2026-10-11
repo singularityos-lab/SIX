@@ -4,16 +4,28 @@
 
 #include <six/six.h>
 
+#ifdef SIX_DEVELOPER_LINUX
+#define DEVELOPER_PERSONALITY SIX_PERSONALITY_LINUX
+#define DEVELOPER_ARGC 2
+#else
+#define DEVELOPER_PERSONALITY SIX_PERSONALITY_BSD
+#define DEVELOPER_ARGC 1
+#endif
+
 static struct six_task_info root;
 
 __attribute__((noreturn)) void
 _start(void)
 {
+#ifdef SIX_DEVELOPER_LINUX
+	static const char strings[] = "six-developer-probe\0control\0";
+#else
 	static const char strings[] = "six-developer-probe\0";
+#endif
 	struct six_developer_ticket_desc desc = {
 		.sdd_size = SIX_DEVELOPER_TICKET_DESC_SIZE,
 		.sdd_flags = SIX_DEVELOPER_UNCONFINED,
-		.sdd_personality = SIX_PERSONALITY_BSD,
+		.sdd_personality = DEVELOPER_PERSONALITY,
 		.sdd_uid = 1002,
 		.sdd_gid = 1002,
 		.sdd_limits = { 64, 1024ULL * 1024 * 1024, 4096, 256, 64 },
@@ -21,7 +33,7 @@ _start(void)
 	struct six_developer_spawn_desc spawn = {
 		.sds_size = SIX_DEVELOPER_SPAWN_DESC_SIZE,
 		.sds_flags = SIX_DEVELOPER_UNCONFINED,
-		.sds_argc = 1,
+		.sds_argc = DEVELOPER_ARGC,
 		.sds_strings = (uint64_t)(uintptr_t)strings,
 		.sds_strings_size = sizeof(strings) - 1,
 	};
@@ -60,7 +72,7 @@ _start(void)
 	if (six_developer_ticket_create(&image, &desc, &info) !=
 	    SIX_STATUS_INVALID_ARGUMENT)
 		six_task_exit(166);
-	desc.sdd_personality = SIX_PERSONALITY_BSD;
+	desc.sdd_personality = DEVELOPER_PERSONALITY;
 	desc.sdd_expected_generation++;
 	if (six_developer_ticket_create(&image, &desc, &info) !=
 	    SIX_STATUS_STALE_HANDLE)
@@ -79,7 +91,7 @@ _start(void)
 	spawn.sds_argc = SIX_DEVELOPER_VECTOR_MAX + 1;
 	if (six_developer_spawn(&spawn, &child) != SIX_STATUS_INVALID_ARGUMENT)
 		six_task_exit(170);
-	spawn.sds_argc = 1;
+	spawn.sds_argc = DEVELOPER_ARGC;
 	if (six_developer_spawn(&spawn, &child) != 0 ||
 	    six_developer_spawn(&spawn, &image) != SIX_STATUS_TICKET_USED)
 		six_task_exit(171);

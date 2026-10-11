@@ -280,6 +280,9 @@ build_machine()
 	    -fno-stack-protector -Wall -Wextra -Werror "$resources_source"
 	build_native native-developer-spawn -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$developer_source"
+	build_native native-developer-linux-spawn -DSIX_AUTHORITY_START \
+	    -DSIX_DEVELOPER_LINUX -ffreestanding -fno-stack-protector \
+	    -Wall -Wextra -Werror "$developer_source"
 	"$cc" --target="$target" --sysroot="$toolsysroot" --ld-path="$linker" \
 	    -B"$toolbin" -I"$root/sys" -I"$kernel_obj" \
 	    -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
@@ -325,6 +328,12 @@ build_machine()
 	    "$linux_source" -o "$out/compat-linux-target"
 	printf '\003' | dd of="$out/compat-linux-target" bs=1 seek=7 \
 	    conv=notrunc status=none
+	"$cc" --target="$target" --sysroot="$toolsysroot" -B"$toolbin" \
+	    --ld-path="$linker" -I"$root/sys" -I"$kernel_obj" -I"$out" \
+	    -DSIX_DEVELOPER_LINUX -nostdlib -static -Wl,--build-id=none \
+	    -Wl,-e,_start "$linux_source" -o "$out/developer-linux-target"
+	printf '\003' | dd of="$out/developer-linux-target" bs=1 seek=7 \
+	    conv=notrunc status=none
 	"$readelf" -h "$out/compat-linux-target" | grep -Fq 'UNIX - GNU'
 	if "$readelf" -l -d "$out/compat-linux-target" |
 	    grep -Eq 'INTERP|NEEDED'; then
@@ -341,6 +350,13 @@ build_machine()
 		    -o "$out/compat-linux32-target"
 		printf '\003' | dd of="$out/compat-linux32-target" bs=1 seek=7 \
 		    conv=notrunc status=none
+		"$cc" --target=i386-unknown-linux-gnu --ld-path="$linker" \
+		    -I"$root/sys" -I"$out" -DSIX_DEVELOPER_LINUX -nostdlib -static \
+		    -Wl,--build-id=none -Wl,-e,_start \
+		    "$root/tools/six/native-abi/linux-i386.S" \
+		    -o "$out/developer-linux32-target"
+		printf '\003' | dd of="$out/developer-linux32-target" bs=1 seek=7 \
+		    conv=notrunc status=none
 		"$readelf" -h "$out/compat-linux32-target" |
 		    grep -Fq 'Intel 80386'
 		if "$readelf" -l -d "$out/compat-linux32-target" |
@@ -350,6 +366,16 @@ build_machine()
 			exit 1
 		fi
 	fi
+	for linux_binary in developer-linux-target developer-linux32-target; do
+		[ -e "$out/$linux_binary" ] || continue
+		"$readelf" -h "$out/$linux_binary" | grep -Fq 'UNIX - GNU'
+		if "$readelf" -l -d "$out/$linux_binary" |
+		    grep -Eq 'INTERP|NEEDED' ||
+		    [ -n "$("$nm" --undefined-only "$out/$linux_binary")" ]; then
+			echo "$arch $linux_binary is not freestanding" >&2
+			exit 1
+		fi
+	done
 	build_native native-sxi-entry -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$sxi_entry_source"
 	"$cc" --target="$target" --sysroot="$toolsysroot" -B"$toolbin" \
@@ -474,7 +500,7 @@ build_machine()
 		exit 1
 	fi
 	for sdk_binary in native-authority native-resources native-context-fault \
-	    native-sxi-entry; do
+	    native-developer-spawn native-developer-linux-spawn native-sxi-entry; do
 		if "$readelf" -l "$out/$sdk_binary" | grep -q ' INTERP '; then
 			echo "$arch $sdk_binary contains an ELF interpreter" >&2
 			exit 1
@@ -505,6 +531,9 @@ build_machine()
 		sha256sum native-* > artifacts.sha256
 		sha256sum compat-freebsd-target >> artifacts.sha256
 		sha256sum developer-target >> artifacts.sha256
+		sha256sum developer-linux-target >> artifacts.sha256
+		[ ! -e developer-linux32-target ] || \
+		    sha256sum developer-linux32-target >> artifacts.sha256
 		sha256sum compat-linux-target >> artifacts.sha256
 		[ ! -e compat-linux32-target ] || \
 		    sha256sum compat-linux32-target >> artifacts.sha256
@@ -530,8 +559,16 @@ build_machine()
 		    "$(sha256sum "$out/native-resources" | awk '{ print $1 }')"
 		printf 'native_developer_spawn_sha256=%s\n' \
 		    "$(sha256sum "$out/native-developer-spawn" | awk '{ print $1 }')"
+		printf 'native_developer_linux_spawn_sha256=%s\n' \
+		    "$(sha256sum "$out/native-developer-linux-spawn" | awk '{ print $1 }')"
 		printf 'developer_target_sha256=%s\n' \
 		    "$(sha256sum "$out/developer-target" | awk '{ print $1 }')"
+		printf 'developer_linux_target_sha256=%s\n' \
+		    "$(sha256sum "$out/developer-linux-target" | awk '{ print $1 }')"
+		if [ "$arch" = amd64 ]; then
+			printf 'developer_linux32_target_sha256=%s\n' \
+			    "$(sha256sum "$out/developer-linux32-target" | awk '{ print $1 }')"
+		fi
 		printf 'native_atom_sha256=%s\n' \
 		    "$(sha256sum "$out/native-atom" | awk '{ print $1 }')"
 		printf 'native_sxi_launch_sha256=%s\n' \

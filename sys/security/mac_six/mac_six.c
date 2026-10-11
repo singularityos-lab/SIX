@@ -4335,6 +4335,7 @@ mac_six_device_selftest(void)
 static int
 mac_six_developer_selftest(void)
 {
+	const char *stage;
 	struct six_domain_config config;
 	struct six_domain *domain, *held;
 	struct six_domain_charge *charge, *extra;
@@ -4343,6 +4344,7 @@ mac_six_developer_selftest(void)
 	struct ucred *issuer, *child, *copy, *corrupt;
 	int error;
 
+	stage = "issuer";
 	root_grants = mac_six_grant_set_alloc(1, 1);
 	child_grants = mac_six_grant_set_alloc(1, 1);
 	memset(&config, 0, sizeof(config));
@@ -4364,6 +4366,7 @@ mac_six_developer_selftest(void)
 	if (error != 0)
 		goto out;
 	child = crdup(issuer);
+	stage = "unapproved-issuer";
 	if (mac_six_developer_bind(child, issuer, domain, 0x505,
 	    SIX_PERSONALITY_LINUX, 1002, 1002) != ENOTCAPABLE) {
 		error = EIO;
@@ -4376,6 +4379,7 @@ mac_six_developer_selftest(void)
 		goto out;
 	crfree(child);
 	child = crdup(issuer);
+	stage = "invalid-descriptor";
 	if (mac_six_developer_bind(issuer, issuer, domain, 0x505,
 	    SIX_PERSONALITY_LINUX, 1002, 1002) != EINVAL ||
 	    mac_six_developer_bind(child, issuer, domain, 0x505,
@@ -4390,6 +4394,7 @@ mac_six_developer_selftest(void)
 		goto out;
 	}
 	crhold(child);
+	stage = "shared-credential";
 	error = mac_six_developer_bind(child, issuer, domain, 0x505,
 	    SIX_PERSONALITY_LINUX, 1002, 1002);
 	crfree(child);
@@ -4397,10 +4402,12 @@ mac_six_developer_selftest(void)
 		error = EIO;
 		goto out;
 	}
+	stage = "bind";
 	error = mac_six_developer_bind(child, issuer, domain, 0x505,
 	    SIX_PERSONALITY_LINUX, 1002, 1002);
 	if (error != 0)
 		goto out;
+	stage = "identity-and-denials";
 	if (!mac_six_cred_developer(child) || mac_six_cred_managed(child) ||
 	    mac_six_subject_token(child, &token) != 0 ||
 	    token.mst_confinement_flags != (MAC_SIX_CONTEXT_COMPAT |
@@ -4422,6 +4429,7 @@ mac_six_developer_selftest(void)
 		goto out;
 	}
 	copy = crdup(child);
+	stage = "copy";
 	if (!mac_six_cred_developer(copy) ||
 	    mac_six_developer_bind(copy, issuer, domain, 0x505,
 	    SIX_PERSONALITY_LINUX, 1002, 1002) != EINVAL) {
@@ -4429,12 +4437,14 @@ mac_six_developer_selftest(void)
 		goto out;
 	}
 	corrupt = crdup(child);
+	stage = "corrupt";
 	corrupt->cr_flags &= ~CRED_FLAG_SIX_DEVELOPER;
 	if (!mac_six_cred_managed(corrupt) ||
 	    mac_six_subject_token(corrupt, &token) != EAUTH) {
 		error = EIO;
 		goto out;
 	}
+	stage = "domain";
 	error = mac_six_developer_domain(copy, &held);
 	if (error != 0)
 		goto out;
@@ -4442,6 +4452,7 @@ mac_six_developer_selftest(void)
 		error = EIO;
 		goto out;
 	}
+	stage = "charge";
 	error = six_domain_charge_acquire(held, SIX_DOMAIN_CHARGE_TASK, 1, 1,
 	    &charge);
 	if (error != 0)
@@ -4451,11 +4462,15 @@ mac_six_developer_selftest(void)
 		error = EIO;
 		goto out;
 	}
+	stage = "stale-epoch";
 	error = mac_six_grant_set_advance_epoch(child_grants, 2);
 	if (error == 0 && mac_six_developer_exec(copy,
 	    SIX_PERSONALITY_LINUX, false) != ESTALE)
 		error = EIO;
 out:
+	if (error != 0)
+		printf("SIX_DEVELOPER_SELFTEST_ERROR stage=%s error=%d\n",
+		    stage, error);
 	six_domain_charge_release(extra);
 	six_domain_charge_release(charge);
 	if (held != NULL)
@@ -4476,19 +4491,31 @@ out:
 static void
 mac_six_selftest_main(void)
 {
+	const char *stage;
 	int error;
 
+	stage = "context";
 	error = mac_six_selftest();
-	if (error == 0)
+	if (error == 0) {
+		stage = "process";
 		error = mac_six_process_selftest();
-	if (error == 0)
+	}
+	if (error == 0) {
+		stage = "resource";
 		error = mac_six_resource_selftest();
-	if (error == 0)
+	}
+	if (error == 0) {
+		stage = "ipc-network";
 		error = mac_six_ipc_network_selftest();
-	if (error == 0)
+	}
+	if (error == 0) {
+		stage = "device";
 		error = mac_six_device_selftest();
-	if (error == 0)
+	}
+	if (error == 0) {
+		stage = "developer";
 		error = mac_six_developer_selftest();
+	}
 	if (error == 0) {
 		printf("SIX_MAC_CONTEXT_OK immutable=1 credentials=locked "
 		    "subject=kernel\n");
@@ -4516,7 +4543,7 @@ mac_six_selftest_main(void)
 		    "alias=stable hotplug=fresh root_direct=denied revoke=1\n");
 		atomic_store_rel_int(&mac_six_selftest_status, 1);
 	} else {
-		printf("SIX_MAC_CONTEXT_FAIL error=%d\n", error);
+		printf("SIX_MAC_CONTEXT_FAIL stage=%s error=%d\n", stage, error);
 		atomic_store_rel_int(&mac_six_selftest_status, 2);
 	}
 	kproc_exit(0);

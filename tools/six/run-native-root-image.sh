@@ -53,6 +53,19 @@ allow_tcg=${SIX_ALLOW_TCG:-0}
 compact_evidence=${SIX_EVIDENCE_COMPACT:-0}
 diagnostic=${SIX_GATE_DIAGNOSTIC:-0}
 gate_scope=${SIX_GATE_SCOPE:-full}
+developer_target=${SIX_DEVELOPER_TARGET:-bsd}
+case "$developer_target" in
+	bsd|linux32|linux64)
+		;;
+	*)
+		echo "SIX_DEVELOPER_TARGET must be bsd, linux32, or linux64" >&2
+		exit 2
+		;;
+esac
+if [ "$gate_scope" != developer ] && [ "$developer_target" != bsd ]; then
+	echo "a developer target requires the developer gate scope" >&2
+	exit 2
+fi
 measured_boot=$root/tools/six/tpm/measured-boot-positive.sh
 
 for setting in "$allow_tcg" "$compact_evidence" "$diagnostic"; do
@@ -215,6 +228,7 @@ for artifact in "$kernel_stage/kernel" "$kernel_build" \
 	"$native_artifacts/native-root" \
 	"$native_artifacts/native-resources" \
 	"$native_artifacts/native-developer-spawn" \
+	"$native_artifacts/native-developer-linux-spawn" \
 	"$native_artifacts/developer-target" \
 	"$native_artifacts/native-atom" \
 	"$native_artifacts/native-sxi-launch" \
@@ -522,12 +536,31 @@ if [ "$gate_scope" = resources ]; then
 	fi
 fi
 if [ "$gate_scope" = developer ]; then
-	cp "$native_artifacts/native-developer-spawn" "$inputs/native-root"
-	cp "$native_artifacts/developer-target" "$inputs/developer-target"
-	native_root_manifest_key=native_developer_spawn_sha256
+	developer_personality=3
+	native_root_manifest_key=native_developer_linux_spawn_sha256
+	developer_manifest_key=developer_linux_target_sha256
+	developer_binary=developer-linux-target
+	case "$developer_target" in
+	bsd)
+		developer_personality=2
+		native_root_manifest_key=native_developer_spawn_sha256
+		developer_manifest_key=developer_target_sha256
+		developer_binary=developer-target
+		cp "$native_artifacts/native-developer-spawn" "$inputs/native-root"
+		;;
+	linux32)
+		developer_manifest_key=developer_linux32_target_sha256
+		developer_binary=developer-linux32-target
+		cp "$native_artifacts/native-developer-linux-spawn" "$inputs/native-root"
+		;;
+	linux64)
+		cp "$native_artifacts/native-developer-linux-spawn" "$inputs/native-root"
+		;;
+	esac
+	cp "$native_artifacts/$developer_binary" "$inputs/developer-target"
 	developer_target_sha256=$(sha256sum "$inputs/developer-target" | awk '{ print $1 }')
 	test "$developer_target_sha256" = \
-	    "$(manifest_value "$native_artifacts/build.manifest" developer_target_sha256)"
+	    "$(manifest_value "$native_artifacts/build.manifest" "$developer_manifest_key")"
 	readelf -n "$inputs/native-root" | grep -q 'SIX'
 	if readelf -l "$inputs/native-root" | grep -q ' INTERP '; then
 		echo "the native developer supervisor contains an ELF interpreter" >&2
@@ -1421,7 +1454,7 @@ if [ "$gate_scope" = resources ] || [ "$gate_scope" = developer ]; then
 		test "$(grep -Fc "$marker" "$positive_log")" = 1
 	done
 	if [ "$gate_scope" = developer ]; then
-		test "$(grep -Fxc 'SIX_DEVELOPER_SPAWN_OK personality=2 unconfined=1 identity=unprivileged native_pid1=retained' "$positive_log")" = 1
+		test "$(grep -Fxc "SIX_DEVELOPER_SPAWN_OK personality=$developer_personality unconfined=1 identity=unprivileged native_pid1=retained" "$positive_log")" = 1
 	fi
 	if grep -Eiq 'panic:|Fatal trap|init: not found|SIX_[A-Z0-9_]*_FAIL' \
 	    "$positive_log"; then
@@ -1444,10 +1477,15 @@ if [ "$gate_scope" = resources ] || [ "$gate_scope" = developer ]; then
 		printf 'kernel_sha256=%s\n' "$kernel_sha256"
 		printf '%s=%s\n' "$native_root_manifest_key" "$native_root_sha256"
 		if [ "$gate_scope" = developer ]; then
+			printf 'developer_target=%s\n' "$developer_target"
+			printf 'developer_personality=%s\n' "$developer_personality"
 			printf 'developer_target_sha256=%s\n' "$developer_target_sha256"
 			printf '%s\n' 'developer_spawn=passed' 'replay=denied'
 			printf '%s\n' 'native_reentry=denied' 'identity=unprivileged'
 			printf '%s\n' 'accounting_release=passed' 'steam=not-tested'
+			if [ "$developer_target" != bsd ]; then
+				printf '%s\n' 'linux_unconfined_control_cases=17'
+			fi
 		else
 			printf '%s\n' 'syscall5=passed' 'clock_random_timer_wait=passed'
 			printf '%s\n' 'channel_transfer_revocation=passed'

@@ -8059,6 +8059,13 @@ six_developer_image_policy_check(struct thread *td, struct vnode *vp,
 	int error, flags;
 
 	ASSERT_VOP_LOCKED(vp, "developer image admission");
+#ifdef SIX_DEVELOPMENT_NATIVE
+	printf("SIX_DEVELOPER_POLICY_STATE type=%u readonly=%u noexec=%u "
+	    "writers=%d state=%u\n", vp->v_type,
+	    (vp->v_mount->mnt_flag & MNT_RDONLY) != 0,
+	    (vp->v_mount->mnt_flag & MNT_NOEXEC) != 0,
+	    vp->v_writecount, mac_veriexec_in_state(state) & state);
+#endif
 	if (vp->v_type != VREG || (vp->v_mount->mnt_flag & MNT_RDONLY) == 0 ||
 	    (vp->v_mount->mnt_flag & MNT_NOEXEC) != 0 ||
 	    (text_active ? vp->v_writecount >= 0 : vp->v_writecount != 0) ||
@@ -8078,6 +8085,9 @@ six_developer_image_policy_check(struct thread *td, struct vnode *vp,
 	    attr->va_fileid, attr->va_gen, &flags, 0);
 	if (error != 0)
 		return (error);
+#ifdef SIX_DEVELOPMENT_NATIVE
+	printf("SIX_DEVELOPER_POLICY_FLAGS flags=%x\n", flags);
+#endif
 	if ((flags & VERIEXEC_SIX_DEVELOPER_IMAGE) == 0 ||
 	    (flags & (VERIEXEC_SIX_LAUNCH_ROOT | VERIEXEC_SIX_COMPAT_IMAGE |
 	    VERIEXEC_SIX_LAUNCH_SXI | VERIEXEC_SIX_SXI_MANIFEST |
@@ -8097,6 +8107,7 @@ sys_six_developer_image_admit(struct thread *td,
 	struct six_grant *grant;
 	struct nameidata nd;
 	struct vattr attr;
+	const char *stage __unused;
 	int error;
 
 	if (uap->size != sizeof(image))
@@ -8105,20 +8116,24 @@ sys_six_developer_image_admit(struct thread *td,
 	if (error != 0)
 		return (error);
 	memset(&guard, 0, sizeof(guard));
+	stage = "issuer";
 	error = six_developer_issuer_check(table);
 	if (error == 0)
 		error = mac_six_effect_guard_enter(table->sht_grant_set,
 		    table->sht_domain_generation, table->sht_policy_epoch, &guard);
 	if (error != 0)
 		goto out;
+	stage = "lookup";
 	NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF | NOMACCHECK | AUDITVNODE1,
 	    UIO_USERSPACE, uap->path);
 	error = namei(&nd);
 	if (error != 0)
 		goto out;
 	NDFREE_PNBUF(&nd);
+	stage = "policy";
 	error = six_developer_image_policy_check(td, nd.ni_vp, &attr, false);
 	if (error == 0) {
+		stage = "install";
 		object = six_image_alloc(nd.ni_vp);
 		object->so_type = SIX_OBJECT_DEVELOPER_IMAGE;
 		grant = six_grant_alloc_root(object, SIX_RIGHTS_DEVELOPER_IMAGE);
@@ -8136,6 +8151,11 @@ sys_six_developer_image_admit(struct thread *td,
 	}
 	vput(nd.ni_vp);
 out:
+#ifdef SIX_DEVELOPMENT_NATIVE
+	if (error != 0)
+		printf("SIX_DEVELOPER_ADMIT_ERROR stage=%s error=%d\n",
+		    stage, error);
+#endif
 	mac_six_effect_guard_exit(&guard);
 	six_handle_table_drop(table);
 	return (error);

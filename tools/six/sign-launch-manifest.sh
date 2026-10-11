@@ -236,12 +236,12 @@ trap cleanup EXIT HUP INT TERM
 if [ -n "$runtime_inventory" ]; then
 	test -f "$runtime_inventory" && test ! -L "$runtime_inventory"
 	test "$(wc -c < "$runtime_inventory")" -le 8388608
-	cp "$runtime_inventory" "$staging/runtime-elf.inventory"
-	test "$(sha256sum "$staging/runtime-elf.inventory" | awk '{ print $1 }')" = \
+	cp "$runtime_inventory" "$staging/runtime-code.inventory"
+	test "$(sha256sum "$staging/runtime-code.inventory" | awk '{ print $1 }')" = \
 	    "$runtime_inventory_sha256"
 	LC_ALL=C awk -v entry="$compat_path" -v root="$image_path" \
 	    -f "$(dirname "$0")/developer-runtime-inventory.awk" \
-	    "$staging/runtime-elf.inventory" > "$scratch/runtime-entries"
+	    "$staging/runtime-code.inventory" > "$scratch/runtime-entries"
 fi
 
 openssl x509 -in "$signer_certs" -noout >/dev/null 2>&1 || {

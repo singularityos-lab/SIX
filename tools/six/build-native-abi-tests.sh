@@ -488,7 +488,9 @@ build_machine()
 	if [ "$arch" = amd64 ]; then
 		stage=$obj_root/world/amd64/$world_run/stage
 		checker_source=$root/tools/six/native-abi/exec-check.c
-		for artifact in "$checker_source" "$stage/usr/lib/libc.a"; do
+		inventory_source=$root/tools/six/native-root/runtime-code-inventory.c
+		for artifact in "$checker_source" "$inventory_source" \
+		    "$stage/usr/lib/libc.a" "$stage/usr/lib/libmd.a"; do
 			if [ ! -e "$artifact" ]; then
 				echo "missing amd64 checker input: $artifact" >&2
 				exit 1
@@ -498,12 +500,18 @@ build_machine()
 		    --ld-path="$linker" -static -O2 -pipe -Wall -Wextra -Werror \
 		    -Wl,--build-id=none "$checker_source" -lrt \
 		    -o "$out/exec-check"
+		"$cc" --target="$target" -B"$toolbin" --sysroot="$stage" \
+		    --ld-path="$linker" -static -O2 -pipe -Wall -Wextra -Werror \
+		    -Wl,--build-id=none "$inventory_source" -lmd \
+		    -o "$out/runtime-code-inventory"
 	fi
 
 	chmod 0755 "$out"/native-*
 	chmod 0755 "$out/compat-freebsd-target"
 	chmod 0755 "$out/compat-linux-target"
 	[ ! -e "$out/exec-check" ] || chmod 0755 "$out/exec-check"
+	[ ! -e "$out/runtime-code-inventory" ] || \
+	    chmod 0755 "$out/runtime-code-inventory"
 	"$readelf" -l "$out/native-valid" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-root" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-authority" | grep -q ' NOTE '
@@ -595,6 +603,8 @@ build_machine()
 		[ ! -e compat-linux32-target ] || \
 		    sha256sum compat-linux32-target >> artifacts.sha256
 		[ ! -e exec-check ] || sha256sum exec-check >> artifacts.sha256
+		[ ! -e runtime-code-inventory ] || \
+		    sha256sum runtime-code-inventory >> artifacts.sha256
 	)
 	artifact_count=$(wc -l < "$out/artifacts.sha256" | tr -d ' ')
 	{
@@ -673,6 +683,8 @@ build_machine()
 		if [ "$arch" = amd64 ]; then
 			printf 'compat_root_sha256=%s\n' \
 			    "$(sha256sum "$out/exec-check" | awk '{ print $1 }')"
+			printf 'runtime_code_inventory_sha256=%s\n' \
+			    "$(sha256sum "$out/runtime-code-inventory" | awk '{ print $1 }')"
 		fi
 		printf 'compiler=%s\n' "$($cc --version | sed -n '1p')"
 		printf 'linker=%s\n' "$("$linker" --version | sed -n '1p')"

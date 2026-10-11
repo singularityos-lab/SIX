@@ -19,7 +19,9 @@ if not os.environ.get("TMPDIR"):
     raise SystemExit("TMPDIR must name session-owned disk storage")
 paths = ("/compat/linux/lib/ld-linux.so.2", "/compat/linux/lib64/libc.so.6",
          "/usr/local/bin/Xvfb", "/home/steam/.steam/steam/ubuntu12_32/steam",
-         "/compat/linux/usr/bin/[", "/libexec/ld-elf.so.1", "/usr/bin/[")
+         "/compat/linux/usr/bin/[", "/libexec/ld-elf.so.1", "/usr/bin/[",
+         "/home/steam/.steam/steam/ubuntu12_64/steamwebhelper.sh",
+         "/home/steam/.steam/steam/steamrt64/pv-runtime/steam-runtime-steamrt/_v2-entry-point")
 digest = "a" * 64
 valid = "".join(f"{path} sha256={digest}\n" for path in paths)
 maximum = "".join(f"/usr/local/lib/{i} sha256={digest}\n" for i in range(8192))
@@ -81,7 +83,7 @@ with tempfile.TemporaryDirectory(prefix="six-runtime-inventory-") as temporary:
             raise SystemExit("runtime manifest entry count differs")
         if lines[2:] != [f"{row} six_developer_image" for row in expected]:
             raise SystemExit("runtime manifest changes inventory bytes or flags")
-        if (output / "runtime-elf.inventory").read_bytes() != catalog.read_bytes():
+        if (output / "runtime-code.inventory").read_bytes() != catalog.read_bytes():
             raise SystemExit("pinned inventory was not retained")
         inputs = (output / "six-launch-manifest.inputs").read_text().splitlines()
         if f"runtime_inventory_sha256={pin}" not in inputs or \

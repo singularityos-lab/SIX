@@ -23,9 +23,9 @@ if [ -n "${runtime_inventory_sha256:-}" ]; then
 	test "$gate_mode" = launch-root
 	test "${boot_linux_prepare:-0}" = 1
 	test "${target_layout:-}" = cloud-ufs-p5-efi-p2
-	test -f "$media/runtime-elf.inventory"
-	test ! -L "$media/runtime-elf.inventory"
-	test "$(/sbin/sha256 -q "$media/runtime-elf.inventory")" = \
+	test -f "$media/runtime-code.inventory"
+	test ! -L "$media/runtime-code.inventory"
+	test "$(/sbin/sha256 -q "$media/runtime-code.inventory")" = \
 	    "$runtime_inventory_sha256"
 	test "$(/sbin/gpart show -p "$target" | \
 	    /usr/bin/awk '$4 == "freebsd-ufs" { print $3 }')" = vtbd1p5
@@ -124,7 +124,7 @@ verify_runtime()
 		test ! -L "$root$relative"
 		test "sha256=$(/sbin/sha256 -q "$root$relative")" = "$expected"
 		count=$((count + 1))
-	done < "$media/runtime-elf.inventory"
+	done < "$media/runtime-code.inventory"
 	test "$count" -gt 0
 	test "$count" -le 8192
 	printf 'SIX_DEVELOPER_RUNTIME_FILES_OK count=%s\n' "$count"

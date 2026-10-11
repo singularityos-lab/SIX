@@ -626,14 +626,21 @@ if [ "$gate_scope" = developer ]; then
 		cp "$native_artifacts/native-developer-boot-linux" "$inputs/native-root"
 	fi
 	if [ "$developer_complete" -eq 1 ]; then
-		for name in runtime.manifest runtime-elf.inventory; do
-			test -f "$developer_runtime/$name"
-			test ! -L "$developer_runtime/$name"
-		done
+		test -f "$developer_runtime/runtime.manifest"
+		test ! -L "$developer_runtime/runtime.manifest"
+		runtime_inventory=$developer_runtime/runtime-code.inventory
+		if [ -e "$runtime_inventory" ] || [ -L "$runtime_inventory" ]; then
+			test ! -e "$developer_runtime/runtime-elf.inventory"
+			test ! -L "$developer_runtime/runtime-elf.inventory"
+		else
+			runtime_inventory=$developer_runtime/runtime-elf.inventory
+		fi
+		test -f "$runtime_inventory"
+		test ! -L "$runtime_inventory"
 		cp "$developer_runtime/runtime.manifest" "$inputs/runtime.manifest"
-		cp "$developer_runtime/runtime-elf.inventory" "$inputs/runtime-elf.inventory"
+		cp "$runtime_inventory" "$inputs/runtime-code.inventory"
 		runtime_inventory_sha256=$(manifest_value "$inputs/runtime.manifest" inventory_sha256)
-		test "$(sha256sum "$inputs/runtime-elf.inventory" | awk '{ print $1 }')" = "$runtime_inventory_sha256"
+		test "$(sha256sum "$inputs/runtime-code.inventory" | awk '{ print $1 }')" = "$runtime_inventory_sha256"
 		test "$(manifest_value "$inputs/runtime.manifest" target_base_sha256)" = \
 		    "$(sha256sum "$target_base" | awk '{ print $1 }')"
 		test "$(manifest_value "$inputs/runtime.manifest" target_size_bytes)" = \
@@ -938,7 +945,7 @@ if [ "$developer_complete" -eq 1 ]; then
 	    /usr/local/libexec/six-native-root "$signing_key" \
 	    "$inputs/signer.certs" "$positive_signed" developer-runtime-launch \
 	    "$inputs/developer-target" /usr/local/libexec/six-developer-target \
-	    "$inputs/runtime-elf.inventory" "$runtime_inventory_sha256"
+	    "$inputs/runtime-code.inventory" "$runtime_inventory_sha256"
 elif [ "$gate_scope" = developer ] && [ "$developer_dynamic" -eq 1 ]; then
 	"$root/tools/six/sign-launch-manifest.sh" "$inputs/native-root" \
 	    /usr/local/libexec/six-native-root "$signing_key" \
@@ -1161,7 +1168,7 @@ build_payload()
 	if [ "$gate_scope" = developer ] && [ "$mode" = launch-root ]; then
 		compat_graft="developer-image=$inputs/developer-target"
 		if [ "$developer_complete" -eq 1 ]; then
-			compat_graft="$compat_graft runtime-elf.inventory=$inputs/runtime-elf.inventory"
+			compat_graft="$compat_graft runtime-code.inventory=$inputs/runtime-code.inventory"
 		fi
 		if [ "$developer_dynamic" -eq 1 ]; then
 			compat_graft="$compat_graft linux-interpreter=$inputs/linux-interpreter"

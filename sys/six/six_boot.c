@@ -8,6 +8,7 @@
 #include <sys/param.h>
 #include <sys/errno.h>
 #include <sys/eventhandler.h>
+#include <sys/jail.h>
 #include <sys/fcntl.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
@@ -120,7 +121,7 @@ six_boot_loopback(bool initialize)
 	request.ifra_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	request.ifra_mask.sin_len = sizeof(request.ifra_mask);
 	request.ifra_mask.sin_family = AF_INET;
-	request.ifra_mask.sin_addr.s_addr = htonl(IN_CLASSA_NET);
+	request.ifra_mask.sin_addr.s_addr = htonl(IN_LOOPBACK_MASK_DFLT);
 	NET_EPOCH_ENTER(et);
 	ifa = ifa_ifwithaddr((const struct sockaddr *)&request.ifra_addr);
 	present = ifa != NULL;

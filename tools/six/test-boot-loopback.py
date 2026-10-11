@@ -29,7 +29,7 @@ prelude = r'''
 #define SIOCAIFADDR 1
 #define SIOCSIFFLAGS 2
 #define INADDR_LOOPBACK 0x7f000001U
-#define IN_CLASSA_NET 0xff000000U
+#define IN_LOOPBACK_MASK_DFLT 0xff000000U
 struct epoch_tracker { int active; };
 struct in_addr { uint32_t s_addr; };
 struct sockaddr_in { uint8_t sin_len, sin_family; struct in_addr sin_addr; };
@@ -74,7 +74,7 @@ static int in_control(void *so, unsigned cmd, void *data, struct ifnet *ifp, voi
     assert(req->ifra_addr.sin_family == AF_INET && req->ifra_mask.sin_family == AF_INET);
     assert(req->ifra_addr.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
     assert(req->ifra_mask.sin_len == sizeof(req->ifra_mask));
-    assert(req->ifra_mask.sin_addr.s_addr == htonl(IN_CLASSA_NET));
+    assert(req->ifra_mask.sin_addr.s_addr == htonl(IN_LOOPBACK_MASK_DFLT));
     adds++;
     if (add_error == 0 && !no_add) { present = true; address.ifa_ifp = ifp; }
     return add_error;

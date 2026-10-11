@@ -70,7 +70,7 @@ require(worker, "six_boot_loopback(false)", "six_boot_loopback(true)")
 loopback = function("six_boot_loopback", BOOT)
 require(loopback, 'ifunit_ref("lo0")', "IFF_LOOPBACK", "IFT_LOOP",
         "CURVNET_SET_QUIET(TD_TO_VNET(curthread))", "CURVNET_RESTORE()",
-        "INADDR_LOOPBACK", "IN_CLASSA_NET", "NET_EPOCH_ENTER(et)",
+        "INADDR_LOOPBACK", "IN_LOOPBACK_MASK_DFLT", "NET_EPOCH_ENTER(et)",
         "NET_EPOCH_EXIT(et)", "ifa->ifa_ifp != ifp", "!initialize",
         "in_control(NULL, SIOCAIFADDR, &request, ifp, curthread)",
         "ifhwioctl(SIOCSIFFLAGS, ifp, (caddr_t)&flags,",

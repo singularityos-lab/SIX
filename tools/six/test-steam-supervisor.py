@@ -28,6 +28,13 @@ for command in (
     "test \"$(/usr/bin/stat -f '%u %g %Lp' \"$SSL_CERT_FILE\")\" = '0 0 444'",
     "/usr/bin/grep -q '^-----BEGIN CERTIFICATE-----$' \"$SSL_CERT_FILE\"",
     '/usr/bin/head -c 131072 "$log"',
+    '/usr/bin/ktrace -i -t cns -f "$state/logs/client.ktrace"',
+    '/usr/bin/ktrace -c -f "$trace"',
+    '/usr/bin/kdump -A -H -t cns -f "$trace"',
+    '/usr/bin/head -c 1048576',
+    'test -f "$trace" && test ! -L "$trace"',
+    'wait "$steam"',
+    'wait "$xvfb"',
     "-nolisten tcp -displayfd 3",
     'read display <"$state/display"',
     "export DISPLAY=:$display",
@@ -43,7 +50,7 @@ for command in (
 
 for forbidden in ("--no-sandbox", "-noverifyfiles", "chmod", "mount ",
                   "sudo", "su ", "http://", "https://", "--insecure",
-                  "SSL_VERIFY=0"):
+                  "SSL_VERIFY=0", "ktrace -C", "-t cnsi", "-t cnsae"):
     assert forbidden not in script, forbidden
 
 source = (root / "tools/six/native-abi/developer-spawn.c").read_text()

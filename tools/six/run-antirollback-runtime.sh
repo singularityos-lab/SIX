@@ -107,7 +107,7 @@ boot()
 	    -drive "if=pflash,format=raw,unit=0,readonly=on,file=$code" \
 	    -drive "if=pflash,format=raw,unit=1,file=$vars" \
 	    -drive "if=virtio,format=qcow2,file=$disk" $tpm_args \
-	    -net none -display none -serial stdio -monitor none -no-reboot \
+	    -net none -device e1000e -display none -serial stdio -monitor none -no-reboot \
 	    > "$evidence/$name.log" 2>&1
 	status=$?
 	set -e

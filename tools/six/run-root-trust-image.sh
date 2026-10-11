@@ -101,6 +101,7 @@ for input in "$prepared_base" "$native_root" "$native_build" \
     "$root/tools/six/native-root/image-meta-data" \
     "$root/tools/six/native-root/image-provision.local" \
     "$root/tools/six/root-trust/provision-gate-data.sh" \
+    "$root/tools/six/root-trust/loader.conf.local" \
     "$root/tools/six/root-trust/provision-final-image.sh"; do
 	if [ -z "$input" ] || [ ! -f "$input" ]; then
 		echo "missing root trust input: $input" >&2
@@ -383,9 +384,8 @@ chmod -R u+w "$boot"
 rm -rf "$boot/SIX"
 cp -Rp "$kernel_stage" "$boot/SIX"
 cp "$root/tools/six/native-root/loader.conf" "$boot/loader.conf"
-cp "$root/tools/six/native-root/loader.conf.local" "$boot/loader.conf.local"
+cp "$root/tools/six/root-trust/loader.conf.local" "$boot/loader.conf.local"
 cp "$root/tools/six/native-root/loader.ve.strict" "$boot/loader.ve.strict"
-sed -i '/^vfs\.six\.development_root_rw=/d' "$boot/loader.conf.local"
 signed_efi=$run_dir/signed-efi
 "$root/tools/six/sign-efi-loader.sh" "$world_stage/boot/loader.efi" \
     "$efi_signing_key" "$efi_signing_cert" "$signed_efi"
@@ -393,6 +393,8 @@ cp "$signed_efi/loader.efi" "$boot/loader.efi"
 rm -f "$boot/manifest" "$boot/manifest.sig" "$boot/manifest.certs" \
     "$boot/six.manifest" "$boot/six.manifest.sig" \
     "$boot/six.manifest.certs"
+cp "$signed_launch/six.manifest" "$signed_launch/six.manifest.sig" \
+    "$signed_launch/six.manifest.certs" "$boot/"
 signed_boot=$run_dir/signed-boot
 "$root/tools/six/sign-boot-manifest.sh" "$boot" "$signing_key" \
     "$signer_certs" "$signed_boot"

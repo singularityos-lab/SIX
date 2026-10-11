@@ -36,11 +36,6 @@ test "$(/sbin/sha256 -q "$media/six.manifest.certs")" = \
 /bin/chmod 0444 "$root/boot/six.manifest" \
     "$root/boot/six.manifest.sig" "$root/boot/six.manifest.certs"
 {
-	printf '%s\n' '.onfail panic'
-	printf '%s\n' '.timeout 10'
-	printf '%s\n' 'ufs:/dev/gpt/six-root.six ro'
-} > "$root/.mount.conf"
-{
 	printf '%s\n' '/dev/gpt/six-root.six / ufs ro 1 1'
 	printf '%s\n' '/dev/gpt/six-boot /boot ufs ro 1 1'
 } > "$root/etc/fstab"

@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: MPL-2.0
 
 import ast
+import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 
 
 root = Path(__file__).resolve().parents[2]
@@ -96,6 +98,42 @@ assert provision.count("\tverify_runtime\n") == 2
 for forbidden in ("/bin/rm ", "mount ", ".writable", ".crash", "|| :"):
     assert forbidden not in prepare, forbidden
 subprocess.run(["sh", "-n"], input=provision.encode("ascii"), check=True)
+start = prepare.index("\tfor directory in compat/linux/etc/ssl ")
+containers = prepare[start:prepare.index("\n\tdone", start) + len("\n\tdone")]
+assert '\t\t\t/usr/sbin/chown 0:0 "$root/$directory"\n' in containers
+# Exercise pathname logic on the host; BSD ownership is checked in the guest.
+portable = containers.replace('/usr/sbin/chown 0:0', 'true')
+for fault in (None, "existing", "parent-file", "parent-link", "leaf-file", "leaf-link"):
+    with tempfile.TemporaryDirectory(prefix="six-steam-containers-") as temporary:
+        work = Path(temporary)
+        etc = work / "compat/linux/etc"
+        etc.mkdir(parents=True)
+        outside = work / "outside"
+        outside.mkdir()
+        ssl = etc / "ssl"
+        certs = ssl / "certs"
+        if fault == "parent-file":
+            ssl.write_bytes(b"sentinel")
+        elif fault == "parent-link":
+            ssl.symlink_to(outside, target_is_directory=True)
+        elif fault in ("existing", "leaf-file", "leaf-link"):
+            ssl.mkdir()
+            if fault == "existing":
+                certs.mkdir()
+            elif fault == "leaf-file":
+                certs.write_bytes(b"sentinel")
+            else:
+                certs.symlink_to(outside, target_is_directory=True)
+        result = subprocess.run(["sh", "-eu", "-c", portable], capture_output=True,
+                                env=dict(os.environ, root=str(work)))
+        assert (result.returncode == 0) == (fault in (None, "existing")), fault
+        assert not list(outside.iterdir()), fault
+        if result.returncode == 0:
+            assert certs.is_dir() and not certs.is_symlink()
+        elif fault in ("parent-file", "leaf-file"):
+            assert (ssl if fault == "parent-file" else certs).read_bytes() == b"sentinel"
+print("SIX_STEAM_CA_CONTAINERS_OK positive=2 negatives=4 "
+      "scope=host-pathnames ownership=not-tested")
 for variables in (
     {"SIX_GATE_SCOPE": "full", "SIX_DEVELOPER_TARGET": "steam"},
     {"SIX_GATE_SCOPE": "developer", "SIX_DEVELOPER_TARGET": "steam",

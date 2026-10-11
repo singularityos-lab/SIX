@@ -158,10 +158,19 @@ prepare_steam_state()
 	test "${boot_linux_prepare:-0}" = 1
 	test -n "${runtime_inventory_sha256:-}"
 	for directory in etc etc/ssl compat compat/linux compat/linux/etc \
-	    compat/linux/etc/ssl compat/linux/etc/ssl/certs \
 	    home home/steam home/steam/.steam home/steam/.steam/steam; do
 		test -d "$root/$directory"
 		test ! -L "$root/$directory"
+	done
+	for directory in compat/linux/etc/ssl compat/linux/etc/ssl/certs; do
+		test ! -L "$root/$directory"
+		if [ -e "$root/$directory" ]; then
+			test -d "$root/$directory"
+		else
+			/bin/mkdir "$root/$directory"
+			/usr/sbin/chown 0:0 "$root/$directory"
+			/bin/chmod 0755 "$root/$directory"
+		fi
 	done
 	bundle=$root/etc/ssl/cert.pem
 	test -f "$bundle"

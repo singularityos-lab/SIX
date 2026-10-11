@@ -281,7 +281,8 @@ build_machine()
 	build_native native-developer-spawn -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$developer_source"
 	"$cc" --target="$target" --sysroot="$toolsysroot" --ld-path="$linker" \
-	    -I"$root/sys" -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
+	    -B"$toolbin" -I"$root/sys" -I"$kernel_obj" \
+	    -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
 	    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
 	    "$developer_target" -o "$out/developer-target"
 	"$readelf" -h "$out/developer-target" |

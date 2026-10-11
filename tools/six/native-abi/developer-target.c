@@ -5,6 +5,7 @@
 #include <sys/types.h>
 #include <sys/errno.h>
 #include <sys/syscall.h>
+#include <stddef.h>
 
 static long
 bsd_call(long number, long arg0, long arg1, long arg2, long arg3)

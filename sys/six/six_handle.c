@@ -16,6 +16,7 @@
 #include <sys/fcntl.h>
 #include <sys/filedesc.h>
 #include <sys/imgact.h>
+#include <sys/jail.h>
 #include <sys/kernel.h>
 #include <sys/kthread.h>
 #include <sys/libkern.h>
@@ -77,6 +78,7 @@
 #include <security/mac_six/six_resource.h>
 
 #include <six/six_handle.h>
+#include <six/six_boot.h>
 #include <six/six_antirollback.h>
 #include <six/six_channel.h>
 #include <six/six_device.h>
@@ -8102,6 +8104,69 @@ six_developer_image_policy_check(struct thread *td, struct vnode *vp,
 	    VERIEXEC_SIX_SXI_PUBLISHER | VERIEXEC_SIX_SXI_ADMISSION)) != 0)
 		return (EAUTH);
 	return (0);
+}
+
+int
+sys_six_boot_linux_prepare(struct thread *td,
+    struct six_boot_linux_prepare_args *uap)
+{
+	struct six_boot_linux_desc desc;
+	struct six_handle_table *table;
+	struct mac_six_effect_guard guard;
+	struct six_domain_effect effect;
+	uint64_t principal, domain;
+	int error;
+
+	if (uap->size != sizeof(desc))
+		return (EINVAL);
+	error = copyin(uap->desc, &desc, sizeof(desc));
+	if (error != 0)
+		return (error);
+	if (desc.sbl_size != sizeof(desc) || desc.sbl_flags != 0 ||
+	    desc.sbl_expected_generation == 0)
+		return (EINVAL);
+	if (jailed(td->td_ucred))
+		return (EAUTH);
+	error = six_handle_table_get(td->td_proc, &table);
+	if (error != 0)
+		return (error);
+	memset(&guard, 0, sizeof(guard));
+	memset(&effect, 0, sizeof(effect));
+	error = six_developer_issuer_check(table);
+	if (error == 0)
+		error = six_domain_effect_enter(table->sht_domain_control,
+		    table->sht_domain_generation, table->sht_policy_epoch, &effect);
+	if (error == 0)
+		error = mac_six_effect_guard_enter(table->sht_grant_set,
+		    table->sht_domain_generation, table->sht_policy_epoch, &guard);
+	if (error != 0)
+		goto out;
+	mtx_lock(&table->sht_lock);
+	if (desc.sbl_expected_generation != table->sht_task_generation)
+		error = ESTALE;
+	principal = table->sht_principal_object->so_id;
+	domain = table->sht_domain_object->so_id;
+	mtx_unlock(&table->sht_lock);
+	PROC_LOCK(td->td_proc);
+	if (td->td_proc->p_six_handles != table ||
+	    (td->td_proc->p_flag & (P_WEXIT | P_SIX_TRANSITION)) != 0)
+		error = ESTALE;
+	PROC_UNLOCK(td->td_proc);
+	if (error == 0)
+		error = six_handle_context_verify(table, td->td_ucred);
+	if (error == 0)
+		error = six_boot_linux_mounts(principal, domain,
+		    effect.sde_generation, effect.sde_policy_epoch, &guard);
+#ifdef SIX_DEVELOPMENT_NATIVE
+	if (error == 0)
+		printf("SIX_BOOT_LINUX_PREPARE_OK volumes=5 noexec=1 nosuid=1 "
+		    "temporary=bounded caller=native-launch-root\n");
+#endif
+out:
+	mac_six_effect_guard_exit(&guard);
+	six_domain_effect_exit(&effect);
+	six_handle_table_drop(table);
+	return (error);
 }
 
 int

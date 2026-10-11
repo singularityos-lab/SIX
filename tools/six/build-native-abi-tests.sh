@@ -111,6 +111,7 @@ for artifact in "$cc" "$readelf" "$ar" "$nm" "$objdump" \
 done
 PYTHONDONTWRITEBYTECODE=1 python3 "$mac_six_source_gate"
 PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/six/test-developer-spawn.py"
+PYTHONDONTWRITEBYTECODE=1 python3 "$root/tools/six/test-boot-linux.py"
 "$cc" -O2 -Wall -Wextra -Werror "$mutator_source" -o "$mutator"
 
 build_machine()
@@ -280,6 +281,9 @@ build_machine()
 	    -fno-stack-protector -Wall -Wextra -Werror "$resources_source"
 	build_native native-developer-spawn -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$developer_source"
+	build_native native-developer-boot-linux -DSIX_AUTHORITY_START \
+	    -DSIX_DEVELOPER_BOOT_LINUX -ffreestanding -fno-stack-protector \
+	    -Wall -Wextra -Werror "$developer_source"
 	build_native native-developer-linux-spawn -DSIX_AUTHORITY_START \
 	    -DSIX_DEVELOPER_LINUX -ffreestanding -fno-stack-protector \
 	    -Wall -Wextra -Werror "$developer_source"
@@ -288,6 +292,12 @@ build_machine()
 	    -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
 	    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
 	    "$developer_target" -o "$out/developer-target"
+	"$cc" --target="$target" --sysroot="$toolsysroot" --ld-path="$linker" \
+	    -B"$toolbin" -I"$root/sys" -I"$kernel_obj" \
+	    -DSIX_DEVELOPER_BOOT_LINUX -nostdlib -static \
+	    -Wl,--build-id=none -Wl,-e,_start -ffreestanding \
+	    -fno-stack-protector -Wall -Wextra -Werror \
+	    "$developer_target" "$memory_source" -o "$out/developer-boot-target"
 	"$readelf" -h "$out/developer-target" |
 	    grep -Fq "Machine:                           $elf_machine"
 	if "$readelf" -l "$out/developer-target" | grep -q ' INTERP ' ||
@@ -500,7 +510,8 @@ build_machine()
 		exit 1
 	fi
 	for sdk_binary in native-authority native-resources native-context-fault \
-	    native-developer-spawn native-developer-linux-spawn native-sxi-entry; do
+	    native-developer-spawn native-developer-linux-spawn \
+	    native-developer-boot-linux developer-boot-target native-sxi-entry; do
 		if "$readelf" -l "$out/$sdk_binary" | grep -q ' INTERP '; then
 			echo "$arch $sdk_binary contains an ELF interpreter" >&2
 			exit 1
@@ -531,6 +542,7 @@ build_machine()
 		sha256sum native-* > artifacts.sha256
 		sha256sum compat-freebsd-target >> artifacts.sha256
 		sha256sum developer-target >> artifacts.sha256
+		sha256sum developer-boot-target >> artifacts.sha256
 		sha256sum developer-linux-target >> artifacts.sha256
 		[ ! -e developer-linux32-target ] || \
 		    sha256sum developer-linux32-target >> artifacts.sha256
@@ -559,6 +571,10 @@ build_machine()
 		    "$(sha256sum "$out/native-resources" | awk '{ print $1 }')"
 		printf 'native_developer_spawn_sha256=%s\n' \
 		    "$(sha256sum "$out/native-developer-spawn" | awk '{ print $1 }')"
+		printf 'native_developer_boot_linux_sha256=%s\n' \
+		    "$(sha256sum "$out/native-developer-boot-linux" | awk '{ print $1 }')"
+		printf 'developer_boot_target_sha256=%s\n' \
+		    "$(sha256sum "$out/developer-boot-target" | awk '{ print $1 }')"
 		printf 'native_developer_linux_spawn_sha256=%s\n' \
 		    "$(sha256sum "$out/native-developer-linux-spawn" | awk '{ print $1 }')"
 		printf 'developer_target_sha256=%s\n' \

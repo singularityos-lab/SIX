@@ -168,6 +168,8 @@ SIX_ASSERT_SIZE(struct six_domain_create_desc, SIX_DOMAIN_CREATE_DESC_SIZE);
 SIX_ASSERT_SIZE(struct six_domain_token, SIX_DOMAIN_TOKEN_SIZE);
 SIX_ASSERT_SIZE(struct six_domain_launch_desc, SIX_DOMAIN_LAUNCH_DESC_SIZE);
 SIX_ASSERT_SIZE(struct six_domain_control_desc, SIX_DOMAIN_CONTROL_DESC_SIZE);
+SIX_ASSERT_SIZE(struct six_boot_linux_desc, SIX_BOOT_LINUX_DESC_SIZE);
+SIX_ASSERT_OFFSET(struct six_boot_linux_desc, sbl_expected_generation, 8);
 SIX_ASSERT_SIZE(struct six_antirollback_commit_desc,
     SIX_ANTIROLLBACK_COMMIT_DESC_SIZE);
 SIX_ASSERT_OFFSET(struct six_antirollback_commit_desc, sac_sequence,
@@ -774,6 +776,14 @@ six_developer_image_admit(const char *path, struct six_handle *image)
 	return (__six_syscall4(SIX_SYS_six_developer_image_admit,
 	    (uint64_t)(uintptr_t)path, (uint64_t)(uintptr_t)image,
 	    SIX_HANDLE_SIZE, 0, 0));
+}
+
+six_status_t
+six_boot_linux_prepare(const struct six_boot_linux_desc *desc)
+{
+
+	return (__six_syscall4(SIX_SYS_six_boot_linux_prepare,
+	    (uint64_t)(uintptr_t)desc, SIX_BOOT_LINUX_DESC_SIZE, 0, 0, 0));
 }
 
 six_status_t

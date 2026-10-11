@@ -5,6 +5,11 @@
 #include <sys/types.h>
 #include <sys/errno.h>
 #include <sys/syscall.h>
+#ifdef SIX_DEVELOPER_BOOT_LINUX
+#include <sys/fcntl.h>
+#include <sys/mount.h>
+#include <sys/uio.h>
+#endif
 #include <stddef.h>
 
 static long
@@ -47,6 +52,45 @@ bsd_exit(int status)
 		__asm volatile("");
 }
 
+#ifdef SIX_DEVELOPER_BOOT_LINUX
+static int
+bsd_boot_probe(void)
+{
+	static struct statfs fs;
+	static const char *paths[] = {
+		"/compat/linux/proc", "/compat/linux/sys", "/dev/fd",
+		"/dev/shm", "/tmp",
+	};
+	static char fstype[] = "fstype", tmpfs[] = "tmpfs";
+	static char fspath[] = "fspath", temporary[] = "/tmp";
+	static struct iovec mount_args[] = {
+		{ fstype, sizeof(fstype) }, { tmpfs, sizeof(tmpfs) },
+		{ fspath, sizeof(fspath) }, { temporary, sizeof(temporary) },
+	};
+	static const char filename[] = "/tmp/six-boot-probe";
+	u_int i;
+	long fd;
+
+	for (i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		if (bsd_call(SYS_statfs, (long)paths[i], (long)&fs, 0, 0) != 0 ||
+		    (fs.f_flags & (MNT_NOSUID | MNT_NOEXEC)) !=
+		    (MNT_NOSUID | MNT_NOEXEC) ||
+		    (fs.f_flags & MNT_RDONLY) != (i < 3 ? MNT_RDONLY : 0))
+			return (185);
+	}
+	if (bsd_call(SYS_nmount, (long)mount_args,
+	    sizeof(mount_args) / sizeof(mount_args[0]), MNT_UPDATE, 0) != -EPERM)
+		return (186);
+	fd = bsd_call(SYS_open, (long)filename, O_CREAT | O_EXCL | O_RDWR,
+	    0600, 0);
+	if (fd < 0 || bsd_call(SYS_write, fd, (long)"data", 4, 0) != 4 ||
+	    bsd_call(SYS_close, fd, 0, 0, 0) != 0 ||
+	    bsd_call(SYS_unlink, (long)filename, 0, 0, 0) != 0)
+		return (187);
+	return (0);
+}
+#endif
+
 __attribute__((noreturn)) void
 _start(void)
 {
@@ -61,6 +105,11 @@ _start(void)
 	    bsd_call(SYS_setuid, 0, 0, 0, 0) != -EPERM ||
 	    bsd_call(SYS_execve, (long)native, (long)argv, (long)env, 0) != -EAUTH)
 		bsd_exit(181);
+#ifdef SIX_DEVELOPER_BOOT_LINUX
+	status = bsd_boot_probe();
+	if (status != 0)
+		bsd_exit(status);
+#endif
 	child = bsd_call(SYS_fork, 0, 0, 0, 0);
 	if (child < 0)
 		bsd_exit(182);

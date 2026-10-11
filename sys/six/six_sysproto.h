@@ -451,6 +451,10 @@ struct six_developer_spawn_args {
 	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
 	char task_l_[PADL_(struct six_handle *)]; struct six_handle * task; char task_r_[PADR_(struct six_handle *)];
 };
+struct six_boot_linux_prepare_args {
+	char desc_l_[PADL_(const struct six_boot_linux_desc *)]; const struct six_boot_linux_desc * desc; char desc_r_[PADR_(const struct six_boot_linux_desc *)];
+	char size_l_[PADL_(uint32_t)]; uint32_t size; char size_r_[PADR_(uint32_t)];
+};
 int	sys_six_abi_query(struct thread *, struct six_abi_query_args *);
 int	sys_six_task_exit(struct thread *, struct six_task_exit_args *);
 int	sys_six_event_create(struct thread *, struct six_event_create_args *);
@@ -534,6 +538,7 @@ int	sys_six_antirollback_commit(struct thread *, struct six_antirollback_commit_
 int	sys_six_developer_image_admit(struct thread *, struct six_developer_image_admit_args *);
 int	sys_six_developer_ticket_create(struct thread *, struct six_developer_ticket_create_args *);
 int	sys_six_developer_spawn(struct thread *, struct six_developer_spawn_args *);
+int	sys_six_boot_linux_prepare(struct thread *, struct six_boot_linux_prepare_args *);
 #define	SIX_SYS_AUE_six_abi_query	AUE_NULL
 #define	SIX_SYS_AUE_six_task_exit	AUE_EXIT
 #define	SIX_SYS_AUE_six_event_create	AUE_NULL
@@ -617,6 +622,7 @@ int	sys_six_developer_spawn(struct thread *, struct six_developer_spawn_args *);
 #define	SIX_SYS_AUE_six_developer_image_admit	AUE_NULL
 #define	SIX_SYS_AUE_six_developer_ticket_create	AUE_NULL
 #define	SIX_SYS_AUE_six_developer_spawn	AUE_EXECVE
+#define	SIX_SYS_AUE_six_boot_linux_prepare	AUE_MOUNT
 
 #undef PAD_
 #undef PADL_

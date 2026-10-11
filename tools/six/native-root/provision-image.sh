@@ -151,6 +151,16 @@ if [ -n "${developer_image_sha256:-}" ]; then
 	test "$(/sbin/sha256 -q "$root/usr/local/libexec/six-developer-target")" = \
 	    "$developer_image_sha256"
 fi
+if [ "${boot_linux_prepare:-0}" = 1 ]; then
+	test "$gate_mode" = launch-root
+	test -n "${developer_image_sha256:-}"
+	for directory in compat/linux/proc compat/linux/sys tmp; do
+		/bin/mkdir -p "$root/$directory"
+		test -z "$(/usr/bin/find "$root/$directory" -mindepth 1 -maxdepth 1 -print)"
+		/usr/sbin/chown 0:0 "$root/$directory"
+		/bin/chmod 0755 "$root/$directory"
+	done
+fi
 if [ "$gate_mode" = atom ]; then
 	/bin/mkdir -p "$root/var/db"
 	: > "$root/var/db/six-state-test"

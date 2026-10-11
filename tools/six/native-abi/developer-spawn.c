@@ -46,9 +46,41 @@ _start(void)
 		.sco_size = SIX_DOMAIN_CONTROL_DESC_SIZE,
 		.sco_operation = SIX_DOMAIN_CONTROL_QUERY,
 	};
+#ifdef SIX_DEVELOPER_BOOT_LINUX
+	struct six_boot_linux_desc boot = {
+		.sbl_size = SIX_BOOT_LINUX_DESC_SIZE,
+		.sbl_flags = 1,
+	};
+	struct six_task_clone_desc clone = {
+		.stc_size = SIX_TASK_CLONE_DESC_SIZE,
+	};
+	uint64_t role;
+#endif
 
 	if (six_task_query(&root) != 0 || root.sti_generation != 1)
 		six_task_exit(161);
+#ifdef SIX_DEVELOPER_BOOT_LINUX
+	boot.sbl_expected_generation = root.sti_generation;
+	if (six_boot_linux_prepare(&boot) != SIX_STATUS_INVALID_ARGUMENT)
+		six_task_exit(175);
+	boot.sbl_flags = 0;
+	boot.sbl_expected_generation++;
+	if (six_boot_linux_prepare(&boot) != SIX_STATUS_STALE_HANDLE)
+		six_task_exit(176);
+	boot.sbl_expected_generation--;
+	if (six_task_clone(&clone, &child, &role) != 0)
+		six_task_exit(177);
+	if (role == SIX_TASK_CLONE_CHILD)
+		six_task_exit(six_boot_linux_prepare(&boot) ==
+		    SIX_STATUS_RIGHTS_DENIED ? 0 : 178);
+	if (role != SIX_TASK_CLONE_PARENT || six_task_wait(&child, &wait) != 0 ||
+	    wait.swi_reason != SIX_TASK_WAIT_EXITED || wait.swi_status != 0 ||
+	    six_handle_close(&child) != 0)
+		six_task_exit(179);
+	if (six_boot_linux_prepare(&boot) != 0 ||
+	    six_boot_linux_prepare(&boot) != 0)
+		six_task_exit(180);
+#endif
 	desc.sdd_expected_generation = root.sti_generation;
 	if (six_developer_image_admit("/usr/local/libexec/six-native-root",
 	    &image) != SIX_STATUS_RIGHTS_DENIED)

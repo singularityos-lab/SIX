@@ -97,4 +97,5 @@ struct sysent six_sysent[] = {
 	{ .sy_narg = AS(six_developer_image_admit_args), .sy_call = (sy_call_t *)sys_six_developer_image_admit, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 81 = six_developer_image_admit */
 	{ .sy_narg = AS(six_developer_ticket_create_args), .sy_call = (sy_call_t *)sys_six_developer_ticket_create, .sy_auevent = AUE_NULL, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 82 = six_developer_ticket_create */
 	{ .sy_narg = AS(six_developer_spawn_args), .sy_call = (sy_call_t *)sys_six_developer_spawn, .sy_auevent = AUE_EXECVE, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 83 = six_developer_spawn */
+	{ .sy_narg = AS(six_boot_linux_prepare_args), .sy_call = (sy_call_t *)sys_six_boot_linux_prepare, .sy_auevent = AUE_MOUNT, .sy_flags = SYF_CAPENABLED, .sy_thrcnt = SY_THR_STATIC },	/* 84 = six_boot_linux_prepare */
 };

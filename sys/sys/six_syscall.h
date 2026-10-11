@@ -87,4 +87,5 @@
 #define	SIX_SYS_six_developer_image_admit	81
 #define	SIX_SYS_six_developer_ticket_create	82
 #define	SIX_SYS_six_developer_spawn	83
-#define	SIX_SYS_MAXSYSCALL	84
+#define	SIX_SYS_six_boot_linux_prepare	84
+#define	SIX_SYS_MAXSYSCALL	85

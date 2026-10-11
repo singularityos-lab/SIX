@@ -16,7 +16,7 @@ require_fixed()
 	grep -F "$1" "$2" >/dev/null
 }
 
-require_fixed '#define	SIX_ABI_KERNEL_BUILD_ID		33' "$abi"
+require_fixed '#define	SIX_ABI_KERNEL_BUILD_ID		34' "$abi"
 require_fixed \
     '#define	SIX_ABI_FEATURE_IMAGE_SEAL	0x0000000000000020' "$abi"
 require_fixed '#define	SIX_OBJECT_SEAL			7' "$abi"

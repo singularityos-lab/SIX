@@ -54,6 +54,19 @@ compact_evidence=${SIX_EVIDENCE_COMPACT:-0}
 diagnostic=${SIX_GATE_DIAGNOSTIC:-0}
 gate_scope=${SIX_GATE_SCOPE:-full}
 developer_target=${SIX_DEVELOPER_TARGET:-bsd}
+boot_linux=${SIX_DEVELOPER_BOOT_LINUX:-0}
+case "$boot_linux" in
+	0|1) ;;
+	*)
+		echo "SIX_DEVELOPER_BOOT_LINUX must be 0 or 1" >&2
+		exit 2
+		;;
+esac
+if [ "$boot_linux" -eq 1 ] &&
+    { [ "$gate_scope" != developer ] || [ "$developer_target" != bsd ]; }; then
+	echo "the boot Linux probe requires the BSD developer gate" >&2
+	exit 2
+fi
 case "$developer_target" in
 	bsd|linux32|linux64)
 		;;
@@ -557,6 +570,12 @@ if [ "$gate_scope" = developer ]; then
 		cp "$native_artifacts/native-developer-linux-spawn" "$inputs/native-root"
 		;;
 	esac
+	if [ "$boot_linux" -eq 1 ]; then
+		native_root_manifest_key=native_developer_boot_linux_sha256
+		developer_manifest_key=developer_boot_target_sha256
+		developer_binary=developer-boot-target
+		cp "$native_artifacts/native-developer-boot-linux" "$inputs/native-root"
+	fi
 	cp "$native_artifacts/$developer_binary" "$inputs/developer-target"
 	developer_target_sha256=$(sha256sum "$inputs/developer-target" | awk '{ print $1 }')
 	test "$developer_target_sha256" = \
@@ -625,6 +644,12 @@ if [ "$gate_scope" = developer ]; then
 	    "$inputs/boot/loader.conf.local"
 	grep -Fxq 'vfs.six.development_root_rw="0"' \
 	    "$inputs/boot/loader.conf.local"
+fi
+if [ "$boot_linux" -eq 1 ]; then
+	for module in linprocfs linsysfs fdescfs tmpfs; do
+		test -f "$inputs/boot/SIX/$module.ko"
+		printf '%s_load="YES"\n' "$module" >> "$inputs/boot/loader.conf.local"
+	done
 fi
 if [ "$sxi_visible_console" -eq 1 ]; then
 	sed -i 's/^console="comconsole"$/console="comconsole,efi"/' \
@@ -957,6 +982,7 @@ write_mode_inputs()
 		printf 'root_image_sha256=%s\n' "$root_image_sha256"
 		if [ "$gate_scope" = developer ] && [ "$mode" = launch-root ]; then
 			printf 'developer_image_sha256=%s\n' "$developer_target_sha256"
+			printf 'boot_linux_prepare=%s\n' "$boot_linux"
 		fi
 		if [ "$mode" = compat-launch ]; then
 			printf 'compat_image_sha256=%s\n' \
@@ -1462,6 +1488,9 @@ if [ "$gate_scope" = resources ] || [ "$gate_scope" = developer ]; then
 	if [ "$gate_scope" = developer ]; then
 		test "$(grep -Fxc "SIX_DEVELOPER_SPAWN_OK personality=$developer_personality unconfined=1 identity=unprivileged native_pid1=retained" "$positive_log")" = 1
 	fi
+	if [ "$boot_linux" -eq 1 ]; then
+		test "$(grep -Fxc 'SIX_BOOT_LINUX_PREPARE_OK volumes=5 noexec=1 nosuid=1 temporary=bounded caller=native-launch-root' "$positive_log")" = 2
+	fi
 	if grep -Eiq 'panic:|Fatal trap|init: not found|SIX_[A-Z0-9_]*_FAIL' \
 	    "$positive_log"; then
 		echo "unexpected failure marker in native resource boot" >&2
@@ -1489,6 +1518,11 @@ if [ "$gate_scope" = resources ] || [ "$gate_scope" = developer ]; then
 			printf '%s\n' 'developer_spawn=passed' 'replay=denied'
 			printf '%s\n' 'native_reentry=denied' 'identity=unprivileged'
 			printf '%s\n' 'accounting_release=passed' 'steam=not-tested'
+			if [ "$boot_linux" -eq 1 ]; then
+				printf '%s\n' 'boot_linux_prepare=passed' 'boot_linux_repeat=passed'
+				printf '%s\n' 'boot_linux_child=denied' 'boot_linux_stale=denied'
+				printf '%s\n' 'boot_linux_mount_privilege=denied' 'boot_linux_temporary_io=passed'
+			fi
 			if [ "$developer_target" != bsd ]; then
 				printf '%s\n' 'linux_unconfined_control_cases=17'
 			fi

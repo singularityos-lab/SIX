@@ -113,7 +113,7 @@ for expected in (
     "six_domain_effect_enter(domain",
     "mac_six_effect_guard_enter(child_grants",
     "change_svuid(cred, uid)",
-    "crsetgroups(cred, 1, &gid)",
+    "crsetgroups_and_egid(cred, 0, NULL, gid)",
     "change_svgid(cred, gid)",
     "MAC_SIX_CONTEXT_COMPAT | MAC_SIX_CONTEXT_DEVELOPER",
 ):

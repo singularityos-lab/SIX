@@ -620,6 +620,12 @@ cp -Rp "$kernel_stage" "$inputs/boot/SIX"
 cp "$signed_efi/loader.efi" "$inputs/boot/loader.efi"
 cp "$native_dir/loader.conf" "$inputs/boot/loader.conf"
 cp "$native_dir/loader.conf.local" "$inputs/boot/loader.conf.local"
+if [ "$gate_scope" = developer ]; then
+	sed -i 's/^vfs.six.development_root_rw="1"$/vfs.six.development_root_rw="0"/' \
+	    "$inputs/boot/loader.conf.local"
+	grep -Fxq 'vfs.six.development_root_rw="0"' \
+	    "$inputs/boot/loader.conf.local"
+fi
 if [ "$sxi_visible_console" -eq 1 ]; then
 	sed -i 's/^console="comconsole"$/console="comconsole,efi"/' \
 	    "$inputs/boot/loader.conf.local"

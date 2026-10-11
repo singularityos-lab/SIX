@@ -1141,7 +1141,7 @@ mac_six_cred_developer(const struct ucred *cred)
 	if (cred == NULL || (cred->cr_flags & (CRED_FLAG_SIX_SHADOW |
 	    CRED_FLAG_SIX_DEVELOPER)) != CRED_FLAG_SIX_DEVELOPER ||
 	    cred->cr_uid == 0 || cred->cr_ruid != cred->cr_uid ||
-	    cred->cr_svuid != cred->cr_uid || cred->cr_ngroups != 1 ||
+	    cred->cr_svuid != cred->cr_uid || cred->cr_ngroups != 0 ||
 	    cred->cr_gid == 0 || cred->cr_rgid != cred->cr_gid ||
 	    cred->cr_svgid != cred->cr_gid)
 		return (false);
@@ -1622,7 +1622,7 @@ mac_six_developer_bind(struct ucred *cred, const struct ucred *issuer,
 	change_ruid(cred, uip);
 	change_svuid(cred, uid);
 	uifree(uip);
-	crsetgroups(cred, 1, &gid);
+	crsetgroups_and_egid(cred, 0, NULL, gid);
 	change_rgid(cred, gid);
 	change_svgid(cred, gid);
 	MAC_SIX_SLOT_SET(cred->cr_label, context);
@@ -4436,6 +4436,16 @@ mac_six_developer_selftest(void)
 		error = EIO;
 		goto out;
 	}
+	corrupt = crdup(child);
+	stage = "supplementary-groups";
+	crsetgroups(corrupt, 1, &child->cr_gid);
+	if (mac_six_cred_developer(corrupt) ||
+	    !mac_six_cred_managed(corrupt) ||
+	    mac_six_subject_token(corrupt, &token) != EAUTH) {
+		error = EIO;
+		goto out;
+	}
+	crfree(corrupt);
 	corrupt = crdup(child);
 	stage = "corrupt";
 	corrupt->cr_flags &= ~CRED_FLAG_SIX_DEVELOPER;

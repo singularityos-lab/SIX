@@ -42,6 +42,12 @@ require(policy, "MNT_RDONLY", "MNT_NOEXEC", "v_writecount", "S_ISUID | S_ISGID",
         "IO_NOMACCHECK", "FINGERPRINT_VALID", "VERIEXEC_STATE_ENFORCE",
         "VERIEXEC_STATE_LOCKED", "VERIEXEC_SIX_DEVELOPER_IMAGE",
         "VERIEXEC_SIX_LAUNCH_ROOT | VERIEXEC_SIX_COMPAT_IMAGE")
+mac = (ROOT / "sys/security/mac_six/mac_six.c").read_text()
+require(function("mac_six_developer_bind", mac),
+        "crsetgroups_and_egid(cred, 0, NULL, gid)")
+require(function("mac_six_cred_developer", mac), "cred->cr_ngroups != 0",
+        "cred->cr_gid == 0", "cred->cr_rgid != cred->cr_gid",
+        "cred->cr_svgid != cred->cr_gid")
 desc = function("six_developer_ticket_desc_check")
 require(desc, "sdd_flags != SIX_DEVELOPER_UNCONFINED", "sdd_uid == 0",
         "sdd_gid == 0", "sdd_reserved != 0", "sdd_limits[class] == 0",

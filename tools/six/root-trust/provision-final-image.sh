@@ -29,8 +29,10 @@ root_sectors=$((root_payload_size / 512))
 /sbin/gpart create -s gpt "$target"
 /sbin/gpart add -a 1m -s 260m -t efi -l six-efi "$target"
 /sbin/gpart add -a 1m -s 512m -t freebsd-ufs -l six-boot "$target"
-/sbin/gpart add -a 1m -s "$root_sectors" -t freebsd-ufs \
+/sbin/gpart add -a 1 -s "$root_sectors" -t freebsd-ufs \
     -l six-root "$target"
+test "$(/usr/sbin/diskinfo /dev/gpt/six-root | \
+    /usr/bin/awk '{ print $3 }')" = "$root_payload_size"
 /sbin/newfs_msdos -F 32 -c 1 -L SIXEFI /dev/gpt/six-efi
 /sbin/newfs -U -L SIXBOOT /dev/gpt/six-boot
 /bin/dd if="/dev/$payload" of=/dev/gpt/six-root bs=1m

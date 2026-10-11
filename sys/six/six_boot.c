@@ -3,6 +3,7 @@
  */
 
 #include "opt_six.h"
+#include "opt_inet.h"
 
 #include <sys/param.h>
 #include <sys/errno.h>
@@ -14,11 +15,22 @@
 #include <sys/mutex.h>
 #include <sys/namei.h>
 #include <sys/proc.h>
+#include <sys/socket.h>
+#include <sys/sockio.h>
 #include <sys/sx.h>
 #include <sys/systm.h>
 #include <sys/taskqueue.h>
 #include <sys/ucred.h>
 #include <sys/vnode.h>
+
+#include <net/if.h>
+#include <net/if_types.h>
+#include <net/if_var.h>
+#include <net/vnet.h>
+#ifdef INET
+#include <netinet/in.h>
+#include <netinet/in_var.h>
+#endif
 
 #include <security/mac_six/mac_six.h>
 #include <six/six_boot.h>
@@ -36,6 +48,8 @@ static const struct six_boot_mount six_linux_mounts[] = {
 	{ "/dev/fd", "fdescfs", NULL, MNT_RDONLY },
 	{ "/dev/shm", "tmpfs", "67108864", 0 },
 	{ "/tmp", "tmpfs", "268435456", MNT_EMPTYDIR },
+	{ "/compat/linux/dev/fd", "fdescfs", NULL, MNT_RDONLY | MNT_EMPTYDIR },
+	{ "/compat/linux/dev/shm", "tmpfs", "67108864", MNT_EMPTYDIR },
 };
 
 struct six_boot_request {
@@ -75,6 +89,78 @@ six_boot_shutdown(void *context __unused, int howto __unused)
 }
 EVENTHANDLER_DEFINE(shutdown_pre_sync, six_boot_shutdown, NULL,
     SHUTDOWN_PRI_FIRST);
+
+static int
+six_boot_loopback(bool initialize)
+{
+#ifdef INET
+	struct epoch_tracker et;
+	struct in_aliasreq request;
+	struct ifreq flags;
+	struct ifaddr *ifa;
+	struct ifnet *ifp;
+	bool present, conflict;
+	int error;
+
+	CURVNET_SET_QUIET(TD_TO_VNET(curthread));
+	ifp = ifunit_ref("lo0");
+	if (ifp == NULL) {
+		error = ENXIO;
+		goto out_vnet;
+	}
+	if ((if_getflags(ifp) & IFF_LOOPBACK) == 0 ||
+	    if_gettype(ifp) != IFT_LOOP) {
+		error = EAUTH;
+		goto out_ifp;
+	}
+	memset(&request, 0, sizeof(request));
+	strlcpy(request.ifra_name, "lo0", sizeof(request.ifra_name));
+	request.ifra_addr.sin_len = sizeof(request.ifra_addr);
+	request.ifra_addr.sin_family = AF_INET;
+	request.ifra_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	request.ifra_mask.sin_len = sizeof(request.ifra_mask);
+	request.ifra_mask.sin_family = AF_INET;
+	request.ifra_mask.sin_addr.s_addr = htonl(IN_CLASSA_NET);
+	NET_EPOCH_ENTER(et);
+	ifa = ifa_ifwithaddr((const struct sockaddr *)&request.ifra_addr);
+	present = ifa != NULL;
+	conflict = present && ifa->ifa_ifp != ifp;
+	NET_EPOCH_EXIT(et);
+	if (conflict || (!present && !initialize)) {
+		error = conflict ? EAUTH : ESTALE;
+		goto out_ifp;
+	}
+	error = 0;
+	if (!present)
+		error = in_control(NULL, SIOCAIFADDR, &request, ifp, curthread);
+	if (error != 0)
+		goto out_ifp;
+	if (initialize && (if_getflags(ifp) & IFF_UP) == 0) {
+		memset(&flags, 0, sizeof(flags));
+		strlcpy(flags.ifr_name, "lo0", sizeof(flags.ifr_name));
+		flags.ifr_flags = if_getflags(ifp) | IFF_UP;
+		flags.ifr_flagshigh = if_getflags(ifp) >> 16;
+		error = ifhwioctl(SIOCSIFFLAGS, ifp, (caddr_t)&flags,
+		    curthread);
+		if (error != 0)
+			goto out_ifp;
+	}
+	NET_EPOCH_ENTER(et);
+	ifa = ifa_ifwithaddr((const struct sockaddr *)&request.ifra_addr);
+	if (ifa == NULL || ifa->ifa_ifp != ifp ||
+	    (if_getflags(ifp) & IFF_UP) == 0)
+		error = ESTALE;
+	NET_EPOCH_EXIT(et);
+out_ifp:
+	if_rele(ifp);
+out_vnet:
+	CURVNET_RESTORE();
+	return (error);
+#else
+	(void)initialize;
+	return (EAFNOSUPPORT);
+#endif
+}
 
 static int
 six_boot_mountpoint(const char *path, struct vnode **vpp)
@@ -224,6 +310,8 @@ six_boot_mount_worker(void *context, int pending __unused)
 	}
 	if (six_boot_ready) {
 		error = six_boot_graph_check(request);
+		if (error == 0)
+			error = six_boot_loopback(false);
 		goto out;
 	}
 	mounted = 0;
@@ -286,6 +374,8 @@ six_boot_mount_worker(void *context, int pending __unused)
 	six_boot_generation = request->generation;
 	six_boot_epoch = request->epoch;
 	error = six_boot_graph_check(request);
+	if (error == 0)
+		error = six_boot_loopback(true);
 	if (error != 0) {
 #ifdef SIX_DEVELOPMENT_NATIVE
 		printf("SIX_BOOT_LINUX_ERROR stage=graph error=%d\n", error);

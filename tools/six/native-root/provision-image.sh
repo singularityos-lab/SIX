@@ -132,9 +132,17 @@ verify_runtime()
 
 prepare_linux_mountpoint()
 {
-	local directory entries name
+	local directory entries name parent
 
 	directory=$1
+	parent=$directory
+	while [ "${parent%/*}" != "$parent" ]; do
+		parent=${parent%/*}
+		test ! -L "$root/$parent"
+		if [ -e "$root/$parent" ]; then
+			test -d "$root/$parent"
+		fi
+	done
 	test ! -L "$root/$directory"
 	/bin/mkdir -p "$root/$directory"
 	if [ "$directory" = tmp ] &&
@@ -309,7 +317,8 @@ fi
 if [ "${boot_linux_prepare:-0}" = 1 ]; then
 	test "$gate_mode" = launch-root
 	test -n "${developer_image_sha256:-}"
-	for directory in compat/linux/proc compat/linux/sys tmp; do
+	for directory in compat/linux/proc compat/linux/sys tmp \
+	    compat/linux/dev/fd compat/linux/dev/shm; do
 		prepare_linux_mountpoint "$directory"
 		/usr/sbin/chown 0:0 "$root/$directory"
 		/bin/chmod 0755 "$root/$directory"

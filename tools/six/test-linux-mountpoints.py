@@ -70,9 +70,32 @@ with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as work:
     run(case, False, complete="")
     assert (case / "tmp/.X11-unix").is_dir()
 
-    for directory in ("tmp", "compat/linux/proc", "compat/linux/sys"):
+    for directory in ("tmp", "compat/linux/proc", "compat/linux/sys",
+                      "compat/linux/dev/fd", "compat/linux/dev/shm"):
         case = root / directory.replace("/", "-")
         run(case, True, directory=directory)
         assert (case / directory).is_dir()
 
-print("SIX_LINUX_MOUNTPOINTS_OK positive=4 negative=7 scope=host-shell")
+    for leaf in ("fd", "shm"):
+        directory = f"compat/linux/dev/{leaf}"
+        case = root / f"linux-{leaf}-occupied"
+        (case / directory).mkdir(parents=True)
+        data = case / directory / "preserved"
+        data.write_bytes(b"preserve input")
+        run(case, False, directory=directory)
+        assert data.read_bytes() == b"preserve input"
+
+        case = root / f"linux-{leaf}-linked"
+        (case / "compat/linux/dev").mkdir(parents=True)
+        (case / directory).symlink_to(outside)
+        run(case, False, directory=directory)
+        assert (case / directory).is_symlink()
+
+        case = root / f"linux-{leaf}-linked-parent"
+        (case / "compat/linux").mkdir(parents=True)
+        (case / "compat/linux/dev").symlink_to(outside)
+        run(case, False, directory=directory)
+        assert not (outside / leaf).exists()
+    assert list(outside.iterdir()) == []
+
+print("SIX_LINUX_MOUNTPOINTS_OK positive=6 negative=13 scope=host-shell")

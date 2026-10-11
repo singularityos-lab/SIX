@@ -52,7 +52,9 @@ require(BOOT, '"/compat/linux/proc", "linprocfs", NULL, MNT_RDONLY | MNT_EMPTYDI
         '"/compat/linux/sys", "linsysfs", NULL, MNT_RDONLY | MNT_EMPTYDIR',
         '"/dev/fd", "fdescfs", NULL, MNT_RDONLY',
         '"/dev/shm", "tmpfs", "67108864", 0',
-        '"/tmp", "tmpfs", "268435456", MNT_EMPTYDIR')
+        '"/tmp", "tmpfs", "268435456", MNT_EMPTYDIR',
+        '"/compat/linux/dev/fd", "fdescfs", NULL, MNT_RDONLY | MNT_EMPTYDIR',
+        '"/compat/linux/dev/shm", "tmpfs", "67108864", MNT_EMPTYDIR')
 point = function("six_boot_mountpoint", BOOT)
 require(point, "NOFOLLOW | LOCKLEAF", "attr.va_uid != 0", "vp->v_type != VDIR",
         "rootvnode->v_mount", '"devfs"', '"/dev"', "MNT_RDONLY",
@@ -64,6 +66,15 @@ require(worker, "P_KPROC", "cr_uid != 0", "mac_six_cred_managed",
         "vfs_unref_vfsconf", '"inodes", "16384"', '"mode", "1777"',
         "MNT_NOSUID | MNT_NOEXEC | MNT_NOCOVER", "dounmount(mp, 0, curthread)",
         "bcmp(&mp->mnt_stat.f_fsid", "six_boot_failed = true")
+require(worker, "six_boot_loopback(false)", "six_boot_loopback(true)")
+loopback = function("six_boot_loopback", BOOT)
+require(loopback, 'ifunit_ref("lo0")', "IFF_LOOPBACK", "IFT_LOOP",
+        "CURVNET_SET_QUIET(TD_TO_VNET(curthread))", "CURVNET_RESTORE()",
+        "INADDR_LOOPBACK", "IN_CLASSA_NET", "NET_EPOCH_ENTER(et)",
+        "NET_EPOCH_EXIT(et)", "ifa->ifa_ifp != ifp", "!initialize",
+        "in_control(NULL, SIOCAIFADDR, &request, ifp, curthread)",
+        "ifhwioctl(SIOCSIFFLAGS, ifp, (caddr_t)&flags,",
+        "flags.ifr_flagshigh", "if_rele(ifp)", "EAFNOSUPPORT")
 if worker.index("vfs_byname") > worker.index("kernel_mount(args"):
     raise SystemExit("Linux boot service mounts before retaining VFS types")
 graph = function("six_boot_graph_check", BOOT)

@@ -60,6 +60,7 @@ bsd_boot_probe(void)
 	static const char *paths[] = {
 		"/compat/linux/proc", "/compat/linux/sys", "/dev/fd",
 		"/dev/shm", "/tmp",
+		"/compat/linux/dev/fd", "/compat/linux/dev/shm",
 	};
 	static char fstype[] = "fstype", tmpfs[] = "tmpfs";
 	static char fspath[] = "fspath", temporary[] = "/tmp";
@@ -78,7 +79,8 @@ bsd_boot_probe(void)
 		if ((fs.f_flags & (MNT_NOSUID | MNT_NOEXEC)) !=
 		    (MNT_NOSUID | MNT_NOEXEC))
 			return (200 + i);
-		if ((fs.f_flags & MNT_RDONLY) != (i < 3 ? MNT_RDONLY : 0))
+		if ((fs.f_flags & MNT_RDONLY) !=
+		    (i < 3 || i == 5 ? MNT_RDONLY : 0))
 			return (210 + i);
 	}
 	if (bsd_call(SYS_nmount, (long)mount_args,

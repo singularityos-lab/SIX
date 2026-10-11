@@ -23,6 +23,11 @@ for command in (
     "exec </dev/null >/dev/cuau1 2>&1",
     'test "$(/usr/bin/id -u)" = 1002',
     'test "$(/usr/bin/id -g)" = 68',
+    "export SSL_CERT_FILE=/etc/ssl/cert.pem",
+    'test -f "$SSL_CERT_FILE" && test ! -L "$SSL_CERT_FILE"',
+    "test \"$(/usr/bin/stat -f '%u %g %Lp' \"$SSL_CERT_FILE\")\" = '0 0 444'",
+    "/usr/bin/grep -q '^-----BEGIN CERTIFICATE-----$' \"$SSL_CERT_FILE\"",
+    '/usr/bin/head -c 131072 "$log"',
     "-nolisten tcp -displayfd 3",
     'read display <"$state/display"',
     "export DISPLAY=:$display",
@@ -37,7 +42,8 @@ for command in (
     assert command in script, command
 
 for forbidden in ("--no-sandbox", "-noverifyfiles", "chmod", "mount ",
-                  "sudo", "su ", "http://", "https://"):
+                  "sudo", "su ", "http://", "https://", "--insecure",
+                  "SSL_VERIFY=0"):
     assert forbidden not in script, forbidden
 
 source = (root / "tools/six/native-abi/developer-spawn.c").read_text()

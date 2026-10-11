@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: MPL-2.0
 
 from pathlib import Path
+import os
+import subprocess
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -77,5 +80,46 @@ dispatch = function("six_boot_linux_mounts", BOOT)
 require(dispatch, "guard->meg_active", "guard->meg_grant_set == NULL",
         "taskqueue_enqueue(taskqueue_thread", "taskqueue_drain(taskqueue_thread")
 
+image = (ROOT / "tools/six/run-native-root-image.sh").read_text()
+start = image.index('if [ "$boot_linux" -eq 1 ]; then\n\treadelf -sW')
+preload = image[start:image.index("\nfi\n", start) + 4]
+modules = ("linprocfs", "linsysfs", "fdescfs", "tmpfs")
+for builtin, missing, expected in (("tmpfs", None, 0),
+                                  (None, None, 0),
+                                  (None, "tmpfs", 1)):
+    with tempfile.TemporaryDirectory(prefix="six-vfs-input-") as temporary:
+        inputs = Path(temporary)
+        stage = inputs / "boot/SIX"
+        stage.mkdir(parents=True)
+        config = inputs / "boot/loader.conf.local"
+        config.touch()
+        for module in modules:
+            if module != builtin and module != missing:
+                (stage / f"{module}.ko").touch()
+        symbols = f"1: 0 0 OBJECT LOCAL DEFAULT 1 {builtin}_vfsconf"
+        script = ("set -eu\nboot_linux=1\n"
+                  f"readelf() {{ printf '%s\\n' '{symbols}'; }}\n" + preload)
+        env = dict(os.environ, inputs=str(inputs))
+        result = subprocess.run(["sh", "-c", script], env=env,
+                                text=True, capture_output=True)
+        if result.returncode != expected:
+            raise SystemExit(f"VFS preload result: {result.stderr}")
+        if expected == 0:
+            loaded = config.read_text().splitlines()
+            wanted = [f'{module}_load="YES"' for module in modules
+                      if module != builtin]
+            if loaded != wanted:
+                raise SystemExit("VFS preload duplicates a builtin or omits a module")
+
+with tempfile.TemporaryDirectory(prefix="six-vfs-input-") as temporary:
+    result = subprocess.run(["sh", "-c", "set -eu\nboot_linux=1\n"
+                             "readelf() { return 9; }\n" + preload],
+                            env=dict(os.environ, inputs=temporary),
+                            capture_output=True)
+    if result.returncode != 9:
+        raise SystemExit("VFS preload ignores a failed kernel symbol inventory")
+
 print("SIX_BOOT_LINUX_SOURCE_OK issuer=guarded paths=fixed mounts=bounded "
       "credentials=retained cleanup=owned proof=source-only")
+print("SIX_BOOT_LINUX_INPUT_OK builtin=skipped modules=required failure=closed "
+      "proof=host-mocked")

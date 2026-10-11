@@ -646,9 +646,18 @@ if [ "$gate_scope" = developer ]; then
 	    "$inputs/boot/loader.conf.local"
 fi
 if [ "$boot_linux" -eq 1 ]; then
+	readelf -sW "$inputs/boot/SIX/kernel" > "$inputs/kernel.symbols"
 	for module in linprocfs linsysfs fdescfs tmpfs; do
+		if awk -v name="${module}_vfsconf" \
+		    '$8 == name { found = 1 } END { exit !found }' \
+		    "$inputs/kernel.symbols"; then
+			printf 'SIX_BOOT_LINUX_VFS_INPUT type=%s source=builtin\n' \
+			    "$module"
+			continue
+		fi
 		test -f "$inputs/boot/SIX/$module.ko"
 		printf '%s_load="YES"\n' "$module" >> "$inputs/boot/loader.conf.local"
+		printf 'SIX_BOOT_LINUX_VFS_INPUT type=%s source=module\n' "$module"
 	done
 fi
 if [ "$sxi_visible_console" -eq 1 ]; then

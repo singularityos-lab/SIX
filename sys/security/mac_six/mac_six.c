@@ -47,20 +47,32 @@
 #include <security/mac_six/six_resource.h>
 #include <six/six_wait.h>
 
+#ifdef SIX_DEVELOPMENT_NATIVE
+#include <vm/vm.h>
+#include <vm/pmap.h>
+#include <vm/vm_map.h>
+#include <vm/vm_extern.h>
+#endif
+
 struct six_grant_set {
 	u_int		mgs_refs;
+	struct six_domain_charge *mgs_memory_charge;
 	struct mtx	mgs_lock;
 	struct cv	mgs_drain;
 	uint64_t	mgs_domain_generation;
 	uint64_t	mgs_policy_epoch;
 	u_int		mgs_active_effects;
 	enum mac_six_grant_set_state mgs_state;
+	bool		mgs_epoch_retiring;
+	bool		mgs_revoke_active;
+	bool		mgs_quarantined;
 };
 
 struct mac_six_context {
 	u_int		msc_refs;
 	struct six_grant_set *msc_grant_set;
-	struct six_domain *msc_developer_domain;
+	struct six_domain *msc_domain;
+	struct six_domain_charge *msc_memory_charge;
 	uint64_t	msc_principal_id;
 	uint64_t	msc_domain_id;
 	uint64_t	msc_domain_generation;
@@ -74,6 +86,7 @@ struct mac_six_procdesc_tag {
 	struct mtx	mpt_lock;
 	struct cv	mpt_drain;
 	struct six_grant_set *mpt_grant_set;
+	struct six_domain_charge *mpt_memory_charge;
 	struct mac_six_subject_token mpt_target;
 	u_int		mpt_active_effects;
 	u_int		mpt_grant_refs;
@@ -88,6 +101,7 @@ struct mac_six_procdesc_tag {
 struct mac_six_procdesc_grant {
 	struct mac_six_procdesc_grant *mpg_parent;
 	struct mac_six_procdesc_tag *mpg_tag;
+	struct six_domain_charge *mpg_memory_charge;
 	uint32_t	mpg_rights;
 	u_int		mpg_active_effects;
 	bool		mpg_registered;
@@ -115,6 +129,7 @@ static void mac_six_bind_test_pause(struct six_grant_set *);
 struct mac_six_resource_delegate {
 	TAILQ_ENTRY(mac_six_resource_delegate) msd_link;
 	struct six_resource_grant *msd_grant;
+	struct six_domain_charge *msd_memory_charge;
 };
 
 struct mac_six_resource_binding {
@@ -123,6 +138,7 @@ struct mac_six_resource_binding {
 	TAILQ_HEAD(, mac_six_resource_delegate) msb_delegates;
 	struct six_resource_tag *msb_tag;
 	struct six_resource_grant *msb_root;
+	struct six_domain_charge *msb_memory_charge;
 };
 
 #define	MAC_SIX_BINDING_SLOT(label) \
@@ -150,6 +166,7 @@ static void
 mac_six_resource_binding_drop(struct mac_six_resource_binding *binding)
 {
 	struct mac_six_resource_delegate *delegate;
+	struct six_domain_charge *memory;
 
 	if (binding == NULL || !refcount_release(&binding->msb_refs))
 		return;
@@ -162,12 +179,16 @@ mac_six_resource_binding_drop(struct mac_six_resource_binding *binding)
 		if (delegate == NULL)
 			break;
 		six_resource_grant_drop(delegate->msd_grant);
+		memory = delegate->msd_memory_charge;
 		free(delegate, M_MAC_SIX);
+		six_domain_charge_release(memory);
 	}
 	six_resource_grant_drop(binding->msb_root);
 	six_resource_tag_drop(binding->msb_tag);
 	mtx_destroy(&binding->msb_lock);
+	memory = binding->msb_memory_charge;
 	free(binding, M_MAC_SIX);
+	six_domain_charge_release(memory);
 }
 
 static int
@@ -177,6 +198,8 @@ mac_six_resource_binding_alloc(const struct ucred *cred, uint32_t class,
 	struct mac_six_resource_binding *binding;
 	struct mac_six_subject_token subject;
 	struct six_resource_key key;
+	struct six_domain *domain;
+	struct six_domain_charge *memory;
 	int error;
 
 	*bindingp = NULL;
@@ -185,6 +208,17 @@ mac_six_resource_binding_alloc(const struct ucred *cred, uint32_t class,
 	error = mac_six_subject_token(cred, &subject);
 	if (error != 0)
 		return (error);
+	error = mac_six_cred_domain(cred, &domain);
+	if (error != 0)
+		return (error);
+	if (domain == NULL)
+		return (EAUTH);
+	error = six_domain_charge_try_acquire(domain, SIX_DOMAIN_CHARGE_MEMORY,
+	    sizeof(*binding), subject.mst_domain_generation, &memory);
+	if (error != 0) {
+		six_domain_drop(domain);
+		return (error);
+	}
 	memset(&key, 0, sizeof(key));
 	key.srk_scope = subject.mst_domain_id;
 	key.srk_object = mac_six_random_cookie();
@@ -194,9 +228,12 @@ mac_six_resource_binding_alloc(const struct ucred *cred, uint32_t class,
 	    SIX_RESOURCE_KEY_DIRECTIONAL;
 	binding = malloc(sizeof(*binding), M_MAC_SIX, M_WAITOK | M_ZERO);
 	refcount_init(&binding->msb_refs, 1);
+	binding->msb_memory_charge = memory;
 	mtx_init(&binding->msb_lock, "SIX resource binding", NULL, MTX_DEF);
 	TAILQ_INIT(&binding->msb_delegates);
-	error = six_resource_tag_alloc(&key, &binding->msb_tag);
+	error = six_resource_tag_alloc_domain(&key, domain,
+	    subject.mst_domain_generation, &binding->msb_tag);
+	six_domain_drop(domain);
 	if (error == 0)
 		error = six_resource_grant_alloc(binding->msb_tag, NULL, cred,
 		    MAC_SIX_RESOURCE_RIGHTS_ALL, &binding->msb_root);
@@ -205,6 +242,7 @@ mac_six_resource_binding_alloc(const struct ucred *cred, uint32_t class,
 			six_resource_tag_drop(binding->msb_tag);
 		mtx_destroy(&binding->msb_lock);
 		free(binding, M_MAC_SIX);
+		six_domain_charge_release(memory);
 		return (error);
 	}
 	*bindingp = binding;
@@ -295,6 +333,9 @@ mac_six_resource_label_grant(struct label *label, const struct ucred *owner,
 	struct mac_six_resource_binding *binding;
 	struct mac_six_resource_delegate *delegate;
 	struct six_resource_guard guard;
+	struct mac_six_subject_token subject;
+	struct six_domain *domain;
+	struct six_domain_charge *memory;
 	int error;
 
 	if (label == NULL || owner == NULL || target == NULL || rights == 0 ||
@@ -307,12 +348,31 @@ mac_six_resource_label_grant(struct label *label, const struct ucred *owner,
 	    MAC_SIX_RESOURCE_CONTROL, &guard);
 	if (error != 0)
 		return (EACCES);
+	error = mac_six_subject_token(target, &subject);
+	if (error == 0)
+		error = mac_six_cred_domain(target, &domain);
+	if (error == 0) {
+		if (domain == NULL)
+			error = EAUTH;
+		else {
+			error = six_domain_charge_try_acquire(domain,
+			    SIX_DOMAIN_CHARGE_MEMORY, sizeof(*delegate),
+			    subject.mst_domain_generation, &memory);
+			six_domain_drop(domain);
+		}
+	}
+	if (error != 0) {
+		six_resource_guard_exit(&guard);
+		return (error);
+	}
 	delegate = malloc(sizeof(*delegate), M_MAC_SIX, M_WAITOK | M_ZERO);
+	delegate->msd_memory_charge = memory;
 	error = six_resource_grant_alloc(binding->msb_tag, binding->msb_root,
 	    target, rights, &delegate->msd_grant);
 	six_resource_guard_exit(&guard);
 	if (error != 0) {
 		free(delegate, M_MAC_SIX);
+		six_domain_charge_release(memory);
 		return (error);
 	}
 	mtx_lock(&binding->msb_lock);
@@ -1146,18 +1206,18 @@ mac_six_cred_developer(const struct ucred *cred)
 	    cred->cr_svgid != cred->cr_gid)
 		return (false);
 	context = mac_six_context_get(cred);
-	return (context != NULL && context->msc_developer_domain != NULL &&
+	return (context != NULL && context->msc_domain != NULL &&
 	    context->msc_confinement_flags == (MAC_SIX_CONTEXT_COMPAT |
 	    MAC_SIX_CONTEXT_DEVELOPER) &&
 	    (context->msc_personality == SIX_PERSONALITY_BSD ||
 	    context->msc_personality == SIX_PERSONALITY_LINUX) &&
 	    context->msc_principal_id != 0 &&
 	    context->msc_domain_id ==
-	    six_domain_id(context->msc_developer_domain) &&
+	    six_domain_id(context->msc_domain) &&
 	    context->msc_domain_generation ==
-	    six_domain_generation(context->msc_developer_domain) &&
+	    six_domain_generation(context->msc_domain) &&
 	    context->msc_grant_set ==
-	    six_domain_grant_set(context->msc_developer_domain));
+	    six_domain_grant_set(context->msc_domain));
 }
 
 bool
@@ -1218,6 +1278,32 @@ mac_six_grant_set_alloc(uint64_t domain_generation, uint64_t policy_epoch)
 	return (grant_set);
 }
 
+int
+mac_six_grant_set_alloc_owned(struct six_domain *owner,
+    uint64_t owner_generation, uint64_t domain_generation, uint64_t policy_epoch,
+    struct six_grant_set **grant_setp)
+{
+	struct six_domain_charge *memory;
+	struct six_grant_set *grant_set;
+	int error;
+
+	*grant_setp = NULL;
+	if (owner == NULL || domain_generation == 0 || policy_epoch == 0)
+		return (EINVAL);
+	error = six_domain_charge_try_acquire(owner, SIX_DOMAIN_CHARGE_MEMORY,
+	    sizeof(*grant_set), owner_generation, &memory);
+	if (error != 0)
+		return (error);
+	grant_set = mac_six_grant_set_alloc(domain_generation, policy_epoch);
+	if (grant_set == NULL) {
+		six_domain_charge_release(memory);
+		return (ENOMEM);
+	}
+	grant_set->mgs_memory_charge = memory;
+	*grant_setp = grant_set;
+	return (0);
+}
+
 void
 mac_six_grant_set_hold(struct six_grant_set *grant_set)
 {
@@ -1228,6 +1314,7 @@ mac_six_grant_set_hold(struct six_grant_set *grant_set)
 void
 mac_six_grant_set_drop(struct six_grant_set *grant_set)
 {
+	struct six_domain_charge *memory;
 
 	if (!refcount_release(&grant_set->mgs_refs))
 		return;
@@ -1235,7 +1322,9 @@ mac_six_grant_set_drop(struct six_grant_set *grant_set)
 	    ("destroying active SIX grant set"));
 	cv_destroy(&grant_set->mgs_drain);
 	mtx_destroy(&grant_set->mgs_lock);
+	memory = grant_set->mgs_memory_charge;
 	free(grant_set, M_MAC_SIX);
+	six_domain_charge_release(memory);
 }
 
 uint64_t
@@ -1281,7 +1370,7 @@ mac_six_grant_set_epoch_check(struct six_grant_set *grant_set,
 
 int
 mac_six_grant_set_advance_epoch(struct six_grant_set *grant_set,
-    uint64_t policy_epoch)
+    uint64_t policy_epoch, int (*prepare)(void *), void *arg)
 {
 	int error;
 
@@ -1293,34 +1382,100 @@ mac_six_grant_set_advance_epoch(struct six_grant_set *grant_set,
 	else if (policy_epoch <= grant_set->mgs_policy_epoch)
 		error = ESTALE;
 	else {
-		grant_set->mgs_policy_epoch = policy_epoch;
+		grant_set->mgs_state = MAC_SIX_GRANT_SET_REVOKING;
+		grant_set->mgs_epoch_retiring = true;
 		error = 0;
 	}
 	mtx_unlock(&grant_set->mgs_lock);
-	if (error == 0) {
-		six_wait_notify(grant_set);
+	if (error != 0)
+		return (error);
+	six_wait_notify(grant_set);
+	sigwait_six_notify();
+	six_wait_authority_notify();
+	error = prepare == NULL ? 0 : prepare(arg);
+	mtx_lock(&grant_set->mgs_lock);
+	if (error == 0 && grant_set->mgs_quarantined)
+		error = ECANCELED;
+	mtx_unlock(&grant_set->mgs_lock);
+	if (error == 0)
 		six_resource_grant_set_revoke(grant_set);
+	mtx_lock(&grant_set->mgs_lock);
+	if (error == 0 && grant_set->mgs_quarantined)
+		error = ECANCELED;
+	if (error == 0) {
+		grant_set->mgs_policy_epoch = policy_epoch;
+		grant_set->mgs_state = MAC_SIX_GRANT_SET_ACTIVE;
 	}
+	grant_set->mgs_epoch_retiring = false;
+	cv_broadcast(&grant_set->mgs_drain);
+	mtx_unlock(&grant_set->mgs_lock);
+	six_wait_notify(grant_set);
+	sigwait_six_notify();
+	six_wait_authority_notify();
 	return (error);
 }
 
-int
-mac_six_grant_set_revoke(struct six_grant_set *grant_set)
+void
+mac_six_grant_set_quarantine(struct six_grant_set *grant_set)
 {
 
 	mtx_lock(&grant_set->mgs_lock);
+	grant_set->mgs_quarantined = true;
+	if (grant_set->mgs_state != MAC_SIX_GRANT_SET_DEAD)
+		grant_set->mgs_state = MAC_SIX_GRANT_SET_REVOKING;
+	cv_broadcast(&grant_set->mgs_drain);
+	mtx_unlock(&grant_set->mgs_lock);
+	six_wait_notify(grant_set);
+	sigwait_six_notify();
+	six_wait_authority_notify();
+}
+
+int
+mac_six_grant_set_retire(struct six_grant_set *grant_set)
+{
+
+	mtx_lock(&grant_set->mgs_lock);
+	while (grant_set->mgs_epoch_retiring)
+		cv_wait(&grant_set->mgs_drain, &grant_set->mgs_lock);
 	if (grant_set->mgs_state == MAC_SIX_GRANT_SET_DEAD) {
 		mtx_unlock(&grant_set->mgs_lock);
 		return (0);
 	}
 	grant_set->mgs_state = MAC_SIX_GRANT_SET_REVOKING;
 	six_wait_notify(grant_set);
+	sigwait_six_notify();
+	six_wait_authority_notify();
 	while (grant_set->mgs_active_effects != 0)
 		cv_wait(&grant_set->mgs_drain, &grant_set->mgs_lock);
-	grant_set->mgs_state = MAC_SIX_GRANT_SET_DEAD;
-	cv_broadcast(&grant_set->mgs_drain);
+	mtx_unlock(&grant_set->mgs_lock);
+	six_wait_authority_notify();
+	return (0);
+}
+
+int
+mac_six_grant_set_revoke(struct six_grant_set *grant_set)
+{
+	int error;
+
+	error = mac_six_grant_set_retire(grant_set);
+	if (error != 0)
+		return (error);
+	mtx_lock(&grant_set->mgs_lock);
+	while (grant_set->mgs_revoke_active)
+		cv_wait(&grant_set->mgs_drain, &grant_set->mgs_lock);
+	if (grant_set->mgs_state == MAC_SIX_GRANT_SET_DEAD) {
+		mtx_unlock(&grant_set->mgs_lock);
+		return (0);
+	}
+	grant_set->mgs_revoke_active = true;
 	mtx_unlock(&grant_set->mgs_lock);
 	six_resource_grant_set_revoke(grant_set);
+	mtx_lock(&grant_set->mgs_lock);
+	grant_set->mgs_state = MAC_SIX_GRANT_SET_DEAD;
+	grant_set->mgs_revoke_active = false;
+	cv_broadcast(&grant_set->mgs_drain);
+	mtx_unlock(&grant_set->mgs_lock);
+	six_wait_authority_notify();
 	return (0);
 }
 
@@ -1337,24 +1492,61 @@ mac_six_grant_set_snapshot(struct six_grant_set *grant_set,
 	mtx_unlock(&grant_set->mgs_lock);
 }
 
-static struct mac_six_context *
+bool
+mac_six_grant_set_subject_retired(struct six_grant_set *grant_set,
+    uint64_t generation, uint64_t policy_epoch)
+{
+	bool retired;
+
+	mtx_lock(&grant_set->mgs_lock);
+	retired = grant_set->mgs_quarantined ||
+	    grant_set->mgs_state == MAC_SIX_GRANT_SET_DEAD ||
+	    grant_set->mgs_domain_generation != generation ||
+	    (!grant_set->mgs_epoch_retiring &&
+	    (grant_set->mgs_state != MAC_SIX_GRANT_SET_ACTIVE ||
+	    grant_set->mgs_policy_epoch != policy_epoch));
+	mtx_unlock(&grant_set->mgs_lock);
+	return (retired);
+}
+
+static int
 mac_six_context_alloc(struct six_grant_set *grant_set,
     uint64_t principal_id, uint64_t domain_id, uint64_t domain_generation,
-    uint64_t policy_epoch, uint32_t personality, uint32_t confinement_flags)
+    uint64_t policy_epoch, uint32_t personality, uint32_t confinement_flags,
+    struct six_domain *domain, struct mac_six_context **contextp)
 {
 	struct mac_six_context *context;
+	struct six_domain_charge *memory;
+	int error;
 
+	*contextp = NULL;
+	memory = NULL;
+	if (domain != NULL) {
+		if (six_domain_id(domain) != domain_id ||
+		    six_domain_generation(domain) != domain_generation ||
+		    six_domain_grant_set(domain) != grant_set)
+			return (EAUTH);
+		error = six_domain_charge_try_acquire(domain,
+		    SIX_DOMAIN_CHARGE_MEMORY, sizeof(*context),
+		    domain_generation, &memory);
+		if (error != 0)
+			return (error);
+		six_domain_hold(domain);
+	}
 	context = malloc(sizeof(*context), M_MAC_SIX, M_WAITOK | M_ZERO);
 	refcount_init(&context->msc_refs, 1);
 	mac_six_grant_set_hold(grant_set);
 	context->msc_grant_set = grant_set;
+	context->msc_domain = domain;
+	context->msc_memory_charge = memory;
 	context->msc_principal_id = principal_id;
 	context->msc_domain_id = domain_id;
 	context->msc_domain_generation = domain_generation;
 	context->msc_policy_epoch = policy_epoch;
 	context->msc_personality = personality;
 	context->msc_confinement_flags = confinement_flags;
-	return (context);
+	*contextp = context;
+	return (0);
 }
 
 static void
@@ -1368,15 +1560,18 @@ static void
 mac_six_context_drop(struct mac_six_context *context)
 {
 	struct six_grant_set *grant_set;
+	struct six_domain_charge *memory;
 
 	if (!refcount_release(&context->msc_refs))
 		return;
 	grant_set = context->msc_grant_set;
+	memory = context->msc_memory_charge;
 	context->msc_grant_set = NULL;
-	if (context->msc_developer_domain != NULL)
-		six_domain_drop(context->msc_developer_domain);
+	if (context->msc_domain != NULL)
+		six_domain_drop(context->msc_domain);
 	free(context, M_MAC_SIX);
 	mac_six_grant_set_drop(grant_set);
+	six_domain_charge_release(memory);
 }
 
 static int
@@ -1472,7 +1667,7 @@ mac_six_cred_bind_impl(struct ucred *cred,
     struct six_grant_set *grant_set,
     uint64_t principal_id, uint64_t domain_id, uint64_t domain_generation,
     uint64_t policy_epoch, uint32_t personality, uint32_t confinement_flags,
-    const struct mac_six_effect_guard *guard)
+    const struct mac_six_effect_guard *guard, struct six_domain *domain)
 {
 	struct mac_six_context *context, *old_context;
 	int error;
@@ -1486,8 +1681,11 @@ mac_six_cred_bind_impl(struct ucred *cred,
 	    domain_generation, policy_epoch);
 	if (error != 0)
 		return (error);
-	context = mac_six_context_alloc(grant_set, principal_id, domain_id,
-	    domain_generation, policy_epoch, personality, confinement_flags);
+	error = mac_six_context_alloc(grant_set, principal_id, domain_id,
+	    domain_generation, policy_epoch, personality, confinement_flags,
+	    domain, &context);
+	if (error != 0)
+		return (error);
 	old_context = MAC_SIX_SLOT(cred->cr_label);
 	MAC_SIX_SLOT_SET(cred->cr_label, context);
 	if (old_context != NULL)
@@ -1495,6 +1693,7 @@ mac_six_cred_bind_impl(struct ucred *cred,
 	return (0);
 }
 
+#ifdef SIX_DEVELOPMENT_NATIVE
 int
 mac_six_cred_bind(struct ucred *cred, struct six_grant_set *grant_set,
     uint64_t principal_id, uint64_t domain_id, uint64_t domain_generation,
@@ -1512,12 +1711,10 @@ mac_six_cred_bind(struct ucred *cred, struct six_grant_set *grant_set,
 	    policy_epoch, &guard);
 	if (error != 0)
 		return (error);
-#ifdef SIX_DEVELOPMENT_NATIVE
 	mac_six_bind_test_pause(grant_set);
-#endif
 	error = mac_six_cred_bind_impl(cred, grant_set, principal_id,
 	    domain_id, domain_generation, policy_epoch, personality,
-	    confinement_flags, &guard);
+	    confinement_flags, &guard, NULL);
 	mac_six_effect_guard_exit(&guard);
 	return (error);
 }
@@ -1532,7 +1729,46 @@ mac_six_cred_bind_guarded(struct ucred *cred,
 
 	return (mac_six_cred_bind_impl(cred, grant_set, principal_id,
 	    domain_id, domain_generation, policy_epoch, personality,
-	    confinement_flags, guard));
+	    confinement_flags, guard, NULL));
+}
+#endif
+
+int
+mac_six_cred_bind_domain(struct ucred *cred, struct six_domain *domain,
+    uint64_t principal_id, uint64_t domain_generation, uint64_t policy_epoch,
+    uint32_t personality, uint32_t confinement_flags,
+    const struct mac_six_effect_guard *guard)
+{
+	struct mac_six_effect_guard local_guard;
+	struct six_grant_set *grant_set;
+	uint64_t domain_id;
+	int error;
+
+	if (domain == NULL)
+		return (EINVAL);
+	grant_set = six_domain_grant_set(domain);
+	domain_id = six_domain_id(domain);
+	error = mac_six_cred_bind_validate(cred, grant_set, principal_id,
+	    domain_id, domain_generation, policy_epoch, personality,
+	    confinement_flags);
+	if (error != 0)
+		return (error);
+	memset(&local_guard, 0, sizeof(local_guard));
+	if (guard == NULL) {
+		error = mac_six_effect_guard_enter(grant_set, domain_generation,
+		    policy_epoch, &local_guard);
+		if (error != 0)
+			return (error);
+		guard = &local_guard;
+#ifdef SIX_DEVELOPMENT_NATIVE
+		mac_six_bind_test_pause(grant_set);
+#endif
+	}
+	error = mac_six_cred_bind_impl(cred, grant_set, principal_id,
+	    domain_id, domain_generation, policy_epoch, personality,
+	    confinement_flags, guard, domain);
+	mac_six_effect_guard_exit(&local_guard);
+	return (error);
 }
 
 #ifdef SIX_DEVELOPMENT_NATIVE
@@ -1612,11 +1848,12 @@ mac_six_developer_bind(struct ucred *cred, const struct ucred *issuer,
 		    effect.sde_policy_epoch, &child_guard);
 	if (error != 0)
 		goto out_guards;
-	context = mac_six_context_alloc(child_grants, principal_id,
+	error = mac_six_context_alloc(child_grants, principal_id,
 	    six_domain_id(domain), effect.sde_generation, effect.sde_policy_epoch,
-	    personality, MAC_SIX_CONTEXT_COMPAT | MAC_SIX_CONTEXT_DEVELOPER);
-	six_domain_hold(domain);
-	context->msc_developer_domain = domain;
+	    personality, MAC_SIX_CONTEXT_COMPAT | MAC_SIX_CONTEXT_DEVELOPER,
+	    domain, &context);
+	if (error != 0)
+		goto out_guards;
 	uip = uifind(uid);
 	change_euid(cred, uip);
 	change_ruid(cred, uip);
@@ -1656,8 +1893,44 @@ mac_six_developer_domain(const struct ucred *cred, struct six_domain **domainp)
 	    context->msc_domain_generation, context->msc_policy_epoch);
 	if (error != 0)
 		return (error);
-	six_domain_hold(context->msc_developer_domain);
-	*domainp = context->msc_developer_domain;
+	six_domain_hold(context->msc_domain);
+	*domainp = context->msc_domain;
+	return (0);
+}
+
+int
+mac_six_cred_domain(const struct ucred *cred, struct six_domain **domainp)
+{
+	struct mac_six_context *context;
+	int error;
+
+	if (domainp == NULL)
+		return (EINVAL);
+	*domainp = NULL;
+	if (!mac_six_cred_locked(cred))
+		return (0);
+	if ((cred->cr_flags & CRED_FLAG_SIX_DEVELOPER) != 0)
+		return (mac_six_developer_domain(cred, domainp));
+	context = mac_six_context_get(cred);
+	if (context == NULL ||
+	    (cred->cr_flags & CRED_FLAG_SIX_SHADOW) == 0 ||
+	    !mac_six_context_valid(context->msc_personality,
+	    context->msc_confinement_flags))
+		return (EAUTH);
+	if (context->msc_domain == NULL)
+		return (EAUTH);
+	if (context->msc_principal_id == 0 ||
+	    context->msc_domain_id != six_domain_id(context->msc_domain) ||
+	    context->msc_domain_generation !=
+	    six_domain_generation(context->msc_domain) ||
+	    context->msc_grant_set != six_domain_grant_set(context->msc_domain))
+		return (EAUTH);
+	error = mac_six_grant_set_check(context->msc_grant_set,
+	    context->msc_domain_generation, context->msc_policy_epoch);
+	if (error != 0)
+		return (error);
+	six_domain_hold(context->msc_domain);
+	*domainp = context->msc_domain;
 	return (0);
 }
 
@@ -1793,8 +2066,9 @@ mac_six_process_check(const struct ucred *subject, const struct ucred *target)
 }
 
 int
-mac_six_vnode_resource_acquire(struct vnode *vp,
-    const struct six_resource_key *key, struct six_resource_tag **tagp)
+mac_six_vnode_resource_prepare(struct vnode *vp,
+    const struct six_resource_key *key, struct six_domain *domain,
+    uint64_t generation, struct six_resource_tag **tagp)
 {
 	struct six_resource_key current;
 	struct six_resource_tag *tag;
@@ -1802,8 +2076,10 @@ mac_six_vnode_resource_acquire(struct vnode *vp,
 
 	if (vp == NULL || vp->v_label == NULL || key == NULL || tagp == NULL)
 		return (EINVAL);
-	ASSERT_VOP_LOCKED(vp, "mac_six_vnode_resource_acquire");
 	*tagp = NULL;
+	if (domain == NULL || generation == 0)
+		return (ENOTCAPABLE);
+	ASSERT_VOP_ELOCKED(vp, "mac_six_vnode_resource_prepare");
 	tag = MAC_SIX_RESOURCE_SLOT(vp->v_label);
 	if (tag != NULL) {
 		error = six_resource_tag_key(tag, &current);
@@ -1813,42 +2089,93 @@ mac_six_vnode_resource_acquire(struct vnode *vp,
 		*tagp = tag;
 		return (0);
 	}
-	error = six_resource_tag_alloc(key, &tag);
+	error = six_resource_tag_alloc_cache(key, domain, generation, &tag);
 	if (error != 0)
 		return (error);
-	MAC_SIX_SLOT_SET(vp->v_label, tag);
-	six_resource_tag_hold(tag);
 	*tagp = tag;
 	return (0);
 }
 
 int
-mac_six_vnode_resource_persist(struct vnode *vp,
-    const struct six_resource_key *key, struct six_resource_tag **tagp)
+mac_six_vnode_resource_acquire(struct vnode *vp,
+    const struct six_resource_key *key, struct six_domain *domain,
+    uint64_t generation, struct six_resource_tag **tagp)
 {
-	struct mac_six_resource_label disk_label;
-	struct six_resource_key current;
 	struct six_resource_tag *tag;
 	int error;
 
-	if (vp == NULL || key == NULL || tagp == NULL)
+	if (tagp == NULL)
 		return (EINVAL);
-	ASSERT_VOP_LOCKED(vp, "mac_six_vnode_resource_persist");
-	tag = vp->v_label == NULL ? NULL : MAC_SIX_RESOURCE_SLOT(vp->v_label);
-	if (tag != NULL && (six_resource_tag_key(tag, &current) != 0 ||
-	    memcmp(&current, key, sizeof(current)) != 0))
+	*tagp = NULL;
+	error = mac_six_vnode_resource_prepare(vp, key, domain, generation, &tag);
+	if (error != 0)
+		return (error);
+	if (MAC_SIX_RESOURCE_SLOT(vp->v_label) == NULL) {
+		MAC_SIX_SLOT_SET(vp->v_label, tag);
+		six_resource_tag_hold(tag);
+	}
+	*tagp = tag;
+	return (0);
+}
+
+int
+mac_six_vnode_resource_persist(struct vnode *vp, struct six_resource_tag *tag)
+{
+	struct mac_six_resource_label disk_label;
+	struct six_resource_key key;
+	int error;
+
+	if (vp == NULL || vp->v_label == NULL || tag == NULL)
+		return (EINVAL);
+	ASSERT_VOP_ELOCKED(vp, "mac_six_vnode_resource_persist");
+	if (MAC_SIX_RESOURCE_SLOT(vp->v_label) != NULL &&
+	    MAC_SIX_RESOURCE_SLOT(vp->v_label) != tag)
 		return (EAUTH);
+	error = six_resource_tag_key(tag, &key);
+	if (error != 0)
+		return (error);
 	memset(&disk_label, 0, sizeof(disk_label));
 	disk_label.msl_magic = MAC_SIX_RESOURCE_LABEL_MAGIC;
 	disk_label.msl_version = MAC_SIX_RESOURCE_LABEL_VERSION;
 	disk_label.msl_size = sizeof(disk_label);
-	disk_label.msl_key = *key;
+	disk_label.msl_key = key;
 	error = vn_extattr_set(vp, IO_NODELOCKED, EXTATTR_NAMESPACE_SYSTEM,
 	    MAC_SIX_RESOURCE_EXTATTR, sizeof(disk_label),
 	    (char *)&disk_label, curthread);
 	if (error != 0)
 		return (error);
-	return (mac_six_vnode_resource_acquire(vp, key, tagp));
+	if (MAC_SIX_RESOURCE_SLOT(vp->v_label) == NULL) {
+		MAC_SIX_SLOT_SET(vp->v_label, tag);
+		six_resource_tag_hold(tag);
+	}
+	return (0);
+}
+
+int
+mac_six_vnode_bind_ipc(struct vnode *vp, struct six_resource_tag *tag)
+{
+	struct six_resource_key key;
+	struct six_resource_tag *current;
+	int error;
+
+	if (vp == NULL || vp->v_label == NULL || tag == NULL)
+		return (EINVAL);
+	ASSERT_VOP_ELOCKED(vp, "mac_six_vnode_bind_ipc");
+	error = six_resource_tag_key(tag, &key);
+	if (error != 0)
+		return (error);
+	if (key.srk_class != SIX_RESOURCE_IPC ||
+	    key.srk_flags != (SIX_RESOURCE_KEY_TEMPORARY |
+	    SIX_RESOURCE_KEY_DIRECTIONAL))
+		return (EAUTH);
+	current = MAC_SIX_RESOURCE_SLOT(vp->v_label);
+	if (current != NULL && current != tag)
+		return (EAUTH);
+	if (current == NULL) {
+		six_resource_tag_hold(tag);
+		MAC_SIX_SLOT_SET(vp->v_label, tag);
+	}
+	return (0);
 }
 
 int
@@ -1924,26 +2251,37 @@ mac_six_effect_guard_exit(struct mac_six_effect_guard *guard)
 
 int
 mac_six_procdesc_tag_alloc(const struct ucred *target,
+    struct six_domain *owner, uint64_t generation,
     struct mac_six_procdesc_tag **tagp)
 {
 	struct mac_six_context *context;
 	struct mac_six_procdesc_tag *tag;
 	struct mac_six_subject_token token;
+	struct six_domain_charge *memory;
 	int error;
 
 	if (tagp == NULL)
 		return (EINVAL);
 	*tagp = NULL;
+	if (owner == NULL || generation == 0)
+		return (EINVAL);
 	error = mac_six_subject_token(target, &token);
 	if (error != 0)
 		return (error);
 	context = mac_six_context_get(target);
 	if (context == NULL)
 		return (EAUTH);
+	error = six_domain_charge_try_acquire(owner, SIX_DOMAIN_CHARGE_MEMORY,
+	    sizeof(*tag), generation, &memory);
+	if (error != 0)
+		return (error);
 	tag = malloc(sizeof(*tag), M_MAC_SIX, M_NOWAIT | M_ZERO);
-	if (tag == NULL)
+	if (tag == NULL) {
+		six_domain_charge_release(memory);
 		return (ENOMEM);
+	}
 	refcount_init(&tag->mpt_refs, 1);
+	tag->mpt_memory_charge = memory;
 	mtx_init(&tag->mpt_lock, "SIX procdesc", NULL, MTX_DEF);
 	cv_init(&tag->mpt_drain, "SIX procdesc drain");
 	mac_six_grant_set_hold(context->msc_grant_set);
@@ -1963,6 +2301,7 @@ mac_six_procdesc_tag_hold(struct mac_six_procdesc_tag *tag)
 void
 mac_six_procdesc_tag_drop(struct mac_six_procdesc_tag *tag)
 {
+	struct six_domain_charge *memory;
 
 	if (tag == NULL || !refcount_release(&tag->mpt_refs))
 		return;
@@ -1974,7 +2313,9 @@ mac_six_procdesc_tag_drop(struct mac_six_procdesc_tag *tag)
 	mac_six_grant_set_drop(tag->mpt_grant_set);
 	cv_destroy(&tag->mpt_drain);
 	mtx_destroy(&tag->mpt_lock);
+	memory = tag->mpt_memory_charge;
 	free(tag, M_MAC_SIX);
+	six_domain_charge_release(memory);
 }
 
 static bool
@@ -1987,18 +2328,29 @@ mac_six_procdesc_rights_bounded(uint32_t rights)
 int
 mac_six_procdesc_grant_alloc(struct mac_six_procdesc_tag *tag,
     struct mac_six_procdesc_grant *parent, uint32_t rights,
+    struct six_domain *owner, uint64_t generation,
     struct mac_six_procdesc_grant **grantp)
 {
 	struct mac_six_procdesc_grant *cursor;
 	struct mac_six_procdesc_grant *grant;
+	struct six_domain_charge *memory;
 	int error;
 
-	if (tag == NULL || grantp == NULL ||
+	if (grantp == NULL)
+		return (EINVAL);
+	*grantp = NULL;
+	if (tag == NULL || owner == NULL || generation == 0 ||
 	    !mac_six_procdesc_rights_bounded(rights))
 		return (EINVAL);
+	error = six_domain_charge_try_acquire(owner, SIX_DOMAIN_CHARGE_MEMORY,
+	    sizeof(*grant), generation, &memory);
+	if (error != 0)
+		return (error);
 	grant = malloc(sizeof(*grant), M_MAC_SIX, M_NOWAIT | M_ZERO);
-	if (grant == NULL)
+	if (grant == NULL) {
+		six_domain_charge_release(memory);
 		return (ENOMEM);
+	}
 	mtx_lock(&tag->mpt_lock);
 	error = tag->mpt_revoked ? ECANCELED : 0;
 	if (error == 0 && (tag->mpt_close_thread != NULL ||
@@ -2020,6 +2372,7 @@ mac_six_procdesc_grant_alloc(struct mac_six_procdesc_tag *tag,
 		tag->mpt_close_pending = false;
 		grant->mpg_parent = parent;
 		grant->mpg_tag = tag;
+		grant->mpg_memory_charge = memory;
 		grant->mpg_rights = rights;
 		grant->mpg_registered = true;
 		mac_six_procdesc_tag_hold(tag);
@@ -2027,8 +2380,10 @@ mac_six_procdesc_grant_alloc(struct mac_six_procdesc_tag *tag,
 		error = 0;
 	}
 	mtx_unlock(&tag->mpt_lock);
-	if (error != 0)
+	if (error != 0) {
 		free(grant, M_MAC_SIX);
+		six_domain_charge_release(memory);
+	}
 	return (error);
 }
 
@@ -2036,6 +2391,7 @@ void
 mac_six_procdesc_grant_drop(struct mac_six_procdesc_grant *grant)
 {
 	struct mac_six_procdesc_tag *tag;
+	struct six_domain_charge *memory;
 
 	if (grant == NULL)
 		return;
@@ -2044,8 +2400,10 @@ mac_six_procdesc_grant_drop(struct mac_six_procdesc_grant *grant)
 	KASSERT(!grant->mpg_registered && grant->mpg_active_effects == 0,
 	    ("destroying live SIX procdesc grant"));
 	mtx_unlock(&tag->mpt_lock);
+	memory = grant->mpg_memory_charge;
 	free(grant, M_MAC_SIX);
 	mac_six_procdesc_tag_drop(tag);
+	six_domain_charge_release(memory);
 }
 
 int
@@ -2565,7 +2923,8 @@ mac_six_vnode_associate_extattr(struct mount *mp __unused,
 	    disk_label.msl_reserved[0] != 0 ||
 	    disk_label.msl_reserved[1] != 0)
 		return (EAUTH);
-	error = six_resource_tag_alloc(&disk_label.msl_key, &tag);
+	error = six_resource_tag_alloc_cache_cred(&disk_label.msl_key,
+	    curthread->td_ucred, &tag);
 	if (error != 0)
 		return (error);
 	if (MAC_SIX_RESOURCE_SLOT(vplabel) != NULL) {
@@ -2593,11 +2952,26 @@ mac_six_vnode_resource_check(const struct ucred *cred, struct label *label,
 	struct six_resource_tag *tag;
 	int error;
 
-	if (!mac_six_cred_managed(cred))
-		return (0);
 	tag = label == NULL ? NULL : MAC_SIX_RESOURCE_SLOT(label);
+	if (!mac_six_cred_managed(cred))
+		return (tag != NULL && six_resource_tag_key(tag, &key) == 0 &&
+		    key.srk_class == SIX_RESOURCE_IPC ? EACCES : 0);
 	if (tag == NULL || rights == 0 || six_resource_tag_key(tag, &key) != 0)
 		return (EACCES);
+	if (key.srk_class == SIX_RESOURCE_IPC) {
+		/* A queue vnode exposes metadata, not the message payload. */
+		if (key.srk_flags != (SIX_RESOURCE_KEY_TEMPORARY |
+		    SIX_RESOURCE_KEY_DIRECTIONAL) ||
+		    (rights & ~(SIX_RIGHT_FILE_READ | SIX_RIGHT_FILE_STAT |
+		    SIX_RIGHT_FILE_WRITE | SIX_RIGHT_FILE_MUTATE |
+		    MAC_SIX_RESOURCE_POLL)) != 0)
+			return (EACCES);
+		rights = ((rights & (SIX_RIGHT_FILE_READ | SIX_RIGHT_FILE_STAT)) != 0 ?
+		    MAC_SIX_RESOURCE_STAT : 0) |
+		    ((rights & (SIX_RIGHT_FILE_WRITE | SIX_RIGHT_FILE_MUTATE)) != 0 ?
+		    MAC_SIX_RESOURCE_MUTATE : 0) |
+		    (rights & MAC_SIX_RESOURCE_POLL);
+	}
 	if (key.srk_class == SIX_RESOURCE_FILE &&
 	    mac_six_subject_token(cred, &subject) == 0 &&
 	    (subject.mst_confinement_flags & MAC_SIX_CONTEXT_LAUNCH_ROOT) != 0)
@@ -2618,7 +2992,7 @@ mac_six_vnode_cred_check(struct ucred *active_cred, struct ucred *file_cred,
 		return (mac_six_vnode_resource_check(active_cred, label, rights));
 	if (mac_six_cred_managed(file_cred))
 		return (EACCES);
-	return (0);
+	return (mac_six_vnode_resource_check(active_cred, label, rights));
 }
 
 static uint64_t
@@ -2725,9 +3099,15 @@ mac_six_vnode_check_poll(struct ucred *active_cred,
     struct ucred *file_cred, struct vnode *vp __unused,
     struct label *vplabel)
 {
+	struct six_resource_key key;
+	struct six_resource_tag *tag;
+	uint64_t rights;
 
-	return (mac_six_vnode_cred_check(active_cred, file_cred, vplabel,
-	    mac_six_vnode_access_rights(vplabel, 0)));
+	tag = vplabel == NULL ? NULL : MAC_SIX_RESOURCE_SLOT(vplabel);
+	rights = tag != NULL && six_resource_tag_key(tag, &key) == 0 &&
+	    key.srk_class == SIX_RESOURCE_IPC ? MAC_SIX_RESOURCE_POLL :
+	    mac_six_vnode_access_rights(vplabel, 0);
+	return (mac_six_vnode_cred_check(active_cred, file_cred, vplabel, rights));
 }
 
 static uint64_t
@@ -2770,18 +3150,22 @@ mac_six_vnode_map_check(struct ucred *cred, struct label *vplabel, int prot,
 
 	if (!mac_six_cred_managed(cred))
 		return (0);
-	if (mac_six_subject_token(cred, &subject) == 0 &&
-	    (subject.mst_confinement_flags & MAC_SIX_CONTEXT_LAUNCH_ROOT) != 0)
-		return (0);
 	tag = vplabel == NULL ? NULL : MAC_SIX_RESOURCE_SLOT(vplabel);
 	if (tag == NULL || six_resource_tag_key(tag, &key) != 0)
 		return (EACCES);
+	if (key.srk_class == SIX_RESOURCE_FILE &&
+	    mac_six_subject_token(cred, &subject) == 0 &&
+	    (subject.mst_confinement_flags & MAC_SIX_CONTEXT_LAUNCH_ROOT) != 0)
+		return (0);
 	if (key.srk_class == SIX_RESOURCE_DEVICE ||
 	    key.srk_class == SIX_RESOURCE_DISPLAY)
 		return (mac_six_vnode_resource_check(cred, vplabel,
 		    mac_six_device_map_rights(prot)));
-	if (key.srk_class != SIX_RESOURCE_FILE ||
-	    ((prot & PROT_WRITE) != 0 && (flags & MAP_PRIVATE) == 0))
+	if ((key.srk_class != SIX_RESOURCE_FILE &&
+	    key.srk_class != SIX_RESOURCE_STATE) ||
+	    (key.srk_class == SIX_RESOURCE_FILE &&
+	    (prot & PROT_WRITE) != 0 && (flags & MAP_PRIVATE) == 0) ||
+	    (key.srk_class == SIX_RESOURCE_STATE && (prot & PROT_EXEC) != 0))
 		return (EACCES);
 	return (mac_six_vnode_resource_check(cred, vplabel,
 	    mac_six_vnode_map_rights(prot)));
@@ -2800,20 +3184,26 @@ mac_six_vnode_mapping_enter(const struct ucred *cred, struct vnode *vp,
 	memset(guard, 0, sizeof(*guard));
 	if (!mac_six_cred_managed(cred))
 		return (0);
-	if (mac_six_subject_token(cred, &subject) == 0 &&
-	    (subject.mst_confinement_flags & MAC_SIX_CONTEXT_LAUNCH_ROOT) != 0)
-		return (0);
-	if ((flags & MAP_FIXED) != 0)
-		return (EACCES);
 	tag = vp == NULL || vp->v_label == NULL ? NULL :
 	    MAC_SIX_RESOURCE_SLOT(vp->v_label);
 	if (tag == NULL || six_resource_tag_key(tag, &key) != 0)
+		return (EACCES);
+	if (key.srk_class == SIX_RESOURCE_FILE &&
+	    mac_six_subject_token(cred, &subject) == 0 &&
+	    (subject.mst_confinement_flags & MAC_SIX_CONTEXT_LAUNCH_ROOT) != 0)
+		return (0);
+	if ((flags & MAP_FIXED) != 0 ||
+	    (prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC))
 		return (EACCES);
 	if (key.srk_class == SIX_RESOURCE_DEVICE ||
 	    key.srk_class == SIX_RESOURCE_DISPLAY)
 		return (six_resource_guard_lookup(tag, cred,
 		    mac_six_device_map_rights(prot), guard));
-	if (key.srk_class != SIX_RESOURCE_FILE)
+	if ((key.srk_class != SIX_RESOURCE_FILE &&
+	    key.srk_class != SIX_RESOURCE_STATE) ||
+	    (key.srk_class == SIX_RESOURCE_FILE &&
+	    (prot & PROT_WRITE) != 0 && (flags & MAP_PRIVATE) == 0) ||
+	    (key.srk_class == SIX_RESOURCE_STATE && (prot & PROT_EXEC) != 0))
 		return (EACCES);
 	return (six_resource_guard_lookup(tag, cred,
 	    mac_six_vnode_map_rights(prot), guard));
@@ -3786,7 +4176,7 @@ out_users:
 	mtx_unlock(&cred->cr_mtx);
 	if (error != 0)
 		goto out;
-	if (mac_six_grant_set_advance_epoch(grant_set, 2) != 0 ||
+	if (mac_six_grant_set_advance_epoch(grant_set, 2, NULL, NULL) != 0 ||
 	    mac_six_cred_verify(cred, grant_set, principal_id, domain_id, 1,
 	    1, 1, MAC_SIX_CONTEXT_MANAGED |
 	    MAC_SIX_CONTEXT_NATIVE) != ESTALE ||
@@ -3802,6 +4192,107 @@ out:
 	return (error);
 }
 
+static struct six_domain *mac_six_test_domain_alloc(struct six_grant_set *,
+    uint64_t, uint64_t, uint64_t);
+
+static int
+mac_six_procdesc_accounting_selftest(const struct ucred *target,
+    struct six_domain *owner)
+{
+	struct six_domain_controller controller;
+	struct six_domain_status initial, status;
+	struct mac_six_procdesc_tag *tag, *refused_tag;
+	struct mac_six_procdesc_grant *grant, *refused_grant;
+	uint64_t memory, generation;
+	int error, restore_error;
+
+	memset(&controller, 0, sizeof(controller));
+	tag = refused_tag = NULL;
+	grant = refused_grant = NULL;
+	generation = six_domain_generation(owner);
+	six_domain_snapshot(owner, &initial);
+	memory = initial.sds_used[SIX_DOMAIN_CHARGE_MEMORY];
+	error = six_domain_controller_bind(owner, SIX_DOMAIN_RIGHTS_CONTROLLER,
+	    &controller);
+	if (error != 0)
+		return (error);
+	error = six_domain_set_limit(&controller, SIX_DOMAIN_CHARGE_MEMORY,
+	    memory);
+	if (error != 0)
+		goto out;
+	if (mac_six_procdesc_tag_alloc(target, owner, generation,
+	    &refused_tag) != EDQUOT || refused_tag != NULL ||
+	    mac_six_procdesc_tag_alloc(target, owner, generation + 1,
+	    &refused_tag) != ESTALE || refused_tag != NULL) {
+		error = EIO;
+		goto out;
+	}
+	error = six_domain_set_limit(&controller, SIX_DOMAIN_CHARGE_MEMORY,
+	    memory + sizeof(*tag));
+	if (error == 0)
+		error = mac_six_procdesc_tag_alloc(target, owner, generation, &tag);
+	if (error != 0)
+		goto out;
+	if (mac_six_procdesc_grant_alloc(tag, NULL, MAC_SIX_PROCDESC_OBSERVE,
+	    owner, generation, &refused_grant) != EDQUOT ||
+	    refused_grant != NULL ||
+	    mac_six_procdesc_grant_alloc(tag, NULL, MAC_SIX_PROCDESC_OBSERVE,
+	    owner, generation + 1, &refused_grant) != ESTALE ||
+	    refused_grant != NULL) {
+		error = EIO;
+		goto out;
+	}
+	six_domain_snapshot(owner, &status);
+	if (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != memory + sizeof(*tag)) {
+		error = EIO;
+		goto out;
+	}
+	error = six_domain_set_limit(&controller, SIX_DOMAIN_CHARGE_MEMORY,
+	    memory + sizeof(*tag) + sizeof(*grant));
+	if (error == 0)
+		error = mac_six_procdesc_grant_alloc(tag, NULL,
+		    MAC_SIX_PROCDESC_OBSERVE, owner, generation, &grant);
+	if (error != 0)
+		goto out;
+	/* Drop the constructor reference; the grant still owns the tag. */
+	mac_six_procdesc_tag_drop(tag);
+	tag = NULL;
+	six_domain_snapshot(owner, &status);
+	if (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != memory +
+	    sizeof(struct mac_six_procdesc_tag) + sizeof(*grant)) {
+		error = EIO;
+		goto out;
+	}
+	mac_six_procdesc_grant_unregister_begin(grant, false);
+	mac_six_procdesc_grant_drain(grant);
+	mac_six_procdesc_grant_drop(grant);
+	grant = NULL;
+	six_domain_snapshot(owner, &status);
+	if (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != memory)
+		error = EIO;
+out:
+	if (grant != NULL) {
+		if (grant->mpg_registered)
+			mac_six_procdesc_grant_unregister_begin(grant, false);
+		mac_six_procdesc_grant_drain(grant);
+		mac_six_procdesc_grant_drop(grant);
+	}
+	if (refused_grant != NULL) {
+		if (refused_grant->mpg_registered)
+			mac_six_procdesc_grant_unregister_begin(refused_grant, false);
+		mac_six_procdesc_grant_drain(refused_grant);
+		mac_six_procdesc_grant_drop(refused_grant);
+	}
+	mac_six_procdesc_tag_drop(tag);
+	mac_six_procdesc_tag_drop(refused_tag);
+	restore_error = six_domain_set_limit(&controller,
+	    SIX_DOMAIN_CHARGE_MEMORY, initial.sds_limit[SIX_DOMAIN_CHARGE_MEMORY]);
+	if (error == 0)
+		error = restore_error;
+	six_domain_controller_release(&controller);
+	return (error);
+}
+
 static int
 mac_six_process_selftest(void)
 {
@@ -3811,6 +4302,7 @@ mac_six_process_selftest(void)
 	struct mac_six_procdesc_grant *control, *observe, *revoked_grant;
 	struct mac_six_procdesc_tag *tag;
 	struct six_grant_set *domain, *other_domain;
+	struct six_domain *owner;
 	struct proc target;
 	struct ucred *cross, *first, *plain, *second;
 	bool close_control;
@@ -3819,6 +4311,7 @@ mac_six_process_selftest(void)
 	control = NULL;
 	observe = NULL;
 	revoked_grant = NULL;
+	owner = NULL;
 
 	domain = mac_six_grant_set_alloc(7, 1);
 	other_domain = mac_six_grant_set_alloc(8, 1);
@@ -3829,16 +4322,24 @@ mac_six_process_selftest(void)
 	first->cr_flags |= CRED_FLAG_SIX_SHADOW;
 	second->cr_flags |= CRED_FLAG_SIX_SHADOW;
 	cross->cr_flags |= CRED_FLAG_SIX_SHADOW;
-	error = mac_six_cred_bind(first, domain, principal_id, domain_id, 7, 1,
-	    1, MAC_SIX_CONTEXT_MANAGED | MAC_SIX_CONTEXT_NATIVE);
+	owner = mac_six_test_domain_alloc(domain, domain_id, 7, 1);
+	if (owner == NULL) {
+		error = ENOMEM;
+		goto out;
+	}
+	error = mac_six_cred_bind_domain(first, owner, principal_id, 7, 1,
+	    1, MAC_SIX_CONTEXT_MANAGED | MAC_SIX_CONTEXT_NATIVE, NULL);
 	if (error == 0)
-		error = mac_six_cred_bind(second, domain, principal_id + 1,
-		    domain_id, 7, 1, 1, MAC_SIX_CONTEXT_MANAGED |
-		    MAC_SIX_CONTEXT_NATIVE);
+		error = mac_six_cred_bind_domain(second, owner, principal_id + 1,
+		    7, 1, 1, MAC_SIX_CONTEXT_MANAGED |
+		    MAC_SIX_CONTEXT_NATIVE, NULL);
 	if (error == 0)
 		error = mac_six_cred_bind(cross, other_domain, principal_id,
 		    domain_id + 1, 8, 1, 1, MAC_SIX_CONTEXT_MANAGED |
 		    MAC_SIX_CONTEXT_NATIVE);
+	if (error != 0)
+		goto out;
+	error = mac_six_procdesc_accounting_selftest(first, owner);
 	if (error != 0)
 		goto out;
 	memset(&target, 0, sizeof(target));
@@ -3859,13 +4360,13 @@ mac_six_process_selftest(void)
 		error = EIO;
 		goto out;
 	}
-	error = mac_six_procdesc_tag_alloc(first, &tag);
+	error = mac_six_procdesc_tag_alloc(first, owner, 7, &tag);
 	if (error != 0) {
 		error = EIO;
 		goto out;
 	}
 	error = mac_six_procdesc_grant_alloc(tag, NULL,
-	    MAC_SIX_PROCDESC_OBSERVE,
+	    MAC_SIX_PROCDESC_OBSERVE, owner, 7,
 	    &observe);
 	if (error == 0)
 		error = mac_six_procdesc_guard_enter(tag, observe, second,
@@ -3898,9 +4399,9 @@ mac_six_process_selftest(void)
 	mac_six_procdesc_grant_drop(observe);
 	observe = NULL;
 	if (mac_six_procdesc_grant_alloc(tag, NULL,
-	    MAC_SIX_PROCDESC_CONTROL,
+	    MAC_SIX_PROCDESC_CONTROL, owner, 7,
 	    &control) != 0 || mac_six_procdesc_grant_alloc(tag,
-	    NULL, MAC_SIX_PROCDESC_OBSERVE, &observe) != 0) {
+	    NULL, MAC_SIX_PROCDESC_OBSERVE, owner, 7, &observe) != 0) {
 		error = EIO;
 		goto out_tag;
 	}
@@ -3921,7 +4422,7 @@ mac_six_process_selftest(void)
 	if (mac_six_procdesc_close_guard_enter(tag, curthread, second,
 	    &guard) !=
 	    ENOTCAPABLE || mac_six_procdesc_grant_alloc(tag,
-	    NULL, MAC_SIX_PROCDESC_CONTROL, &control) != 0) {
+	    NULL, MAC_SIX_PROCDESC_CONTROL, owner, 7, &control) != 0) {
 		error = EIO;
 		goto out_tag;
 	}
@@ -3934,14 +4435,14 @@ mac_six_process_selftest(void)
 		goto out_tag;
 	}
 	if (mac_six_procdesc_grant_alloc(tag, NULL,
-	    MAC_SIX_PROCDESC_CONTROL, &control) != ECANCELED) {
+	    MAC_SIX_PROCDESC_CONTROL, owner, 7, &control) != ECANCELED) {
 		error = EIO;
 		goto out_tag;
 	}
 	mac_six_procdesc_close_disarm(tag, curthread);
 	if (mac_six_procdesc_close_guard_enter(tag, curthread, second,
 	    &guard) != ENOTCAPABLE || mac_six_procdesc_grant_alloc(tag, NULL,
-	    MAC_SIX_PROCDESC_CONTROL, &control) != 0) {
+	    MAC_SIX_PROCDESC_CONTROL, owner, 7, &control) != 0) {
 		error = EIO;
 		goto out_tag;
 	}
@@ -3957,7 +4458,7 @@ mac_six_process_selftest(void)
 	error = mac_six_procdesc_close_guard_enter_mode(tag, curthread, second,
 	    &close_control, &guard);
 	if (error == 0 && mac_six_procdesc_grant_alloc(tag, NULL,
-	    MAC_SIX_PROCDESC_CONTROL, &control) != ECANCELED)
+	    MAC_SIX_PROCDESC_CONTROL, owner, 7, &control) != ECANCELED)
 		error = EIO;
 	if (guard.mpg_active)
 		mac_six_procdesc_guard_exit(&guard);
@@ -3968,11 +4469,11 @@ mac_six_process_selftest(void)
 		goto out_tag;
 	}
 	mac_six_procdesc_tag_drop(tag);
-	if (mac_six_procdesc_tag_alloc(first, &tag) != 0 ||
+	if (mac_six_procdesc_tag_alloc(first, owner, 7, &tag) != 0 ||
 	    mac_six_procdesc_grant_alloc(tag, NULL,
-	    MAC_SIX_PROCDESC_RIGHTS_ALL, &control) != 0 ||
+	    MAC_SIX_PROCDESC_RIGHTS_ALL, owner, 7, &control) != 0 ||
 	    mac_six_procdesc_grant_alloc(tag, control,
-	    MAC_SIX_PROCDESC_OBSERVE, &observe) != 0) {
+	    MAC_SIX_PROCDESC_OBSERVE, owner, 7, &observe) != 0) {
 		error = EIO;
 		goto out_tag;
 	}
@@ -3996,7 +4497,7 @@ mac_six_process_selftest(void)
 	mac_six_procdesc_grant_drop(control);
 	control = NULL;
 	if (mac_six_procdesc_grant_alloc(tag, NULL,
-	    MAC_SIX_PROCDESC_RIGHTS_ALL,
+	    MAC_SIX_PROCDESC_RIGHTS_ALL, owner, 7,
 	    &revoked_grant) != 0) {
 		error = EIO;
 		goto out_tag;
@@ -4065,7 +4566,7 @@ out_tag:
 	mac_six_procdesc_close_disarm(tag, curthread);
 	mac_six_procdesc_tag_drop(tag);
 	if (error == 0 &&
-	    (mac_six_grant_set_advance_epoch(other_domain, 2) != 0 ||
+	    (mac_six_grant_set_advance_epoch(other_domain, 2, NULL, NULL) != 0 ||
 	    mac_six_process_check(cross, cross) != ESRCH))
 		error = EIO;
 out:
@@ -4073,8 +4574,289 @@ out:
 	crfree(cross);
 	crfree(second);
 	crfree(first);
+	if (owner != NULL)
+		six_domain_drop(owner);
 	mac_six_grant_set_drop(other_domain);
 	mac_six_grant_set_drop(domain);
+	return (error);
+}
+
+static struct six_domain *
+mac_six_test_domain_alloc(struct six_grant_set *grant_set, uint64_t id,
+    uint64_t generation, uint64_t epoch)
+{
+	struct six_domain_config config;
+
+	memset(&config, 0, sizeof(config));
+	config.sdc_id = id;
+	config.sdc_generation = generation;
+	config.sdc_policy_epoch = epoch;
+	config.sdc_image_id = id + 1;
+	config.sdc_grant_set = grant_set;
+	six_domain_limits_default(&config.sdc_limits);
+	return (six_domain_alloc(&config));
+}
+
+static int
+mac_six_quarantine_epoch_prepare(void *arg)
+{
+
+	mac_six_grant_set_quarantine(arg);
+	return (0);
+}
+
+static int
+mac_six_quarantine_selftest(void)
+{
+	struct six_domain_controller controller;
+	struct six_domain_effect effect, rejected_effect;
+	struct six_domain_status status;
+	struct mac_six_effect_guard guard, rejected_guard;
+	struct six_grant_set *grant_set;
+	struct six_domain *domain;
+	enum mac_six_grant_set_state state;
+	u_int active_effects;
+	int error;
+
+	memset(&controller, 0, sizeof(controller));
+	memset(&effect, 0, sizeof(effect));
+	memset(&guard, 0, sizeof(guard));
+	grant_set = mac_six_grant_set_alloc(41, 1);
+	domain = mac_six_test_domain_alloc(grant_set, 0xc01, 41, 1);
+	if (domain == NULL) {
+		error = ENOMEM;
+		goto out;
+	}
+	error = six_domain_controller_bind(domain, SIX_DOMAIN_RIGHT_TEARDOWN |
+	    SIX_DOMAIN_RIGHT_POLICY_EPOCH, &controller);
+	if (error == 0)
+		error = six_domain_effect_enter(domain, 41, 1, &effect);
+	if (error == 0)
+		error = mac_six_effect_guard_enter(grant_set, 41, 1, &guard);
+	if (error != 0)
+		goto out;
+	six_domain_quarantine(domain);
+	six_domain_snapshot(domain, &status);
+	mac_six_grant_set_snapshot(grant_set, &state, &active_effects);
+	if (status.sds_state != SIX_DOMAIN_REVOKING ||
+	    status.sds_active_effects != 1 ||
+	    state != MAC_SIX_GRANT_SET_REVOKING || active_effects != 1)
+		error = EIO;
+	if (mac_six_effect_guard_enter(grant_set, 41, 1, &rejected_guard) !=
+	    ECANCELED)
+		error = EIO;
+	mac_six_effect_guard_exit(&rejected_guard);
+	if (six_domain_effect_enter(domain, 41, 1, &rejected_effect) != ECANCELED)
+		error = EIO;
+	six_domain_effect_exit(&rejected_effect);
+	if (six_domain_advance_epoch(&controller, 2) != ECANCELED)
+		error = EIO;
+out:
+	mac_six_effect_guard_exit(&guard);
+	six_domain_effect_exit(&effect);
+	if (controller.sdc_domain != NULL) {
+		if (six_domain_teardown(&controller) != 0)
+			error = EIO;
+		six_domain_quarantine(domain);
+		six_domain_snapshot(domain, &status);
+		mac_six_grant_set_snapshot(grant_set, &state, NULL);
+		if (status.sds_state != SIX_DOMAIN_DEAD ||
+		    state != MAC_SIX_GRANT_SET_DEAD)
+			error = EIO;
+		six_domain_controller_release(&controller);
+	}
+	if (domain != NULL)
+		six_domain_drop(domain);
+	mac_six_grant_set_drop(grant_set);
+	if (error != 0)
+		return (error);
+	grant_set = mac_six_grant_set_alloc(42, 1);
+	error = mac_six_grant_set_advance_epoch(grant_set, 2,
+	    mac_six_quarantine_epoch_prepare, grant_set);
+	mac_six_grant_set_snapshot(grant_set, &state, NULL);
+	if (error != ECANCELED || state != MAC_SIX_GRANT_SET_REVOKING ||
+	    mac_six_grant_set_policy_epoch(grant_set) != 1)
+		error = EIO;
+	else
+		error = 0;
+	if (mac_six_grant_set_revoke(grant_set) != 0)
+		error = EIO;
+	mac_six_grant_set_drop(grant_set);
+	return (error);
+}
+
+static int
+mac_six_mapping_test_map(struct vmspace *space, const struct ucred *owner,
+    struct six_resource_grant *grant, vm_offset_t address, vm_prot_t prot)
+{
+	struct six_resource_guard guard;
+	int error, rv;
+
+	error = six_resource_mapping_guard_enter(grant, owner, &guard);
+	if (error != 0)
+		return (error);
+	rv = vm_map_find_six(&space->vm_map, NULL, 0, &address, PAGE_SIZE,
+	    0, VMFS_NO_SPACE, prot, prot, 0, grant);
+	six_resource_guard_exit(&guard);
+	return (vm_mmap_to_errno(rv));
+}
+
+static int
+mac_six_mapping_selftest(struct six_domain *domain,
+    const struct ucred *owner, bool resident)
+{
+	struct six_domain_status initial, status;
+	struct six_resource_guard guard;
+	struct six_resource_grant *child, *denied, *grant, *sibling;
+	struct six_resource_key key;
+	struct six_resource_tag *tag;
+	struct vmspace *first, *second;
+	vm_map_entry_t entry;
+	uint64_t generation;
+	int error, rv;
+
+	first = second = NULL;
+	child = denied = grant = sibling = NULL;
+	tag = NULL;
+	generation = six_domain_generation(domain);
+	six_domain_snapshot(domain, &initial);
+	memset(&key, 0, sizeof(key));
+	key.srk_scope = six_domain_id(domain);
+	key.srk_object = 0x104;
+	key.srk_generation = generation;
+	key.srk_class = SIX_RESOURCE_MEMORY;
+	key.srk_flags = SIX_RESOURCE_KEY_TEMPORARY;
+	error = six_resource_tag_alloc_domain(&key, domain, generation, &tag);
+	if (error == 0)
+		error = six_resource_grant_alloc_domain(tag, NULL, owner,
+		    SIX_RIGHT_MEMORY_MAP | SIX_RIGHT_MEMORY_READ |
+		    SIX_RIGHT_MEMORY_WRITE, domain, &grant);
+	if (error == 0)
+		error = six_resource_grant_alloc_domain(tag, grant, owner,
+		    SIX_RIGHT_MEMORY_MAP | SIX_RIGHT_MEMORY_READ, domain, &child);
+	if (error == 0)
+		error = six_resource_grant_alloc_domain(tag, NULL, owner,
+		    SIX_RIGHT_MEMORY_MAP, domain, &sibling);
+	if (error == 0)
+		error = six_resource_grant_alloc_domain(tag, NULL, owner,
+		    SIX_RIGHT_MEMORY_READ, domain, &denied);
+	if (error != 0)
+		goto out;
+	rv = six_resource_mapping_guard_enter(denied, owner, &guard);
+	six_resource_guard_exit(&guard);
+	if (rv != ENOTCAPABLE) {
+		error = EIO;
+		goto out;
+	}
+
+	/* Neither vmspace is assigned to a process. */
+	first = vmspace_alloc(PAGE_SIZE, 16 * PAGE_SIZE, pmap_pinit);
+	second = vmspace_alloc(PAGE_SIZE, 16 * PAGE_SIZE, pmap_pinit);
+	if (first == NULL || second == NULL) {
+		error = ENOMEM;
+		goto out;
+	}
+	vmspace_six_bind(first, domain, generation);
+	vmspace_six_bind(second, domain, generation);
+	error = mac_six_mapping_test_map(first, owner, grant, PAGE_SIZE,
+	    VM_PROT_READ | VM_PROT_WRITE);
+	if (error == 0)
+		error = mac_six_mapping_test_map(second, owner, child, PAGE_SIZE,
+		    VM_PROT_READ);
+	if (error == 0)
+		error = mac_six_mapping_test_map(second, owner, sibling,
+		    2 * PAGE_SIZE, VM_PROT_NONE);
+	if (error != 0)
+		goto out;
+
+	if (resident) {
+		rv = vm_fault(&first->vm_map, PAGE_SIZE,
+		    VM_PROT_READ | VM_PROT_WRITE, 0, NULL);
+		if (rv == KERN_SUCCESS)
+			rv = vm_fault(&second->vm_map, PAGE_SIZE,
+			    VM_PROT_READ, 0, NULL);
+		if (rv == KERN_SUCCESS)
+			rv = vm_map_wire(&first->vm_map, PAGE_SIZE,
+			    2 * PAGE_SIZE, VM_MAP_WIRE_USER |
+			    VM_MAP_WIRE_NOHOLES | VM_MAP_WIRE_WRITE);
+		if (rv != KERN_SUCCESS) {
+			error = vm_mmap_to_errno(rv);
+			goto out;
+		}
+		if (pmap_extract(vmspace_pmap(first), PAGE_SIZE) == 0 ||
+		    pmap_extract(vmspace_pmap(second), PAGE_SIZE) == 0 ||
+		    pmap_wired_count(vmspace_pmap(first)) != 1) {
+			error = EIO;
+			goto out;
+		}
+		vm_map_lock_read(&first->vm_map);
+		if (!vm_map_lookup_entry(&first->vm_map, PAGE_SIZE, &entry) ||
+		    (entry->eflags & MAP_ENTRY_USER_WIRED) == 0 ||
+		    entry->wired_count != 1)
+			error = EIO;
+		vm_map_unlock_read(&first->vm_map);
+		if (error != 0)
+			goto out;
+	}
+
+	six_resource_grant_revoke_begin(grant);
+	six_resource_grant_revoke_drain(grant);
+	vm_map_lock_read(&first->vm_map);
+	if (first->vm_map.nentries != 0 ||
+	    vm_map_lookup_entry(&first->vm_map, PAGE_SIZE, &entry))
+		error = EIO;
+	vm_map_unlock_read(&first->vm_map);
+	vm_map_lock_read(&second->vm_map);
+	if (second->vm_map.nentries != 1 ||
+	    vm_map_lookup_entry(&second->vm_map, PAGE_SIZE, &entry) ||
+	    !vm_map_lookup_entry(&second->vm_map, 2 * PAGE_SIZE, &entry) ||
+	    entry->six_resource_grant != sibling)
+		error = EIO;
+	vm_map_unlock_read(&second->vm_map);
+	if (resident &&
+	    (pmap_extract(vmspace_pmap(first), PAGE_SIZE) != 0 ||
+	    pmap_extract(vmspace_pmap(second), PAGE_SIZE) != 0 ||
+	    pmap_wired_count(vmspace_pmap(first)) != 0 ||
+	    pmap_wired_count(vmspace_pmap(second)) != 0))
+		error = EIO;
+	if (error != 0)
+		goto out;
+	rv = six_resource_mapping_guard_enter(child, owner, &guard);
+	six_resource_guard_exit(&guard);
+	if (rv != ECANCELED) {
+		error = EIO;
+		goto out;
+	}
+	six_resource_tag_revoke_begin(tag);
+	six_resource_tag_revoke_drain(tag);
+	vm_map_lock_read(&second->vm_map);
+	if (second->vm_map.nentries != 0 ||
+	    vm_map_lookup_entry(&second->vm_map, 2 * PAGE_SIZE, &entry))
+		error = EIO;
+	vm_map_unlock_read(&second->vm_map);
+	rv = six_resource_mapping_guard_enter(sibling, owner, &guard);
+	six_resource_guard_exit(&guard);
+	if (rv != ECANCELED)
+		error = EIO;
+out:
+	if (first != NULL)
+		vmspace_free(first);
+	if (second != NULL)
+		vmspace_free(second);
+	if (denied != NULL)
+		six_resource_grant_drop(denied);
+	if (sibling != NULL)
+		six_resource_grant_drop(sibling);
+	if (child != NULL)
+		six_resource_grant_drop(child);
+	if (grant != NULL)
+		six_resource_grant_drop(grant);
+	if (tag != NULL)
+		six_resource_tag_drop(tag);
+	six_domain_snapshot(domain, &status);
+	if (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] !=
+	    initial.sds_used[SIX_DOMAIN_CHARGE_MEMORY])
+		error = EIO;
 	return (error);
 }
 
@@ -4086,6 +4868,7 @@ mac_six_resource_selftest(void)
 	struct six_resource_key key;
 	struct six_resource_tag *tag;
 	struct six_grant_set *domain, *other_domain;
+	struct six_domain *owner_domain;
 	struct ucred *cross, *owner, *peer;
 	int error;
 
@@ -4094,19 +4877,21 @@ mac_six_resource_selftest(void)
 	tag = NULL;
 	domain = mac_six_grant_set_alloc(17, 1);
 	other_domain = mac_six_grant_set_alloc(18, 1);
+	owner_domain = mac_six_test_domain_alloc(domain, 0x601, 17, 1);
 	owner = crdup(curthread->td_ucred);
 	peer = crdup(curthread->td_ucred);
 	cross = crdup(curthread->td_ucred);
 	owner->cr_flags |= CRED_FLAG_SIX_SHADOW;
 	peer->cr_flags |= CRED_FLAG_SIX_SHADOW;
 	cross->cr_flags |= CRED_FLAG_SIX_SHADOW;
-	error = mac_six_cred_bind(owner, domain, 0x501, 0x601, 17, 1,
+	error = owner_domain == NULL ? EINVAL :
+	    mac_six_cred_bind_domain(owner, owner_domain, 0x501, 17, 1,
 	    SIX_PERSONALITY_NATIVE, MAC_SIX_CONTEXT_MANAGED |
-	    MAC_SIX_CONTEXT_NATIVE);
+	    MAC_SIX_CONTEXT_NATIVE, NULL);
 	if (error == 0)
-		error = mac_six_cred_bind(peer, domain, 0x502, 0x601, 17, 1,
+		error = mac_six_cred_bind_domain(peer, owner_domain, 0x502, 17, 1,
 		    SIX_PERSONALITY_NATIVE, MAC_SIX_CONTEXT_MANAGED |
-		    MAC_SIX_CONTEXT_NATIVE);
+		    MAC_SIX_CONTEXT_NATIVE, NULL);
 	if (error == 0)
 		error = mac_six_cred_bind(cross, other_domain, 0x501, 0x602,
 		    18, 1, SIX_PERSONALITY_NATIVE, MAC_SIX_CONTEXT_MANAGED |
@@ -4118,7 +4903,7 @@ mac_six_resource_selftest(void)
 	key.srk_class = SIX_RESOURCE_FILE;
 	key.srk_flags = SIX_RESOURCE_KEY_SEALED;
 	if (error == 0)
-		error = six_resource_tag_alloc(&key, &tag);
+		error = six_resource_tag_alloc_domain(&key, owner_domain, 17, &tag);
 	if (error == 0)
 		error = six_resource_grant_alloc(tag, NULL, owner,
 		    SIX_RIGHT_FILE_READ | SIX_RIGHT_FILE_STAT, &grant);
@@ -4130,6 +4915,10 @@ mac_six_resource_selftest(void)
 		    SIX_RIGHT_FILE_READ, &guard);
 	if (error == 0)
 		six_resource_guard_exit(&guard);
+	if (error == 0)
+		error = mac_six_mapping_selftest(owner_domain, owner, false);
+	if (error == 0)
+		error = mac_six_mapping_selftest(owner_domain, owner, true);
 	if (error == 0 &&
 	    (six_resource_guard_lookup(tag, owner, SIX_RIGHT_FILE_WRITE,
 	    &guard) != ENOTCAPABLE || six_resource_guard_lookup(tag, peer,
@@ -4153,6 +4942,8 @@ mac_six_resource_selftest(void)
 	crfree(cross);
 	crfree(peer);
 	crfree(owner);
+	if (owner_domain != NULL)
+		six_domain_drop(owner_domain);
 	mac_six_grant_set_drop(other_domain);
 	mac_six_grant_set_drop(domain);
 	return (error);
@@ -4163,11 +4954,13 @@ mac_six_ipc_network_selftest(void)
 {
 	struct label *copy, *label, *untagged;
 	struct six_grant_set *domain, *other_domain;
+	struct six_domain *owner_domain;
 	struct ucred *cross, *owner, *peer, *plain;
 	int error;
 
 	domain = mac_six_grant_set_alloc(27, 3);
 	other_domain = mac_six_grant_set_alloc(28, 3);
+	owner_domain = mac_six_test_domain_alloc(domain, 0x801, 27, 3);
 	owner = crdup(curthread->td_ucred);
 	peer = crdup(curthread->td_ucred);
 	cross = crdup(curthread->td_ucred);
@@ -4175,13 +4968,14 @@ mac_six_ipc_network_selftest(void)
 	owner->cr_flags |= CRED_FLAG_SIX_SHADOW;
 	peer->cr_flags |= CRED_FLAG_SIX_SHADOW;
 	cross->cr_flags |= CRED_FLAG_SIX_SHADOW;
-	error = mac_six_cred_bind(owner, domain, 0x701, 0x801, 27, 3,
+	error = owner_domain == NULL ? EINVAL :
+	    mac_six_cred_bind_domain(owner, owner_domain, 0x701, 27, 3,
 	    SIX_PERSONALITY_NATIVE, MAC_SIX_CONTEXT_MANAGED |
-	    MAC_SIX_CONTEXT_NATIVE);
+	    MAC_SIX_CONTEXT_NATIVE, NULL);
 	if (error == 0)
-		error = mac_six_cred_bind(peer, domain, 0x702, 0x801, 27, 3,
+		error = mac_six_cred_bind_domain(peer, owner_domain, 0x702, 27, 3,
 		    SIX_PERSONALITY_NATIVE, MAC_SIX_CONTEXT_MANAGED |
-		    MAC_SIX_CONTEXT_NATIVE);
+		    MAC_SIX_CONTEXT_NATIVE, NULL);
 	if (error == 0)
 		error = mac_six_cred_bind(cross, other_domain, 0x701, 0x802,
 		    28, 3, SIX_PERSONALITY_NATIVE, MAC_SIX_CONTEXT_MANAGED |
@@ -4244,6 +5038,8 @@ mac_six_ipc_network_selftest(void)
 	crfree(cross);
 	crfree(peer);
 	crfree(owner);
+	if (owner_domain != NULL)
+		six_domain_drop(owner_domain);
 	mac_six_grant_set_drop(other_domain);
 	mac_six_grant_set_drop(domain);
 	return (error);
@@ -4257,6 +5053,7 @@ mac_six_device_selftest(void)
 	struct six_resource_key alias_key, key, replacement_key;
 	struct six_resource_tag *tag;
 	struct six_grant_set *domain;
+	struct six_domain *owner_domain;
 	struct label *alias, *label, *replacement;
 	struct ucred *owner;
 	struct cdev device;
@@ -4266,11 +5063,13 @@ mac_six_device_selftest(void)
 	grant = NULL;
 	tag = NULL;
 	domain = mac_six_grant_set_alloc(37, 5);
+	owner_domain = mac_six_test_domain_alloc(domain, 0xb01, 37, 5);
 	owner = crdup(curthread->td_ucred);
 	owner->cr_flags |= CRED_FLAG_SIX_SHADOW;
-	error = mac_six_cred_bind(owner, domain, 0xa01, 0xb01, 37, 5,
+	error = owner_domain == NULL ? EINVAL :
+	    mac_six_cred_bind_domain(owner, owner_domain, 0xa01, 37, 5,
 	    SIX_PERSONALITY_NATIVE, MAC_SIX_CONTEXT_MANAGED |
-	    MAC_SIX_CONTEXT_NATIVE | MAC_SIX_CONTEXT_LAUNCH_ROOT);
+	    MAC_SIX_CONTEXT_NATIVE | MAC_SIX_CONTEXT_LAUNCH_ROOT, NULL);
 	label = mac_labelzone_alloc(M_WAITOK);
 	alias = mac_labelzone_alloc(M_WAITOK);
 	replacement = mac_labelzone_alloc(M_WAITOK);
@@ -4332,6 +5131,8 @@ mac_six_device_selftest(void)
 	mac_labelzone_free(alias);
 	mac_labelzone_free(label);
 	crfree(owner);
+	if (owner_domain != NULL)
+		six_domain_drop(owner_domain);
 	mac_six_grant_set_drop(domain);
 	return (error);
 }
@@ -4488,7 +5289,7 @@ mac_six_developer_selftest(void)
 		goto out;
 	}
 	stage = "stale-epoch";
-	error = mac_six_grant_set_advance_epoch(child_grants, 2);
+	error = mac_six_grant_set_advance_epoch(child_grants, 2, NULL, NULL);
 	if (error == 0 && mac_six_developer_exec(copy,
 	    SIX_PERSONALITY_LINUX, false) != ESTALE)
 		error = EIO;
@@ -4522,6 +5323,10 @@ mac_six_selftest_main(void)
 	stage = "context";
 	error = mac_six_selftest();
 	if (error == 0) {
+		stage = "quarantine";
+		error = mac_six_quarantine_selftest();
+	}
+	if (error == 0) {
 		stage = "process";
 		error = mac_six_process_selftest();
 	}
@@ -4544,6 +5349,8 @@ mac_six_selftest_main(void)
 	if (error == 0) {
 		printf("SIX_MAC_CONTEXT_OK immutable=1 credentials=locked "
 		    "subject=kernel\n");
+		printf("SIX_MAC_QUARANTINE_OK active_guards=2 admission=closed "
+		    "epoch_reopen=denied dead=preserved\n");
 		printf("SIX_DEVELOPER_CONTEXT_OK opt_in=1 grants=separate "
 		    "identity=unprivileged copy=bound native=denied stale=denied\n");
 		printf("SIX_MAC_EFFECT_GUARD_OK bind-race=1 "
@@ -4559,6 +5366,10 @@ mac_six_selftest_main(void)
 		    "transfer_guard=1 root_bypass=1 stale=1\n");
 		printf("SIX_S4_RESOURCE_OK typed=1 lineage=1 rights=1 "
 		    "cross_principal=1 cross_domain=1 revoke=1\n");
+		printf("SIX_RESOURCE_MAPPING_OK hidden=2 unfaulted=3 "
+		    "descendants=1 tag=1 no_map=1 quota=1\n");
+		printf("SIX_RESOURCE_MAPPING_PTE_OK hidden=2 resident=2 "
+		    "wired=1 quota=1\n");
 		printf("SIX_S5_IPC_OK hooks=pipe,socket,posix,sysv "
 		    "directional_grant=1 inherit=1 revoke=1\n");
 		printf("SIX_S6_NETWORK_OK raw_native=absent raw_linux=denied "

@@ -26,6 +26,8 @@
  * SUCH DAMAGE.
  */
 
+#include "opt_six.h"
+
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/callout.h>
@@ -54,6 +56,12 @@
 #include <sys/user.h>
 
 #include <security/audit/audit.h>
+#ifdef SIX
+#include <security/mac_six/mac_six.h>
+#include <security/mac_six/six_domain.h>
+#include <six/six_handle.h>
+#include <sys/taskqueue.h>
+#endif
 
 static MALLOC_DEFINE(M_TIMERFD, "timerfd", "timerfd structures");
 
@@ -99,12 +107,29 @@ struct timerfd {
 	struct timespec	tfd_atim;	/* (t) time of last read */
 	struct timespec	tfd_mtim;	/* (t) time of last settime */
 	struct timespec tfd_birthtim;	/* (c) creation time */
+	struct six_domain_charge *tfd_memory; /* (c) storage owner */
+	uint64_t	tfd_generation;	/* (c) admitted domain generation */
+	uint64_t	tfd_policy_epoch; /* (c) admitted policy epoch */
+	int		tfd_error;	/* (t) terminal domain refusal */
+	bool		tfd_realtime_pending; /* (t) unapplied clock update */
+	struct timespec tfd_pending_boottim; /* (t) latest clock update */
+	int		tfd_pending_jumped; /* (t) deferred jump events */
 };
+
+static void timerfd_realtime_update(struct timerfd *);
+#ifdef SIX
+static void timerfd_retire_worker(void *, int);
+static struct timeout_task timerfd_retire_task;
+#endif
 
 static void
 timerfd_init(void *data)
 {
 	new_unrhdr64(&tfdino_unr, 1);
+#ifdef SIX
+	TIMEOUT_TASK_INIT(taskqueue_thread, &timerfd_retire_task, 0,
+	    timerfd_retire_worker, NULL);
+#endif
 }
 
 SYSINIT(timerfd, SI_SUB_VFS, SI_ORDER_ANY, timerfd_init, NULL);
@@ -126,6 +151,156 @@ timerfd_wakeup(struct timerfd *tfd)
 	KNOTE_LOCKED(&tfd->tfd_sel.si_note, 0);
 }
 
+#ifdef SIX
+static void
+timerfd_cancel(struct timerfd *tfd, int error)
+{
+
+	mtx_assert(&tfd->tfd_lock, MA_OWNED);
+	if (error == EAGAIN || error == EOVERFLOW)
+		return;
+	if (tfd->tfd_error == 0)
+		tfd->tfd_error = error;
+	timespecclear(&tfd->tfd_time.it_value);
+	timespecclear(&tfd->tfd_time.it_interval);
+	tfd->tfd_count = 0;
+	tfd->tfd_jumped = TFD_NOJUMP;
+	tfd->tfd_realtime_pending = false;
+	tfd->tfd_pending_jumped = TFD_NOJUMP;
+	callout_stop(&tfd->tfd_callout);
+	timerfd_wakeup(tfd);
+}
+
+static int
+timerfd_effect_enter(struct timerfd *tfd, struct six_domain_effect *effect,
+    struct mac_six_effect_guard *guard)
+{
+	struct six_domain *domain;
+	int error;
+
+	mtx_assert(&tfd->tfd_lock, MA_OWNED);
+	if (tfd->tfd_error != 0)
+		return (tfd->tfd_error);
+	if (tfd->tfd_memory == NULL) {
+		timerfd_realtime_update(tfd);
+		return (0);
+	}
+	domain = six_domain_charge_domain(tfd->tfd_memory);
+	error = six_domain_effect_enter(domain, tfd->tfd_generation,
+	    tfd->tfd_policy_epoch, effect);
+	if (error != 0)
+		return (error);
+	error = mac_six_effect_guard_enter(six_domain_grant_set(domain),
+	    tfd->tfd_generation, tfd->tfd_policy_epoch, guard);
+	if (error != 0)
+		six_domain_effect_exit(effect);
+	else
+		timerfd_realtime_update(tfd);
+	return (error);
+}
+
+/* Called without domain or grant-set locks, after admission is closed. */
+void
+timerfd_six_retire(struct six_domain *domain, uint64_t policy_epoch)
+{
+	struct timerfd *tfd;
+
+	mtx_lock(&timerfd_list_lock);
+	LIST_FOREACH(tfd, &timerfd_list, entry) {
+		if (tfd->tfd_memory == NULL ||
+		    six_domain_charge_domain(tfd->tfd_memory) != domain ||
+		    (policy_epoch != 0 && tfd->tfd_policy_epoch == policy_epoch))
+			continue;
+		mtx_lock(&tfd->tfd_lock);
+		timerfd_cancel(tfd, policy_epoch != 0 ? ESTALE : ECANCELED);
+		mtx_unlock(&tfd->tfd_lock);
+	}
+	mtx_unlock(&timerfd_list_lock);
+}
+
+static void
+timerfd_retire_worker(void *arg __unused, int pending __unused)
+{
+	struct six_domain_status status;
+	struct six_domain_effect effect;
+	struct mac_six_effect_guard guard;
+	struct timerfd *tfd;
+	bool retry;
+	int error;
+
+	retry = false;
+	mtx_lock(&timerfd_list_lock);
+	LIST_FOREACH(tfd, &timerfd_list, entry) {
+		if (tfd->tfd_memory == NULL)
+			continue;
+		six_domain_snapshot(six_domain_charge_domain(tfd->tfd_memory),
+		    &status);
+		mtx_lock(&tfd->tfd_lock);
+		if (status.sds_state != SIX_DOMAIN_ACTIVE)
+			timerfd_cancel(tfd, ECANCELED);
+		else if (tfd->tfd_realtime_pending) {
+			memset(&effect, 0, sizeof(effect));
+			memset(&guard, 0, sizeof(guard));
+			error = timerfd_effect_enter(tfd, &effect, &guard);
+			if (error == EAGAIN || error == EOVERFLOW)
+				retry = true;
+			else if (error != 0)
+				timerfd_cancel(tfd, error);
+			mac_six_effect_guard_exit(&guard);
+			six_domain_effect_exit(&effect);
+		}
+		mtx_unlock(&tfd->tfd_lock);
+	}
+	mtx_unlock(&timerfd_list_lock);
+	if (retry)
+		(void)taskqueue_enqueue_timeout(taskqueue_thread,
+		    &timerfd_retire_task, 1);
+}
+
+void
+timerfd_six_quarantine(void)
+{
+
+	(void)taskqueue_enqueue(taskqueue_thread, &timerfd_retire_task.t);
+}
+#endif
+
+static void
+timerfd_realtime_update(struct timerfd *tfd)
+{
+	struct timespec boottime, diff;
+	int jumped;
+
+	mtx_assert(&tfd->tfd_lock, MA_OWNED);
+	if (!tfd->tfd_realtime_pending)
+		return;
+	boottime = tfd->tfd_pending_boottim;
+	jumped = tfd->tfd_pending_jumped;
+	tfd->tfd_realtime_pending = false;
+	tfd->tfd_pending_jumped = TFD_NOJUMP;
+	if (tfd->tfd_clockid != CLOCK_REALTIME ||
+	    (tfd->tfd_timflags & TFD_TIMER_ABSTIME) == 0)
+		return;
+	if ((jumped & TFD_CANCELED) != 0)
+		tfd->tfd_jumped = TFD_CANCELED;
+	else if ((jumped & TFD_ZREAD) != 0)
+		tfd->tfd_jumped = TFD_ZREAD;
+	if (callout_active(&tfd->tfd_callout)) {
+		/* Interval scheduling stays relative after the first expiry. */
+		if (!tfd->tfd_expired) {
+			timespecsub(&boottime, &tfd->tfd_boottim, &diff);
+			timespecsub(&tfd->tfd_time.it_value, &diff,
+			    &tfd->tfd_time.it_value);
+			if (callout_stop(&tfd->tfd_callout) == 1)
+				callout_schedule_sbt(&tfd->tfd_callout,
+				    tstosbt_sat(tfd->tfd_time.it_value), 0, C_ABSOLUTE);
+		}
+	}
+	tfd->tfd_boottim = boottime;
+	if ((tfd->tfd_jumped & TFD_JUMPED) != 0)
+		timerfd_wakeup(tfd);
+}
+
 /*
  * Call when a discontinuous jump has occured in CLOCK_REALTIME and
  * update timerfd's cached boottime. A jump can be triggered using
@@ -140,7 +315,12 @@ void
 timerfd_jumped(void)
 {
 	struct timerfd *tfd;
-	struct timespec boottime, diff;
+	struct timespec boottime, previous;
+#ifdef SIX
+	struct six_domain_effect effect;
+	struct mac_six_effect_guard guard;
+	int error;
+#endif
 
 	if (LIST_EMPTY(&timerfd_list))
 		return;
@@ -149,39 +329,42 @@ timerfd_jumped(void)
 	mtx_lock(&timerfd_list_lock);
 	LIST_FOREACH(tfd, &timerfd_list, entry) {
 		mtx_lock(&tfd->tfd_lock);
+		previous = tfd->tfd_realtime_pending ?
+		    tfd->tfd_pending_boottim : tfd->tfd_boottim;
 		if (tfd->tfd_clockid != CLOCK_REALTIME ||
 		    (tfd->tfd_timflags & TFD_TIMER_ABSTIME) == 0 ||
-		    timespeccmp(&boottime, &tfd->tfd_boottim, ==)) {
+		    timespeccmp(&boottime, &previous, ==)) {
 			mtx_unlock(&tfd->tfd_lock);
 			continue;
 		}
-
 		if (callout_active(&tfd->tfd_callout)) {
 			if ((tfd->tfd_timflags & TFD_TIMER_CANCEL_ON_SET) != 0)
-				tfd->tfd_jumped = TFD_CANCELED;
-			else if (timespeccmp(&boottime, &tfd->tfd_boottim, <))
-				tfd->tfd_jumped = TFD_ZREAD;
-
-			/*
-			 * Do not reschedule callout when
-			 * inside interval time loop.
-			 */
-			if (!tfd->tfd_expired) {
-				timespecsub(&boottime,
-				    &tfd->tfd_boottim, &diff);
-				timespecsub(&tfd->tfd_time.it_value,
-				    &diff, &tfd->tfd_time.it_value);
-				if (callout_stop(&tfd->tfd_callout) == 1) {
-					callout_schedule_sbt(&tfd->tfd_callout,
-					    tstosbt_sat(tfd->tfd_time.it_value),
-					    0, C_ABSOLUTE);
-				}
-			}
+				tfd->tfd_pending_jumped |= TFD_CANCELED;
+			else if (timespeccmp(&boottime, &previous, <))
+				tfd->tfd_pending_jumped |= TFD_ZREAD;
 		}
-
-		tfd->tfd_boottim = boottime;
-		if ((tfd->tfd_jumped & TFD_JUMPED) != 0)
-			timerfd_wakeup(tfd);
+		tfd->tfd_pending_boottim = boottime;
+		tfd->tfd_realtime_pending = true;
+#ifdef SIX
+		memset(&effect, 0, sizeof(effect));
+		memset(&guard, 0, sizeof(guard));
+		error = timerfd_effect_enter(tfd, &effect, &guard);
+		if (error != 0) {
+			if (error == EAGAIN || error == EOVERFLOW)
+				(void)taskqueue_enqueue_timeout(taskqueue_thread,
+				    &timerfd_retire_task, 1);
+			else
+				timerfd_cancel(tfd, error);
+			goto next;
+		}
+#else
+		timerfd_realtime_update(tfd);
+#endif
+#ifdef SIX
+next:
+		mac_six_effect_guard_exit(&guard);
+		six_domain_effect_exit(&effect);
+#endif
 		mtx_unlock(&tfd->tfd_lock);
 	}
 	mtx_unlock(&timerfd_list_lock);
@@ -194,12 +377,21 @@ timerfd_read(struct file *fp, struct uio *uio, struct ucred *active_cred,
 	struct timerfd *tfd = fp->f_data;
 	timerfd_t count;
 	int error = 0;
+#ifdef SIX
+	struct six_domain_effect effect = { 0 };
+	struct mac_six_effect_guard guard = { 0 };
+#endif
 
 	if (uio->uio_resid < sizeof(timerfd_t))
 		return (EINVAL);
 
 	mtx_lock(&tfd->tfd_lock);
 retry:
+	if (tfd->tfd_error != 0) {
+		error = tfd->tfd_error;
+		mtx_unlock(&tfd->tfd_lock);
+		return (error);
+	}
 	getnanotime(&tfd->tfd_atim);
 	if ((tfd->tfd_jumped & TFD_JUMPED) != 0) {
 		if (tfd->tfd_jumped == TFD_CANCELED)
@@ -226,10 +418,31 @@ retry:
 		}
 	}
 
+#ifdef SIX
+	error = timerfd_effect_enter(tfd, &effect, &guard);
+	if (error != 0) {
+		timerfd_cancel(tfd, error);
+		mtx_unlock(&tfd->tfd_lock);
+		return (error);
+	}
+	if ((tfd->tfd_jumped & TFD_JUMPED) != 0) {
+		error = tfd->tfd_jumped == TFD_CANCELED ? ECANCELED : 0;
+		tfd->tfd_jumped = TFD_READ;
+		tfd->tfd_count = 0;
+		mac_six_effect_guard_exit(&guard);
+		six_domain_effect_exit(&effect);
+		mtx_unlock(&tfd->tfd_lock);
+		return (error);
+	}
+#endif
 	count = tfd->tfd_count;
 	tfd->tfd_count = 0;
 	mtx_unlock(&tfd->tfd_lock);
 	error = uiomove(&count, sizeof(timerfd_t), uio);
+#ifdef SIX
+	mac_six_effect_guard_exit(&guard);
+	six_domain_effect_exit(&effect);
+#endif
 
 	return (error);
 }
@@ -263,8 +476,11 @@ timerfd_poll(struct file *fp, int events, struct ucred *active_cred,
 	int revents = 0;
 
 	mtx_lock(&tfd->tfd_lock);
-	if ((events & (POLLIN | POLLRDNORM)) != 0 &&
-	    tfd->tfd_count > 0 && tfd->tfd_jumped != TFD_READ)
+	if (tfd->tfd_error != 0)
+		revents = POLLERR | POLLHUP;
+	else if ((events & (POLLIN | POLLRDNORM)) != 0 &&
+	    ((tfd->tfd_jumped & TFD_JUMPED) != 0 ||
+	    (tfd->tfd_count > 0 && tfd->tfd_jumped != TFD_READ)))
 		revents |= events & (POLLIN | POLLRDNORM);
 	if (revents == 0)
 		selrecord(td, &tfd->tfd_sel);
@@ -289,8 +505,14 @@ filt_timerfdread(struct knote *kn, long hint)
 	struct timerfd *tfd = kn->kn_hook;
 
 	mtx_assert(&tfd->tfd_lock, MA_OWNED);
+	if (tfd->tfd_error != 0) {
+		kn->kn_flags |= EV_EOF;
+		kn->kn_data = 0;
+		return (1);
+	}
 	kn->kn_data = (int64_t)tfd->tfd_count;
-	return (tfd->tfd_count > 0 && tfd->tfd_jumped != TFD_READ);
+	return ((tfd->tfd_jumped & TFD_JUMPED) != 0 ||
+	    (tfd->tfd_count > 0 && tfd->tfd_jumped != TFD_READ));
 }
 
 static const struct filterops timerfd_rfiltops = {
@@ -339,6 +561,9 @@ static int
 timerfd_close(struct file *fp, struct thread *td)
 {
 	struct timerfd *tfd = fp->f_data;
+#ifdef SIX
+	struct six_domain_charge *memory = tfd->tfd_memory;
+#endif
 
 	mtx_lock(&timerfd_list_lock);
 	LIST_REMOVE(tfd, entry);
@@ -349,6 +574,9 @@ timerfd_close(struct file *fp, struct thread *td)
 	knlist_destroy(&tfd->tfd_sel.si_note);
 	mtx_destroy(&tfd->tfd_lock);
 	free(tfd, M_TIMERFD);
+#ifdef SIX
+	six_domain_charge_release(memory);
+#endif
 	fp->f_ops = &badfileops;
 
 	return (0);
@@ -404,6 +632,30 @@ timerfd_expire(void *arg)
 {
 	struct timerfd *tfd = (struct timerfd *)arg;
 	sbintime_t exp, interval, now, next, diff;
+#ifdef SIX
+	struct six_domain_effect effect = { 0 };
+	struct mac_six_effect_guard guard = { 0 };
+	bool realtime_pending;
+	int error;
+
+	realtime_pending = tfd->tfd_realtime_pending;
+	error = timerfd_effect_enter(tfd, &effect, &guard);
+	if (error != 0) {
+		if (error == EAGAIN || error == EOVERFLOW)
+			callout_schedule(&tfd->tfd_callout, 1);
+		else
+			timerfd_cancel(tfd, error);
+		return;
+	}
+	if (realtime_pending && !tfd->tfd_expired &&
+	    tstosbt_sat(tfd->tfd_time.it_value) > sbinuptime()) {
+		callout_schedule_sbt(&tfd->tfd_callout,
+		    tstosbt_sat(tfd->tfd_time.it_value), 0, C_ABSOLUTE);
+		mac_six_effect_guard_exit(&guard);
+		six_domain_effect_exit(&effect);
+		return;
+	}
+#endif
 
 	++tfd->tfd_count;
 	tfd->tfd_expired = true;
@@ -429,6 +681,10 @@ timerfd_expire(void *arg)
 	}
 
 	timerfd_wakeup(tfd);
+#ifdef SIX
+	mac_six_effect_guard_exit(&guard);
+	six_domain_effect_exit(&effect);
+#endif
 }
 
 int
@@ -436,7 +692,15 @@ kern_timerfd_create(struct thread *td, int clockid, int flags)
 {
 	struct file *fp;
 	struct timerfd *tfd;
-	int error, fd, fflags;
+	int error, fd, fflags, mflags;
+#ifdef SIX
+	struct six_domain *domain;
+	struct six_domain_charge *memory, *file_memory;
+	struct six_domain_effect effect = { 0 };
+	struct mac_six_effect_guard guard = { 0 };
+	struct mac_six_subject_token subject;
+	uint64_t generation, policy_epoch;
+#endif
 
 	AUDIT_ARG_VALUE(clockid);
 	AUDIT_ARG_FFLAGS(flags);
@@ -464,11 +728,75 @@ kern_timerfd_create(struct thread *td, int clockid, int flags)
 	if ((flags & TFD_NONBLOCK) != 0)
 		fflags |= FNONBLOCK;
 
-	error = falloc(td, &fp, &fd, fflags);
+	mflags = M_WAITOK;
+#ifdef SIX
+	domain = NULL;
+	memory = NULL;
+	file_memory = NULL;
+	generation = 0;
+	error = mac_six_cred_domain(td->td_ucred, &domain);
 	if (error != 0)
 		return (error);
-
-	tfd = malloc(sizeof(*tfd), M_TIMERFD, M_WAITOK | M_ZERO);
+	if (domain != NULL) {
+		error = mac_six_subject_token(td->td_ucred, &subject);
+		if (error != 0)
+			goto out;
+		generation = subject.mst_domain_generation;
+		policy_epoch = subject.mst_policy_epoch;
+	} else {
+		domain = six_handle_domain_borrow_epoch(td->td_proc, &generation,
+		    &policy_epoch);
+	}
+	if (mac_six_cred_is_managed(td->td_ucred) && domain == NULL)
+		return (EAUTH);
+	if (domain != NULL) {
+		error = six_domain_effect_enter(domain, generation, policy_epoch,
+		    &effect);
+		if (error == 0)
+			error = mac_six_effect_guard_enter(six_domain_grant_set(
+			    domain), generation, effect.sde_policy_epoch, &guard);
+		if (error == 0)
+			error = six_domain_charge_try_acquire(domain,
+			    SIX_DOMAIN_CHARGE_MEMORY, malloc_size(sizeof(*tfd)),
+			    generation, &memory);
+		if (error == 0)
+			error = six_domain_charge_try_acquire(domain,
+			    SIX_DOMAIN_CHARGE_MEMORY, sizeof(*fp), generation,
+			    &file_memory);
+		if (error != 0)
+			goto out;
+		mflags = M_NOWAIT;
+	}
+#endif
+	tfd = malloc(sizeof(*tfd), M_TIMERFD, mflags | M_ZERO);
+	if (tfd == NULL) {
+		error = ENOMEM;
+#ifdef SIX
+		goto out;
+#else
+		return (error);
+#endif
+	}
+#ifdef SIX
+	if (domain != NULL)
+		error = falloc_noinstall_nowait(td, &fp);
+	else
+#endif
+		error = falloc_noinstall(td, &fp);
+	if (error != 0) {
+		free(tfd, M_TIMERFD);
+#ifdef SIX
+		goto out;
+#else
+		return (error);
+#endif
+	}
+#ifdef SIX
+	tfd->tfd_memory = memory;
+	memory = NULL;
+	tfd->tfd_generation = generation;
+	tfd->tfd_policy_epoch = effect.sde_policy_epoch;
+#endif
 	tfd->tfd_clockid = (clockid_t)clockid;
 	tfd->tfd_flags = flags;
 	tfd->tfd_ino = alloc_unr64(&tfdino_unr);
@@ -482,11 +810,25 @@ kern_timerfd_create(struct thread *td, int clockid, int flags)
 	mtx_unlock(&timerfd_list_lock);
 
 	finit(fp, fflags, DTYPE_TIMERFD, tfd, &timerfdops);
-
+#ifdef SIX
+	fp->f_six_memory = file_memory;
+	file_memory = NULL;
+#endif
+	error = finstall(td, fp, &fd, fflags & O_CLOEXEC, NULL);
 	fdrop(fp, td);
 
-	td->td_retval[0] = fd;
-	return (0);
+	if (error == 0)
+		td->td_retval[0] = fd;
+#ifdef SIX
+out:
+	six_domain_charge_release(memory);
+	six_domain_charge_release(file_memory);
+	mac_six_effect_guard_exit(&guard);
+	six_domain_effect_exit(&effect);
+	if (domain != NULL)
+		six_domain_drop(domain);
+#endif
+	return (error);
 }
 
 int
@@ -495,6 +837,10 @@ kern_timerfd_gettime(struct thread *td, int fd, struct itimerspec *curr_value)
 	struct file *fp;
 	struct timerfd *tfd;
 	int error;
+#ifdef SIX
+	struct six_domain_effect effect = { 0 };
+	struct mac_six_effect_guard guard = { 0 };
+#endif
 
 	error = fget(td, fd, &cap_write_rights, &fp);
 	if (error != 0)
@@ -506,11 +852,21 @@ kern_timerfd_gettime(struct thread *td, int fd, struct itimerspec *curr_value)
 	tfd = fp->f_data;
 
 	mtx_lock(&tfd->tfd_lock);
-	timerfd_curval(tfd, curr_value);
+	error = tfd->tfd_error;
+#ifdef SIX
+	if (error == 0)
+		error = timerfd_effect_enter(tfd, &effect, &guard);
+#endif
+	if (error == 0)
+		timerfd_curval(tfd, curr_value);
+#ifdef SIX
+	mac_six_effect_guard_exit(&guard);
+	six_domain_effect_exit(&effect);
+#endif
 	mtx_unlock(&tfd->tfd_lock);
 
 	fdrop(fp, td);
-	return (0);
+	return (error);
 }
 
 int
@@ -521,6 +877,10 @@ kern_timerfd_settime(struct thread *td, int fd, int flags,
 	struct timerfd *tfd;
 	struct timespec ts;
 	int error = 0;
+#ifdef SIX
+	struct six_domain_effect effect = { 0 };
+	struct mac_six_effect_guard guard = { 0 };
+#endif
 
 	if ((flags & ~(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET)) != 0)
 		return (EINVAL);
@@ -538,6 +898,15 @@ kern_timerfd_settime(struct thread *td, int fd, int flags,
 	tfd = fp->f_data;
 
 	mtx_lock(&tfd->tfd_lock);
+	error = tfd->tfd_error;
+#ifdef SIX
+	if (error == 0)
+		error = timerfd_effect_enter(tfd, &effect, &guard);
+	if (error != 0)
+		timerfd_cancel(tfd, error);
+#endif
+	if (error != 0)
+		goto out;
 	getnanotime(&tfd->tfd_mtim);
 	tfd->tfd_timflags = flags;
 
@@ -556,6 +925,7 @@ kern_timerfd_settime(struct thread *td, int fd, int flags,
 			/* ECANCELED if unread jump is pending. */
 			if (tfd->tfd_jumped == TFD_CANCELED)
 				error = ECANCELED;
+			timerfd_getboottime(&tfd->tfd_boottim);
 			/* Convert from CLOCK_REALTIME to CLOCK_BOOTTIME. */
 			timespecsub(&tfd->tfd_time.it_value, &tfd->tfd_boottim,
 			    &tfd->tfd_time.it_value);
@@ -569,6 +939,11 @@ kern_timerfd_settime(struct thread *td, int fd, int flags,
 	tfd->tfd_count = 0;
 	tfd->tfd_expired = false;
 	tfd->tfd_jumped = TFD_NOJUMP;
+out:
+#ifdef SIX
+	mac_six_effect_guard_exit(&guard);
+	six_domain_effect_exit(&effect);
+#endif
 	mtx_unlock(&tfd->tfd_lock);
 
 	fdrop(fp, td);

@@ -83,7 +83,6 @@ DUMMY(vmsplice);
 /* Linux 2.6.18: */
 DUMMY(move_pages);
 /* Linux 2.6.27: */
-DUMMY(signalfd4);
 /* Linux 2.6.31: */
 DUMMY(perf_event_open);
 /* Linux 2.6.36: */

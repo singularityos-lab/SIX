@@ -87,7 +87,8 @@ bool kernacc(void *, int, int);
 bool useracc(void *, int, int);
 int vm_fault(vm_map_t map, vm_offset_t vaddr, vm_prot_t fault_type,
     int fault_flags, vm_page_t *m_hold);
-void vm_fault_copy_entry(vm_map_t, vm_map_t, vm_map_entry_t, vm_map_entry_t,
+int vm_fault_remap(vm_map_t map, vm_offset_t vaddr, void *cookie);
+int vm_fault_copy_entry(vm_map_t, vm_map_t, vm_map_entry_t, vm_map_entry_t,
     vm_ooffset_t *);
 int vm_fault_disable_pagefaults(void);
 void vm_fault_enable_pagefaults(int save);
@@ -121,6 +122,7 @@ typedef int (*pmap_pinit_t)(struct pmap *pmap);
 struct vmspace *vmspace_alloc(vm_offset_t, vm_offset_t, pmap_pinit_t);
 struct vmspace *vmspace_fork(struct vmspace *, vm_ooffset_t *);
 #ifdef SIX
+void vmspace_fork_complete(struct vmspace *, struct vmspace *);
 struct six_domain;
 struct vmspace *vmspace_fork_six(struct vmspace *, vm_ooffset_t *,
     struct six_domain *, uint64_t);

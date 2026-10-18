@@ -5,6 +5,10 @@
 #include <sys/six_abi.h>
 #include <sys/six_syscall.h>
 
+#ifdef SIX_STATE_RUNTIME_TEST
+#include "state-lifecycle.h"
+#endif
+
 static struct six_task_info task_info;
 static struct six_handle_info handle_info;
 static struct six_task_replace_desc replace_desc;
@@ -512,6 +516,9 @@ six_atom_worker(uint64_t attempt, uint64_t image_id, uint64_t principal_id,
 		replace_desc.str_context[1] = principal_id;
 		replace_desc.str_context[2] = domain_id;
 		replace_desc.str_context[3] = image_id;
+#ifdef SIX_STATE_RUNTIME_TEST
+		replace_desc.str_context[4] = SIX_STATE_TEST_CONTEXT;
+#endif
 		status = six_task_replace(&sxi_image_handle);
 		six_exit(status == 0 ? 126 : 127);
 	}
@@ -586,6 +593,13 @@ six_atom_parent(void)
 		if (six_task_wait(&task_handle, SIX_TASK_WAIT_INFO_SIZE - 1) !=
 		    SIX_STATUS_INVALID_ARGUMENT)
 			six_exit(140);
+#ifdef SIX_STATE_RUNTIME_TEST
+		if (attempt == 2) {
+			status = six_state_lifecycle_parent(&task_handle);
+			if (status != 0)
+				six_exit(status);
+		}
+#endif
 		if (six_task_wait(&task_handle, SIX_TASK_WAIT_INFO_SIZE) != 0)
 			six_exit(141);
 		if (wait_info.swi_size != SIX_TASK_WAIT_INFO_SIZE)

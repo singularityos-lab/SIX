@@ -78,9 +78,11 @@
 #include <sys/racct.h>
 #include <sys/resourcevar.h>
 #include <sys/rwlock.h>
+#include <sys/rangeset.h>
 #include <sys/file.h>
 #include <sys/sysctl.h>
 #include <sys/sysent.h>
+#include <sys/syscallsubr.h>
 #include <sys/shm.h>
 
 #ifdef SIX
@@ -132,14 +134,24 @@ static struct mtx map_sleep_mtx;
 static uma_zone_t mapentzone;
 static uma_zone_t kmapentzone;
 static uma_zone_t vmspace_zone;
+static uint64_t vm_map_remap_id;
+#ifdef SIX
+static TAILQ_HEAD(six_vmspace_head, vmspace) six_vmspaces =
+    TAILQ_HEAD_INITIALIZER(six_vmspaces);
+static struct mtx six_vmspaces_lock;
+#endif
 static int vmspace_zinit(void *mem, int size, int flags);
 static void _vm_map_init(vm_map_t map, pmap_t pmap, vm_offset_t min,
     vm_offset_t max);
 static void vm_map_entry_deallocate(vm_map_entry_t entry, boolean_t system_map);
+static void vm_map_entry_delete(vm_map_t map, vm_map_entry_t entry);
+static void vm_map_entry_remove(vm_map_t map, vm_map_entry_t entry);
 static void vm_map_entry_dispose(vm_map_t map, vm_map_entry_t entry);
 static void vm_map_entry_unwire(vm_map_t map, vm_map_entry_t entry);
+static uint64_t vm_map_remap_next_id(void);
 static int vm_map_growstack(vm_map_t map, vm_offset_t addr,
     vm_map_entry_t gap_entry);
+static int vm_map_growstack_locked(vm_map_t map, vm_offset_t addr);
 static void vm_map_pmap_enter(vm_map_t map, vm_offset_t addr, vm_prot_t prot,
     vm_object_t object, vm_pindex_t pindex, vm_size_t size, int flags);
 #ifdef INVARIANTS
@@ -150,6 +162,8 @@ static int vm_map_stack_locked(vm_map_t map, vm_offset_t addrbos,
     int cow);
 static void vm_map_wire_entry_failure(vm_map_t map, vm_map_entry_t entry,
     vm_offset_t failed_addr);
+static int vm_map_wire1_locked(vm_map_t map, vm_offset_t start, vm_offset_t end,
+    int flags, bool remapping, void *cookie);
 
 #define	CONTAINS_BITS(set, bits)	((~(set) & (bits)) == 0)
 
@@ -264,6 +278,9 @@ void
 vm_map_startup(void)
 {
 	mtx_init(&map_sleep_mtx, "vm map sleep mutex", NULL, MTX_DEF);
+#ifdef SIX
+	mtx_init(&six_vmspaces_lock, "SIX vmspaces", NULL, MTX_DEF);
+#endif
 
 	/*
 	 * Disable the use of per-CPU buckets: map entry allocation is
@@ -330,6 +347,8 @@ vmspace_alloc(vm_offset_t min, vm_offset_t max, pmap_pinit_t pinit)
 	struct vmspace *vm;
 
 	vm = uma_zalloc(vmspace_zone, M_WAITOK);
+	vm->vm_six_scan_refs = 0;
+	vm->vm_six_registered = false;
 	KASSERT(vm->vm_map.pmap == NULL, ("vm_map.pmap must be NULL"));
 	if (!pinit(vmspace_pmap(vm))) {
 		uma_zfree(vmspace_zone, vm);
@@ -346,6 +365,12 @@ vmspace_alloc(vm_offset_t min, vm_offset_t max, pmap_pinit_t pinit)
 	vm->vm_taddr = 0;
 	vm->vm_daddr = 0;
 	vm->vm_maxsaddr = 0;
+#ifdef SIX
+	mtx_lock(&six_vmspaces_lock);
+	TAILQ_INSERT_TAIL(&six_vmspaces, vm, vm_six_link);
+	vm->vm_six_registered = true;
+	mtx_unlock(&six_vmspaces_lock);
+#endif
 	return (vm);
 }
 
@@ -369,6 +394,14 @@ vmspace_dofree(struct vmspace *vm)
 {
 
 	CTR1(KTR_VM, "vmspace_free: %p", vm);
+#ifdef SIX
+	mtx_lock(&six_vmspaces_lock);
+	if (vm->vm_six_registered) {
+		TAILQ_REMOVE(&six_vmspaces, vm, vm_six_link);
+		vm->vm_six_registered = false;
+	}
+	mtx_unlock(&six_vmspaces_lock);
+#endif
 
 	/*
 	 * Make sure any SysV shm is freed, it might not have been in
@@ -901,6 +934,8 @@ _vm_map_init(vm_map_t map, pmap_t pmap, vm_offset_t min, vm_offset_t max)
 {
 
 	map->header.eflags = MAP_ENTRY_HEADER;
+	map->header.remap_id = 0;
+	map->header.remap_offset = 0;
 	map->pmap = pmap;
 	map->header.end = min;
 	map->header.start = max;
@@ -987,6 +1022,8 @@ vm_map_entry_create(vm_map_t map)
 	KASSERT(new_entry != NULL,
 	    ("vm_map_entry_create: kernel resources exhausted"));
 	new_entry->six_resource_grant = NULL;
+	new_entry->remap_id = 0;
+	new_entry->remap_offset = 0;
 	return (new_entry);
 }
 
@@ -1435,6 +1472,8 @@ vm_map_entry_link(vm_map_t map, vm_map_entry_t entry)
 		vm_map_splay_findprev(root, &llist);
 		if ((root->eflags & MAP_ENTRY_STACK_GAP) == 0)
 			root->offset += entry->end - root->start;
+		if (root->remap_id != 0)
+			root->remap_offset += entry->end - root->start;
 		root->start = entry->end;
 		max_free_left = vm_map_splay_merge_pred(header, entry, llist);
 		max_free_right = root->max_free = vm_size_max(
@@ -1452,6 +1491,8 @@ vm_map_entry_link(vm_map_t map, vm_map_entry_t entry)
 		vm_map_splay_findnext(root, &rlist);
 		if ((entry->eflags & MAP_ENTRY_STACK_GAP) == 0)
 			entry->offset += entry->start - root->start;
+		if (entry->remap_id != 0)
+			entry->remap_offset += entry->start - root->start;
 		root->end = entry->start;
 		max_free_left = root->max_free = vm_size_max(
 		    vm_map_splay_merge_left(header, root, llist),
@@ -1487,6 +1528,7 @@ vm_map_entry_unlink(vm_map_t map, vm_map_entry_t entry,
 		rlist->start = root->start;
 		MPASS((rlist->eflags & MAP_ENTRY_STACK_GAP) == 0);
 		rlist->offset = root->offset;
+		rlist->remap_offset = root->remap_offset;
 	}
 	if (llist != header) {
 		root = llist;
@@ -1772,7 +1814,8 @@ vm_map_insert1(vm_map_t map, vm_object_t object, vm_ooffset_t offset,
 				vm_object_clear_flag(object, OBJ_ONEMAPPING);
 			VM_OBJECT_WUNLOCK(object);
 		}
-	} else if ((prev_entry->eflags & ~MAP_ENTRY_USER_WIRED) ==
+	} else if (prev_entry->remap_id == 0 &&
+	    (prev_entry->eflags & ~MAP_ENTRY_USER_WIRED) ==
 	    protoeflags &&
 	    (cow & (MAP_STACK_AREA | MAP_VN_EXEC)) == 0 &&
 	    prev_entry->end == start && (prev_entry->cred == cred ||
@@ -2005,13 +2048,27 @@ vm_map_fixed(vm_map_t map, vm_object_t object, vm_ooffset_t offset,
     vm_offset_t start, vm_size_t length, vm_prot_t prot,
     vm_prot_t max, int cow)
 {
+	int result;
+
+	vm_map_lock(map);
+	result = vm_map_fixed_locked(map, object, offset, start, length,
+	    prot, max, cow);
+	vm_map_unlock(map);
+	return (result);
+}
+
+int
+vm_map_fixed_locked(vm_map_t map, vm_object_t object, vm_ooffset_t offset,
+    vm_offset_t start, vm_size_t length, vm_prot_t prot,
+    vm_prot_t max, int cow)
+{
 	vm_offset_t end;
 	int result;
 
+	VM_MAP_ASSERT_LOCKED(map);
 	end = start + length;
 	KASSERT((cow & MAP_STACK_AREA) == 0 || object == NULL,
 	    ("vm_map_fixed: non-NULL backing object for stack"));
-	vm_map_lock(map);
 	VM_MAP_RANGE_CHECK(map, start, end);
 	if ((cow & MAP_CHECK_EXCL) == 0) {
 		result = vm_map_delete(map, start, end);
@@ -2026,7 +2083,6 @@ vm_map_fixed(vm_map_t map, vm_object_t object, vm_ooffset_t offset,
 		    prot, max, cow);
 	}
 out:
-	vm_map_unlock(map);
 	return (result);
 }
 
@@ -2174,12 +2230,31 @@ vm_map_find_six(vm_map_t map, vm_object_t object, vm_ooffset_t offset,
     int find_space, vm_prot_t prot, vm_prot_t max, int cow,
     struct six_resource_grant *grant)
 {
-	vm_map_entry_t entry;
 	int rv;
 
+	vm_map_lock(map);
+	rv = vm_map_find_six_locked(map, object, offset, addr, length,
+	    max_addr, find_space, prot, max, cow, grant);
+	vm_map_unlock(map);
+	return (rv);
+}
+
+int
+vm_map_find_six_locked(vm_map_t map, vm_object_t object, vm_ooffset_t offset,
+    vm_offset_t *addr, vm_size_t length, vm_offset_t max_addr,
+    int find_space, vm_prot_t prot, vm_prot_t max, int cow,
+    struct six_resource_grant *grant)
+{
+	vm_map_entry_t entry;
+	int allowed, rv;
+
+	VM_MAP_ASSERT_LOCKED(map);
 	if (grant == NULL)
 		return (KERN_INVALID_ARGUMENT);
-	vm_map_lock(map);
+	if (six_resource_grant_map_protection(grant, &allowed) != 0 ||
+	    (prot & ~allowed) != 0)
+		return (KERN_PROTECTION_FAILURE);
+	max &= allowed;
 	rv = vm_map_find_locked(map, object, offset, addr, length, max_addr,
 	    find_space, prot, max, cow | MAP_SIX_RESOURCE);
 	if (rv == KERN_SUCCESS) {
@@ -2194,7 +2269,6 @@ vm_map_find_six(vm_map_t map, vm_object_t object, vm_ooffset_t offset,
 			entry->six_resource_grant = grant;
 		}
 	}
-	vm_map_unlock(map);
 	return (rv);
 }
 #endif
@@ -2377,16 +2451,32 @@ vm_map_find_min(vm_map_t map, vm_object_t object, vm_ooffset_t offset,
     vm_offset_t max_addr, int find_space, vm_prot_t prot, vm_prot_t max,
     int cow)
 {
+	int rv;
+
+	vm_map_lock(map);
+	rv = vm_map_find_min_locked(map, object, offset, addr, length,
+	    default_addr, max_addr, find_space, prot, max, cow);
+	vm_map_unlock(map);
+	return (rv);
+}
+
+int
+vm_map_find_min_locked(vm_map_t map, vm_object_t object, vm_ooffset_t offset,
+    vm_offset_t *addr, vm_size_t length, vm_offset_t default_addr,
+    vm_offset_t max_addr, int find_space, vm_prot_t prot, vm_prot_t max,
+    int cow)
+{
 	vm_offset_t hint;
 	int rv;
 
+	VM_MAP_ASSERT_LOCKED(map);
 	hint = *addr;
 	if (hint == 0) {
 		cow |= MAP_NO_HINT;
 		*addr = hint = default_addr;
 	}
 	for (;;) {
-		rv = vm_map_find(map, object, offset, addr, length, max_addr,
+		rv = vm_map_find_locked(map, object, offset, addr, length, max_addr,
 		    find_space, prot, max, cow);
 		if (rv == KERN_SUCCESS || default_addr >= hint)
 			return (rv);
@@ -2401,16 +2491,32 @@ vm_map_find_min_six(vm_map_t map, vm_object_t object, vm_ooffset_t offset,
     vm_offset_t max_addr, int find_space, vm_prot_t prot, vm_prot_t max,
     int cow, struct six_resource_grant *grant)
 {
+	int rv;
+
+	vm_map_lock(map);
+	rv = vm_map_find_min_six_locked(map, object, offset, addr, length,
+	    default_addr, max_addr, find_space, prot, max, cow, grant);
+	vm_map_unlock(map);
+	return (rv);
+}
+
+int
+vm_map_find_min_six_locked(vm_map_t map, vm_object_t object, vm_ooffset_t offset,
+    vm_offset_t *addr, vm_size_t length, vm_offset_t default_addr,
+    vm_offset_t max_addr, int find_space, vm_prot_t prot, vm_prot_t max,
+    int cow, struct six_resource_grant *grant)
+{
 	vm_offset_t hint;
 	int rv;
 
+	VM_MAP_ASSERT_LOCKED(map);
 	hint = *addr;
 	if (hint == 0) {
 		cow |= MAP_NO_HINT;
 		*addr = hint = default_addr;
 	}
 	for (;;) {
-		rv = vm_map_find_six(map, object, offset, addr, length,
+		rv = vm_map_find_six_locked(map, object, offset, addr, length,
 		    max_addr, find_space, prot, max, cow, grant);
 		if (rv == KERN_SUCCESS || default_addr >= hint)
 			return (rv);
@@ -2436,6 +2542,10 @@ vm_map_mergeable_neighbors(vm_map_entry_t prev, vm_map_entry_t entry)
 	    ("vm_map_mergeable_neighbors: neither %p nor %p are mergeable",
 	    prev, entry));
 	return (prev->end == entry->start &&
+	    prev->remap_id == entry->remap_id &&
+	    (prev->remap_id == 0 ||
+	    (prev->end - prev->start <= (vm_ooffset_t)-1 - prev->remap_offset &&
+	    prev->remap_offset + prev->end - prev->start == entry->remap_offset)) &&
 	    prev->object.vm_object == entry->object.vm_object &&
 	    (prev->object.vm_object == NULL ||
 	    prev->offset + (prev->end - prev->start) == entry->offset) &&
@@ -2498,7 +2608,7 @@ vm_map_try_merge_entries(vm_map_t map, vm_map_entry_t prev_entry,
  *
  *	Allocate an object to back a map entry.
  */
-static inline void
+static inline int
 vm_map_entry_back(vm_map_t map, vm_map_entry_t entry)
 {
 	vm_object_t object;
@@ -2516,9 +2626,12 @@ vm_map_entry_back(vm_map_t map, vm_map_entry_t entry)
 #endif
 		object = vm_object_allocate_anon(atop(entry->end - entry->start),
 		    NULL, entry->cred);
+	if (object == NULL)
+		return (KERN_RESOURCE_SHORTAGE);
 	entry->object.vm_object = object;
 	entry->offset = 0;
 	entry->cred = NULL;
+	return (KERN_SUCCESS);
 }
 
 /*
@@ -2527,7 +2640,7 @@ vm_map_entry_back(vm_map_t map, vm_map_entry_t entry)
  *	If there is no object backing this entry, create one.  Otherwise, if
  *	the entry has cred, give it to the backing object.
  */
-static inline void
+static inline int
 vm_map_entry_charge_object(vm_map_t map, vm_map_entry_t entry)
 {
 	vm_object_t object;
@@ -2538,7 +2651,7 @@ vm_map_entry_charge_object(vm_map_t map, vm_map_entry_t entry)
 	object = entry->object.vm_object;
 	if (object == NULL && !vm_map_is_system(map) &&
 	    (entry->eflags & MAP_ENTRY_GUARD) == 0)
-		vm_map_entry_back(map, entry);
+		return (vm_map_entry_back(map, entry));
 	else if (object != NULL &&
 	    ((entry->eflags & MAP_ENTRY_NEEDS_COPY) == 0) &&
 	    entry->cred != NULL) {
@@ -2553,6 +2666,7 @@ vm_map_entry_charge_object(vm_map_t map, vm_map_entry_t entry)
 		VM_OBJECT_WUNLOCK(entry->object.vm_object);
 		entry->cred = NULL;
 	}
+	return (KERN_SUCCESS);
 }
 
 /*
@@ -2567,11 +2681,19 @@ vm_map_entry_clone(vm_map_t map, vm_map_entry_t entry)
 
 	VM_MAP_ASSERT_LOCKED(map);
 
+	if (!vm_map_is_system(map) && entry->inheritance != VM_INHERIT_SHARE &&
+	    (entry->eflags & MAP_ENTRY_COW) != 0 && entry->remap_id == 0) {
+		entry->remap_id = vm_map_remap_next_id();
+		if (entry->remap_id == 0)
+			return (NULL);
+		entry->remap_offset = 0;
+	}
 	/*
 	 * Create a backing object now, if none exists, so that more individual
 	 * objects won't be created after the map entry is split.
 	 */
-	vm_map_entry_charge_object(map, entry);
+	if (vm_map_entry_charge_object(map, entry) != KERN_SUCCESS)
+		return (NULL);
 
 	/* Clone the entry. */
 	new_entry = vm_map_entry_create(map);
@@ -2627,6 +2749,8 @@ vm_map_clip_start(vm_map_t map, vm_map_entry_t entry, vm_offset_t startaddr)
 	}
 
 	new_entry = vm_map_entry_clone(map, entry);
+	if (new_entry == NULL)
+		return (KERN_RESOURCE_SHORTAGE);
 
 	/*
 	 * Split off the front portion.  Insert the new entry BEFORE this one,
@@ -2700,6 +2824,8 @@ vm_map_clip_end(vm_map_t map, vm_map_entry_t entry, vm_offset_t endaddr)
 	}
 
 	new_entry = vm_map_entry_clone(map, entry);
+	if (new_entry == NULL)
+		return (KERN_RESOURCE_SHORTAGE);
 
 	/*
 	 * Split off the back portion.  Insert the new entry AFTER this one,
@@ -2709,6 +2835,1237 @@ vm_map_clip_end(vm_map_t map, vm_map_entry_t entry, vm_offset_t endaddr)
 	vm_map_entry_link(map, new_entry);
 
 	return (KERN_SUCCESS);
+}
+
+/* A non-NULL anonymous output also retains the terminal anonymous object. */
+static int
+vm_map_remap_backing(vm_map_entry_t entry, vm_object_t *content,
+    vm_ooffset_t *offset, bool *anonymous)
+{
+	vm_object_t object, next;
+
+	*content = NULL;
+	if (anonymous != NULL)
+		*anonymous = true;
+	*offset = entry->offset;
+	object = entry->object.vm_object;
+	vm_object_reference(object);
+	while (object != NULL) {
+		VM_OBJECT_RLOCK(object);
+		if ((object->flags & OBJ_ANON) == 0) {
+			if (object->type != OBJT_VNODE &&
+			    (object->flags & OBJ_SWAP) == 0) {
+				VM_OBJECT_RUNLOCK(object);
+				vm_object_deallocate(object);
+				return (EOPNOTSUPP);
+			}
+			VM_OBJECT_RUNLOCK(object);
+			*content = object;
+			if (anonymous != NULL)
+				*anonymous = false;
+			return (0);
+		}
+		next = object->backing_object;
+		if (next == NULL && anonymous != NULL) {
+			VM_OBJECT_RUNLOCK(object);
+			*content = object;
+			return (0);
+		}
+		if (next != NULL) {
+			if (object->backing_object_offset >
+			    (vm_ooffset_t)-1 - *offset) {
+				VM_OBJECT_RUNLOCK(object);
+				vm_object_deallocate(object);
+				return (EINVAL);
+			}
+			*offset += object->backing_object_offset;
+			vm_object_reference(next);
+		}
+		VM_OBJECT_RUNLOCK(object);
+		vm_object_deallocate(object);
+		object = next;
+	}
+	return (0);
+}
+
+static bool
+vm_map_remap_same_backing(vm_map_entry_t first, vm_map_entry_t next)
+{
+	vm_object_t first_object, next_object;
+	vm_ooffset_t first_offset, next_offset;
+	bool first_anon, next_anon, first_copy, next_copy, same, same_lineage;
+	int error;
+
+	next_object = NULL;
+	error = vm_map_remap_backing(first, &first_object, &first_offset,
+	    &first_anon);
+	if (error == 0)
+		error = vm_map_remap_backing(next, &next_object, &next_offset,
+		    &next_anon);
+	same = error == 0 && first_object != NULL &&
+	    first_object == next_object &&
+	    (next->start - first->start <= (vm_ooffset_t)-1 - first_offset &&
+	    next_offset == first_offset + next->start - first->start);
+	same_lineage = first->remap_id != 0 &&
+	    first->remap_id == next->remap_id &&
+	    next->start - first->start <= (vm_ooffset_t)-1 - first->remap_offset &&
+	    next->remap_offset == first->remap_offset + next->start - first->start;
+	if (first->remap_id != 0 && first->remap_id == next->remap_id &&
+	    !same_lineage)
+		same = false;
+	if (same && !first_anon && !next_anon &&
+	    first->inheritance != VM_INHERIT_SHARE) {
+		VM_OBJECT_RLOCK(first->object.vm_object);
+		first_copy = (first->object.vm_object->flags & OBJ_ANON) != 0;
+		VM_OBJECT_RUNLOCK(first->object.vm_object);
+		VM_OBJECT_RLOCK(next->object.vm_object);
+		next_copy = (next->object.vm_object->flags & OBJ_ANON) != 0;
+		VM_OBJECT_RUNLOCK(next->object.vm_object);
+		/* Independent private copies do not become one file mapping. */
+		if (first_copy && next_copy)
+			same = first->object.vm_object == next->object.vm_object ||
+			    same_lineage;
+	}
+	/* A private anonymous growth tail can have its own backing object. */
+	if (error == 0 && first_anon && next_anon && same_lineage)
+		same = true;
+	vm_object_deallocate(first_object);
+	vm_object_deallocate(next_object);
+	return (same);
+}
+
+static uint64_t
+vm_map_remap_next_id(void)
+{
+	uint64_t id;
+
+	id = atomic_load_acq_64(&vm_map_remap_id);
+	while (id != UINT64_MAX) {
+		if (atomic_fcmpset_64(&vm_map_remap_id, &id, id + 1))
+			return (id + 1);
+	}
+	return (0);
+}
+
+/* Remap inherits entry wiring, not the process's mmap defaults. */
+static int
+vm_map_remap_racct_check(vm_map_t map, vm_size_t size)
+{
+	struct thread *td;
+	int error;
+
+	VM_MAP_ASSERT_LOCKED(map);
+	td = curthread;
+	RACCT_PROC_LOCK(td->td_proc);
+	if (size > (vm_size_t)-1 - map->size ||
+	    map->size + size > lim_cur(td, RLIMIT_VMEM))
+		error = ENOMEM;
+	else if (racct_set(td->td_proc, RACCT_VMEM, map->size + size) != 0)
+		error = ENOMEM;
+	else
+		error = 0;
+	RACCT_PROC_UNLOCK(td->td_proc);
+	return (error);
+}
+
+static int
+vm_map_remap_memlock_check(vm_map_t map, vm_size_t size, bool reserve)
+{
+	struct thread *td;
+	vm_size_t wired;
+	int error;
+
+	VM_MAP_ASSERT_LOCKED(map);
+	td = curthread;
+	wired = vm_map_wired_size(map);
+	RACCT_PROC_LOCK(td->td_proc);
+	if (size > (vm_size_t)-1 - wired)
+		error = ENOMEM;
+	else if (wired + size > lim_cur(td, RLIMIT_MEMLOCK))
+		error = EAGAIN;
+	else if (reserve &&
+	    racct_set(td->td_proc, RACCT_MEMLOCK, wired + size) != 0)
+		error = ENOMEM;
+	else
+		error = 0;
+	RACCT_PROC_UNLOCK(td->td_proc);
+	return (error);
+}
+
+/* Pin complete entries; another thread may clip them while faults run. */
+static void
+vm_map_remap_pin_locked(vm_map_t map, vm_offset_t start, vm_offset_t end,
+    bool pin)
+{
+	vm_map_entry_t entry;
+	bool wake;
+
+	VM_MAP_ASSERT_LOCKED(map);
+	if (!vm_map_lookup_entry(map, start, &entry))
+		panic("%s: source disappeared", __func__);
+	wake = false;
+	for (; entry->start < end; entry = vm_map_entry_succ(entry)) {
+		if (pin) {
+			KASSERT((entry->eflags & MAP_ENTRY_IN_TRANSITION) == 0 &&
+			    entry->wiring_thread == NULL,
+			    ("%s: source already owned", __func__));
+			entry->eflags |= MAP_ENTRY_IN_TRANSITION;
+			entry->wiring_thread = curthread;
+		} else {
+			KASSERT((entry->eflags & MAP_ENTRY_IN_TRANSITION) != 0 &&
+			    entry->wiring_thread == curthread,
+			    ("%s: source ownership lost", __func__));
+			if ((entry->eflags & MAP_ENTRY_NEEDS_WAKEUP) != 0)
+				wake = true;
+			entry->eflags &= ~(MAP_ENTRY_IN_TRANSITION |
+			    MAP_ENTRY_NEEDS_WAKEUP);
+			entry->wiring_thread = NULL;
+		}
+	}
+	if (wake)
+		vm_map_wakeup(map);
+}
+
+/* Abort new mappings without removing pre-existing MD range policy. */
+static void
+vm_map_remap_abort_locked(vm_map_t map, vm_offset_t start, vm_offset_t end)
+{
+	vm_map_entry_t entry, next;
+
+	VM_MAP_ASSERT_LOCKED(map);
+	if (!vm_map_lookup_entry(map, start, &entry))
+		panic("%s: new mapping disappeared", __func__);
+	for (; entry->start < end; entry = next) {
+		KASSERT(entry->start >= start && entry->end <= end &&
+		    (entry->eflags & MAP_ENTRY_IN_TRANSITION) == 0 &&
+		    vm_map_entry_system_wired_count(entry) == 0,
+		    ("%s: invalid new mapping", __func__));
+		next = vm_map_entry_succ(entry);
+		if (entry->wired_count != 0)
+			vm_map_entry_unwire(map, entry);
+		pmap_remove(map->pmap, entry->start, entry->end);
+		vm_map_entry_delete(map, entry);
+	}
+}
+
+/* Returns errno; the source translations remain usable on failure. */
+static int
+vm_map_grow_locked(vm_map_t map, vm_offset_t start, vm_size_t old_size,
+    vm_size_t new_size, vm_offset_t policy_source __unused, bool reserved,
+    void **pmap_remap)
+{
+	vm_map_entry_t entry, first, scan, tail;
+	vm_object_t object, content;
+	struct ucred *cred;
+	vm_offset_t old_end, new_end, pin_start, lineage_start;
+	vm_size_t delta;
+	vm_ooffset_t offset, remap_offset;
+	uint64_t remap_id;
+	int error, rv;
+	bool shared, wired, wire_reserved;
+#ifdef PMAP_MAP_REMAP
+	void *fresh;
+#endif
+
+	VM_MAP_ASSERT_LOCKED(map);
+	if (map != &curthread->td_proc->p_vmspace->vm_map ||
+	    ((start | old_size | new_size) & PAGE_MASK) != 0 ||
+	    old_size == 0 || new_size <= old_size)
+		return (EINVAL);
+	if (start < vm_map_min(map) || start >= vm_map_max(map) ||
+	    old_size > vm_map_max(map) - start)
+		return (EFAULT);
+	if (new_size > vm_map_max(map) - start)
+		return (ENOMEM);
+	old_end = start + old_size;
+	new_end = start + new_size;
+	if (!vm_map_range_valid(map, start, new_end))
+		return (EINVAL);
+	delta = new_size - old_size;
+	wire_reserved = false;
+	if (!vm_map_lookup_entry(map, old_end - 1, &entry) ||
+	    old_end > entry->end) {
+		error = EFAULT;
+		goto out;
+	}
+	if ((entry->eflags & MAP_ENTRY_IN_TRANSITION) != 0) {
+		error = EAGAIN;
+		goto out;
+	}
+	if (entry->six_resource_grant != NULL ||
+	    (entry->eflags & MAP_ENTRY_SIX_RESOURCE) != 0) {
+		error = EACCES;
+		goto out;
+	}
+	if ((entry->eflags & (MAP_ENTRY_IS_SUB_MAP | MAP_ENTRY_NOFAULT |
+	    MAP_ENTRY_GUARD | MAP_ENTRY_STACK_GAP | MAP_ENTRY_GROWS_DOWN |
+	    MAP_ENTRY_SPLIT_BOUNDARY_MASK)) != 0 ||
+	    vm_map_entry_system_wired_count(entry) != 0) {
+		error = EOPNOTSUPP;
+		goto out;
+	}
+	if (old_end != entry->end ||
+	    vm_map_entry_succ(entry)->start < new_end) {
+		error = ENOMEM;
+		goto out;
+	}
+	if ((map->flags & MAP_WXORX) != 0 &&
+	    (entry->protection & (VM_PROT_WRITE | VM_PROT_EXECUTE)) ==
+	    (VM_PROT_WRITE | VM_PROT_EXECUTE)) {
+		error = EACCES;
+		goto out;
+	}
+	shared = entry->inheritance == VM_INHERIT_SHARE;
+	wired = vm_map_entry_user_locked(entry);
+	if (shared) {
+		rv = vm_map_entry_charge_object(map, entry);
+		if (rv != KERN_SUCCESS) {
+			error = vm_mmap_to_errno(rv);
+			goto out;
+		}
+	}
+	object = entry->object.vm_object;
+	cred = entry->cred;
+	content = NULL;
+	if (shared) {
+		VM_OBJECT_RLOCK(object);
+		if ((object->flags & (OBJ_ANON | OBJ_SWAP)) == 0 &&
+		    object->type != OBJT_VNODE) {
+			VM_OBJECT_RUNLOCK(object);
+			return (EOPNOTSUPP);
+		}
+		VM_OBJECT_RUNLOCK(object);
+		offset = entry->offset;
+	} else {
+		error = vm_map_remap_backing(entry, &content, &offset, NULL);
+		if (error != 0)
+			return (error);
+	}
+	if (entry->end - entry->start > (vm_ooffset_t)-1 - offset ||
+	    delta > (vm_ooffset_t)-1 - offset - (entry->end - entry->start)) {
+		vm_object_deallocate(content);
+		return (EINVAL);
+	}
+	offset += entry->end - entry->start;
+	if (object != NULL) {
+		VM_OBJECT_RLOCK(object);
+		if (!shared && cred == NULL && (object->flags & OBJ_ANON) != 0)
+			cred = object->cred;
+		if (cred != NULL)
+			crhold(cred);
+		VM_OBJECT_RUNLOCK(object);
+	} else if (cred != NULL)
+		crhold(cred);
+	error = vm_map_remap_racct_check(map, delta);
+	if (error != 0)
+		goto release_cred;
+	if (wired && !reserved) {
+		error = vm_map_remap_memlock_check(map, delta, true);
+		if (error != 0)
+			goto reset_racct;
+		wire_reserved = true;
+	}
+	if (cred != NULL && !swap_reserve_by_cred(delta, cred)) {
+		error = ENOMEM;
+		goto reset_racct;
+	}
+	if (!wired && (shared || (content != NULL && object == content))) {
+		/* A longer mapping must not enlarge its file or shared object. */
+		if ((entry->eflags & MAP_ENTRY_WRITECNT) != 0)
+			vm_pager_update_writecount(object, old_end, new_end);
+		vm_map_entry_resize(map, entry, delta);
+	} else if (!wired && content == NULL &&
+	    (entry->eflags & MAP_ENTRY_NEEDS_COPY) == 0 &&
+	    vm_object_coalesce(object, entry->offset,
+	    entry->end - entry->start, delta,
+	    (cred == NULL ? OBJCO_NO_CHARGE : OBJCO_CHARGED) | OBJCO_NO_REMOVE)) {
+		vm_map_entry_resize(map, entry, delta);
+	} else {
+		/* Shadows keep old private pages; the tail uses original content. */
+		if (!vm_map_lookup_entry(map, start, &scan)) {
+			if (cred != NULL)
+				swap_release_by_cred(delta, cred);
+			error = EFAULT;
+			goto reset_racct;
+		}
+		lineage_start = scan->start;
+		first = scan;
+		remap_offset = scan->remap_offset;
+		remap_id = scan->remap_id;
+		for (; remap_id != 0 && scan->start < old_end;
+		    scan = vm_map_entry_succ(scan)) {
+			if (scan->remap_id != remap_id ||
+			    scan->start - lineage_start >
+			    (vm_ooffset_t)-1 - remap_offset ||
+			    scan->remap_offset !=
+			    remap_offset + scan->start - lineage_start)
+				remap_id = 0;
+		}
+		if (remap_id == 0) {
+			remap_id = vm_map_remap_next_id();
+			remap_offset = 0;
+		}
+		if (remap_id == 0 ||
+		    new_end - lineage_start > (vm_ooffset_t)-1 - remap_offset) {
+			if (cred != NULL)
+				swap_release_by_cred(delta, cred);
+			error = EOVERFLOW;
+			goto reset_racct;
+		}
+		for (scan = first; scan->start < old_end;
+		    scan = vm_map_entry_succ(scan)) {
+			scan->remap_id = remap_id;
+			scan->remap_offset = remap_offset + scan->start - lineage_start;
+		}
+		tail = vm_map_entry_create(map);
+		*tail = *entry;
+		tail->remap_offset = remap_offset + old_end - lineage_start;
+		tail->start = old_end;
+		tail->end = new_end;
+		tail->object.vm_object = content;
+		tail->offset = content == NULL ? 0 : offset;
+		tail->next_read = old_end;
+		tail->wired_count = 0;
+		tail->wiring_thread = NULL;
+		tail->eflags &= ~(MAP_ENTRY_USER_WIRED | MAP_ENTRY_LINUX_LOCKED |
+		    MAP_ENTRY_IN_TRANSITION | MAP_ENTRY_NEEDS_WAKEUP |
+		    MAP_ENTRY_WIRE_SKIPPED);
+		if (shared) {
+			vm_object_reference(object);
+			tail->object.vm_object = object;
+			tail->offset = offset;
+		} else if (content == NULL)
+			tail->eflags &= ~(MAP_ENTRY_COW | MAP_ENTRY_NEEDS_COPY);
+		else
+			tail->eflags |= MAP_ENTRY_COW | MAP_ENTRY_NEEDS_COPY;
+		if (tail->object.vm_object != NULL) {
+			vm_map_entry_set_vnode_text(tail, true);
+			if ((tail->eflags & MAP_ENTRY_WRITECNT) != 0)
+				vm_pager_update_writecount(tail->object.vm_object,
+				    old_end, new_end);
+		}
+		content = NULL;
+		tail->cred = cred;
+		cred = NULL;
+		vm_map_entry_link(map, tail);
+	}
+	map->size += delta;
+	if (wired) {
+		if (!vm_map_lookup_entry(map, start, &scan))
+			panic("%s: source disappeared", __func__);
+		pin_start = scan->start;
+		vm_map_remap_pin_locked(map, pin_start, old_end, true);
+		rv = vm_map_wire_remap_locked(map, old_end, new_end, *pmap_remap);
+		error = rv == KERN_SUCCESS ? 0 :
+		    (rv == KERN_PROTECTION_FAILURE ? EACCES : ENOMEM);
+#ifdef PMAP_MAP_REMAP
+		if (error == 0) {
+			/* Preserve unrelated metadata changes made during faults. */
+			error = pmap_map_remap_prepare(map->pmap, policy_source,
+			    old_size, start, new_size, false, &fresh);
+			if (error == 0) {
+				pmap_map_remap_abort(*pmap_remap);
+				*pmap_remap = fresh;
+			}
+		}
+#endif
+		vm_map_remap_pin_locked(map, pin_start, old_end, false);
+		if (error != 0) {
+			vm_map_remap_abort_locked(map, old_end, new_end);
+			goto reset_racct;
+		}
+		if (wire_reserved) {
+			RACCT_PROC_LOCK(curthread->td_proc);
+			racct_set_force(curthread->td_proc, RACCT_MEMLOCK,
+			    vm_map_wired_size(map));
+			RACCT_PROC_UNLOCK(curthread->td_proc);
+		}
+	}
+	error = 0;
+	goto release_cred;
+
+reset_racct:
+	RACCT_PROC_LOCK(curthread->td_proc);
+	racct_set_force(curthread->td_proc, RACCT_VMEM, map->size);
+	if (wire_reserved)
+		racct_set_force(curthread->td_proc, RACCT_MEMLOCK,
+		    vm_map_wired_size(map));
+	RACCT_PROC_UNLOCK(curthread->td_proc);
+release_cred:
+	if (cred != NULL)
+		crfree(cred);
+	vm_object_deallocate(content);
+out:
+	return (error);
+}
+
+struct vm_map_remap_entry {
+	vm_map_entry_t entry;
+	struct vm_map_remap_entry *next;
+};
+
+static void
+vm_map_remap_keep_discard(struct vm_map_remap_entry *pending)
+{
+	struct vm_map_remap_entry *next;
+	vm_map_entry_t entry;
+
+	for (; pending != NULL; pending = next) {
+		next = pending->next;
+		entry = pending->entry;
+		if (entry->cred != NULL) {
+			swap_release_by_cred(entry->end - entry->start, entry->cred);
+			crfree(entry->cred);
+		}
+		if ((entry->eflags & MAP_ENTRY_WRITECNT) != 0)
+			vm_pager_release_writecount(entry->object.vm_object,
+			    entry->offset, entry->offset + entry->end - entry->start);
+		vm_map_entry_set_vnode_text(entry, false);
+		vm_map_entry_deallocate(entry, FALSE);
+		free(pending, M_TEMP);
+	}
+}
+
+/* Prepare the mappings that refault after their contents have moved. */
+static int
+vm_map_remap_keep_prepare(vm_map_t map, vm_offset_t start, vm_size_t size,
+    struct vm_map_remap_entry **pending)
+{
+	struct vm_map_remap_entry *node;
+	vm_map_entry_t entry, replacement;
+	vm_object_t object, content;
+	struct ucred *cred;
+	vm_ooffset_t offset;
+	vm_size_t length;
+	uint64_t remap_id;
+	int error;
+	bool shared;
+
+	VM_MAP_ASSERT_LOCKED(map);
+	if (!vm_map_lookup_entry(map, start, &entry))
+		return (EFAULT);
+	remap_id = vm_map_remap_next_id();
+	if (remap_id == 0)
+		return (EOVERFLOW);
+	MPASS(entry->start == start);
+	for (; entry->start < start + size; entry = vm_map_entry_succ(entry)) {
+		MPASS(entry->end <= start + size);
+		length = entry->end - entry->start;
+		shared = entry->inheritance == VM_INHERIT_SHARE;
+		node = malloc(sizeof(*node), M_TEMP, M_NOWAIT);
+		if (node == NULL)
+			return (ENOMEM);
+		content = NULL;
+		if (shared) {
+			error = vm_mmap_to_errno(vm_map_entry_charge_object(map,
+			    entry));
+			if (error != 0) {
+				free(node, M_TEMP);
+				return (error);
+			}
+			content = entry->object.vm_object;
+			VM_OBJECT_WLOCK(content);
+			vm_object_clear_flag(content, OBJ_ONEMAPPING);
+			VM_OBJECT_WUNLOCK(content);
+			vm_object_reference(content);
+			offset = entry->offset;
+		} else {
+			error = vm_map_remap_backing(entry, &content, &offset, NULL);
+			if (error != 0) {
+				free(node, M_TEMP);
+				return (error);
+			}
+			if (content == NULL)
+				offset = 0;
+		}
+		if (length > (vm_ooffset_t)-1 - offset) {
+			vm_object_deallocate(content);
+			free(node, M_TEMP);
+			return (EINVAL);
+		}
+		cred = NULL;
+		if (!shared) {
+			cred = entry->cred;
+			object = entry->object.vm_object;
+			if (object != NULL) {
+				VM_OBJECT_RLOCK(object);
+				if (cred == NULL && (object->flags & OBJ_ANON) != 0)
+					cred = object->cred;
+				if (cred != NULL)
+					crhold(cred);
+				VM_OBJECT_RUNLOCK(object);
+			} else if (cred != NULL)
+				crhold(cred);
+			if (cred == NULL && (entry->protection & VM_PROT_WRITE) != 0) {
+				cred = curthread->td_ucred;
+				crhold(cred);
+			}
+		} else if (entry->cred != NULL) {
+			cred = entry->cred;
+			crhold(cred);
+		}
+		if (cred != NULL && !swap_reserve_by_cred(length, cred)) {
+			crfree(cred);
+			vm_object_deallocate(content);
+			free(node, M_TEMP);
+			return (ENOMEM);
+		}
+		replacement = vm_map_entry_create(map);
+		*replacement = *entry;
+		replacement->remap_id = remap_id;
+		replacement->remap_offset = entry->start - start;
+		replacement->object.vm_object = content;
+		replacement->offset = offset;
+		replacement->cred = cred;
+		replacement->wired_count = 0;
+		replacement->wiring_thread = NULL;
+		replacement->next_read = replacement->start;
+		replacement->eflags &= ~(MAP_ENTRY_USER_WIRED |
+		    MAP_ENTRY_LINUX_LOCKED | MAP_ENTRY_WIRE_SKIPPED |
+		    MAP_ENTRY_IN_TRANSITION | MAP_ENTRY_NEEDS_WAKEUP);
+		if (!shared) {
+			if (content == NULL)
+				replacement->eflags &= ~(MAP_ENTRY_COW |
+				    MAP_ENTRY_NEEDS_COPY | MAP_ENTRY_VN_EXEC |
+				    MAP_ENTRY_WRITECNT);
+			else
+				replacement->eflags |= MAP_ENTRY_COW | MAP_ENTRY_NEEDS_COPY;
+		}
+		vm_map_entry_set_vnode_text(replacement, true);
+		if ((replacement->eflags & MAP_ENTRY_WRITECNT) != 0)
+			vm_pager_update_writecount(content, offset, offset + length);
+		node->entry = replacement;
+		node->next = *pending;
+		*pending = node;
+	}
+	return (0);
+}
+
+static void
+vm_map_remap_relocate_locked(vm_map_t map, vm_offset_t start,
+    vm_size_t size, vm_offset_t destination)
+{
+	vm_map_entry_t entry, next;
+	vm_offset_t end;
+	vm_size_t length;
+
+	VM_MAP_ASSERT_LOCKED(map);
+	end = start + size;
+	if (!vm_map_lookup_entry(map, start, &entry) || entry->start != start)
+		panic("%s: source not clipped", __func__);
+	for (; entry->start < end; entry = next) {
+		KASSERT(entry->end <= end,
+		    ("%s: source end not clipped", __func__));
+		next = vm_map_entry_succ(entry);
+		length = entry->end - entry->start;
+		vm_map_entry_unlink(map, entry, UNLINK_MERGE_NONE);
+		entry->start = destination + (entry->start - start);
+		entry->end = entry->start + length;
+		entry->next_read = entry->start;
+		vm_map_entry_link(map, entry);
+	}
+}
+
+static int
+vm_map_remap_wire_locked(vm_map_t map, vm_offset_t start, vm_size_t size,
+    vm_offset_t destination, void *cookie __unused)
+{
+	vm_map_entry_t entry;
+	vm_page_t m;
+	vm_offset_t addr, limit;
+	vm_prot_t prot;
+	int error, rv;
+
+	VM_MAP_ASSERT_LOCKED(map);
+	if (!vm_map_lookup_entry(map, start, &entry))
+		return (EFAULT);
+	for (; entry->start < start + size; entry = vm_map_entry_succ(entry)) {
+		if (entry->wired_count == 0)
+			continue;
+		prot = entry->protection;
+		if ((entry->eflags & MAP_ENTRY_COW) != 0)
+			prot &= ~VM_PROT_WRITE;
+		limit = MIN(entry->end, start + size);
+		for (addr = MAX(entry->start, start); addr < limit; addr += PAGE_SIZE) {
+			m = pmap_extract_and_hold(map->pmap, addr, VM_PROT_NONE);
+			if (m == NULL) {
+				error = EAGAIN;
+				goto fail;
+			}
+			if ((m->oflags & VPO_UNMANAGED) != 0 ||
+			    (m->flags & PG_FICTITIOUS) != 0) {
+				error = EOPNOTSUPP;
+			} else if (!vm_page_trysbusy(m)) {
+				error = EAGAIN;
+			} else {
+#ifdef PMAP_MAP_REMAP
+				rv = pmap_map_remap_enter(map->pmap,
+				    destination + addr - start, m, prot, cookie);
+#else
+				rv = pmap_enter(map->pmap, destination + addr - start,
+				    m, prot, PMAP_ENTER_NOSLEEP | PMAP_ENTER_WIRED, 0);
+#endif
+				vm_page_sunbusy(m);
+				error = rv == KERN_RESOURCE_SHORTAGE ? ENOMEM :
+				    vm_mmap_to_errno(rv);
+			}
+			/* Drop only the extract reference, not the entry's wiring. */
+			vm_page_unwire(m, PQ_ACTIVE);
+			if (error != 0)
+				goto fail;
+		}
+	}
+	return (0);
+fail:
+	pmap_remove(map->pmap, destination, destination + size);
+	return (error);
+}
+
+/* Keep the old address unavailable until growth can no longer roll back. */
+static void
+vm_map_remap_reserve_source_locked(vm_map_t map, vm_offset_t start,
+    vm_size_t size, vm_offset_t destination)
+{
+	vm_map_entry_t entry, reservation;
+
+	VM_MAP_ASSERT_LOCKED(map);
+	if (!vm_map_lookup_entry(map, destination, &entry))
+		panic("%s: destination disappeared", __func__);
+	reservation = vm_map_entry_create(map);
+	*reservation = *entry;
+	reservation->start = start;
+	reservation->end = start + size;
+	reservation->next_read = start;
+	reservation->object.vm_object = NULL;
+	reservation->offset = 0;
+	reservation->remap_id = 0;
+	reservation->remap_offset = 0;
+	reservation->cred = NULL;
+	reservation->six_resource_grant = NULL;
+	reservation->wired_count = 0;
+	reservation->wiring_thread = curthread;
+	reservation->eflags = MAP_ENTRY_GUARD | MAP_ENTRY_IN_TRANSITION;
+	reservation->protection = reservation->max_protection = VM_PROT_NONE;
+	reservation->inheritance = VM_INHERIT_NONE;
+	vm_map_entry_link(map, reservation);
+}
+
+static void
+vm_map_remap_release_source_locked(vm_map_t map, vm_offset_t start,
+    vm_size_t size)
+{
+	vm_map_entry_t entry, next;
+	vm_offset_t end;
+	bool wake;
+
+	VM_MAP_ASSERT_LOCKED(map);
+	end = start + size;
+	if (!vm_map_lookup_entry(map, start, &entry))
+		panic("%s: reservation disappeared", __func__);
+	wake = false;
+	for (; entry->start < end; entry = next) {
+		KASSERT(entry->start >= start && entry->end <= end &&
+		    (entry->eflags & (MAP_ENTRY_GUARD | MAP_ENTRY_IN_TRANSITION)) ==
+		    (MAP_ENTRY_GUARD | MAP_ENTRY_IN_TRANSITION) &&
+		    entry->wiring_thread == curthread && entry->wired_count == 0,
+		    ("%s: invalid reservation", __func__));
+		next = vm_map_entry_succ(entry);
+		if ((entry->eflags & MAP_ENTRY_NEEDS_WAKEUP) != 0)
+			wake = true;
+		vm_map_entry_delete(map, entry);
+	}
+	if (wake)
+		vm_map_wakeup(map);
+}
+
+static int
+vm_map_remap_check_delete_locked(vm_map_t map, vm_offset_t start,
+    vm_offset_t end, vm_size_t *removed)
+{
+	vm_map_entry_t entry;
+
+	VM_MAP_ASSERT_LOCKED(map);
+	*removed = 0;
+	if (!vm_map_check_boundary(map, start, end))
+		return (EINVAL);
+	if (!vm_map_lookup_entry(map, start, &entry))
+		entry = vm_map_entry_succ(entry);
+	for (; entry->start < end; entry = vm_map_entry_succ(entry)) {
+		if (entry->six_resource_grant != NULL ||
+		    (entry->eflags & MAP_ENTRY_SIX_RESOURCE) != 0)
+			return (EACCES);
+		if ((entry->eflags & MAP_ENTRY_IN_TRANSITION) != 0 ||
+		    vm_map_entry_system_wired_count(entry) != 0) {
+			entry->eflags |= MAP_ENTRY_NEEDS_WAKEUP;
+			return (EAGAIN);
+		}
+		if ((entry->eflags & MAP_ENTRY_GUARD) == 0)
+			*removed += MIN(entry->end, end) - MAX(entry->start, start);
+	}
+	return (0);
+}
+
+/*
+ * Relocate entries rather than copying their contents.  Keep the source
+ * pmap intact until all fallible growth work has succeeded.
+ */
+int
+vm_map_remap(vm_map_t map, vm_offset_t start, vm_size_t old_size,
+    vm_size_t new_size, vm_offset_t *destination, bool maymove, bool fixed,
+    bool keep_source)
+{
+	struct vm_map_remap_entry *pending, *next;
+	vm_map_entry_t entry, scan, clone, last;
+	vm_object_t content;
+	vm_ooffset_t offset;
+	vm_offset_t old_end, source_end, new_start, new_end, cursor, pin_start;
+	vm_size_t source_size, copy_size, removed, source_removed, tail_removed;
+	vm_size_t final_size, slack;
+	vm_size_t wired_before;
+	int error, gap, rv;
+	bool duplicate, wired, try_inplace, wire_reserved;
+	bool fixed_deleted, reset_accounting;
+	void *pmap_remap;
+#ifdef PMAP_MAP_REMAP
+	void *fresh;
+#endif
+
+	if (map != &curthread->td_proc->p_vmspace->vm_map ||
+	    ((start | old_size | new_size) & PAGE_MASK) != 0 ||
+	    (keep_source && (!maymove || old_size != new_size)) ||
+	    new_size == 0 || ((fixed || keep_source) && (!maymove ||
+	    (*destination & PAGE_MASK) != 0)))
+		return (EINVAL);
+	duplicate = old_size == 0;
+	if (duplicate && !maymove)
+		return (EINVAL);
+	if (!fixed && !duplicate && !keep_source && new_size == old_size) {
+		*destination = start;
+		return (0);
+	}
+	source_size = duplicate ? 0 : (fixed ? MIN(old_size, new_size) : old_size);
+	if (start < vm_map_min(map) || start >= vm_map_max(map) ||
+	    old_size > vm_map_max(map) - start)
+		return (!fixed && !duplicate && new_size < old_size ?
+		    EINVAL : EFAULT);
+	old_end = start + old_size;
+	if ((fixed || keep_source) && (!vm_map_range_valid(map, *destination,
+	    *destination + new_size) ||
+	    (*destination < old_end && start < *destination + new_size)))
+		return (EINVAL);
+	pending = NULL;
+	pmap_remap = NULL;
+	try_inplace = true;
+	wire_reserved = false;
+	fixed_deleted = reset_accounting = false;
+	vm_map_lock(map);
+again:
+	vm_map_wait_busy(map);
+	wired_before = vm_map_wired_size(map);
+	if (fixed) {
+		/* FIXED removes the destination before source or quota checks. */
+		new_start = *destination;
+		new_end = new_start + new_size;
+		error = vm_map_remap_check_delete_locked(map, new_start, new_end,
+		    &removed);
+		if (error == EAGAIN) {
+			(void)vm_map_unlock_and_wait(map, 0);
+			vm_map_lock(map);
+			goto again;
+		}
+		if (error != 0)
+			goto out;
+		if (!vm_map_lookup_entry(map, new_start, &scan))
+			scan = vm_map_entry_succ(scan);
+		for (; scan->start < new_end; scan = vm_map_entry_succ(scan)) {
+			if ((scan->eflags & (MAP_ENTRY_IS_SUB_MAP | MAP_ENTRY_GUARD |
+			    MAP_ENTRY_STACK_GAP | MAP_ENTRY_SPLIT_BOUNDARY_MASK)) != 0) {
+				error = EOPNOTSUPP;
+				goto out;
+			}
+		}
+		/* Replacement can clip the same shared entry used by an alias. */
+		if (duplicate && vm_map_lookup_entry(map, start, &entry) &&
+		    entry->start < new_end && new_start < entry->end &&
+		    entry->inheritance == VM_INHERIT_SHARE &&
+		    entry->six_resource_grant == NULL &&
+		    (entry->eflags & (MAP_ENTRY_IS_SUB_MAP | MAP_ENTRY_GUARD |
+		    MAP_ENTRY_SIX_RESOURCE)) == 0) {
+			rv = vm_map_entry_charge_object(map, entry);
+			if (rv != KERN_SUCCESS) {
+				error = vm_mmap_to_errno(rv);
+				goto out;
+			}
+			VM_OBJECT_WLOCK(entry->object.vm_object);
+			vm_object_clear_flag(entry->object.vm_object, OBJ_ONEMAPPING);
+			VM_OBJECT_WUNLOCK(entry->object.vm_object);
+		}
+		fixed_deleted = true;
+		rv = vm_map_delete(map, new_start, new_end);
+		if (rv != KERN_SUCCESS) {
+			error = vm_mmap_to_errno(rv);
+			goto reset_racct;
+		}
+		if (!duplicate && new_size < old_size) {
+			error = vm_map_remap_check_delete_locked(map, start + new_size,
+			    old_end, &tail_removed);
+			if (error == EAGAIN) {
+				(void)vm_map_unlock_and_wait(map, 0);
+				vm_map_lock(map);
+				goto again;
+			}
+			if (error != 0)
+				goto reset_racct;
+			rv = vm_map_delete(map, start + new_size, old_end);
+			if (rv != KERN_SUCCESS) {
+				error = vm_mmap_to_errno(rv);
+				goto reset_racct;
+			}
+		}
+	}
+	if (!fixed && !duplicate && new_size < old_size) {
+		cursor = start + new_size;
+		error = vm_map_remap_check_delete_locked(map, cursor, old_end,
+		    &removed);
+		if (error == EAGAIN) {
+			(void)vm_map_unlock_and_wait(map, 0);
+			vm_map_lock(map);
+			goto again;
+		}
+		if (error != 0)
+			goto out;
+		rv = vm_map_delete(map, cursor, old_end);
+		error = vm_mmap_to_errno(rv);
+		*destination = start;
+		goto reset_racct;
+	}
+	if (!vm_map_lookup_entry(map, start, &entry)) {
+		error = EFAULT;
+		goto out;
+	}
+	if (duplicate && entry->inheritance != VM_INHERIT_SHARE) {
+		error = EINVAL;
+		goto out;
+	}
+	source_end = duplicate ? entry->end : start + source_size;
+	cursor = start;
+	wired = false;
+	for (scan = entry; cursor < source_end; scan = vm_map_entry_succ(scan)) {
+		if (scan->start > cursor || scan->end <= cursor) {
+			error = EFAULT;
+			goto out;
+		}
+		if ((scan->eflags & MAP_ENTRY_IN_TRANSITION) != 0) {
+			scan->eflags |= MAP_ENTRY_NEEDS_WAKEUP;
+			(void)vm_map_unlock_and_wait(map, 0);
+			vm_map_lock(map);
+			goto again;
+		}
+		if (scan->six_resource_grant != NULL ||
+		    (scan->eflags & MAP_ENTRY_SIX_RESOURCE) != 0) {
+			error = EACCES;
+			goto out;
+		}
+		if ((scan->eflags & (MAP_ENTRY_IS_SUB_MAP | MAP_ENTRY_NOFAULT |
+		    MAP_ENTRY_GUARD | MAP_ENTRY_STACK_GAP | MAP_ENTRY_GROWS_DOWN |
+		    MAP_ENTRY_SPLIT_BOUNDARY_MASK)) != 0 ||
+		    vm_map_entry_system_wired_count(scan) != 0) {
+			error = EOPNOTSUPP;
+			goto out;
+		}
+		if (vm_map_entry_user_locked(scan))
+			wired = true;
+		if ((map->flags & MAP_WXORX) != 0 &&
+		    (scan->protection & (VM_PROT_WRITE | VM_PROT_EXECUTE)) ==
+		    (VM_PROT_WRITE | VM_PROT_EXECUTE)) {
+			error = EACCES;
+			goto out;
+		}
+		if (scan != entry && (duplicate ||
+		    vm_map_entry_user_locked(scan) != vm_map_entry_user_locked(entry) ||
+		    (scan->eflags & ~(MAP_ENTRY_COW | MAP_ENTRY_NEEDS_COPY |
+		    MAP_ENTRY_USER_WIRED | MAP_ENTRY_LINUX_LOCKED)) !=
+		    (entry->eflags & ~(MAP_ENTRY_COW | MAP_ENTRY_NEEDS_COPY |
+		    MAP_ENTRY_USER_WIRED | MAP_ENTRY_LINUX_LOCKED)) ||
+		    scan->protection != entry->protection ||
+		    scan->max_protection != entry->max_protection ||
+		    scan->inheritance != entry->inheritance ||
+		    (scan->inheritance == VM_INHERIT_SHARE &&
+		    (entry->remap_id == 0 || entry->remap_id != scan->remap_id)) ||
+		    !vm_map_remap_same_backing(entry, scan))) {
+			error = EFAULT;
+			goto out;
+		}
+		cursor = MIN(scan->end, source_end);
+	}
+	if (duplicate || new_size > old_size) {
+		if (duplicate)
+			offset = entry->offset;
+		else {
+			error = vm_map_remap_backing(entry, &content, &offset, NULL);
+			vm_object_deallocate(content);
+			if (error != 0)
+				goto out;
+		}
+		if (start - entry->start > (vm_ooffset_t)-1 - offset ||
+		    new_size > (vm_ooffset_t)-1 - offset -
+		    (start - entry->start)) {
+			error = EINVAL;
+			goto out;
+		}
+		if (!duplicate && entry->remap_id != 0 &&
+		    (start - entry->start >
+		    (vm_ooffset_t)-1 - entry->remap_offset ||
+		    new_size > (vm_ooffset_t)-1 - entry->remap_offset -
+		    (start - entry->start))) {
+			error = EINVAL;
+			goto out;
+		}
+	}
+	/* The locked growth limit precedes address-space admission. */
+	if (wired && new_size > old_size) {
+		error = vm_map_remap_memlock_check(map, new_size - old_size, false);
+		if (error != 0)
+			goto out;
+	}
+	if (duplicate) {
+		/* Replacement may clip the source before the alias is linked. */
+		rv = vm_map_entry_charge_object(map, entry);
+		if (rv != KERN_SUCCESS) {
+			error = vm_mmap_to_errno(rv);
+			goto out;
+		}
+		VM_OBJECT_WLOCK(entry->object.vm_object);
+		vm_object_clear_flag(entry->object.vm_object, OBJ_ONEMAPPING);
+		VM_OBJECT_WUNLOCK(entry->object.vm_object);
+	}
+	source_removed = keep_source ? 0 : source_size;
+	if (!fixed && !duplicate && !keep_source && try_inplace) {
+#ifdef PMAP_MAP_REMAP
+		error = pmap_map_remap_prepare(map->pmap, start, old_size,
+		    start, new_size, false, &pmap_remap);
+		if (error == 0)
+#endif
+			error = vm_map_grow_locked(map, start, old_size, new_size,
+			    start, false, &pmap_remap);
+		if (error == 0) {
+#ifdef PMAP_MAP_REMAP
+			pmap_map_remap_commit(pmap_remap);
+			pmap_remap = NULL;
+#endif
+			*destination = start;
+			goto reset_racct;
+		}
+#ifdef PMAP_MAP_REMAP
+		pmap_map_remap_abort(pmap_remap);
+		pmap_remap = NULL;
+#endif
+		if (error != ENOMEM && error != EOPNOTSUPP && error != EACCES)
+			goto out;
+		if (!maymove) {
+			if (error != EACCES)
+				error = ENOMEM;
+			goto out;
+		}
+		if (wired) {
+			/* Faults may have allowed the source entries to be clipped. */
+			try_inplace = false;
+			goto again;
+		}
+	}
+	new_start = fixed ? *destination :
+	    vm_map_findspace(map, vm_map_min(map), new_size);
+	if (!fixed && (map->flags & MAP_ASLR) != 0) {
+		gap = vm_map_max(map) > MAP_32BIT_MAX_ADDR ?
+		    aslr_pages_rnd_64[0] : aslr_pages_rnd_32[0];
+		slack = (vm_size_t)gap * PAGE_SIZE;
+		if (gap > 0 && slack <= vm_map_max(map) - vm_map_min(map) &&
+		    new_size <= vm_map_max(map) - vm_map_min(map) - slack) {
+			new_end = vm_map_findspace(map, vm_map_min(map),
+			    new_size + slack);
+			if (new_end >= vm_map_min(map) &&
+			    new_end < vm_map_max(map) &&
+			    new_size + slack <= vm_map_max(map) - new_end)
+				new_start = new_end + (arc4random() % gap) * PAGE_SIZE;
+		}
+	}
+	if (keep_source && !fixed && *destination != 0 &&
+	    (map->flags & MAP_ASLR_IGNSTART) == 0 &&
+	    vm_map_findspace(map, *destination, new_size) == *destination)
+		new_start = *destination;
+	if (new_start < vm_map_min(map) || new_start >= vm_map_max(map) ||
+	    new_size > vm_map_max(map) - new_start) {
+		error = ENOMEM;
+		goto out;
+	}
+	new_end = new_start + new_size;
+	final_size = map->size - source_removed;
+	if (new_size > (vm_size_t)-1 - final_size) {
+		error = ENOMEM;
+		goto out;
+	}
+	final_size += new_size;
+	if (final_size > map->size) {
+		error = vm_map_remap_racct_check(map, final_size - map->size);
+		if (error != 0)
+			goto out;
+	}
+	copy_size = duplicate ? MIN(new_size, entry->end - start) :
+	    MIN(old_size, new_size);
+#ifdef PMAP_MAP_REMAP
+	error = pmap_map_remap_prepare(map->pmap, start, copy_size,
+	    new_start, new_size, duplicate || keep_source,
+	    &pmap_remap);
+	if (error != 0)
+		goto reset_racct;
+#endif
+	if (duplicate) {
+		rv = vm_map_entry_charge_object(map, entry);
+		if (rv != KERN_SUCCESS) {
+			error = vm_mmap_to_errno(rv);
+			goto reset_racct;
+		}
+		if (wired) {
+			error = vm_map_remap_memlock_check(map, new_size, true);
+			if (error != 0)
+				goto reset_racct;
+			wire_reserved = true;
+		}
+		/* Clipping only holds a credential; an alias needs its own charge. */
+		if (entry->cred != NULL &&
+		    !swap_reserve_by_cred(new_size, entry->cred)) {
+			error = ENOMEM;
+			goto reset_racct;
+		}
+		clone = vm_map_entry_clone(map, entry);
+		if (clone == NULL) {
+			if (entry->cred != NULL)
+				swap_release_by_cred(new_size, entry->cred);
+			error = EOVERFLOW;
+			goto reset_racct;
+		}
+		clone->offset += start - entry->start;
+		clone->start = new_start;
+		clone->end = new_end;
+		clone->next_read = new_start;
+		clone->remap_id = 0;
+		clone->remap_offset = 0;
+		clone->wired_count = 0;
+		clone->wiring_thread = NULL;
+		clone->eflags &= ~(MAP_ENTRY_USER_WIRED | MAP_ENTRY_LINUX_LOCKED |
+		    MAP_ENTRY_IN_TRANSITION | MAP_ENTRY_NEEDS_WAKEUP |
+		    MAP_ENTRY_WIRE_SKIPPED);
+		if ((clone->eflags & MAP_ENTRY_WRITECNT) != 0)
+			vm_pager_update_writecount(clone->object.vm_object,
+			    clone->offset, clone->offset + new_size);
+		vm_map_entry_link(map, clone);
+		map->size += new_size;
+		if (wired) {
+			pin_start = entry->start;
+			source_end = entry->end;
+			vm_map_remap_pin_locked(map, pin_start, source_end, true);
+			rv = vm_map_wire_remap_locked(map, new_start, new_end,
+			    pmap_remap);
+			error = rv == KERN_SUCCESS ? 0 :
+			    (rv == KERN_PROTECTION_FAILURE ? EACCES : ENOMEM);
+#ifdef PMAP_MAP_REMAP
+			if (error == 0) {
+				error = pmap_map_remap_prepare(map->pmap, start,
+				    copy_size, new_start, new_size, true, &fresh);
+				if (error == 0) {
+					pmap_map_remap_abort(pmap_remap);
+					pmap_remap = fresh;
+				}
+			}
+#endif
+			vm_map_remap_pin_locked(map, pin_start, source_end, false);
+			if (error != 0) {
+				vm_map_remap_abort_locked(map, new_start, new_end);
+				goto reset_racct;
+			}
+		}
+	} else {
+		rv = vm_map_clip_start(map, entry, start);
+		if (rv == KERN_SUCCESS) {
+			if (!vm_map_lookup_entry(map, start + copy_size - 1, &last)) {
+				error = EFAULT;
+				goto reset_racct;
+			}
+			rv = vm_map_clip_end(map, last, start + copy_size);
+		}
+		if (rv != KERN_SUCCESS) {
+			error = vm_mmap_to_errno(rv);
+			goto reset_racct;
+		}
+		if (keep_source) {
+			error = vm_map_remap_keep_prepare(map, start, copy_size, &pending);
+			if (error != 0)
+				goto reset_racct;
+		}
+		if (wired && new_size > old_size) {
+			/* Admit growth before temporary duplicate PTEs are installed. */
+			error = vm_map_remap_memlock_check(map, new_size - old_size, true);
+			if (error != 0)
+				goto reset_racct;
+			wire_reserved = true;
+		}
+		error = vm_map_remap_wire_locked(map, start, copy_size, new_start,
+		    pmap_remap);
+		if (error != 0)
+			goto reset_racct;
+		vm_map_remap_relocate_locked(map, start, copy_size, new_start);
+		if (new_size > old_size) {
+			if (wired)
+				vm_map_remap_reserve_source_locked(map, start,
+				    copy_size, new_start);
+			error = vm_map_grow_locked(map, new_start, old_size, new_size,
+			    start, wire_reserved, &pmap_remap);
+			if (error != 0) {
+				pmap_remove(map->pmap, new_start, new_start + copy_size);
+				if (wired)
+					vm_map_remap_release_source_locked(map, start,
+					    copy_size);
+				vm_map_remap_relocate_locked(map, new_start,
+				    copy_size, start);
+				goto reset_racct;
+			}
+		}
+		pmap_remove(map->pmap, start, start + copy_size);
+		if (wired && new_size > old_size)
+			vm_map_remap_release_source_locked(map, start, copy_size);
+		while (pending != NULL) {
+			next = pending->next;
+			vm_map_entry_link(map, pending->entry);
+			map->size += pending->entry->end - pending->entry->start;
+			free(pending, M_TEMP);
+			pending = next;
+		}
+	}
+#ifdef PMAP_MAP_REMAP
+	pmap_map_remap_commit(pmap_remap);
+	pmap_remap = NULL;
+#endif
+	*destination = new_start;
+	error = 0;
+reset_racct:
+	reset_accounting = true;
+out:
+	if (reset_accounting || fixed_deleted) {
+		RACCT_PROC_LOCK(curthread->td_proc);
+		racct_set_force(curthread->td_proc, RACCT_VMEM, map->size);
+		/* A FIXED restart may have changed wiring before this snapshot. */
+		if (wire_reserved || fixed_deleted ||
+		    vm_map_wired_size(map) != wired_before)
+			racct_set_force(curthread->td_proc, RACCT_MEMLOCK,
+			    vm_map_wired_size(map));
+		RACCT_PROC_UNLOCK(curthread->td_proc);
+	}
+#ifdef PMAP_MAP_REMAP
+	pmap_map_remap_abort(pmap_remap);
+#endif
+	vm_map_unlock(map);
+	vm_map_remap_keep_discard(pending);
+	return (error);
 }
 
 /*
@@ -2966,10 +4323,13 @@ vm_map_protect_impl(vm_map_t map, vm_offset_t start, vm_offset_t end,
     struct six_resource_grant *grant)
 {
 	vm_map_entry_t entry, first_entry, in_tran, prev_entry;
+#ifdef SIX
+	struct six_resource_guard resource_guard;
+#endif
 	vm_object_t obj;
 	struct ucred *cred;
 	vm_offset_t orig_start;
-	vm_prot_t check_prot, max_prot, old_prot;
+	vm_prot_t check_prot, max_prot, old_maxprot, old_prot;
 	int rv;
 
 	if (start == end)
@@ -3152,7 +4512,17 @@ again:
 			continue;
 		}
 
+#ifdef SIX
+		memset(&resource_guard, 0, sizeof(resource_guard));
+		if (entry->six_resource_grant != NULL &&
+		    six_resource_mapping_guard_enter(entry->six_resource_grant,
+		    curthread->td_ucred, &resource_guard) != 0) {
+			rv = KERN_PROTECTION_FAILURE;
+			continue;
+		}
+#endif
 		old_prot = entry->protection;
+		old_maxprot = entry->max_protection;
 
 		if ((flags & VM_MAP_PROTECT_SET_MAXPROT) != 0) {
 			entry->max_protection = new_maxprot;
@@ -3169,8 +4539,17 @@ again:
 		 */
 		if ((entry->eflags & MAP_ENTRY_USER_WIRED) != 0 &&
 		    (entry->protection & VM_PROT_WRITE) != 0 &&
-		    (old_prot & VM_PROT_WRITE) == 0)
-			vm_fault_copy_entry(map, map, entry, entry, NULL);
+		    (old_prot & VM_PROT_WRITE) == 0) {
+			rv = vm_fault_copy_entry(map, map, entry, entry, NULL);
+			if (rv != KERN_SUCCESS) {
+				entry->protection = old_prot;
+				entry->max_protection = old_maxprot;
+#ifdef SIX
+				six_resource_guard_exit(&resource_guard);
+#endif
+				continue;
+			}
+		}
 
 		/*
 		 * When restricting access, update the physical map.  Worry
@@ -3184,6 +4563,9 @@ again:
 			    entry->protection & MASK(entry));
 #undef	MASK
 		}
+#ifdef SIX
+		six_resource_guard_exit(&resource_guard);
+#endif
 	}
 	vm_map_try_merge_entries(map, prev_entry, entry);
 	vm_map_unlock(map);
@@ -3531,23 +4913,36 @@ int
 vm_map_unwire(vm_map_t map, vm_offset_t start, vm_offset_t end,
     int flags)
 {
+	int rv;
+
+	if (start == end)
+		return (KERN_SUCCESS);
+	vm_map_lock(map);
+	rv = vm_map_unwire_locked(map, start, end, flags);
+	vm_map_unlock(map);
+	return (rv);
+}
+
+/* Returns with the map locked; waiting on transitions may drop it. */
+int
+vm_map_unwire_locked(vm_map_t map, vm_offset_t start, vm_offset_t end,
+    int flags)
+{
 	vm_map_entry_t entry, first_entry, next_entry, prev_entry;
 	int rv;
 	bool holes_ok, need_wakeup, user_unwire;
 
+	VM_MAP_ASSERT_LOCKED(map);
 	if (start == end)
 		return (KERN_SUCCESS);
 	holes_ok = (flags & VM_MAP_WIRE_HOLESOK) != 0;
 	user_unwire = (flags & VM_MAP_WIRE_USER) != 0;
-	vm_map_lock(map);
 	VM_MAP_RANGE_CHECK(map, start, end);
 	if (!vm_map_lookup_entry(map, start, &first_entry)) {
 		if (holes_ok)
 			first_entry = vm_map_entry_succ(first_entry);
-		else {
-			vm_map_unlock(map);
+		else
 			return (KERN_INVALID_ADDRESS);
-		}
 	}
 	rv = KERN_SUCCESS;
 	for (entry = first_entry; entry->start < end; entry = next_entry) {
@@ -3558,10 +4953,8 @@ vm_map_unwire(vm_map_t map, vm_offset_t start, vm_offset_t end,
 			next_entry = vm_map_entry_in_transition(map, start,
 			    &end, holes_ok, entry);
 			if (next_entry == NULL) {
-				if (entry == first_entry) {
-					vm_map_unlock(map);
+				if (entry == first_entry)
 					return (KERN_INVALID_ADDRESS);
-				}
 				rv = KERN_INVALID_ADDRESS;
 				break;
 			}
@@ -3570,11 +4963,15 @@ vm_map_unwire(vm_map_t map, vm_offset_t start, vm_offset_t end,
 			continue;
 		}
 		rv = vm_map_clip_start(map, entry, start);
-		if (rv != KERN_SUCCESS)
+		if (rv != KERN_SUCCESS) {
+			end = entry->start;
 			break;
+		}
 		rv = vm_map_clip_end(map, entry, end);
-		if (rv != KERN_SUCCESS)
+		if (rv != KERN_SUCCESS) {
+			end = entry->start;
 			break;
+		}
 
 		/*
 		 * Mark the entry in case the map lock is released.  (See
@@ -3643,6 +5040,8 @@ vm_map_unwire(vm_map_t map, vm_offset_t start, vm_offset_t end,
 			if (user_unwire)
 				entry->eflags &= ~MAP_ENTRY_USER_WIRED;
 		}
+		if (rv == KERN_SUCCESS && user_unwire)
+			entry->eflags &= ~MAP_ENTRY_LINUX_LOCKED;
 		KASSERT((entry->eflags & MAP_ENTRY_IN_TRANSITION) != 0,
 		    ("vm_map_unwire: in-transition flag missing %p", entry));
 		KASSERT(entry->wiring_thread == curthread,
@@ -3656,7 +5055,6 @@ vm_map_unwire(vm_map_t map, vm_offset_t start, vm_offset_t end,
 		vm_map_try_merge_entries(map, prev_entry, entry);
 	}
 	vm_map_try_merge_entries(map, prev_entry, entry);
-	vm_map_unlock(map);
 	if (need_wakeup)
 		vm_map_wakeup(map);
 	return (rv);
@@ -3740,6 +5138,117 @@ vm_map_wire(vm_map_t map, vm_offset_t start, vm_offset_t end, int flags)
 int
 vm_map_wire_locked(vm_map_t map, vm_offset_t start, vm_offset_t end, int flags)
 {
+
+	return (vm_map_wire1_locked(map, start, end, flags, false, NULL));
+}
+
+int
+vm_map_wire_remap_locked(vm_map_t map, vm_offset_t start, vm_offset_t end,
+    void *cookie)
+{
+	vm_map_entry_t entry, first;
+	vm_object_t object;
+	vm_offset_t cursor;
+	bool managed;
+
+	VM_MAP_ASSERT_LOCKED(map);
+	if (map != &curproc->p_vmspace->vm_map)
+		return (KERN_INVALID_ARGUMENT);
+	if (start >= end || !vm_map_lookup_entry(map, start, &first))
+		return (KERN_INVALID_ADDRESS);
+	cursor = start;
+	for (entry = first; cursor < end; entry = vm_map_entry_succ(entry)) {
+		if (entry->start != cursor || entry->end > end ||
+		    entry->wired_count != 0 || entry->six_resource_grant != NULL ||
+		    (entry->eflags & (MAP_ENTRY_IS_SUB_MAP | MAP_ENTRY_GUARD |
+		    MAP_ENTRY_NOFAULT | MAP_ENTRY_SIX_RESOURCE |
+		    MAP_ENTRY_IN_TRANSITION | MAP_ENTRY_SPLIT_BOUNDARY_MASK)) != 0)
+			return (KERN_INVALID_ARGUMENT);
+		object = entry->object.vm_object;
+		if (object != NULL) {
+			VM_OBJECT_RLOCK(object);
+			managed = (object->flags &
+			    (OBJ_UNMANAGED | OBJ_FICTITIOUS)) == 0;
+			VM_OBJECT_RUNLOCK(object);
+			if (!managed)
+				return (KERN_INVALID_ARGUMENT);
+		}
+		cursor = entry->end;
+	}
+	for (entry = first; entry->start < end; entry = vm_map_entry_succ(entry))
+		entry->eflags |= MAP_ENTRY_LINUX_LOCKED;
+	return (vm_map_wire1_locked(map, start, end,
+	    VM_MAP_WIRE_USER | VM_MAP_WIRE_NOHOLES, true, cookie));
+}
+
+/* Count virtual lock ownership, not temporary remap translations. */
+vm_size_t
+vm_map_wired_size(vm_map_t map)
+{
+	vm_map_entry_t entry;
+	vm_size_t size;
+
+	VM_MAP_ASSERT_LOCKED(map);
+	size = 0;
+	VM_MAP_ENTRY_FOREACH(entry, map) {
+		if ((entry->eflags & (MAP_ENTRY_IS_SUB_MAP | MAP_ENTRY_GUARD)) == 0 &&
+		    (entry->wired_count > 0 || vm_map_entry_user_locked(entry)))
+			size += entry->end - entry->start;
+	}
+	return (size);
+}
+
+int
+vm_map_wire_fault(vm_map_t map, vm_offset_t addr)
+{
+	vm_map_entry_t entry;
+	int rv;
+
+	vm_map_lock(map);
+	vm_map_wait_busy(map);
+	if (!vm_map_lookup_entry(map, addr, &entry))
+		rv = KERN_INVALID_ADDRESS;
+	else if ((entry->eflags & MAP_ENTRY_LINUX_LOCKED) == 0)
+		rv = KERN_SUCCESS;
+	else
+		rv = vm_map_wire_locked(map, trunc_page(addr),
+		    trunc_page(addr) + PAGE_SIZE,
+		    VM_MAP_WIRE_USER | VM_MAP_WIRE_NOHOLES);
+	vm_map_unlock(map);
+	return (rv);
+}
+
+/* Retain only the populated prefix's physical wire references. */
+static void
+vm_map_wire_partial_locked(vm_map_t map, vm_offset_t start, vm_offset_t end,
+    vm_offset_t failed_addr)
+{
+	vm_map_entry_t entry;
+	int rv;
+
+	VM_MAP_ASSERT_LOCKED(map);
+	if (!vm_map_lookup_entry(map, failed_addr, &entry))
+		panic("%s: failed page disappeared", __func__);
+	rv = vm_map_clip_start(map, entry, failed_addr);
+	if (rv != KERN_SUCCESS)
+		panic("%s: invalid partial wire boundary", __func__);
+	if (!vm_map_lookup_entry(map, start, &entry))
+		panic("%s: populated prefix disappeared", __func__);
+	for (; entry->start < end; entry = vm_map_entry_succ(entry)) {
+		KASSERT(entry->end <= end && entry->wired_count == 1 &&
+		    (entry->eflags & MAP_ENTRY_IN_TRANSITION) != 0 &&
+		    entry->wiring_thread == curthread,
+		    ("%s: partial wire ownership lost", __func__));
+		if (entry->start >= failed_addr)
+			entry->wired_count = 0;
+	}
+	vm_map_wire_user_count_sub(atop(end - failed_addr));
+}
+
+static int
+vm_map_wire1_locked(vm_map_t map, vm_offset_t start, vm_offset_t end, int flags,
+    bool remapping, void *cookie)
+{
 	vm_map_entry_t entry, first_entry, next_entry, prev_entry;
 	vm_offset_t faddr, saved_end, saved_start;
 	u_long incr, npages;
@@ -3782,11 +5291,15 @@ vm_map_wire_locked(vm_map_t map, vm_offset_t start, vm_offset_t end, int flags)
 			continue;
 		}
 		rv = vm_map_clip_start(map, entry, start);
-		if (rv != KERN_SUCCESS)
+		if (rv != KERN_SUCCESS) {
+			end = entry->start;
 			goto done;
+		}
 		rv = vm_map_clip_end(map, entry, end);
-		if (rv != KERN_SUCCESS)
+		if (rv != KERN_SUCCESS) {
+			end = entry->start;
 			goto done;
+		}
 
 		/*
 		 * Mark the entry in case the map lock is released.  (See
@@ -3800,7 +5313,7 @@ vm_map_wire_locked(vm_map_t map, vm_offset_t start, vm_offset_t end, int flags)
 		if ((entry->protection & (VM_PROT_READ | VM_PROT_EXECUTE)) == 0
 		    || (entry->protection & prot) != prot) {
 			entry->eflags |= MAP_ENTRY_WIRE_SKIPPED;
-			if (!holes_ok) {
+			if (!holes_ok && !remapping) {
 				end = entry->end;
 				rv = KERN_INVALID_ADDRESS;
 				goto done;
@@ -3810,6 +5323,10 @@ vm_map_wire_locked(vm_map_t map, vm_offset_t start, vm_offset_t end, int flags)
 
 			npages = atop(entry->end - entry->start);
 			if (user_wire && !vm_map_wire_user_count_add(npages)) {
+				if (remapping) {
+					entry->wired_count = 0;
+					goto next;
+				}
 				vm_map_wire_entry_failure(map, entry,
 				    entry->start);
 				end = entry->end;
@@ -3835,13 +5352,26 @@ vm_map_wire_locked(vm_map_t map, vm_offset_t start, vm_offset_t end, int flags)
 				 * Simulate a fault to get the page and enter
 				 * it into the physical map.
 				 */
-				rv = vm_fault(map, faddr, VM_PROT_NONE,
-				    VM_FAULT_WIRE, NULL);
+				if (remapping)
+					rv = vm_fault_remap(map, faddr, cookie);
+				else
+					rv = vm_fault(map, faddr, VM_PROT_NONE,
+					    VM_FAULT_WIRE, NULL);
 				if (rv != KERN_SUCCESS)
 					break;
 			}
 			vm_map_lock(map);
 			vm_map_unbusy(map);
+			if (remapping && (rv == KERN_OUT_OF_BOUNDS ||
+			    rv == KERN_RESOURCE_SHORTAGE)) {
+				vm_map_wire_partial_locked(map, saved_start,
+				    saved_end, faddr);
+				first_entry = NULL;
+				if (!vm_map_lookup_entry(map, saved_end - 1, &entry))
+					panic("%s: wire tail disappeared", __func__);
+				rv = KERN_SUCCESS;
+				goto next;
+			}
 			if (last_timestamp + 1 != map->timestamp) {
 				/*
 				 * Look again for the entry because the map was
@@ -3884,6 +5414,7 @@ vm_map_wire_locked(vm_map_t map, vm_offset_t start, vm_offset_t end, int flags)
 		 * Check the map for holes in the specified region.
 		 * If holes_ok was specified, skip this check.
 		 */
+next:
 		next_entry = vm_map_entry_succ(entry);
 		if (!holes_ok &&
 		    entry->end < end && next_entry->start > entry->end) {
@@ -3914,10 +5445,6 @@ done:
 		 * Moreover, another thread could be simultaneously
 		 * wiring this new mapping entry.  Detect these cases
 		 * and skip any entries marked as in transition not by us.
-		 *
-		 * Another way to get an entry not marked with
-		 * MAP_ENTRY_IN_TRANSITION is after failed clipping,
-		 * which set rv to KERN_INVALID_ARGUMENT.
 		 */
 		if ((entry->eflags & MAP_ENTRY_IN_TRANSITION) == 0 ||
 		    entry->wiring_thread != curthread) {
@@ -3926,11 +5453,14 @@ done:
 			continue;
 		}
 
-		if ((entry->eflags & MAP_ENTRY_WIRE_SKIPPED) != 0) {
+		if ((entry->eflags & MAP_ENTRY_WIRE_SKIPPED) != 0 ||
+		    (remapping && entry->wired_count == 0)) {
 			/* do nothing */
 		} else if (rv == KERN_SUCCESS) {
-			if (user_wire)
+			if (user_wire && entry->wired_count > 0) {
 				entry->eflags |= MAP_ENTRY_USER_WIRED;
+				entry->eflags &= ~MAP_ENTRY_LINUX_LOCKED;
+			}
 		} else if (entry->wired_count == -1) {
 			/*
 			 * Wiring failed on this entry.  Thus, unwiring is
@@ -3962,9 +5492,12 @@ done:
 			entry->eflags &= ~MAP_ENTRY_NEEDS_WAKEUP;
 			need_wakeup = true;
 		}
-		vm_map_try_merge_entries(map, prev_entry, entry);
+		/* The remap caller still needs the tail boundaries for rollback. */
+		if (!remapping)
+			vm_map_try_merge_entries(map, prev_entry, entry);
 	}
-	vm_map_try_merge_entries(map, prev_entry, entry);
+	if (!remapping)
+		vm_map_try_merge_entries(map, prev_entry, entry);
 	if (need_wakeup)
 		vm_map_wakeup(map);
 	return (rv);
@@ -4018,7 +5551,7 @@ vm_map_sync(
 	 */
 	for (entry = first_entry; entry->start < end; entry = next_entry) {
 		if (invalidate) {
-			if ((entry->eflags & MAP_ENTRY_USER_WIRED) != 0) {
+			if (vm_map_entry_user_locked(entry)) {
 				vm_map_unlock_read(map);
 				return (KERN_INVALID_ARGUMENT);
 			}
@@ -4198,6 +5731,37 @@ vm_map_entry_delete(vm_map_t map, vm_map_entry_t entry)
 	}
 }
 
+static void
+vm_map_entry_remove(vm_map_t map, vm_map_entry_t entry)
+{
+#ifdef PMAP_MAP_DELETE_RESERVE
+	struct rangeset_remove_reservation reserve;
+#endif
+
+	VM_MAP_ASSERT_LOCKED(map);
+	MPASS((entry->eflags & MAP_ENTRY_IN_TRANSITION) == 0);
+	MPASS(vm_map_pmap(map) == kernel_pmap ||
+	    vm_map_entry_system_wired_count(entry) == 0);
+#ifdef PMAP_MAP_DELETE_RESERVE
+	pmap_map_delete_prepare(map, entry->start, entry->end, &reserve);
+#endif
+
+	/* Unwire first, since unwiring may restore pmap entries. */
+	if (entry->wired_count != 0)
+		vm_map_entry_unwire(map, entry);
+
+#ifdef PMAP_MAP_DELETE_RESERVE
+	/* Metadata also covers entries that have never faulted. */
+	pmap_map_delete(map->pmap, entry->start, entry->end, &reserve);
+#else
+	if ((entry->eflags & MAP_ENTRY_IS_SUB_MAP) != 0 ||
+	    entry->object.vm_object != NULL)
+		pmap_map_delete(map->pmap, entry->start, entry->end);
+#endif
+	/* Page frames must remain owned until all translations are gone. */
+	vm_map_entry_delete(map, entry);
+}
+
 /*
  *	vm_map_delete:	[ internal use only ]
  *
@@ -4260,30 +5824,7 @@ vm_map_delete(vm_map_t map, vm_offset_t start, vm_offset_t end)
 		if (rv != KERN_SUCCESS)
 			break;
 		next_entry = vm_map_entry_succ(entry);
-
-		/*
-		 * Unwire before removing addresses from the pmap; otherwise,
-		 * unwiring will put the entries back in the pmap.
-		 */
-		if (entry->wired_count != 0)
-			vm_map_entry_unwire(map, entry);
-
-		/*
-		 * Remove mappings for the pages, but only if the
-		 * mappings could exist.  For instance, it does not
-		 * make sense to call pmap_remove() for guard entries.
-		 */
-		if ((entry->eflags & MAP_ENTRY_IS_SUB_MAP) != 0 ||
-		    entry->object.vm_object != NULL)
-			pmap_map_delete(map->pmap, entry->start, entry->end);
-
-		/*
-		 * Delete the entry only after removing all pmap
-		 * entries pointing to its pages.  (Otherwise, its
-		 * page frames may be reallocated, and any modify bits
-		 * will be set in the wrong object!)
-		 */
-		vm_map_entry_delete(map, entry);
+		vm_map_entry_remove(map, entry);
 	}
 	return (rv);
 }
@@ -4325,53 +5866,111 @@ vm_map_remove_six(vm_map_t map, vm_offset_t start, vm_offset_t end,
 	return (result);
 }
 
-void
-six_resource_grant_revoke_mappings(struct six_resource_grant *grant)
+static struct vmspace *
+vmspace_six_next(struct vmspace *current, struct vmspace *last)
 {
-	struct vmspace **spaces, *vm;
+	struct vmspace *vm;
+
+	if (current == last)
+		return (NULL);
+	mtx_lock(&six_vmspaces_lock);
+	vm = current == NULL ? TAILQ_FIRST(&six_vmspaces) :
+	    TAILQ_NEXT(current, vm_six_link);
+	for (; vm != NULL; vm = TAILQ_NEXT(vm, vm_six_link)) {
+		if (refcount_acquire_if_not_zero(&vm->vm_refcnt)) {
+			vm->vm_six_scan_refs++;
+			break;
+		}
+	}
+	mtx_unlock(&six_vmspaces_lock);
+	return (vm);
+}
+
+static void
+vmspace_six_scan_drop(struct vmspace *vm)
+{
+	bool last;
+
+	mtx_lock(&six_vmspaces_lock);
+	MPASS(vm->vm_six_scan_refs != 0);
+	vm->vm_six_scan_refs--;
+	last = refcount_release(&vm->vm_refcnt);
+	mtx_unlock(&six_vmspaces_lock);
+	if (last)
+		vmspace_dofree(vm);
+}
+
+static void
+vmspace_six_revoke_mappings(struct six_resource_grant *grant,
+    struct six_resource_tag *tag)
+{
+	struct vmspace *last, *next, *vm;
 	vm_map_entry_t entry;
 	vm_map_t map;
-	struct proc *p;
-	vm_offset_t end, start;
-	int count, i;
 	bool found;
 
-	if (grant == NULL)
+	if (grant == NULL && tag == NULL)
 		return;
-	spaces = mallocarray(maxproc, sizeof(*spaces), M_TEMP,
-	    M_WAITOK | M_ZERO);
-	count = 0;
-	sx_slock(&allproc_lock);
-	FOREACH_PROC_IN_SYSTEM(p) {
-		if (count == maxproc)
+	/* Pin the tail so allocation cannot extend this traversal forever. */
+	mtx_lock(&six_vmspaces_lock);
+	last = TAILQ_LAST(&six_vmspaces, six_vmspace_head);
+	for (; last != NULL;
+	    last = TAILQ_PREV(last, six_vmspace_head, vm_six_link)) {
+		if (refcount_acquire_if_not_zero(&last->vm_refcnt)) {
+			last->vm_six_scan_refs++;
 			break;
-		vm = vmspace_acquire_ref(p);
-		if (vm != NULL)
-			spaces[count++] = vm;
+		}
 	}
-	sx_sunlock(&allproc_lock);
+	mtx_unlock(&six_vmspaces_lock);
+	if (last == NULL)
+		return;
 
-	for (i = 0; i < count; i++) {
-		map = &spaces[i]->vm_map;
+	for (vm = vmspace_six_next(NULL, last); vm != NULL; vm = next) {
+		map = &vm->vm_map;
 		vm_map_lock(map);
+		vm_map_wait_busy(map);
 		do {
 			found = false;
 			VM_MAP_ENTRY_FOREACH(entry, map) {
-				if (entry->six_resource_grant == NULL ||
+				if (entry->six_resource_grant == NULL)
+					continue;
+				if (tag != NULL ? !six_resource_grant_has_tag(
+				    entry->six_resource_grant, tag) :
 				    !six_resource_grant_descends(
 				    entry->six_resource_grant, grant))
 					continue;
-				start = entry->start;
-				end = entry->end;
-				(void)vm_map_delete(map, start, end);
+				if ((entry->eflags & MAP_ENTRY_IN_TRANSITION) != 0 ||
+				    (vm_map_pmap(map) != kernel_pmap &&
+				    vm_map_entry_system_wired_count(entry) != 0)) {
+					entry->eflags |= MAP_ENTRY_NEEDS_WAKEUP;
+					(void)vm_map_unlock_and_wait(map, 0);
+					vm_map_lock(map);
+					vm_map_wait_busy(map);
+				} else
+					vm_map_entry_remove(map, entry);
 				found = true;
 				break;
 			}
 		} while (found);
 		vm_map_unlock(map);
-		vmspace_free(spaces[i]);
+		next = vmspace_six_next(vm, last);
+		vmspace_six_scan_drop(vm);
 	}
-	free(spaces, M_TEMP);
+	vmspace_six_scan_drop(last);
+}
+
+void
+six_resource_grant_revoke_mappings(struct six_resource_grant *grant)
+{
+
+	vmspace_six_revoke_mappings(grant, NULL);
+}
+
+void
+six_resource_tag_revoke_mappings(struct six_resource_tag *tag)
+{
+
+	vmspace_six_revoke_mappings(NULL, tag);
 }
 #endif
 
@@ -4508,7 +6107,7 @@ vm_map_copy_swap_object(vm_map_entry_t src_entry, vm_map_entry_t dst_entry,
  *	Copies the contents of the source entry to the destination
  *	entry.  The entries *must* be aligned properly.
  */
-static void
+static int
 vm_map_copy_entry(
 	vm_map_t src_map,
 	vm_map_t dst_map,
@@ -4523,7 +6122,7 @@ vm_map_copy_entry(
 	VM_MAP_ASSERT_LOCKED(dst_map);
 
 	if ((dst_entry->eflags|src_entry->eflags) & MAP_ENTRY_IS_SUB_MAP)
-		return;
+		return (KERN_SUCCESS);
 
 	if (src_entry->wired_count == 0 ||
 	    (src_entry->protection & VM_PROT_WRITE) == 0) {
@@ -4600,9 +6199,10 @@ vm_map_copy_entry(
 		 * Immediately copy these pages into the new map by simulating
 		 * page faults.  The new pages are pageable.
 		 */
-		vm_fault_copy_entry(dst_map, src_map, dst_entry, src_entry,
-		    fork_charge);
+		return (vm_fault_copy_entry(dst_map, src_map, dst_entry, src_entry,
+		    fork_charge));
 	}
+	return (KERN_SUCCESS);
 }
 
 /*
@@ -4637,6 +6237,53 @@ vmspace_map_entry_forked(const struct vmspace *vm1, struct vmspace *vm2,
 	}
 }
 
+static int
+vm_map_remap_prepare_fork(vm_map_t map)
+{
+	vm_map_entry_t entry, previous;
+	vm_object_t object;
+	vm_size_t size;
+	bool split;
+
+	VM_MAP_ASSERT_LOCKED(map);
+	previous = NULL;
+	VM_MAP_ENTRY_FOREACH(entry, map) {
+		if (entry->inheritance != VM_INHERIT_COPY ||
+		    entry->remap_id != 0 ||
+		    (entry->eflags & (MAP_ENTRY_IS_SUB_MAP | MAP_ENTRY_GUARD |
+		    MAP_ENTRY_NOFAULT)) != 0 ||
+		    (object = entry->object.vm_object) == NULL) {
+			previous = NULL;
+			continue;
+		}
+		VM_OBJECT_RLOCK(object);
+		split = (object->flags & (OBJ_ANON | OBJ_ONEMAPPING)) ==
+		    (OBJ_ANON | OBJ_ONEMAPPING);
+		VM_OBJECT_RUNLOCK(object);
+		if (!split) {
+			previous = NULL;
+			continue;
+		}
+		/* Fork can split this object and reset each fragment's offset. */
+		size = previous == NULL ? 0 : previous->end - previous->start;
+		if (previous != NULL && previous->end == entry->start &&
+		    previous->object.vm_object == object &&
+		    size <= (vm_ooffset_t)-1 - previous->offset &&
+		    entry->offset == previous->offset + size &&
+		    size <= (vm_ooffset_t)-1 - previous->remap_offset) {
+			entry->remap_id = previous->remap_id;
+			entry->remap_offset = previous->remap_offset + size;
+		} else {
+			entry->remap_id = vm_map_remap_next_id();
+			if (entry->remap_id == 0)
+				return (ENOMEM);
+			entry->remap_offset = 0;
+		}
+		previous = entry;
+	}
+	return (0);
+}
+
 /*
  * vmspace_fork:
  * Create a new process vmspace structure and vm_map
@@ -4656,8 +6303,15 @@ vmspace_fork_impl(struct vmspace *vm1, vm_ooffset_t *fork_charge,
 	vm_map_t new_map, old_map;
 	vm_map_entry_t new_entry, old_entry;
 	vm_object_t object;
-	int error, locked __diagused;
+	int error, locked;
 	vm_inherit_t inh;
+#ifdef SIX
+	struct six_resource_guard resource_guard;
+	vm_ooffset_t initial_charge;
+	bool resource_guarded;
+
+	initial_charge = *fork_charge;
+#endif
 
 	old_map = &vm1->vm_map;
 	/* Copy immutable fields of vm1 to vm2. */
@@ -4671,10 +6325,19 @@ vmspace_fork_impl(struct vmspace *vm1, vm_ooffset_t *fork_charge,
 	vm2->vm_maxsaddr = vm1->vm_maxsaddr;
 	vm2->vm_stacktop = vm1->vm_stacktop;
 	vm2->vm_shp_base = vm1->vm_shp_base;
-	vm_map_lock(old_map);
-	if (old_map->busy)
-		vm_map_wait_busy(old_map);
 	new_map = &vm2->vm_map;
+	for (;;) {
+		vm_map_lock(old_map);
+		if (old_map->busy)
+			vm_map_wait_busy(old_map);
+		locked = vm_map_trylock(new_map);
+		if (locked)
+			break;
+		/* A revocation scan may already hold the unpublished map. */
+		vm_map_unlock(old_map);
+		vm_map_lock(new_map);
+		vm_map_unlock(new_map);
+	}
 #ifdef SIX
 	if (six_domain == NULL) {
 		six_domain = old_map->six_domain;
@@ -4690,17 +6353,17 @@ vmspace_fork_impl(struct vmspace *vm1, vm_ooffset_t *fork_charge,
 #else
 	MPASS(six_domain == NULL && six_generation == 0);
 #endif
-	locked = vm_map_trylock(new_map); /* trylock to silence WITNESS */
-	KASSERT(locked, ("vmspace_fork: lock failed"));
+#ifdef SIX
+	/* The caller completes swap admission before revocation can delete. */
+	vm_map_busy(old_map);
+	vm_map_busy(new_map);
+#endif
 
-	error = pmap_vmspace_copy(new_map->pmap, old_map->pmap);
-	if (error != 0) {
-		sx_xunlock(&old_map->lock);
-		sx_xunlock(&new_map->lock);
-		vm_map_process_deferred();
-		vmspace_free(vm2);
-		return (NULL);
-	}
+	error = vm_map_remap_prepare_fork(old_map);
+	if (error == 0)
+		error = pmap_vmspace_copy(new_map->pmap, old_map->pmap);
+	if (error != 0)
+		goto out;
 
 	new_map->anon_loc = old_map->anon_loc;
 	new_map->flags |= old_map->flags & (MAP_ASLR | MAP_ASLR_IGNSTART |
@@ -4714,6 +6377,18 @@ vmspace_fork_impl(struct vmspace *vm1, vm_ooffset_t *fork_charge,
 		if ((old_entry->eflags & MAP_ENTRY_GUARD) != 0 &&
 		    inh != VM_INHERIT_NONE)
 			inh = VM_INHERIT_COPY;
+#ifdef SIX
+		resource_guarded = false;
+		if ((inh == VM_INHERIT_COPY || inh == VM_INHERIT_SHARE) &&
+		    old_entry->six_resource_grant != NULL) {
+			error = six_resource_mapping_guard_enter(
+			    old_entry->six_resource_grant, curthread->td_ucred,
+			    &resource_guard);
+			if (error != 0)
+				goto out;
+			resource_guarded = true;
+		}
+#endif
 
 		switch (inh) {
 		case VM_INHERIT_NONE:
@@ -4726,7 +6401,9 @@ vmspace_fork_impl(struct vmspace *vm1, vm_ooffset_t *fork_charge,
 			 */
 			object = old_entry->object.vm_object;
 			if (object == NULL) {
-				vm_map_entry_back(old_map, old_entry);
+				error = vm_map_entry_back(old_map, old_entry);
+				if (error != KERN_SUCCESS)
+					break;
 				object = old_entry->object.vm_object;
 			}
 
@@ -4736,12 +6413,28 @@ vmspace_fork_impl(struct vmspace *vm1, vm_ooffset_t *fork_charge,
 			 */
 			vm_object_reference(object);
 			if (old_entry->eflags & MAP_ENTRY_NEEDS_COPY) {
-				vm_object_shadow(&old_entry->object.vm_object,
-				    &old_entry->offset,
-				    old_entry->end - old_entry->start,
-				    old_entry->cred,
-				    /* Transfer the second reference too. */
-				    true);
+#ifdef SIX
+				if (old_map->six_domain != NULL)
+					error = vm_object_shadow_six(
+					    &old_entry->object.vm_object,
+					    &old_entry->offset,
+					    old_entry->end - old_entry->start,
+					    old_entry->cred, true,
+					    old_map->six_domain,
+					    old_map->six_domain_generation);
+				else
+#endif
+					error = vm_object_shadow(
+					    &old_entry->object.vm_object,
+					    &old_entry->offset,
+					    old_entry->end - old_entry->start,
+					    old_entry->cred,
+					    /* Transfer the second reference too. */
+					    true);
+				if (error != KERN_SUCCESS) {
+					vm_object_deallocate(object);
+					break;
+				}
 				old_entry->eflags &= ~MAP_ENTRY_NEEDS_COPY;
 				old_entry->cred = NULL;
 
@@ -4795,7 +6488,7 @@ vmspace_fork_impl(struct vmspace *vm1, vm_ooffset_t *fork_charge,
 				    new_entry->six_resource_grant);
 #endif
 			new_entry->eflags &= ~(MAP_ENTRY_USER_WIRED |
-			    MAP_ENTRY_IN_TRANSITION);
+			    MAP_ENTRY_LINUX_LOCKED | MAP_ENTRY_IN_TRANSITION);
 			new_entry->wiring_thread = NULL;
 			new_entry->wired_count = 0;
 			if (new_entry->eflags & MAP_ENTRY_WRITECNT) {
@@ -4835,16 +6528,20 @@ vmspace_fork_impl(struct vmspace *vm1, vm_ooffset_t *fork_charge,
 			 * Copied entry is COW over the old object.
 			 */
 			new_entry->eflags &= ~(MAP_ENTRY_USER_WIRED |
-			    MAP_ENTRY_IN_TRANSITION | MAP_ENTRY_WRITECNT);
+			    MAP_ENTRY_LINUX_LOCKED | MAP_ENTRY_IN_TRANSITION |
+			    MAP_ENTRY_WRITECNT);
 			new_entry->wiring_thread = NULL;
 			new_entry->wired_count = 0;
 			new_entry->object.vm_object = NULL;
 			new_entry->cred = NULL;
 			vm_map_entry_link(new_map, new_entry);
 			vmspace_map_entry_forked(vm1, vm2, new_entry);
-			vm_map_copy_entry(old_map, new_map, old_entry,
+			error = vm_map_copy_entry(old_map, new_map, old_entry,
 			    new_entry, fork_charge);
-			vm_map_entry_set_vnode_text(new_entry, true);
+			if (error == KERN_SUCCESS)
+				vm_map_entry_set_vnode_text(new_entry, true);
+			else
+				new_entry->eflags &= ~MAP_ENTRY_VN_EXEC;
 			break;
 
 		case VM_INHERIT_ZERO:
@@ -4858,9 +6555,10 @@ vmspace_fork_impl(struct vmspace *vm1, vm_ooffset_t *fork_charge,
 			new_entry->start = old_entry->start;
 			new_entry->end = old_entry->end;
 			new_entry->eflags = old_entry->eflags &
-			    ~(MAP_ENTRY_USER_WIRED | MAP_ENTRY_IN_TRANSITION |
+			    ~(MAP_ENTRY_USER_WIRED | MAP_ENTRY_LINUX_LOCKED |
+			    MAP_ENTRY_IN_TRANSITION |
 			    MAP_ENTRY_WRITECNT | MAP_ENTRY_VN_EXEC |
-			    MAP_ENTRY_SPLIT_BOUNDARY_MASK);
+			    MAP_ENTRY_SPLIT_BOUNDARY_MASK | MAP_ENTRY_SIX_RESOURCE);
 			new_entry->protection = old_entry->protection;
 			new_entry->max_protection = old_entry->max_protection;
 			new_entry->inheritance = VM_INHERIT_ZERO;
@@ -4874,7 +6572,23 @@ vmspace_fork_impl(struct vmspace *vm1, vm_ooffset_t *fork_charge,
 
 			break;
 		}
+#ifdef SIX
+		if (resource_guarded)
+			six_resource_guard_exit(&resource_guard);
+#endif
+		if (error != 0)
+			goto out;
 	}
+out:
+#ifdef SIX
+	if (error != 0) {
+		/* Partial copies already own credits that teardown will release. */
+		swap_reserve_force(*fork_charge - initial_charge);
+		*fork_charge = initial_charge;
+		vm_map_unbusy(old_map);
+		vm_map_unbusy(new_map);
+	}
+#endif
 	/*
 	 * Use inlined vm_map_unlock() to postpone handling the deferred
 	 * map entries, which cannot be done until both old_map and
@@ -4883,6 +6597,10 @@ vmspace_fork_impl(struct vmspace *vm1, vm_ooffset_t *fork_charge,
 	sx_xunlock(&old_map->lock);
 	sx_xunlock(&new_map->lock);
 	vm_map_process_deferred();
+	if (error != 0) {
+		vmspace_free(vm2);
+		return (NULL);
+	}
 
 	return (vm2);
 }
@@ -4895,6 +6613,21 @@ vmspace_fork(struct vmspace *vm1, vm_ooffset_t *fork_charge)
 }
 
 #ifdef SIX
+void
+vmspace_fork_complete(struct vmspace *parent, struct vmspace *child)
+{
+	vm_map_t map;
+
+	map = &parent->vm_map;
+	vm_map_lock(map);
+	vm_map_unbusy(map);
+	vm_map_unlock(map);
+	map = &child->vm_map;
+	vm_map_lock(map);
+	vm_map_unbusy(map);
+	vm_map_unlock(map);
+}
+
 struct vmspace *
 vmspace_fork_six(struct vmspace *vm1, vm_ooffset_t *fork_charge,
     struct six_domain *domain, uint64_t generation)
@@ -4911,15 +6644,20 @@ vmspace_six_bind(struct vmspace *vmspace, struct six_domain *domain,
 {
 	struct six_domain *previous;
 
-	KASSERT(vmspace != NULL && refcount_load(&vmspace->vm_refcnt) == 1,
-	    ("binding a shared SIX vmspace"));
+	MPASS(vmspace != NULL);
 	KASSERT((domain == NULL) == (generation == 0),
 	    ("invalid SIX vmspace owner"));
 	if (domain != NULL)
 		six_domain_hold(domain);
+	vm_map_lock(&vmspace->vm_map);
+	mtx_lock(&six_vmspaces_lock);
+	KASSERT(refcount_load(&vmspace->vm_refcnt) ==
+	    1 + vmspace->vm_six_scan_refs, ("binding a shared SIX vmspace"));
+	mtx_unlock(&six_vmspaces_lock);
 	previous = vmspace->vm_map.six_domain;
 	vmspace->vm_map.six_domain = domain;
 	vmspace->vm_map.six_domain_generation = generation;
+	vm_map_unlock(&vmspace->vm_map);
 	if (previous != NULL)
 		six_domain_drop(previous);
 }
@@ -5048,13 +6786,27 @@ vm_map_stack_locked(vm_map_t map, vm_offset_t addrbos, vm_size_t max_ssize,
  * successfully grow the stack.
  */
 static int
-vm_map_growstack(vm_map_t map, vm_offset_t addr, vm_map_entry_t gap_entry)
+vm_map_growstack(vm_map_t map, vm_offset_t addr,
+    vm_map_entry_t gap_entry __unused)
 {
-	vm_map_entry_t stack_entry;
+	int rv;
+
+	vm_map_unlock_read(map);
+	vm_map_lock(map);
+	vm_map_wait_busy(map);
+	rv = vm_map_growstack_locked(map, addr);
+	vm_map_lock_downgrade(map);
+	return (rv);
+}
+
+static int
+vm_map_growstack_locked(vm_map_t map, vm_offset_t addr)
+{
+	vm_map_entry_t gap_entry, stack_entry;
 	struct proc *p;
 	struct vmspace *vm;
 	vm_offset_t gap_end, gap_start, grow_start;
-	vm_size_t grow_amount, guard, max_grow, sgp;
+	vm_size_t grow_amount, guard, locked, max_grow, sgp;
 	vm_prot_t prot, max;
 	rlim_t lmemlim, stacklim, vmemlim;
 	int rv, rv1 __diagused;
@@ -5062,10 +6814,8 @@ vm_map_growstack(vm_map_t map, vm_offset_t addr, vm_map_entry_t gap_entry)
 #ifdef notyet
 	uint64_t limit;
 #endif
-#ifdef RACCT
-	int error __diagused;
-#endif
 
+	VM_MAP_ASSERT_LOCKED(map);
 	p = curproc;
 	vm = p->p_vmspace;
 
@@ -5083,9 +6833,8 @@ vm_map_growstack(vm_map_t map, vm_offset_t addr, vm_map_entry_t gap_entry)
 	lmemlim = lim_cur(curthread, RLIMIT_MEMLOCK);
 	stacklim = lim_cur(curthread, RLIMIT_STACK);
 	vmemlim = lim_cur(curthread, RLIMIT_VMEM);
-retry:
 	/* If addr is not in a hole for a stack grow area, no need to grow. */
-	if (gap_entry == NULL && !vm_map_lookup_entry(map, addr, &gap_entry))
+	if (!vm_map_lookup_entry(map, addr, &gap_entry))
 		return (KERN_FAILURE);
 	if ((gap_entry->eflags & MAP_ENTRY_GUARD) == 0)
 		return (KERN_SUCCESS);
@@ -5146,7 +6895,9 @@ retry:
 #endif
 
 	if (!old_mlock && (map->flags & MAP_WIREFUTURE) != 0) {
-		if (ptoa(pmap_wired_count(map->pmap)) + grow_amount > lmemlim) {
+		locked = vm_map_wired_size(map);
+		if (grow_amount > (vm_size_t)-1 - locked ||
+		    locked + grow_amount > lmemlim) {
 			rv = KERN_NO_SPACE;
 			goto out;
 		}
@@ -5154,7 +6905,7 @@ retry:
 		if (racct_enable) {
 			PROC_LOCK(p);
 			if (racct_set(p, RACCT_MEMLOCK,
-			    ptoa(pmap_wired_count(map->pmap)) + grow_amount)) {
+			    locked + grow_amount)) {
 				PROC_UNLOCK(p);
 				rv = KERN_NO_SPACE;
 				goto out;
@@ -5165,7 +6916,8 @@ retry:
 	}
 
 	/* If we would blow our VMEM resource limit, no go */
-	if (map->size + grow_amount > vmemlim) {
+	if (grow_amount > (vm_size_t)-1 - map->size ||
+	    map->size + grow_amount > vmemlim) {
 		rv = KERN_NO_SPACE;
 		goto out;
 	}
@@ -5180,12 +6932,6 @@ retry:
 		PROC_UNLOCK(p);
 	}
 #endif
-
-	if (vm_map_lock_upgrade(map)) {
-		gap_entry = NULL;
-		vm_map_lock_read(map);
-		goto retry;
-	}
 
 	/*
 	 * The gap_entry "offset" field is overloaded.  See
@@ -5233,21 +6979,17 @@ retry:
 		    grow_start + grow_amount,
 		    VM_MAP_WIRE_USER | VM_MAP_WIRE_NOHOLES);
 	}
-	vm_map_lock_downgrade(map);
-
 out:
+	vm_map_wait_busy(map);
 #ifdef RACCT
-	if (racct_enable && rv != KERN_SUCCESS) {
+	if (racct_enable) {
 		PROC_LOCK(p);
-		error = racct_set(p, RACCT_VMEM, map->size);
-		KASSERT(error == 0, ("decreasing RACCT_VMEM failed"));
+		racct_set_force(p, RACCT_VMEM, map->size);
 		if (!old_mlock) {
-			error = racct_set(p, RACCT_MEMLOCK,
-			    ptoa(pmap_wired_count(map->pmap)));
-			KASSERT(error == 0, ("decreasing RACCT_MEMLOCK failed"));
+			racct_set_force(p, RACCT_MEMLOCK,
+			    vm_map_wired_size(map));
 		}
-	    	error = racct_set(p, RACCT_STACK, ctob(vm->vm_ssize));
-		KASSERT(error == 0, ("decreasing RACCT_STACK failed"));
+		racct_set_force(p, RACCT_STACK, ctob(vm->vm_ssize));
 		PROC_UNLOCK(p);
 	}
 #endif
@@ -5316,9 +7058,15 @@ vmspace_unshare(struct proc *p)
 		 * reservation there.
 		 */
 		swap_reserve_force_by_cred(fork_charge, p->p_ucred);
+#ifdef SIX
+		vmspace_fork_complete(oldvmspace, newvmspace);
+#endif
 		vmspace_free(newvmspace);
 		return (ENOMEM);
 	}
+#ifdef SIX
+	vmspace_fork_complete(oldvmspace, newvmspace);
+#endif
 	PROC_VMSPACE_LOCK(p);
 	p->p_vmspace = newvmspace;
 	PROC_VMSPACE_UNLOCK(p);
@@ -5367,6 +7115,7 @@ vm_map_lookup(vm_map_t *var_map,		/* IN/OUT */
 	vm_object_t eobject;
 	vm_size_t size;
 	struct ucred *cred;
+	int rv;
 
 RetryLookup:
 
@@ -5391,6 +7140,22 @@ RetryLookupLocked:
 
 		*var_map = map = entry->object.sub_map;
 		vm_map_unlock_read(old_map);
+		goto RetryLookup;
+	}
+
+	if ((entry->eflags & (MAP_ENTRY_GUARD | MAP_ENTRY_IN_TRANSITION)) ==
+	    (MAP_ENTRY_GUARD | MAP_ENTRY_IN_TRANSITION) &&
+	    entry->wiring_thread != curthread) {
+		vm_map_unlock_read(map);
+		vm_map_lock(map);
+		if (vm_map_lookup_entry(map, vaddr, &entry) &&
+		    (entry->eflags & (MAP_ENTRY_GUARD | MAP_ENTRY_IN_TRANSITION)) ==
+		    (MAP_ENTRY_GUARD | MAP_ENTRY_IN_TRANSITION) &&
+		    entry->wiring_thread != curthread) {
+			entry->eflags |= MAP_ENTRY_NEEDS_WAKEUP;
+			(void)vm_map_unlock_and_wait(map, 0);
+		} else
+			vm_map_unlock(map);
 		goto RetryLookup;
 	}
 
@@ -5453,6 +7218,16 @@ RetryLookupLocked:
 			if (vm_map_lock_upgrade(map))
 				goto RetryLookup;
 
+			if (!vm_map_is_system(map) &&
+			    entry->inheritance != VM_INHERIT_SHARE &&
+			    entry->remap_id == 0) {
+				entry->remap_id = vm_map_remap_next_id();
+				if (entry->remap_id == 0) {
+					vm_map_unlock(map);
+					return (KERN_RESOURCE_SHORTAGE);
+				}
+				entry->remap_offset = 0;
+			}
 			if (entry->cred == NULL) {
 				/*
 				 * The debugger owner is charged for
@@ -5470,13 +7245,17 @@ RetryLookupLocked:
 			eobject = entry->object.vm_object;
 #ifdef SIX
 			if (map->six_domain != NULL)
-				vm_object_shadow_six(&entry->object.vm_object,
+				rv = vm_object_shadow_six(&entry->object.vm_object,
 				    &entry->offset, size, entry->cred, false,
 				    map->six_domain, map->six_domain_generation);
 			else
 #endif
-				vm_object_shadow(&entry->object.vm_object,
+				rv = vm_object_shadow(&entry->object.vm_object,
 				    &entry->offset, size, entry->cred, false);
+			if (rv != KERN_SUCCESS) {
+				vm_map_unlock(map);
+				return (rv);
+			}
 			if (eobject == entry->object.vm_object) {
 				/*
 				 * The object was not shadowed.
@@ -5512,6 +7291,10 @@ RetryLookupLocked:
 #endif
 			entry->object.vm_object = vm_object_allocate_anon(atop(size),
 			    NULL, entry->cred);
+		if (entry->object.vm_object == NULL) {
+			vm_map_unlock(map);
+			return (KERN_RESOURCE_SHORTAGE);
+		}
 		entry->offset = 0;
 		entry->cred = NULL;
 		vm_map_lock_downgrade(map);
@@ -5561,6 +7344,11 @@ vm_map_lookup_locked(vm_map_t *var_map,		/* IN/OUT */
 	 * Fail if the entry refers to a submap.
 	 */
 	if (entry->eflags & MAP_ENTRY_IS_SUB_MAP)
+		return (KERN_FAILURE);
+
+	if ((entry->eflags & (MAP_ENTRY_GUARD | MAP_ENTRY_IN_TRANSITION)) ==
+	    (MAP_ENTRY_GUARD | MAP_ENTRY_IN_TRANSITION) &&
+	    entry->wiring_thread != curthread)
 		return (KERN_FAILURE);
 
 	/*

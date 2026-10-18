@@ -78,7 +78,13 @@ case "$developer_target" in
 		linux_guest_libc=/compat/linux/lib64/libc.so.6
 		;;
 esac
-boot_linux=${SIX_DEVELOPER_BOOT_LINUX:-0}
+boot_linux_default=0
+case "$developer_target" in
+	linux32|linux64)
+		boot_linux_default=1
+		;;
+esac
+boot_linux=${SIX_DEVELOPER_BOOT_LINUX:-$boot_linux_default}
 case "$boot_linux" in
 	0|1) ;;
 	*)
@@ -88,9 +94,14 @@ case "$boot_linux" in
 esac
 if [ "$boot_linux" -eq 1 ] &&
     { [ "$gate_scope" != developer ] ||
-    { [ "$developer_target" != bsd ] && [ "$developer_dynamic" -ne 1 ] &&
+    { [ "$developer_target" != bsd ] && [ "$developer_target" != linux32 ] &&
+    [ "$developer_target" != linux64 ] && [ "$developer_dynamic" -ne 1 ] &&
     [ "$developer_complete" -ne 1 ]; }; }; then
-	echo "the boot Linux probe requires a BSD, dynamic Linux or Steam developer gate" >&2
+	echo "the boot Linux probe requires a developer gate" >&2
+	exit 2
+fi
+if [ "$boot_linux_default" -eq 1 ] && [ "$boot_linux" -ne 1 ]; then
+	echo "the Linux memory probe requires the boot Linux service" >&2
 	exit 2
 fi
 case "$developer_target" in
@@ -208,7 +219,26 @@ sxi_entry_source=${SIX_SXI_ENTRY_SOURCE:-$native_artifacts/native-sxi-entry}
 sxi_entry_guest_path=${SIX_SXI_ENTRY_GUEST_PATH:-/usr/local/libexec/six-sxi-entry}
 sxi_personality=${SIX_SXI_PERSONALITY:-native}
 sxi_visible_console=${SIX_SXI_VISIBLE_CONSOLE:-0}
+sxi_state_lifecycle=${SIX_SXI_STATE_LIFECYCLE:-0}
+sxi_launcher_name=native-sxi-launch
+sxi_launcher_key=native_sxi_launch_sha256
 sxi_entry_source=$(realpath "$sxi_entry_source")
+case "$sxi_state_lifecycle" in
+0) ;;
+1)
+	if [ "$gate_scope" != sxi ] || [ "$sxi_personality" != native ] ||
+	    [ "$sxi_entry_source" != "$native_artifacts/native-sxi-entry" ]; then
+		echo "state lifecycle requires the stock native SXI entry and sxi scope" >&2
+		exit 2
+	fi
+	sxi_launcher_name=native-state-launch
+	sxi_launcher_key=native_state_launch_sha256
+	;;
+*)
+	echo "invalid SIX_SXI_STATE_LIFECYCLE value" >&2
+	exit 2
+	;;
+esac
 case "$sxi_entry_guest_path" in
 /usr/local/libexec/*)
 	sxi_entry_name=${sxi_entry_guest_path#/usr/local/libexec/}
@@ -284,7 +314,7 @@ for artifact in "$kernel_stage/kernel" "$kernel_build" \
 	"$native_artifacts/native-developer-linux-spawn" \
 	"$native_artifacts/developer-target" \
 	"$native_artifacts/native-atom" \
-	"$native_artifacts/native-sxi-launch" \
+	"$native_artifacts/$sxi_launcher_name" \
 	"$native_artifacts/native-sxi-entry" \
 	"$native_artifacts/native-compat-launch" \
 	"$native_artifacts/compat-freebsd-target" \
@@ -491,7 +521,7 @@ if readelf -l "$native_artifacts/native-atom" | grep -q ' INTERP '; then
 	exit 1
 fi
 readelf -n "$native_artifacts/native-atom" | grep -q 'SIX'
-for sxi_binary in native-sxi-launch native-sxi-entry; do
+for sxi_binary in "$sxi_launcher_name" native-sxi-entry; do
 	if readelf -l "$native_artifacts/$sxi_binary" | grep -q ' INTERP '; then
 		echo "$sxi_binary contains an ELF interpreter" >&2
 		exit 1
@@ -686,7 +716,7 @@ if [ "$gate_scope" = developer ]; then
 	fi
 fi
 cp "$native_artifacts/native-atom" "$inputs/native-atom"
-cp "$native_artifacts/native-sxi-launch" "$inputs/native-sxi-launch"
+cp "$native_artifacts/$sxi_launcher_name" "$inputs/native-sxi-launch"
 cp "$sxi_entry_source" "$inputs/native-sxi-entry"
 cp "$native_artifacts/native-compat-launch" \
     "$inputs/native-compat-launch"
@@ -868,7 +898,7 @@ test "$(manifest_value "$native_artifacts/build.manifest" \
 test "$(manifest_value "$native_artifacts/build.manifest" \
     native_atom_sha256)" = "$native_atom_sha256"
 test "$(manifest_value "$native_artifacts/build.manifest" \
-    native_sxi_launch_sha256)" = "$native_sxi_launch_sha256"
+    "$sxi_launcher_key")" = "$native_sxi_launch_sha256"
 if [ "$sxi_entry_source" = "$native_artifacts/native-sxi-entry" ]; then
 	test "$(manifest_value "$native_artifacts/build.manifest" \
 	    native_sxi_entry_sha256)" = "$native_sxi_entry_sha256"
@@ -1575,6 +1605,9 @@ if [ "$gate_scope" = s4 ] || [ "$gate_scope" = s5s6 ]; then
 	require_secure_chain "$atom_log"
 	for marker in \
 	    'SIX_S4_RESOURCE_OK typed=1 lineage=1 rights=1 cross_principal=1 cross_domain=1 revoke=1' \
+	    'SIX_RESOURCE_MAPPING_OK hidden=2 unfaulted=3 descendants=1 tag=1 no_map=1 quota=1' \
+	    'SIX_RESOURCE_MAPPING_PTE_OK hidden=2 resident=2 wired=1 quota=1' \
+	    'SIX_MAC_QUARANTINE_OK active_guards=2 admission=closed epoch_reopen=denied dead=preserved' \
 	    'SIX_NATIVE_ATOM_OK generation=2 clones=2 waits=2 failures=1 power=capability personality=six_sysent'; do
 		test "$(grep -Fc "$marker" "$atom_log")" = 1
 	done
@@ -1746,10 +1779,18 @@ if [ "$gate_scope" = mts ]; then
 	require_secure_chain "$positive_log"
 	for marker in \
 	    'SIX_MTS_PAGER_KERNEL_OK pager=registered object=swap page=resident migration=checked' \
+	    'SIX_MTS_PAGER_METADATA_OK admission=bounded lifetime=last-reference stale=denied revoked=denied shadow=checked wait=denied page_node=accounted page_abort=checked radix=reserved object_bucket=accounted swap_constructor=checked swap_reserve=denied swap_io_record=checked pager_identity=checked swap_copy_pin=checked coalesce_transition=checked' \
 	    'SIX_S2_DOMAIN_KERNEL_OK charge=1 budget=1 stale=1 unauthorized=3 transfer=1 exit_release=1' \
 	    'SIX_EFFECT_GUARD_OK domain_revoke=1 active_drain=1 new_ops=denied post_return=denied' \
 	    'SIX_AUTHORITY_RACE_OK close_reuse=1 revoke_drain=1 restrict_consume=1 derive_revoke=2' \
 	    'SIX_S7_DMA_OK iommu=required quiesce=1 unmap=1 reset=1 quarantine=device,domain mediated=1' \
+	    'SIX_S7_DMA_IDENTITY_OK domain=1 generation=1 context=1 stale_cleanup=1 overflow=1 refs=1' \
+	    'SIX_S7_DMA_DOMAIN_OK backends=2 unrelated=1 admission=closed failure=retained' \
+	    'SIX_S7_DMA_EPOCH_OK drain=1 admission=closed publish=after_drain failure=retained' \
+	    'SIX_S7_DETACH_OK lookup=closed dma=drained failure=retained repeat=denied' \
+	    'SIX_S7_SUBJECT_OK guard=live context=bound lineage=checked mediated_map=denied refs=returned' \
+	    'SIX_S7_ASSIGN_OK activation=before_publish identity=exact failure=drained quarantine=retained' \
+	    'SIX_MAC_QUARANTINE_OK active_guards=2 admission=closed epoch_reopen=denied dead=preserved' \
 	    'SIX_S8_PORTAL_OK identity=kernel nonce=kernel one_shot=1 rights=subset scope=bound stale=denied cross_domain=denied audit=sanitized' \
 	    'SIX_NATIVE_ROOT_OK generation=2 authority=handles identity=preserved power=capability personality=six_sysent'; do
 		test "$(grep -Fc "$marker" "$positive_log")" = 1
@@ -1830,6 +1871,10 @@ if [ "$gate_scope" = sxi ]; then
 		printf '%s\n' 'sxi_authority=none'
 		printf '%s\n' 'sxi_confinement=managed-native-sxi'
 		printf '%s\n' 'sxi_parent_wait=passed'
+		if [ "$sxi_state_lifecycle" -eq 1 ]; then
+			printf '%s\n' 'state_lifecycle=passed'
+			printf '%s\n' 'state_lifecycle_scope=receipts-target-grants-revocation'
+		fi
 		printf 'acceleration=%s\n' "$acceleration"
 		printf 'gate_script_sha256=%s\n' \
 		    "$(sha256sum "$root/tools/six/run-native-root-image.sh" | awk '{ print $1 }')"

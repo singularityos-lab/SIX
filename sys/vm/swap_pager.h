@@ -65,8 +65,23 @@ struct swdevt {
 
 #define	SW_UNMAPPED	0x01
 #define	SW_CLOSING	0x04
+#define	SW_DRAINING	0x08	/* capacity removed; swapoff may be retried */
 
 #ifdef _KERNEL
+
+#ifdef SIX
+#include <security/mac_six/six_domain.h>
+
+struct swblk;
+struct swap_pager_copy_plan {
+	struct swblk *head;
+	struct six_domain_effect effect;
+};
+
+int swap_pager_copy_prepare(vm_object_t, vm_object_t, vm_pindex_t,
+    struct swap_pager_copy_plan *);
+void swap_pager_copy_finish(vm_object_t, struct swap_pager_copy_plan *);
+#endif
 
 extern bool swap_pager_almost_full;
 extern int swap_pager_avail;
@@ -88,5 +103,12 @@ u_long swap_pager_swapped_pages(vm_object_t object);
 void swapoff_all(void);
 bool swap_pager_init_object(vm_object_t object, void *handle,
     struct ucred *cred, vm_ooffset_t size, vm_ooffset_t offset);
+#if defined(SIX) && defined(SIX_DEVELOPMENT_NATIVE)
+struct six_domain_controller;
+int swap_pager_mts_copy_test(struct six_domain *,
+    struct six_domain_controller *);
+int swap_pager_mts_metadata_test(vm_object_t,
+    struct six_domain_controller *, uint64_t *);
+#endif
 #endif				/* _KERNEL */
 #endif				/* _VM_SWAP_PAGER_H_ */

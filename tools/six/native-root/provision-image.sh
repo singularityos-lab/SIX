@@ -329,7 +329,7 @@ case "${developer_steam_state:-0}" in
 1) prepare_steam_state ;;
 *) exit 1 ;;
 esac
-if [ "$gate_mode" = atom ]; then
+if [ "$gate_mode" = atom ] || [ "$gate_mode" = sxi-launch ]; then
 	/bin/mkdir -p "$root/var/db"
 	: > "$root/var/db/six-state-test"
 	/bin/chmod 0600 "$root/var/db/six-state-test"

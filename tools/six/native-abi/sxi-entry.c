@@ -4,6 +4,8 @@
 
 #include <six/six.h>
 
+#include "state-lifecycle.h"
+
 static struct six_task_info task_info;
 static struct six_handle_info handle_info;
 static struct six_task_replace_desc replace_desc;
@@ -14,6 +16,7 @@ __attribute__((noreturn)) void
 _start(void)
 {
 	uint64_t role;
+	uint32_t status;
 
 	if (six_task_query(&task_info) != 0 ||
 	    task_info.sti_generation != 2 ||
@@ -34,6 +37,11 @@ _start(void)
 	    six_handle_query(&task_info.sti_power, &handle_info) !=
 	    SIX_STATUS_BAD_HANDLE)
 		six_task_exit(129);
+	if (task_info.sti_context[4] == SIX_STATE_TEST_CONTEXT) {
+		status = six_state_lifecycle_child();
+		if (status != 0)
+			six_task_exit(status);
+	}
 	clone_desc.stc_size = SIX_TASK_CLONE_DESC_SIZE;
 	replace_desc.str_size = SIX_TASK_REPLACE_DESC_SIZE;
 	replace_desc.str_expected_generation = 2;

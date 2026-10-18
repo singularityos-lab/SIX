@@ -464,7 +464,7 @@ tmpfs_mount(struct mount *mp)
 
 	/* Allocate the root node. */
 	error = tmpfs_alloc_node(mp, tmp, VDIR, root_uid, root_gid,
-	    root_mode & ALLPERMS, NULL, NULL, VNOVAL, &root);
+	    root_mode & ALLPERMS, NULL, NULL, VNOVAL, NULL, &root);
 
 	if (error != 0 || root == NULL) {
 		free(tmp, M_TMPFSMNT);

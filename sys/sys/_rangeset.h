@@ -33,7 +33,7 @@
 
 #include <sys/_pctrie.h>
 
-typedef void *(*rs_dup_data_t)(void *ctx, void *data);
+typedef void *(*rs_dup_data_t)(void *ctx, void *data, int flags);
 typedef void (*rs_free_data_t)(void *ctx, void *data);
 
 struct rangeset {

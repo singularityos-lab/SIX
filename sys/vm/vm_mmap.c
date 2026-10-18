@@ -1086,6 +1086,7 @@ sys_mlock(struct thread *td, struct mlock_args *uap)
 int
 kern_mlock(struct proc *proc, struct ucred *cred, uintptr_t addr0, size_t len)
 {
+	vm_map_entry_t entry;
 	vm_offset_t addr, end, last, start;
 	vm_size_t npages, size;
 	vm_map_t map;
@@ -1106,10 +1107,34 @@ kern_mlock(struct proc *proc, struct ucred *cred, uintptr_t addr0, size_t len)
 	if (npages > vm_page_max_user_wired)
 		return (ENOMEM);
 	map = &proc->p_vmspace->vm_map;
+	vm_map_lock(map);
+again:
+	vm_map_wait_busy(map);
+	npages = atop(end - start);
+	if (!vm_map_lookup_entry(map, start, &entry))
+		entry = vm_map_entry_succ(entry);
+	for (; entry != &map->header && entry->start < end;
+	    entry = vm_map_entry_succ(entry)) {
+		if ((entry->eflags & MAP_ENTRY_IN_TRANSITION) != 0) {
+			entry->eflags |= MAP_ENTRY_NEEDS_WAKEUP;
+			(void)vm_map_unlock_and_wait(map, 0);
+			vm_map_lock(map);
+			goto again;
+		}
+		if (entry->wired_count != 0 || vm_map_entry_user_locked(entry))
+			npages -= atop(MIN(entry->end, end) -
+			    MAX(entry->start, start));
+	}
+	nsize = vm_map_wired_size(map);
+	if (ptoa(npages) > (vm_size_t)-1 - nsize) {
+		vm_map_unlock(map);
+		return (ENOMEM);
+	}
+	nsize += ptoa(npages);
 	PROC_LOCK(proc);
-	nsize = ptoa(npages + pmap_wired_count(map->pmap));
 	if (nsize > lim_cur_proc(proc, RLIMIT_MEMLOCK)) {
 		PROC_UNLOCK(proc);
+		vm_map_unlock(map);
 		return (ENOMEM);
 	}
 	PROC_UNLOCK(proc);
@@ -1118,20 +1143,24 @@ kern_mlock(struct proc *proc, struct ucred *cred, uintptr_t addr0, size_t len)
 		PROC_LOCK(proc);
 		error = racct_set(proc, RACCT_MEMLOCK, nsize);
 		PROC_UNLOCK(proc);
-		if (error != 0)
+		if (error != 0) {
+			vm_map_unlock(map);
 			return (ENOMEM);
+		}
 	}
 #endif
-	error = vm_map_wire(map, start, end,
+	error = vm_map_wire_locked(map, start, end,
 	    VM_MAP_WIRE_USER | VM_MAP_WIRE_NOHOLES);
+	vm_map_wait_busy(map);
 #ifdef RACCT
-	if (racct_enable && error != KERN_SUCCESS) {
+	if (racct_enable) {
 		PROC_LOCK(proc);
-		racct_set(proc, RACCT_MEMLOCK,
-		    ptoa(pmap_wired_count(map->pmap)));
+		racct_set_force(proc, RACCT_MEMLOCK,
+		    vm_map_wired_size(map));
 		PROC_UNLOCK(proc);
 	}
 #endif
+	vm_map_unlock(map);
 	switch (error) {
 	case KERN_SUCCESS:
 		return (0);
@@ -1161,30 +1190,34 @@ sys_mlockall(struct thread *td, struct mlockall_args *uap)
 
 	if ((uap->how == 0) || ((uap->how & ~(MCL_CURRENT|MCL_FUTURE)) != 0))
 		return (EINVAL);
+	vm_map_lock(map);
+	vm_map_wait_busy(map);
 
 	/*
 	 * If wiring all pages in the process would cause it to exceed
 	 * a hard resource limit, return ENOMEM.
 	 */
 	if (!old_mlock && uap->how & MCL_CURRENT) {
-		if (map->size > lim_cur(td, RLIMIT_MEMLOCK))
+		if (map->size > lim_cur(td, RLIMIT_MEMLOCK)) {
+			vm_map_unlock(map);
 			return (ENOMEM);
+		}
 	}
 #ifdef RACCT
-	if (racct_enable) {
+	if (racct_enable && (uap->how & MCL_CURRENT) != 0) {
 		PROC_LOCK(td->td_proc);
 		error = racct_set(td->td_proc, RACCT_MEMLOCK, map->size);
 		PROC_UNLOCK(td->td_proc);
-		if (error != 0)
+		if (error != 0) {
+			vm_map_unlock(map);
 			return (ENOMEM);
+		}
 	}
 #endif
 
+	error = 0;
 	if (uap->how & MCL_FUTURE) {
-		vm_map_lock(map);
 		vm_map_modflags(map, MAP_WIREFUTURE, 0);
-		vm_map_unlock(map);
-		error = 0;
 	}
 
 	if (uap->how & MCL_CURRENT) {
@@ -1194,7 +1227,7 @@ sys_mlockall(struct thread *td, struct mlockall_args *uap)
 		 * from mlockall(). vm_map_wire() will wire pages, by
 		 * calling vm_fault_wire() for each page in the region.
 		 */
-		error = vm_map_wire(map, vm_map_min(map), vm_map_max(map),
+		error = vm_map_wire_locked(map, vm_map_min(map), vm_map_max(map),
 		    VM_MAP_WIRE_USER|VM_MAP_WIRE_HOLESOK);
 		if (error == KERN_SUCCESS)
 			error = 0;
@@ -1203,14 +1236,16 @@ sys_mlockall(struct thread *td, struct mlockall_args *uap)
 		else
 			error = EAGAIN;
 	}
+	vm_map_wait_busy(map);
 #ifdef RACCT
-	if (racct_enable && error != KERN_SUCCESS) {
+	if (racct_enable && (uap->how & MCL_CURRENT) != 0) {
 		PROC_LOCK(td->td_proc);
-		racct_set(td->td_proc, RACCT_MEMLOCK,
-		    ptoa(pmap_wired_count(map->pmap)));
+		racct_set_force(td->td_proc, RACCT_MEMLOCK,
+		    vm_map_wired_size(map));
 		PROC_UNLOCK(td->td_proc);
 	}
 #endif
+	vm_map_unlock(map);
 
 	return (error);
 }
@@ -1234,19 +1269,22 @@ sys_munlockall(struct thread *td, struct munlockall_args *uap)
 
 	/* Clear the MAP_WIREFUTURE flag from this vm_map. */
 	vm_map_lock(map);
+	vm_map_wait_busy(map);
 	vm_map_modflags(map, 0, MAP_WIREFUTURE);
-	vm_map_unlock(map);
 
 	/* Forcibly unwire all pages. */
-	error = vm_map_unwire(map, vm_map_min(map), vm_map_max(map),
+	error = vm_map_unwire_locked(map, vm_map_min(map), vm_map_max(map),
 	    VM_MAP_WIRE_USER|VM_MAP_WIRE_HOLESOK);
+	vm_map_wait_busy(map);
 #ifdef RACCT
 	if (racct_enable && error == KERN_SUCCESS) {
 		PROC_LOCK(td->td_proc);
-		racct_set(td->td_proc, RACCT_MEMLOCK, 0);
+		racct_set_force(td->td_proc, RACCT_MEMLOCK,
+		    vm_map_wired_size(map));
 		PROC_UNLOCK(td->td_proc);
 	}
 #endif
+	vm_map_unlock(map);
 
 	return (error);
 }
@@ -1268,9 +1306,7 @@ int
 kern_munlock(struct thread *td, uintptr_t addr0, size_t size)
 {
 	vm_offset_t addr, end, last, start;
-#ifdef RACCT
 	vm_map_t map;
-#endif
 	int error;
 
 	error = priv_check(td, PRIV_VM_MUNLOCK);
@@ -1282,17 +1318,21 @@ kern_munlock(struct thread *td, uintptr_t addr0, size_t size)
 	end = round_page(last);
 	if (last < addr || end < addr)
 		return (EINVAL);
-	error = vm_map_unwire(&td->td_proc->p_vmspace->vm_map, start, end,
+	map = &td->td_proc->p_vmspace->vm_map;
+	vm_map_lock(map);
+	vm_map_wait_busy(map);
+	error = vm_map_unwire_locked(map, start, end,
 	    VM_MAP_WIRE_USER | VM_MAP_WIRE_NOHOLES);
+	vm_map_wait_busy(map);
 #ifdef RACCT
 	if (racct_enable && error == KERN_SUCCESS) {
 		PROC_LOCK(td->td_proc);
-		map = &td->td_proc->p_vmspace->vm_map;
-		racct_set(td->td_proc, RACCT_MEMLOCK,
-		    ptoa(pmap_wired_count(map->pmap)));
+		racct_set_force(td->td_proc, RACCT_MEMLOCK,
+		    vm_map_wired_size(map));
 		PROC_UNLOCK(td->td_proc);
 	}
 #endif
+	vm_map_unlock(map);
 	return (error == KERN_SUCCESS ? 0 : ENOMEM);
 }
 
@@ -1581,26 +1621,33 @@ vm_mmap(vm_map_t map, vm_offset_t *addr, vm_size_t size, vm_prot_t prot,
 int
 kern_mmap_racct_check(struct thread *td, vm_map_t map, vm_size_t size)
 {
+	vm_size_t locked, total;
 	int error;
 
+	sx_assert(&map->lock, SA_XLOCKED);
+	vm_map_wait_busy(map);
+	if (size > (vm_size_t)-1 - map->size)
+		return (ENOMEM);
+	total = map->size + size;
+	locked = vm_map_wired_size(map);
 	RACCT_PROC_LOCK(td->td_proc);
-	if (map->size + size > lim_cur(td, RLIMIT_VMEM)) {
+	if (total > lim_cur(td, RLIMIT_VMEM)) {
 		RACCT_PROC_UNLOCK(td->td_proc);
 		return (ENOMEM);
 	}
-	if (racct_set(td->td_proc, RACCT_VMEM, map->size + size)) {
+	if (racct_set(td->td_proc, RACCT_VMEM, total)) {
 		RACCT_PROC_UNLOCK(td->td_proc);
 		return (ENOMEM);
 	}
-	if (!old_mlock && map->flags & MAP_WIREFUTURE) {
-		if (ptoa(pmap_wired_count(map->pmap)) + size >
-		    lim_cur(td, RLIMIT_MEMLOCK)) {
+	if (!old_mlock && (map->flags & MAP_WIREFUTURE) != 0) {
+		if (size > (vm_size_t)-1 - locked ||
+		    locked + size > lim_cur(td, RLIMIT_MEMLOCK)) {
 			racct_set_force(td->td_proc, RACCT_VMEM, map->size);
 			RACCT_PROC_UNLOCK(td->td_proc);
 			return (ENOMEM);
 		}
 		error = racct_set(td->td_proc, RACCT_MEMLOCK,
-		    ptoa(pmap_wired_count(map->pmap)) + size);
+		    locked + size);
 		if (error != 0) {
 			racct_set_force(td->td_proc, RACCT_VMEM, map->size);
 			RACCT_PROC_UNLOCK(td->td_proc);
@@ -1609,6 +1656,19 @@ kern_mmap_racct_check(struct thread *td, vm_map_t map, vm_size_t size)
 	}
 	RACCT_PROC_UNLOCK(td->td_proc);
 	return (0);
+}
+
+void
+kern_mmap_racct_reset(struct thread *td, vm_map_t map)
+{
+
+	sx_assert(&map->lock, SA_XLOCKED);
+	vm_map_wait_busy(map);
+	RACCT_PROC_LOCK(td->td_proc);
+	racct_set_force(td->td_proc, RACCT_VMEM, map->size);
+	racct_set_force(td->td_proc, RACCT_MEMLOCK,
+	    vm_map_wired_size(map));
+	RACCT_PROC_UNLOCK(td->td_proc);
 }
 
 /*
@@ -1622,16 +1682,11 @@ vm_mmap_object_impl(vm_map_t map, vm_offset_t *addr, vm_size_t size,
     boolean_t writecounted, struct thread *td,
     struct six_resource_grant *resource_grant)
 {
-	vm_offset_t default_addr, max_addr;
+	vm_offset_t default_addr, end, max_addr, start;
 	int docow, error, findspace, rv;
 	bool curmap, fitit;
 
 	curmap = map == &td->td_proc->p_vmspace->vm_map;
-	if (curmap) {
-		error = kern_mmap_racct_check(td, map, size);
-		if (error != 0)
-			return (error);
-	}
 
 	/*
 	 * We currently can only deal with page aligned file offsets.
@@ -1695,6 +1750,14 @@ vm_mmap_object_impl(vm_map_t map, vm_offset_t *addr, vm_size_t size,
 	if ((flags & MAP_GUARD) != 0)
 		docow |= MAP_CREATE_GUARD;
 
+	vm_map_lock(map);
+	vm_map_wait_busy(map);
+	if (curmap) {
+		error = kern_mmap_racct_check(td, map, size);
+		if (error != 0)
+			goto out;
+	}
+
 	if (fitit) {
 		if ((flags & MAP_ALIGNMENT_MASK) == MAP_ALIGNED_SUPER)
 			findspace = VMFS_SUPER_SPACE;
@@ -1714,35 +1777,53 @@ vm_mmap_object_impl(vm_map_t map, vm_offset_t *addr, vm_size_t size,
 				default_addr = 0;
 			if (resource_grant != NULL) {
 #ifdef SIX
-				rv = vm_map_find_min_six(map, object, foff, addr,
-				    size, default_addr, max_addr, findspace, prot,
-				    maxprot, docow, resource_grant);
+				rv = vm_map_find_min_six_locked(map, object, foff,
+				    addr, size, default_addr, max_addr, findspace,
+				    prot, maxprot, docow, resource_grant);
 #else
 				rv = KERN_FAILURE;
 #endif
 			} else {
-				rv = vm_map_find_min(map, object, foff, addr, size,
-				    default_addr, max_addr, findspace, prot,
+				rv = vm_map_find_min_locked(map, object, foff, addr,
+				    size, default_addr, max_addr, findspace, prot,
 				    maxprot, docow);
 			}
 		} else {
 			if (resource_grant != NULL) {
 #ifdef SIX
-				rv = vm_map_find_six(map, object, foff, addr, size,
-				    max_addr, findspace, prot, maxprot, docow,
+				rv = vm_map_find_six_locked(map, object, foff, addr,
+				    size, max_addr, findspace, prot, maxprot, docow,
 				    resource_grant);
 #else
 				rv = KERN_FAILURE;
 #endif
 			} else {
-				rv = vm_map_find(map, object, foff, addr, size,
+				rv = vm_map_find_locked(map, object, foff, addr, size,
 				    max_addr, findspace, prot, maxprot, docow);
 			}
 		}
 	} else {
 		KASSERT(resource_grant == NULL,
 		    ("fixed SIX resource mapping escaped policy"));
-		rv = vm_map_fixed(map, object, foff, *addr, size,
+		if ((docow & MAP_CHECK_EXCL) == 0) {
+			start = MAX(*addr, vm_map_min(map));
+			end = MIN(*addr + size, vm_map_max(map));
+			if (start > end)
+				start = end;
+			rv = vm_map_delete(map, start, end);
+			if (rv != KERN_SUCCESS) {
+				error = vm_mmap_to_errno(rv);
+				goto out;
+			}
+			/* Deletion may have waited with the map unlocked. */
+			if (curmap) {
+				error = kern_mmap_racct_check(td, map, size);
+				if (error != 0)
+					goto out;
+			}
+			docow |= MAP_CHECK_EXCL;
+		}
+		rv = vm_map_fixed_locked(map, object, foff, *addr, size,
 		    prot, maxprot, docow);
 	}
 
@@ -1752,16 +1833,18 @@ vm_mmap_object_impl(vm_map_t map, vm_offset_t *addr, vm_size_t size,
 		 * be wired, then heed this.
 		 */
 		if ((map->flags & MAP_WIREFUTURE) != 0) {
-			vm_map_lock(map);
-			if ((map->flags & MAP_WIREFUTURE) != 0)
-				(void)vm_map_wire_locked(map, *addr,
-				    *addr + size, VM_MAP_WIRE_USER |
-				    ((flags & MAP_STACK) ? VM_MAP_WIRE_HOLESOK :
-				    VM_MAP_WIRE_NOHOLES));
-			vm_map_unlock(map);
+			(void)vm_map_wire_locked(map, *addr,
+			    *addr + size, VM_MAP_WIRE_USER |
+			    ((flags & MAP_STACK) ? VM_MAP_WIRE_HOLESOK :
+			    VM_MAP_WIRE_NOHOLES));
 		}
 	}
-	return (vm_mmap_to_errno(rv));
+	error = vm_mmap_to_errno(rv);
+out:
+	if (curmap)
+		kern_mmap_racct_reset(td, map);
+	vm_map_unlock(map);
+	return (error);
 }
 
 int
@@ -1801,6 +1884,7 @@ vm_mmap_to_errno(int rv)
 		return (0);
 	case KERN_INVALID_ADDRESS:
 	case KERN_NO_SPACE:
+	case KERN_RESOURCE_SHORTAGE:
 		error = ENOMEM;
 		break;
 	case KERN_PROTECTION_FAILURE:

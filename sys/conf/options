@@ -257,7 +257,7 @@ P1003_1B_SEMAPHORES		opt_posix.h
 _KPOSIX_PRIORITY_SCHEDULING	opt_posix.h
 
 # SIX native ABI
-SIX				opt_six.h
+SIX				opt_global.h
 SIX_DEVELOPMENT_NATIVE		opt_six.h
 SIX_MTS				opt_six.h
 SIX_TPM				opt_six.h

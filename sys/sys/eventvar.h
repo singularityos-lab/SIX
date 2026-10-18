@@ -37,6 +37,9 @@
 
 #define KQ_NEVENTS	8		/* minimize copy{in,out} calls */
 #define KQEXTENT	256		/* linear growth by this amount */
+#ifdef SIX
+struct six_domain_charge;
+#endif
 
 struct kqueue {
 	struct		mtx kq_lock;
@@ -63,6 +66,13 @@ struct kqueue {
 	struct		task kq_task;
 	struct		ucred *kq_cred;
 	struct		kqueue *kq_forksrc;
+#ifdef SIX
+	struct six_domain_charge *kq_memory;
+	struct six_domain_charge *kq_knlist_memory;
+	struct six_domain_charge *kq_knhash_memory;
+	uint64_t	kq_generation;
+	uint64_t	kq_policy_epoch;
+#endif
 };
 
 #endif /* !_SYS_EVENTVAR_H_ */

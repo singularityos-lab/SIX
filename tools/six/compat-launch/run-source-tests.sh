@@ -155,7 +155,7 @@ admit_policy=$(printf '%s\n' "$compat_admit_body" | grep -Fn \
     'six_compat_image_policy_check(td, nd.ni_vp, &attr, false);' | \
     cut -d: -f1)
 admit_install=$(printf '%s\n' "$compat_admit_body" | grep -Fn \
-    'six_handle_install_locked(table, grant,' | cut -d: -f1)
+    'six_handle_install_object(table, object,' | cut -d: -f1)
 test "$admit_issuer" -lt "$admit_guard"
 test "$admit_guard" -lt "$admit_lookup"
 test "$admit_lookup" -lt "$admit_policy"

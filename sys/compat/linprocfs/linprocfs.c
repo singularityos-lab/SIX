@@ -1064,6 +1064,9 @@ static int
 linprocfs_doprocstatus(PFS_FILL_ARGS)
 {
 	struct kinfo_proc kp;
+	struct vmspace *vm;
+	vm_map_entry_t entry;
+	vm_size_t locked;
 	char *state;
 	segsz_t lsize;
 	struct thread *td2;
@@ -1137,6 +1140,19 @@ linprocfs_doprocstatus(PFS_FILL_ARGS)
 		sbuf_printf(sb, "%d ",		p->p_ucred->cr_groups[i]);
 	PROC_UNLOCK(p);
 	sbuf_putc(sb, '\n');
+	locked = 0;
+	vm = vmspace_acquire_ref(p);
+	if (vm != NULL) {
+		vm_map_lock_read(&vm->vm_map);
+		VM_MAP_ENTRY_FOREACH(entry, &vm->vm_map) {
+			if (vm_map_entry_user_locked(entry) &&
+			    (entry->eflags & (MAP_ENTRY_IS_SUB_MAP |
+			    MAP_ENTRY_GUARD)) == 0)
+				locked += entry->end - entry->start;
+		}
+		vm_map_unlock_read(&vm->vm_map);
+		vmspace_free(vm);
+	}
 
 	/*
 	 * Memory
@@ -1144,13 +1160,9 @@ linprocfs_doprocstatus(PFS_FILL_ARGS)
 	 * While our approximation of VmLib may not be accurate (I
 	 * don't know of a simple way to verify it, and I'm not sure
 	 * it has much meaning anyway), I believe it's good enough.
-	 *
-	 * The same code that could (I think) accurately compute VmLib
-	 * could also compute VmLck, but I don't really care enough to
-	 * implement it. Submissions are welcome.
 	 */
 	sbuf_printf(sb, "VmSize:\t%8ju kB\n",	B2K((uintmax_t)kp.ki_size));
-	sbuf_printf(sb, "VmLck:\t%8u kB\n",	P2K(0)); /* XXX */
+	sbuf_printf(sb, "VmLck:\t%8ju kB\n",	B2K((uintmax_t)locked));
 	sbuf_printf(sb, "VmRSS:\t%8ju kB\n",	P2K((uintmax_t)kp.ki_rssize));
 	sbuf_printf(sb, "VmData:\t%8ju kB\n",	P2K((uintmax_t)kp.ki_dsize));
 	sbuf_printf(sb, "VmStk:\t%8ju kB\n",	P2K((uintmax_t)kp.ki_ssize));

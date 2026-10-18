@@ -68,6 +68,7 @@
 #include <sys/mount.h>
 #include <sys/namei.h>
 #include <sys/pctrie.h>
+#include <sys/poll.h>
 #include <sys/priv.h>
 #include <sys/reboot.h>
 #include <sys/refcount.h>
@@ -86,6 +87,14 @@
 #include <sys/watchdog.h>
 
 #include <security/mac/mac_framework.h>
+#ifdef SIX
+#include <sys/six_abi.h>
+#include <security/mac_six/mac_six.h>
+#include <security/mac_six/six_domain.h>
+#include <security/mac_six/six_resource.h>
+#include <six/six_event.h>
+#include <six/six_handle.h>
+#endif
 
 #include <vm/vm.h>
 #include <vm/vm_object.h>
@@ -5239,10 +5248,16 @@ vfs_periodic(struct mount *mp, int flags)
 static void
 destroy_vpollinfo_free(struct vpollinfo *vi)
 {
+#ifdef SIX
+	struct six_domain_charge *memory = vi->vpi_memory;
+#endif
 
 	knlist_destroy(&vi->vpi_selinfo.si_note);
 	mtx_destroy(&vi->vpi_lock);
 	free(vi, M_VNODEPOLL);
+#ifdef SIX
+	six_domain_charge_release(memory);
+#endif
 }
 
 static void
@@ -5258,14 +5273,67 @@ destroy_vpollinfo(struct vpollinfo *vi)
 /*
  * Initialize per-vnode helper structure to hold poll-related state.
  */
-void
-v_addpollinfo(struct vnode *vp)
+int
+v_addpollinfo(struct vnode *vp, struct thread *td __unused)
 {
 	struct vpollinfo *vi;
+	int error, mflags;
+#ifdef SIX
+	struct six_domain *domain = NULL;
+	struct six_domain_charge *memory = NULL;
+	struct six_domain_effect effect = { 0 };
+	struct mac_six_effect_guard mac_guard = { 0 };
+	struct mac_six_subject_token subject;
+	uint64_t generation = 0, policy_epoch = 0;
+#endif
 
 	if (atomic_load_ptr(&vp->v_pollinfo) != NULL)
-		return;
-	vi = malloc(sizeof(*vi), M_VNODEPOLL, M_WAITOK | M_ZERO);
+		return (0);
+	error = 0;
+	mflags = M_WAITOK;
+#ifdef SIX
+	KASSERT(td != NULL, ("vnode pollinfo without allocation caller"));
+	error = mac_six_cred_domain(td->td_ucred, &domain);
+	if (error != 0)
+		goto out;
+	if (domain != NULL) {
+		error = mac_six_subject_token(td->td_ucred, &subject);
+		if (error != 0)
+			goto out;
+		generation = subject.mst_domain_generation;
+		policy_epoch = subject.mst_policy_epoch;
+	} else {
+		domain = six_handle_domain_borrow_epoch(td->td_proc, &generation,
+		    &policy_epoch);
+		if (domain == NULL && mac_six_cred_is_managed(td->td_ucred)) {
+			error = EAUTH;
+			goto out;
+		}
+	}
+	if (domain != NULL) {
+		error = six_domain_effect_enter(domain, generation, policy_epoch,
+		    &effect);
+		if (error == 0)
+			error = mac_six_effect_guard_enter(six_domain_grant_set(domain),
+			    generation, policy_epoch, &mac_guard);
+		if (error == 0)
+			error = six_domain_charge_try_acquire(domain,
+			    SIX_DOMAIN_CHARGE_MEMORY, malloc_size(sizeof(*vi)),
+			    generation, &memory);
+		if (error != 0)
+			goto out;
+		mflags = M_NOWAIT;
+	}
+#endif
+	vi = malloc(sizeof(*vi), M_VNODEPOLL, mflags | M_ZERO);
+	if (vi == NULL) {
+		error = ENOMEM;
+		goto out;
+	}
+#ifdef SIX
+	vi->vpi_memory = memory;
+	memory = NULL;
+#endif
 	mtx_init(&vi->vpi_lock, "vnode pollinfo", NULL, MTX_DEF);
 	knlist_init(&vi->vpi_selinfo.si_note, vp, vfs_knllock,
 	    vfs_knlunlock, vfs_knl_assert_lock);
@@ -5274,10 +5342,19 @@ v_addpollinfo(struct vnode *vp)
 	if (vp->v_pollinfo != NULL) {
 		VI_UNLOCK(vp);
 		destroy_vpollinfo_free(vi);
-		return;
+		goto out;
 	}
 	vp->v_pollinfo = vi;
 	VI_UNLOCK(vp);
+out:
+#ifdef SIX
+	six_domain_charge_release(memory);
+	mac_six_effect_guard_exit(&mac_guard);
+	six_domain_effect_exit(&effect);
+	if (domain != NULL)
+		six_domain_drop(domain);
+#endif
+	return (error);
 }
 
 /*
@@ -5292,7 +5369,8 @@ int
 vn_pollrecord(struct vnode *vp, struct thread *td, int events)
 {
 
-	v_addpollinfo(vp);
+	if (v_addpollinfo(vp, td) != 0)
+		return (POLLERR);
 	mtx_lock(&vp->v_pollinfo->vpi_lock);
 	if (vp->v_pollinfo->vpi_revents & events) {
 		/*
@@ -6611,6 +6689,227 @@ static void	filt_vfsdetach(struct knote *kn);
 static int	filt_vfsdump(struct proc *p, struct knote *kn,
 		    struct kinfo_knote *kin);
 static int	filt_vfscopy(struct knote *kn, struct proc *p1);
+#ifdef SIX
+struct vfs_watch {
+	struct vnode *vw_vp;
+	struct ucred *vw_cred;
+	struct six_resource_tag *vw_tag;
+	struct six_resource_grant *vw_grant;
+	struct six_domain_charge *vw_memory;
+	uint64_t vw_rights;
+	uint32_t vw_class;
+};
+
+static int	filt_vfsenter(struct knote *, struct thread *,
+		    struct six_event_delivery *);
+
+static struct ucred *
+vfs_watch_cred(const struct vfs_watch *watch)
+{
+
+	/* Bound notifications must not borrow a producer's authority. */
+	return (watch->vw_tag != NULL ? watch->vw_cred : curthread->td_ucred);
+}
+
+static int
+vfs_watch_enter_rights(const struct vfs_watch *watch, struct ucred *cred,
+    uint64_t rights, struct six_resource_guard *guard)
+{
+	struct six_resource_tag *tag;
+	int error;
+
+	ASSERT_VOP_LOCKED(watch->vw_vp, "vfs_watch_enter");
+	if (watch->vw_tag == NULL) {
+		if (mac_six_cred_managed(cred))
+			return (EACCES);
+		return (mac_vnode_check_poll(cred, watch->vw_cred, watch->vw_vp));
+	}
+	error = mac_six_vnode_resource_hold(watch->vw_vp, watch->vw_class,
+	    &tag);
+	if (error != 0)
+		return (error);
+	if (tag != watch->vw_tag)
+		error = EAUTH;
+	else
+		error = six_resource_guard_enter(tag, watch->vw_grant, cred,
+		    rights, guard);
+	six_resource_tag_drop(tag);
+	return (error);
+}
+
+static int
+vfs_watch_enter(const struct vfs_watch *watch, struct ucred *cred,
+    struct six_resource_guard *guard)
+{
+
+	return (vfs_watch_enter_rights(watch, cred, watch->vw_rights, guard));
+}
+
+static void
+vfs_watch_drop(struct vfs_watch *watch)
+{
+	struct six_domain_charge *memory;
+
+	memory = watch->vw_memory;
+	vdrop(watch->vw_vp);
+	crfree(watch->vw_cred);
+	six_resource_grant_drop(watch->vw_grant);
+	six_resource_tag_drop(watch->vw_tag);
+	free(watch, M_VNODEPOLL);
+	six_domain_charge_release(memory);
+}
+
+static int
+vfs_watch_alloc(struct knote *kn, struct vnode *vp, struct ucred *cred,
+    const struct vfs_watch *source, struct six_resource_guard *guard,
+    struct vfs_watch **watchp)
+{
+	static const uint32_t classes[] = { SIX_RESOURCE_FILE,
+	    SIX_RESOURCE_STATE, SIX_RESOURCE_IPC, SIX_RESOURCE_DEVICE,
+	    SIX_RESOURCE_DISPLAY };
+	struct six_resource_tag *tag = NULL;
+	struct six_domain_charge *memory = NULL;
+	struct vfs_watch *watch;
+	uint64_t rights = 0;
+	uint32_t resource_class = 0;
+	u_int i;
+	int error, mflags;
+
+	ASSERT_VOP_ELOCKED(vp, "vfs_watch_alloc");
+	*watchp = NULL;
+	if (source != NULL) {
+		error = vfs_watch_enter(source, cred, guard);
+		if (error != 0)
+			goto out;
+		resource_class = source->vw_class;
+		rights = source->vw_rights;
+		if (source->vw_tag != NULL) {
+			tag = source->vw_tag;
+			six_resource_tag_hold(tag);
+		}
+	} else if (mac_six_cred_managed(cred)) {
+		for (i = 0; i < nitems(classes); i++) {
+			error = mac_six_vnode_resource_hold(vp, classes[i], &tag);
+			if (error == 0) {
+				resource_class = classes[i];
+				break;
+			}
+		}
+		if (error != 0)
+			goto out;
+		switch (resource_class) {
+		case SIX_RESOURCE_DEVICE:
+		case SIX_RESOURCE_DISPLAY:
+			rights = SIX_RIGHT_DEVICE_POLL;
+			break;
+		case SIX_RESOURCE_IPC:
+			rights = MAC_SIX_RESOURCE_POLL;
+			break;
+		default:
+			rights = SIX_RIGHT_FILE_STAT;
+			break;
+		}
+		error = six_resource_guard_lookup(tag, cred, rights, guard);
+		if (error != 0)
+			goto out;
+	} else {
+		error = mac_vnode_check_poll(cred, kn->kn_fp->f_cred, vp);
+		if (error != 0)
+			goto out;
+	}
+
+	mflags = M_WAITOK;
+	if (kn->kn_memory != NULL) {
+		error = six_domain_charge_try_acquire(
+		    six_domain_charge_domain(kn->kn_memory),
+		    SIX_DOMAIN_CHARGE_MEMORY, malloc_size(sizeof(*watch)),
+		    kn->kn_generation, &memory);
+		if (error != 0)
+			goto out;
+		mflags = M_NOWAIT;
+	} else if (mac_six_cred_managed(cred)) {
+		error = EAUTH;
+		goto out;
+	}
+	watch = malloc(sizeof(*watch), M_VNODEPOLL, mflags | M_ZERO);
+	if (watch == NULL) {
+		error = ENOMEM;
+		goto out;
+	}
+	watch->vw_vp = vp;
+	vhold(vp);
+	watch->vw_cred = crhold(cred);
+	watch->vw_tag = tag;
+	tag = NULL;
+	if (watch->vw_tag != NULL) {
+		watch->vw_grant = guard->srg_grant;
+		six_resource_grant_hold(watch->vw_grant);
+	}
+	watch->vw_class = resource_class;
+	watch->vw_rights = rights;
+	watch->vw_memory = memory;
+	memory = NULL;
+	*watchp = watch;
+	error = 0;
+out:
+	six_resource_tag_drop(tag);
+	six_domain_charge_release(memory);
+	return (error);
+}
+
+static int
+filt_vfsenter(struct knote *kn, struct thread *td,
+    struct six_event_delivery *delivery)
+{
+	struct vfs_watch *watch = kn->kn_hook;
+	int error;
+
+	vn_lock(watch->vw_vp, LK_EXCLUSIVE | LK_RETRY);
+	error = vfs_watch_enter(watch, td->td_ucred, &delivery->sed_resource);
+	VOP_UNLOCK(watch->vw_vp);
+	return (error);
+}
+
+static bool
+filt_vfsretired(const struct knote *kn)
+{
+	const struct vfs_watch *watch = kn->kn_hook;
+
+	return (watch == NULL || (watch->vw_tag != NULL &&
+	    six_resource_tag_revoked(watch->vw_tag)) ||
+	    (watch->vw_grant != NULL &&
+	    six_resource_grant_revoked(watch->vw_grant)));
+}
+
+static int
+filt_vfsdump_enter(struct knote *kn, struct thread *td,
+    struct six_event_delivery *delivery)
+{
+	struct vfs_watch *watch = kn->kn_hook;
+	uint64_t rights;
+	int error;
+
+	rights = watch->vw_class == SIX_RESOURCE_IPC ? MAC_SIX_RESOURCE_STAT :
+	    SIX_RIGHT_FILE_STAT;
+	vn_lock(watch->vw_vp, LK_EXCLUSIVE | LK_RETRY);
+	error = vfs_watch_enter_rights(watch, td->td_ucred, rights,
+	    &delivery->sed_resource);
+	VOP_UNLOCK(watch->vw_vp);
+	return (error);
+}
+#endif
+
+static struct vnode *
+filt_vfs_vnode(struct knote *kn)
+{
+#ifdef SIX
+	struct vfs_watch *watch = kn->kn_hook;
+
+	return (watch->vw_vp);
+#else
+	return ((struct vnode *)kn->kn_hook);
+#endif
+}
 
 static const struct filterops vfsread_filtops = {
 	.f_isfd = 1,
@@ -6618,6 +6917,11 @@ static const struct filterops vfsread_filtops = {
 	.f_event = filt_vfsread,
 	.f_userdump = filt_vfsdump,
 	.f_copy = filt_vfscopy,
+#ifdef SIX
+	.f_six_enter = filt_vfsenter,
+	.f_six_retired = filt_vfsretired,
+	.f_six_dump_enter = filt_vfsdump_enter,
+#endif
 };
 static const struct filterops vfswrite_filtops = {
 	.f_isfd = 1,
@@ -6625,6 +6929,11 @@ static const struct filterops vfswrite_filtops = {
 	.f_event = filt_vfswrite,
 	.f_userdump = filt_vfsdump,
 	.f_copy = filt_vfscopy,
+#ifdef SIX
+	.f_six_enter = filt_vfsenter,
+	.f_six_retired = filt_vfsretired,
+	.f_six_dump_enter = filt_vfsdump_enter,
+#endif
 };
 static const struct filterops vfsvnode_filtops = {
 	.f_isfd = 1,
@@ -6632,6 +6941,11 @@ static const struct filterops vfsvnode_filtops = {
 	.f_event = filt_vfsvnode,
 	.f_userdump = filt_vfsdump,
 	.f_copy = filt_vfscopy,
+#ifdef SIX
+	.f_six_enter = filt_vfsenter,
+	.f_six_retired = filt_vfsretired,
+	.f_six_dump_enter = filt_vfsdump_enter,
+#endif
 };
 
 static void
@@ -6669,6 +6983,11 @@ vfs_kqfilter(struct vop_kqfilter_args *ap)
 	struct vnode *vp = ap->a_vp;
 	struct knote *kn = ap->a_kn;
 	struct knlist *knl;
+	int error;
+#ifdef SIX
+	struct vfs_watch *watch = NULL;
+	struct six_resource_guard guard = { 0 };
+#endif
 
 	KASSERT(vp->v_type != VFIFO || (kn->kn_filter != EVFILT_READ &&
 	    kn->kn_filter != EVFILT_WRITE),
@@ -6687,16 +7006,39 @@ vfs_kqfilter(struct vop_kqfilter_args *ap)
 		return (EINVAL);
 	}
 
+#ifdef SIX
+	vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
+	error = vfs_watch_alloc(kn, vp, curthread->td_ucred, NULL, &guard,
+	    &watch);
+	if (error != 0)
+		goto out;
+#else
 	kn->kn_hook = (caddr_t)vp;
-
-	v_addpollinfo(vp);
-	if (vp->v_pollinfo == NULL)
-		return (ENOMEM);
+#endif
+	error = v_addpollinfo(vp, curthread);
+	if (error != 0)
+#ifdef SIX
+		goto out;
+#else
+		return (error);
+#endif
 	knl = &vp->v_pollinfo->vpi_selinfo.si_note;
+#ifdef SIX
+	kn->kn_hook = watch;
+	watch = NULL;
+	knlist_add(knl, kn, 1);
+out:
+	VOP_UNLOCK(vp);
+	six_resource_guard_exit(&guard);
+	if (watch != NULL)
+		vfs_watch_drop(watch);
+	return (error);
+#else
 	vhold(vp);
 	knlist_add(knl, kn, 0);
 
 	return (0);
+#endif
 }
 
 /*
@@ -6705,20 +7047,34 @@ vfs_kqfilter(struct vop_kqfilter_args *ap)
 static void
 filt_vfsdetach(struct knote *kn)
 {
-	struct vnode *vp = (struct vnode *)kn->kn_hook;
+	struct vnode *vp = filt_vfs_vnode(kn);
 
 	KASSERT(vp->v_pollinfo != NULL, ("Missing v_pollinfo"));
 	knlist_remove(&vp->v_pollinfo->vpi_selinfo.si_note, kn, 0);
+#ifdef SIX
+	vfs_watch_drop(kn->kn_hook);
+	kn->kn_hook = NULL;
+#else
 	vdrop(vp);
+#endif
 }
 
 /*ARGSUSED*/
 static int
 filt_vfsread(struct knote *kn, long hint)
 {
-	struct vnode *vp = (struct vnode *)kn->kn_hook;
+	struct vnode *vp = filt_vfs_vnode(kn);
+	struct ucred *cred = curthread->td_ucred;
 	off_t size;
 	int res;
+#ifdef SIX
+	struct vfs_watch *watch = kn->kn_hook;
+	struct six_resource_guard guard = { 0 };
+
+	cred = vfs_watch_cred(watch);
+	if (vfs_watch_enter(watch, cred, &guard) != 0)
+		return (0);
+#endif
 
 	/*
 	 * filesystem is gone, so set the EOF flag and schedule
@@ -6728,16 +7084,23 @@ filt_vfsread(struct knote *kn, long hint)
 		VI_LOCK(vp);
 		kn->kn_flags |= (EV_EOF | EV_ONESHOT);
 		VI_UNLOCK(vp);
-		return (1);
+		res = 1;
+		goto out;
 	}
 
-	if (vn_getsize_locked(vp, &size, curthread->td_ucred) != 0)
-		return (0);
+	if (vn_getsize_locked(vp, &size, cred) != 0) {
+		res = 0;
+		goto out;
+	}
 
 	VI_LOCK(vp);
 	kn->kn_data = size - kn->kn_fp->f_offset;
 	res = (kn->kn_sfflags & NOTE_FILE_POLL) != 0 || kn->kn_data != 0;
 	VI_UNLOCK(vp);
+out:
+#ifdef SIX
+	six_resource_guard_exit(&guard);
+#endif
 	return (res);
 }
 
@@ -6745,7 +7108,14 @@ filt_vfsread(struct knote *kn, long hint)
 static int
 filt_vfswrite(struct knote *kn, long hint)
 {
-	struct vnode *vp = (struct vnode *)kn->kn_hook;
+	struct vnode *vp = filt_vfs_vnode(kn);
+#ifdef SIX
+	struct vfs_watch *watch = kn->kn_hook;
+	struct six_resource_guard guard = { 0 };
+
+	if (vfs_watch_enter(watch, vfs_watch_cred(watch), &guard) != 0)
+		return (0);
+#endif
 
 	VI_LOCK(vp);
 
@@ -6758,25 +7128,37 @@ filt_vfswrite(struct knote *kn, long hint)
 
 	kn->kn_data = 0;
 	VI_UNLOCK(vp);
+#ifdef SIX
+	six_resource_guard_exit(&guard);
+#endif
 	return (1);
 }
 
 static int
 filt_vfsvnode(struct knote *kn, long hint)
 {
-	struct vnode *vp = (struct vnode *)kn->kn_hook;
+	struct vnode *vp = filt_vfs_vnode(kn);
 	int res;
+#ifdef SIX
+	struct vfs_watch *watch = kn->kn_hook;
+	struct six_resource_guard guard = { 0 };
+
+	if (vfs_watch_enter(watch, vfs_watch_cred(watch), &guard) != 0)
+		return (0);
+#endif
 
 	VI_LOCK(vp);
 	if (kn->kn_sfflags & hint)
 		kn->kn_fflags |= hint;
 	if (hint == NOTE_REVOKE || (hint == 0 && vp->v_type == VBAD)) {
 		kn->kn_flags |= EV_EOF;
-		VI_UNLOCK(vp);
-		return (1);
-	}
-	res = (kn->kn_fflags != 0);
+		res = 1;
+	} else
+		res = (kn->kn_fflags != 0);
 	VI_UNLOCK(vp);
+#ifdef SIX
+	six_resource_guard_exit(&guard);
+#endif
 	return (res);
 }
 
@@ -6785,32 +7167,38 @@ filt_vfsdump(struct proc *p, struct knote *kn, struct kinfo_knote *kin)
 {
 	struct vattr va;
 	struct vnode *vp;
-	char *fullpath, *freepath;
+	char *fullpath, *path;
+	size_t pathlen;
 	int error;
 
 	kin->knt_extdata = KNOTE_EXTDATA_VNODE;
 
-	vp = kn->kn_fp->f_vnode;
-	kin->knt_vnode.knt_vnode_type = vntype_to_kinfo(vp->v_type);
+	vp = filt_vfs_vnode(kn);
 
 	va.va_fsid = VNOVAL;
 	vn_lock(vp, LK_SHARED | LK_RETRY);
-	error = VOP_GETATTR(vp, &va, curthread->td_ucred);
+#ifdef MAC
+	error = mac_vnode_check_stat(curthread->td_ucred, kn->kn_fp->f_cred, vp);
+	if (error == 0)
+#endif
+		error = VOP_GETATTR(vp, &va, curthread->td_ucred);
+	if (error == 0)
+		kin->knt_vnode.knt_vnode_type = vntype_to_kinfo(vp->v_type);
 	VOP_UNLOCK(vp);
 	if (error != 0)
 		return (error);
 	kin->knt_vnode.knt_vnode_fsid = va.va_fsid;
 	kin->knt_vnode.knt_vnode_fileid = va.va_fileid;
 
-	freepath = NULL;
-	fullpath = "-";
-	error = vn_fullpath(vp, &fullpath, &freepath);
+	path = kin->knt_vnode.knt_vnode_fullpath;
+	pathlen = sizeof(kin->knt_vnode.knt_vnode_fullpath);
+	error = vn_fullpath_buf(vp, path, &fullpath, &pathlen);
 	if (error == 0) {
-		strlcpy(kin->knt_vnode.knt_vnode_fullpath, fullpath,
-		    sizeof(kin->knt_vnode.knt_vnode_fullpath));
-	}
-	if (freepath != NULL)
-		free(freepath, M_TEMP);
+		memmove(path, fullpath, pathlen);
+		memset(path + pathlen, 0,
+		    sizeof(kin->knt_vnode.knt_vnode_fullpath) - pathlen);
+	} else
+		memset(path, 0, sizeof(kin->knt_vnode.knt_vnode_fullpath));
 
 	return (0);
 }
@@ -6819,10 +7207,30 @@ static int
 filt_vfscopy(struct knote *kn, struct proc *p1)
 {
 	struct vnode *vp;
+#ifdef SIX
+	struct vfs_watch *source = kn->kn_hook, *watch;
+	struct six_resource_guard guard = { 0 };
+	struct ucred *cred;
+	int error;
+
+	vp = source->vw_vp;
+	PROC_LOCK(p1);
+	cred = crhold(p1->p_ucred);
+	PROC_UNLOCK(p1);
+	vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
+	error = vfs_watch_alloc(kn, vp, cred, source, &guard, &watch);
+	if (error == 0)
+		kn->kn_hook = watch;
+	VOP_UNLOCK(vp);
+	six_resource_guard_exit(&guard);
+	crfree(cred);
+	return (error);
+#else
 
 	vp = (struct vnode *)kn->kn_hook;
 	vhold(vp);
 	return (0);
+#endif
 }
 
 int

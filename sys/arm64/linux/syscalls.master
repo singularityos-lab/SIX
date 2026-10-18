@@ -478,7 +478,12 @@
 		);
 	}
 74	AUE_NULL	STD	{
-		int linux_signalfd4(void);
+		int linux_signalfd4(
+		    l_int fd,
+		    l_sigset_t *mask,
+		    l_size_t sigsetsize,
+		    l_int flags
+		);
 	}
 75	AUE_NULL	STD	{
 		int linux_vmsplice(void);

@@ -67,6 +67,7 @@
 #include <sys/lock.h>
 #include <sys/sx.h>
 #include <sys/_mutex.h>
+#include <sys/queue.h>
 
 struct six_resource_grant;
 struct six_domain;
@@ -109,6 +110,8 @@ struct vm_map_entry {
 	vm_size_t max_free;		/* max free space in subtree */
 	union vm_map_object object;	/* object I point to */
 	vm_ooffset_t offset;		/* offset into object */
+	uint64_t remap_id;		/* lineage of private COW and remap fragments */
+	vm_ooffset_t remap_offset;	/* position within that lineage */
 	vm_eflags_t eflags;		/* map entry flags */
 	vm_prot_t protection;		/* protection code */
 	vm_prot_t max_protection;	/* maximum protection */
@@ -149,7 +152,7 @@ struct vm_map_entry {
 							   mapping */
 #define	MAP_ENTRY_GUARD			0x00010000
 #define	MAP_ENTRY_STACK_GAP		0x00020000
-#define	MAP_ENTRY_UNUSED1		0x00040000
+#define	MAP_ENTRY_LINUX_LOCKED		0x00040000
 #define	MAP_ENTRY_HEADER		0x00080000
 
 #define	MAP_ENTRY_SPLIT_BOUNDARY_MASK	0x00300000
@@ -177,6 +180,14 @@ static __inline int
 vm_map_entry_system_wired_count(vm_map_entry_t entry)
 {
 	return (entry->wired_count - vm_map_entry_user_wired_count(entry));
+}
+
+static __inline bool
+vm_map_entry_user_locked(vm_map_entry_t entry)
+{
+
+	return ((entry->eflags & (MAP_ENTRY_USER_WIRED |
+	    MAP_ENTRY_LINUX_LOCKED)) != 0);
 }
 #endif	/* _KERNEL */
 
@@ -315,6 +326,9 @@ struct vmspace {
 	vm_offset_t vm_stacktop; /* top of the stack, may not be page-aligned */
 	vm_offset_t vm_shp_base; /* shared page address */
 	u_int vm_refcnt;	/* number of references */
+	TAILQ_ENTRY(vmspace) vm_six_link;
+	u_int vm_six_scan_refs;
+	bool vm_six_registered;
 	/*
 	 * Keep the PMAP last, so that CPU-specific variations of that
 	 * structure on a single architecture don't result in offset
@@ -495,13 +509,21 @@ int vm_map_find_locked(vm_map_t, vm_object_t, vm_ooffset_t, vm_offset_t *,
     vm_size_t, vm_offset_t, int, vm_prot_t, vm_prot_t, int);
 int vm_map_find_min(vm_map_t, vm_object_t, vm_ooffset_t, vm_offset_t *,
     vm_size_t, vm_offset_t, vm_offset_t, int, vm_prot_t, vm_prot_t, int);
+int vm_map_find_min_locked(vm_map_t, vm_object_t, vm_ooffset_t, vm_offset_t *,
+    vm_size_t, vm_offset_t, vm_offset_t, int, vm_prot_t, vm_prot_t, int);
 #ifdef SIX
 int vm_map_find_six(vm_map_t, vm_object_t, vm_ooffset_t, vm_offset_t *,
+    vm_size_t, vm_offset_t, int, vm_prot_t, vm_prot_t, int,
+    struct six_resource_grant *);
+int vm_map_find_six_locked(vm_map_t, vm_object_t, vm_ooffset_t, vm_offset_t *,
     vm_size_t, vm_offset_t, int, vm_prot_t, vm_prot_t, int,
     struct six_resource_grant *);
 int vm_map_find_min_six(vm_map_t, vm_object_t, vm_ooffset_t, vm_offset_t *,
     vm_size_t, vm_offset_t, vm_offset_t, int, vm_prot_t, vm_prot_t, int,
     struct six_resource_grant *);
+int vm_map_find_min_six_locked(vm_map_t, vm_object_t, vm_ooffset_t,
+    vm_offset_t *, vm_size_t, vm_offset_t, vm_offset_t, int, vm_prot_t,
+    vm_prot_t, int, struct six_resource_grant *);
 int vm_map_six_range_check(vm_map_t, vm_offset_t, vm_offset_t,
     struct six_resource_grant *, vm_prot_t, vm_prot_t);
 #endif
@@ -509,8 +531,12 @@ int vm_map_find_aligned(vm_map_t map, vm_offset_t *addr, vm_size_t length,
     vm_offset_t max_addr, vm_offset_t alignment);
 int vm_map_fixed(vm_map_t, vm_object_t, vm_ooffset_t, vm_offset_t, vm_size_t,
     vm_prot_t, vm_prot_t, int);
+int vm_map_fixed_locked(vm_map_t, vm_object_t, vm_ooffset_t, vm_offset_t,
+    vm_size_t, vm_prot_t, vm_prot_t, int);
 vm_offset_t vm_map_findspace(vm_map_t, vm_offset_t, vm_size_t);
 int vm_map_inherit (vm_map_t, vm_offset_t, vm_offset_t, vm_inherit_t);
+int vm_map_remap(vm_map_t, vm_offset_t, vm_size_t, vm_size_t,
+    vm_offset_t *, bool, bool, bool);
 void vm_map_init(vm_map_t, pmap_t, vm_offset_t, vm_offset_t);
 void vm_map_init_system(vm_map_t, pmap_t, vm_offset_t, vm_offset_t);
 int vm_map_insert (vm_map_t, vm_object_t, vm_ooffset_t, vm_offset_t, vm_offset_t, vm_prot_t, vm_prot_t, int);
@@ -570,9 +596,15 @@ int vm_map_madvise (vm_map_t, vm_offset_t, vm_offset_t, int);
 int vm_map_stack (vm_map_t, vm_offset_t, vm_size_t, vm_prot_t, vm_prot_t, int);
 int vm_map_unwire(vm_map_t map, vm_offset_t start, vm_offset_t end,
     int flags);
+int vm_map_unwire_locked(vm_map_t map, vm_offset_t start, vm_offset_t end,
+    int flags);
 int vm_map_wire(vm_map_t map, vm_offset_t start, vm_offset_t end, int flags);
 int vm_map_wire_locked(vm_map_t map, vm_offset_t start, vm_offset_t end,
     int flags);
+int vm_map_wire_remap_locked(vm_map_t map, vm_offset_t start, vm_offset_t end,
+    void *cookie);
+int vm_map_wire_fault(vm_map_t map, vm_offset_t addr);
+vm_size_t vm_map_wired_size(vm_map_t map);
 long vmspace_swap_count(struct vmspace *vmspace);
 void vm_map_entry_set_vnode_text(vm_map_entry_t entry, bool add);
 #endif				/* _KERNEL */

@@ -47,4 +47,3 @@ LIN_SDT_PROVIDER_DECLARE(LINUX_DTRACE);
 DUMMY(sysfs);
 DUMMY(quotactl);
 /* Linux 2.6.22: */
-DUMMY(signalfd);

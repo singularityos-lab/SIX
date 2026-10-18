@@ -376,13 +376,13 @@ sysarch(struct thread *td, struct sysarch_args *uap)
 		len = a64pkru.len;
 
 		/*
-		 * Read-lock the map to synchronize with parallel
-		 * pmap_vmspace_copy() on fork.
+		 * Serialize metadata updates with fork and remap wiring.
 		 */
 		map = &td->td_proc->p_vmspace->vm_map;
-		vm_map_lock_read(map);
+		vm_map_lock(map);
+		vm_map_wait_busy(map);
 		if (len == 0 || !vm_map_check_boundary(map, addr, addr + len)) {
-			vm_map_unlock_read(map);
+			vm_map_unlock(map);
 			error = EINVAL;
 			break;
 		}
@@ -390,7 +390,7 @@ sysarch(struct thread *td, struct sysarch_args *uap)
 		end = round_page(addr + len);
 		error = pmap_pkru_set(PCPU_GET(curpmap), start, end,
 		    a64pkru.keyidx, a64pkru.flags);
-		vm_map_unlock_read(map);
+		vm_map_unlock(map);
 		break;
 	}
 
@@ -408,16 +408,17 @@ sysarch(struct thread *td, struct sysarch_args *uap)
 		len = a64pkru.len;
 
 		map = &td->td_proc->p_vmspace->vm_map;
-		vm_map_lock_read(map);
+		vm_map_lock(map);
+		vm_map_wait_busy(map);
 		if (len == 0 || !vm_map_check_boundary(map, addr, addr + len)) {
-			vm_map_unlock_read(map);
+			vm_map_unlock(map);
 			error = EINVAL;
 			break;
 		}
 		start = trunc_page(addr);
 		end = round_page(addr + len);
 		error = pmap_pkru_clear(PCPU_GET(curpmap), start, end);
-		vm_map_unlock_read(map);
+		vm_map_unlock(map);
 		break;
 	}
 

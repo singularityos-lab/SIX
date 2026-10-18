@@ -432,6 +432,7 @@ vm_pager_alloc_dyn_type(struct pagerops *ops, int base_type)
 		FIX(getvp);
 		FIX(freespace);
 		FIX(page_insert_pre);
+		FIX(page_insert_abort);
 		FIX(page_inserted);
 		FIX(page_removed);
 		FIX(can_alloc_page);

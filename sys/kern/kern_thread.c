@@ -507,8 +507,15 @@ void
 proc_linkup(struct proc *p, struct thread *td)
 {
 
+	proc_linkup_ksi(p, td, ksiginfo_alloc(M_WAITOK));
+}
+
+void
+proc_linkup_ksi(struct proc *p, struct thread *td, ksiginfo_t *ksi)
+{
+
 	sigqueue_init(&p->p_sigqueue, p);
-	p->p_ksi = ksiginfo_alloc(M_WAITOK);
+	p->p_ksi = ksi;
 	if (p->p_ksi != NULL) {
 		/* XXX p_ksi may be null if ksiginfo zone is not ready */
 		p->p_ksi->ksi_flags = KSI_EXT | KSI_INS;

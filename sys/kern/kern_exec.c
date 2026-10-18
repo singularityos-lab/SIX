@@ -871,7 +871,11 @@ interpret:
 	 * For security and other reasons, the file descriptor table cannot be
 	 * shared after an exec.
 	 */
-	fdunshare(td);
+	error = fdunshare(td);
+	if (error != 0) {
+		vn_lock(imgp->vp, LK_SHARED | LK_RETRY);
+		goto exec_fail_dealloc;
+	}
 	pdunshare(td);
 	/* close files on exec */
 	if (imgp->close_all_fds)

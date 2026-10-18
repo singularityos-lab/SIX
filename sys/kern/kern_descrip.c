@@ -37,6 +37,7 @@
 #include "opt_capsicum.h"
 #include "opt_ddb.h"
 #include "opt_ktrace.h"
+#include "opt_six.h"
 
 #define EXTERR_CATEGORY	EXTERR_CAT_FILEDESC
 #include <sys/systm.h>
@@ -50,6 +51,7 @@
 #include <sys/jail.h>
 #include <sys/kernel.h>
 #include <sys/limits.h>
+#include <sys/linker.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mount.h>
@@ -79,6 +81,10 @@
 #include <net/vnet.h>
 
 #include <security/audit/audit.h>
+
+#ifdef SIX
+#include <security/mac_six/six_domain.h>
+#endif
 
 #include <vm/uma.h>
 #include <vm/vm.h>
@@ -110,6 +116,8 @@ static void	fdgrowtable(struct filedesc *fdp, int nfd);
 static void	fdgrowtable_exp(struct filedesc *fdp, int nfd);
 static void	fdunused(struct filedesc *fdp, int fd);
 static void	fdused(struct filedesc *fdp, int fd);
+static void	fdescfree_fds(struct thread *td, struct filedesc *fdp,
+		    bool close);
 static int	fget_unlocked_seq(struct thread *td, int fd,
 		    const cap_rights_t *needrightsp, uint8_t *flagsp,
 		    struct file **fpp, seqc_t *seqp);
@@ -2211,8 +2219,9 @@ falloc_caps(struct thread *td, struct file **resultfp, int *resultfd, int flags,
 /*
  * Create a new open file structure without allocating a file descriptor.
  */
-int
-_falloc_noinstall(struct thread *td, struct file **resultfp, u_int n)
+static int
+falloc_noinstall_common(struct thread *td, struct file **resultfp, u_int n,
+    int flags)
 {
 	struct file *fp;
 	int maxuserfiles = maxfiles - (maxfiles / 20);
@@ -2234,13 +2243,31 @@ _falloc_noinstall(struct thread *td, struct file **resultfp, u_int n)
 		}
 		return (ENFILE);
 	}
-	fp = uma_zalloc(file_zone, M_WAITOK);
+	fp = uma_zalloc(file_zone, flags);
+	if (fp == NULL) {
+		atomic_subtract_int(&openfiles, 1);
+		return (ENOMEM);
+	}
 	bzero(fp, sizeof(*fp));
 	refcount_init(&fp->f_count, n);
 	fp->f_cred = crhold(td->td_ucred);
 	fp->f_ops = &badfileops;
 	*resultfp = fp;
 	return (0);
+}
+
+int
+_falloc_noinstall(struct thread *td, struct file **resultfp, u_int n)
+{
+
+	return (falloc_noinstall_common(td, resultfp, n, M_WAITOK));
+}
+
+int
+falloc_noinstall_nowait(struct thread *td, struct file **resultfp)
+{
+
+	return (falloc_noinstall_common(td, resultfp, 1, M_NOWAIT));
 }
 
 void
@@ -2427,7 +2454,7 @@ fddrop(struct filedesc *fdp)
 	uma_zfree(filedesc0_zone, fdp);
 }
 
-static void
+void
 pddrop(struct pwddesc *pdp)
 {
 	struct pwd *pwd;
@@ -2473,18 +2500,22 @@ pdshare(struct pwddesc *pdp)
 /*
  * Unshare a filedesc structure, if necessary by making a copy
  */
-void
+int
 fdunshare(struct thread *td)
 {
 	struct filedesc *tmp;
 	struct proc *p = td->td_proc;
+	int error;
 
 	if (refcount_load(&p->p_fd->fd_refcnt) == 1)
-		return;
+		return (0);
 
-	tmp = fdcopy(p->p_fd, p);
+	error = fdcopy(p->p_fd, p, &tmp);
+	if (error != 0)
+		return (error);
 	fdescfree(td);
 	p->p_fd = tmp;
+	return (0);
 }
 
 /*
@@ -2507,19 +2538,19 @@ pdunshare(struct thread *td)
 }
 
 /*
- * Copy a filedesc structure.  A NULL pointer in returns a NULL reference,
- * this is to ease callers, not catch errors.
+ * Construct a private descriptor table before replacing or publishing it.
  */
-struct filedesc *
-fdcopy(struct filedesc *fdp, struct proc *p1)
+int
+fdcopy(struct filedesc *fdp, struct proc *p1, struct filedesc **newfdpp)
 {
 	struct filedesc *newfdp;
 	struct filedescent *nfde, *ofde;
 	struct file *fp;
-	int i, lastfile;
+	int error, i, lastfile;
 	bool fork_pass;
 
 	MPASS(fdp != NULL);
+	*newfdpp = NULL;
 
 	fork_pass = false;
 	newfdp = fdinit();
@@ -2556,9 +2587,17 @@ fdcopy(struct filedesc *fdp, struct proc *p1)
 		fp = NULL;
 		if ((ops->fo_flags & DFLAG_FORK) != 0 &&
 		    (ofde->fde_flags & UF_FOCLOSE) == 0) {
-			if (ops->fo_fork(newfdp, ofde->fde_file, &fp, p1,
-			    curthread) != 0)
+			error = ops->fo_fork(newfdp, ofde->fde_file, &fp, p1,
+			    curthread);
+			if (error == EOPNOTSUPP) {
+				if (newfdp->fd_freefile == fdp->fd_freefile)
+					newfdp->fd_freefile = i;
 				continue;
+			}
+			if (error != 0) {
+				FILEDESC_SUNLOCK(fdp);
+				goto fail;
+			}
 			fork_pass = true;
 		} else if ((ops->fo_flags & DFLAG_PASSABLE) == 0 ||
 		    (ofde->fde_flags & UF_FOCLOSE) != 0 ||
@@ -2589,11 +2628,20 @@ fdcopy(struct filedesc *fdp, struct proc *p1)
 			if ((ops->fo_flags & DFLAG_FORK) == 0 ||
 			    nfde->fde_file == NULL)
 				continue;
-			ops->fo_fork(newfdp, NULL, &nfde->fde_file, p1,
+			error = ops->fo_fork(newfdp, NULL, &nfde->fde_file, p1,
 			    curthread);
+			if (error != 0)
+				goto fail;
 		}
 	}
-	return (newfdp);
+	*newfdpp = newfdp;
+	return (0);
+fail:
+	/* This table never owned the caller's POSIX record locks. */
+	MPASS(refcount_load(&newfdp->fd_refcnt) == 1);
+	refcount_release(&newfdp->fd_refcnt);
+	fdescfree_fds(curthread, newfdp, false);
+	return (error);
 }
 
 /*
@@ -2696,7 +2744,7 @@ retry:
  * Release a filedesc structure.
  */
 static void
-fdescfree_fds(struct thread *td, struct filedesc *fdp)
+fdescfree_fds(struct thread *td, struct filedesc *fdp, bool close)
 {
 	struct filedesc0 *fdp0;
 	struct freetable *ft, *tft;
@@ -2718,7 +2766,10 @@ fdescfree_fds(struct thread *td, struct filedesc *fdp)
 	FILEDESC_FOREACH_FDE(fdp, i, fde) {
 		fp = fde->fde_file;
 		fdefree_last(fde);
-		(void) closef(fp, td);
+		if (close)
+			(void)closef(fp, td);
+		else
+			fdrop(fp, td);
 	}
 
 	if (NDSLOTS(fdp->fd_nfiles) > NDSLOTS(NDFILE))
@@ -2761,7 +2812,7 @@ fdescfree(struct thread *td)
 	if (refcount_release(&fdp->fd_refcnt) == 0)
 		return;
 
-	fdescfree_fds(td, fdp);
+	fdescfree_fds(td, fdp, true);
 }
 
 void
@@ -3901,16 +3952,29 @@ fgetvp_write(struct thread *td, int fd, const cap_rights_t *rightsp,
 int __noinline
 _fdrop(struct file *fp, struct thread *td)
 {
+	struct linker_file *ops_owner;
+#ifdef SIX
+	struct six_domain_charge *memory;
+#endif
 	int error;
 
 	KASSERT(refcount_load(&fp->f_count) == 0,
 	    ("fdrop: fp %p count %d", fp, refcount_load(&fp->f_count)));
 
+	ops_owner = fp->f_ops_owner;
+#ifdef SIX
+	memory = fp->f_six_memory;
+#endif
 	error = fo_close(fp, td);
 	atomic_subtract_int(&openfiles, 1);
 	crfree(fp->f_cred);
 	free(fp->f_advice, M_FADVISE);
 	uma_zfree(file_zone, fp);
+#ifdef SIX
+	six_domain_charge_release(memory);
+#endif
+	if (ops_owner != NULL)
+		(void)linker_release_module(NULL, NULL, ops_owner);
 
 	return (error);
 }

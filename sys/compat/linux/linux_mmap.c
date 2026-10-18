@@ -272,7 +272,7 @@ linux_madvise_dontneed(struct thread *td, vm_offset_t start, vm_offset_t end)
 		if ((entry->eflags & MAP_ENTRY_IS_SUB_MAP) != 0)
 			continue;
 
-		if (entry->wired_count != 0) {
+		if (entry->wired_count != 0 || vm_map_entry_user_locked(entry)) {
 			error = EINVAL;
 			break;
 		}

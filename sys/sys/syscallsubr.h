@@ -249,6 +249,7 @@ int	kern_mlock(struct proc *proc, struct ucred *cred, uintptr_t addr,
 int	kern_mmap(struct thread *td, const struct mmap_req *mrp);
 int	kern_mmap_racct_check(struct thread *td, struct vm_map *map,
 	    vm_size_t size);
+void	kern_mmap_racct_reset(struct thread *td, struct vm_map *map);
 int	kern_mmap_maxprot(struct proc *p, int prot);
 int	kern_mprotect(struct thread *td, uintptr_t addr, size_t size,
 	    int prot, int flags);

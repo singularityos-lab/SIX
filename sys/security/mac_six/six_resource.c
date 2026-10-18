@@ -10,14 +10,18 @@
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
+#include <sys/mman.h>
 #include <sys/mutex.h>
 #include <sys/queue.h>
 #include <sys/refcount.h>
+#include <sys/six_abi.h>
 #include <sys/systm.h>
 #include <sys/ucred.h>
 
 #include <security/mac_six/mac_six.h>
+#include <security/mac_six/six_domain.h>
 #include <security/mac_six/six_resource.h>
+#include <six/six_wait.h>
 
 #define	SIX_RESOURCE_GRANT_MAX_DEPTH	64
 
@@ -32,6 +36,7 @@ struct six_resource_tag {
 	struct mtx	srt_lock;
 	struct cv	srt_drain;
 	struct six_resource_key srt_key;
+	struct six_domain_charge *srt_memory_charge;
 	TAILQ_HEAD(, six_resource_grant) srt_grants;
 	u_int		srt_active_effects;
 	enum six_resource_state srt_state;
@@ -44,6 +49,7 @@ struct six_resource_grant {
 	struct six_resource_tag *srg_tag;
 	struct six_resource_grant *srg_parent;
 	struct six_grant_set *srg_grant_set;
+	struct six_domain_charge *srg_memory_charge;
 	struct mac_six_subject_token srg_subject;
 	uint64_t	srg_rights;
 	u_int		srg_active_effects;
@@ -97,24 +103,121 @@ six_resource_grant_live_locked(struct six_resource_grant *grant)
 	return (true);
 }
 
-int
-six_resource_tag_alloc(const struct six_resource_key *key,
+bool
+six_resource_grant_revoked(struct six_resource_grant *grant)
+{
+	bool revoked;
+
+	mtx_lock(&grant->srg_tag->srt_lock);
+	revoked = grant->srg_tag->srt_state != SIX_RESOURCE_ACTIVE ||
+	    !six_resource_grant_live_locked(grant);
+	mtx_unlock(&grant->srg_tag->srt_lock);
+	return (revoked);
+}
+
+static int
+six_resource_tag_alloc_impl(const struct six_resource_key *key,
+    struct six_domain *domain, uint64_t generation,
     struct six_resource_tag **tagp)
 {
 	struct six_resource_tag *tag;
+	struct six_domain_charge *memory;
+	int error;
 
 	if (!six_resource_key_valid(key) || tagp == NULL)
 		return (EINVAL);
 	*tagp = NULL;
+	memory = NULL;
+	if (domain != NULL) {
+		error = six_domain_charge_try_acquire(domain,
+		    SIX_DOMAIN_CHARGE_MEMORY, sizeof(*tag), generation, &memory);
+		if (error != 0)
+			return (error);
+	}
 	tag = malloc(sizeof(*tag), M_SIX_RESOURCE, M_WAITOK | M_ZERO);
 	refcount_init(&tag->srt_refs, 1);
 	mtx_init(&tag->srt_lock, "SIX resource", NULL, MTX_DEF);
 	cv_init(&tag->srt_drain, "SIX resource drain");
 	TAILQ_INIT(&tag->srt_grants);
 	tag->srt_key = *key;
+	tag->srt_memory_charge = memory;
 	tag->srt_state = SIX_RESOURCE_ACTIVE;
 	*tagp = tag;
 	return (0);
+}
+
+int
+six_resource_tag_alloc(const struct six_resource_key *key,
+    struct six_resource_tag **tagp)
+{
+
+	return (six_resource_tag_alloc_impl(key, NULL, 0, tagp));
+}
+
+int
+six_resource_tag_alloc_domain(const struct six_resource_key *key,
+    struct six_domain *domain, uint64_t generation,
+    struct six_resource_tag **tagp)
+{
+
+	if (!six_resource_key_valid(key) || tagp == NULL || generation == 0)
+		return (EINVAL);
+	*tagp = NULL;
+	if (domain == NULL)
+		return (ENOTCAPABLE);
+	return (six_resource_tag_alloc_impl(key, domain, generation, tagp));
+}
+
+int
+six_resource_tag_alloc_cache(const struct six_resource_key *key,
+    struct six_domain *domain, uint64_t generation,
+    struct six_resource_tag **tagp)
+{
+	struct six_domain *owner;
+	struct six_domain_effect effect;
+	int error;
+
+	if (!six_resource_key_valid(key) || tagp == NULL || generation == 0)
+		return (EINVAL);
+	*tagp = NULL;
+	if (domain == NULL)
+		return (ENOTCAPABLE);
+	if (six_domain_generation(domain) != generation)
+		return (ESTALE);
+	error = six_domain_effect_enter(domain, generation,
+	    six_domain_policy_epoch(domain), &effect);
+	if (error != 0)
+		return (error);
+	/* Cached vnode labels must not pin an application's retired generation. */
+	owner = six_domain_cache_owner_hold(domain);
+	error = six_resource_tag_alloc_domain(key, owner,
+	    six_domain_generation(owner), tagp);
+	six_domain_drop(owner);
+	six_domain_effect_exit(&effect);
+	return (error);
+}
+
+int
+six_resource_tag_alloc_cache_cred(const struct six_resource_key *key,
+    const struct ucred *cred, struct six_resource_tag **tagp)
+{
+	struct six_domain *domain;
+	int error;
+
+	if (!six_resource_key_valid(key) || cred == NULL || tagp == NULL)
+		return (EINVAL);
+	*tagp = NULL;
+	error = mac_six_cred_domain(cred, &domain);
+	if (error != 0)
+		return (error);
+	if (domain != NULL)
+		error = six_resource_tag_alloc_cache(key, domain,
+		    six_domain_generation(domain), tagp);
+	else
+		error = six_resource_tag_alloc(key, tagp);
+	if (domain != NULL)
+		six_domain_drop(domain);
+	return (error);
 }
 
 void
@@ -127,6 +230,7 @@ six_resource_tag_hold(struct six_resource_tag *tag)
 void
 six_resource_tag_drop(struct six_resource_tag *tag)
 {
+	struct six_domain_charge *memory;
 
 	if (tag == NULL || !refcount_release(&tag->srt_refs))
 		return;
@@ -136,7 +240,9 @@ six_resource_tag_drop(struct six_resource_tag *tag)
 	    ("destroying SIX resource with registered grants"));
 	cv_destroy(&tag->srt_drain);
 	mtx_destroy(&tag->srt_lock);
+	memory = tag->srt_memory_charge;
 	free(tag, M_SIX_RESOURCE);
+	six_domain_charge_release(memory);
 }
 
 int
@@ -160,6 +266,19 @@ six_resource_tag_revoke_begin(struct six_resource_tag *tag)
 	if (tag->srt_state == SIX_RESOURCE_ACTIVE)
 		tag->srt_state = SIX_RESOURCE_REVOKING;
 	mtx_unlock(&tag->srt_lock);
+	six_wait_notify(tag);
+	six_wait_authority_notify();
+}
+
+bool
+six_resource_tag_revoked(struct six_resource_tag *tag)
+{
+	bool revoked;
+
+	mtx_lock(&tag->srt_lock);
+	revoked = tag->srt_state != SIX_RESOURCE_ACTIVE;
+	mtx_unlock(&tag->srt_lock);
+	return (revoked);
 }
 
 void
@@ -169,11 +288,23 @@ six_resource_tag_revoke_drain(struct six_resource_tag *tag)
 	mtx_lock(&tag->srt_lock);
 	if (tag->srt_state == SIX_RESOURCE_ACTIVE)
 		tag->srt_state = SIX_RESOURCE_REVOKING;
+	six_wait_notify(tag);
+	six_wait_authority_notify();
 	while (tag->srt_active_effects != 0)
 		cv_wait(&tag->srt_drain, &tag->srt_lock);
 	tag->srt_state = SIX_RESOURCE_DEAD;
 	cv_broadcast(&tag->srt_drain);
 	mtx_unlock(&tag->srt_lock);
+	six_resource_tag_revoke_mappings(tag);
+	six_wait_authority_notify();
+}
+
+bool
+six_resource_grant_has_tag(struct six_resource_grant *grant,
+    struct six_resource_tag *tag)
+{
+
+	return (grant != NULL && tag != NULL && grant->srg_tag == tag);
 }
 
 void
@@ -189,6 +320,7 @@ six_resource_grant_drop(struct six_resource_grant *grant)
 	struct six_resource_grant *parent;
 	struct six_resource_tag *tag;
 	struct six_grant_set *grant_set;
+	struct six_domain_charge *memory;
 
 	if (grant == NULL || !refcount_release(&grant->srg_refs))
 		return;
@@ -209,21 +341,25 @@ six_resource_grant_drop(struct six_resource_grant *grant)
 	mtx_unlock(&tag->srt_lock);
 	parent = grant->srg_parent;
 	grant_set = grant->srg_grant_set;
+	memory = grant->srg_memory_charge;
 	free(grant, M_SIX_RESOURCE);
 	if (parent != NULL)
 		six_resource_grant_drop(parent);
 	mac_six_grant_set_drop(grant_set);
 	six_resource_tag_drop(tag);
+	six_domain_charge_release(memory);
 }
 
-int
-six_resource_grant_alloc(struct six_resource_tag *tag,
+static int
+six_resource_grant_alloc_impl(struct six_resource_tag *tag,
     struct six_resource_grant *parent, const struct ucred *target,
-    uint64_t rights, struct six_resource_grant **grantp)
+    uint64_t rights, struct six_domain *domain,
+    struct six_resource_grant **grantp)
 {
 	struct mac_six_subject_token subject;
 	struct six_resource_grant *grant;
 	struct six_grant_set *grant_set;
+	struct six_domain_charge *memory;
 	int error;
 
 	if (tag == NULL || target == NULL || rights == 0 || grantp == NULL)
@@ -232,11 +368,26 @@ six_resource_grant_alloc(struct six_resource_tag *tag,
 	error = mac_six_subject_acquire(target, &subject, &grant_set);
 	if (error != 0)
 		return (error);
+	memory = NULL;
+	if (domain != NULL) {
+		if (six_domain_id(domain) != subject.mst_domain_id ||
+		    six_domain_grant_set(domain) != grant_set)
+			error = EAUTH;
+		else
+			error = six_domain_charge_try_acquire(domain,
+			    SIX_DOMAIN_CHARGE_MEMORY, sizeof(*grant),
+			    subject.mst_domain_generation, &memory);
+		if (error != 0) {
+			mac_six_grant_set_drop(grant_set);
+			return (error);
+		}
+	}
 	grant = malloc(sizeof(*grant), M_SIX_RESOURCE, M_WAITOK | M_ZERO);
 	refcount_init(&grant->srg_refs, 1);
 	grant->srg_tag = tag;
 	six_resource_tag_hold(tag);
 	grant->srg_grant_set = grant_set;
+	grant->srg_memory_charge = memory;
 	grant->srg_subject = subject;
 	grant->srg_rights = rights;
 
@@ -277,6 +428,43 @@ six_resource_grant_alloc(struct six_resource_tag *tag,
 	return (0);
 }
 
+int
+six_resource_grant_alloc(struct six_resource_tag *tag,
+    struct six_resource_grant *parent, const struct ucred *target,
+    uint64_t rights, struct six_resource_grant **grantp)
+{
+	struct six_domain *domain;
+	int error;
+
+	if (tag == NULL || target == NULL || rights == 0 || grantp == NULL)
+		return (EINVAL);
+	*grantp = NULL;
+	error = mac_six_cred_domain(target, &domain);
+	if (error != 0)
+		return (error);
+	error = six_resource_grant_alloc_impl(tag, parent, target, rights,
+	    domain, grantp);
+	if (domain != NULL)
+		six_domain_drop(domain);
+	return (error);
+}
+
+int
+six_resource_grant_alloc_domain(struct six_resource_tag *tag,
+    struct six_resource_grant *parent, const struct ucred *target,
+    uint64_t rights, struct six_domain *domain,
+    struct six_resource_grant **grantp)
+{
+
+	if (tag == NULL || target == NULL || rights == 0 || grantp == NULL)
+		return (EINVAL);
+	*grantp = NULL;
+	if (domain == NULL)
+		return (ENOTCAPABLE);
+	return (six_resource_grant_alloc_impl(tag, parent, target, rights,
+	    domain, grantp));
+}
+
 void
 six_resource_grant_revoke_begin(struct six_resource_grant *grant)
 {
@@ -286,19 +474,31 @@ six_resource_grant_revoke_begin(struct six_resource_grant *grant)
 	mtx_lock(&tag->srt_lock);
 	grant->srg_revoked = true;
 	mtx_unlock(&tag->srt_lock);
+	six_wait_notify(tag);
+	six_wait_authority_notify();
 }
 
 void
-six_resource_grant_revoke_drain(struct six_resource_grant *grant)
+six_resource_grant_retire(struct six_resource_grant *grant)
 {
 	struct six_resource_tag *tag;
 
 	tag = grant->srg_tag;
 	mtx_lock(&tag->srt_lock);
 	grant->srg_revoked = true;
+	six_wait_notify(tag);
+	six_wait_authority_notify();
 	while (grant->srg_active_effects != 0)
 		cv_wait(&tag->srt_drain, &tag->srt_lock);
 	mtx_unlock(&tag->srt_lock);
+	six_wait_authority_notify();
+}
+
+void
+six_resource_grant_revoke_drain(struct six_resource_grant *grant)
+{
+
+	six_resource_grant_retire(grant);
 	six_resource_grant_revoke_mappings(grant);
 }
 
@@ -446,6 +646,7 @@ six_resource_guard_enter(struct six_resource_tag *tag,
 			six_resource_grant_hold(grant);
 			guard->srg_tag = tag;
 			guard->srg_grant = grant;
+			guard->srg_rights = rights;
 			guard->srg_active = true;
 			error = 0;
 		}
@@ -454,6 +655,91 @@ six_resource_guard_enter(struct six_resource_tag *tag,
 	if (error != 0)
 		mac_six_effect_guard_exit(&guard->srg_domain_guard);
 	return (error);
+}
+
+int
+six_resource_grant_map_protection(struct six_resource_grant *grant,
+    int *protp)
+{
+	uint64_t map, read, write, exec;
+	int prot;
+
+	if (grant == NULL || protp == NULL)
+		return (EINVAL);
+	prot = PROT_NONE;
+	exec = 0;
+	switch (grant->srg_tag->srt_key.srk_class) {
+	case SIX_RESOURCE_FILE:
+	case SIX_RESOURCE_STATE:
+		map = SIX_RIGHT_FILE_MAP;
+		read = SIX_RIGHT_FILE_READ;
+		write = SIX_RIGHT_FILE_WRITE;
+		if (grant->srg_tag->srt_key.srk_class == SIX_RESOURCE_FILE)
+			exec = SIX_RIGHT_FILE_EXEC;
+		break;
+	case SIX_RESOURCE_IPC:
+		map = MAC_SIX_RESOURCE_MAP;
+		read = MAC_SIX_RESOURCE_READ;
+		write = MAC_SIX_RESOURCE_WRITE;
+		/* IPC has no separate EXEC right; existing MAP policy governs it. */
+		exec = MAC_SIX_RESOURCE_MAP;
+		break;
+	case SIX_RESOURCE_DEVICE:
+	case SIX_RESOURCE_DISPLAY:
+		map = SIX_RIGHT_DEVICE_MAP;
+		read = SIX_RIGHT_DEVICE_READ;
+		write = SIX_RIGHT_DEVICE_WRITE;
+		break;
+	case SIX_RESOURCE_MEMORY:
+		map = SIX_RIGHT_MEMORY_MAP;
+		read = SIX_RIGHT_MEMORY_READ;
+		write = SIX_RIGHT_MEMORY_WRITE;
+		exec = SIX_RIGHT_MEMORY_EXEC;
+		break;
+	default:
+		return (ENOTCAPABLE);
+	}
+	if ((grant->srg_rights & map) == 0)
+		return (ENOTCAPABLE);
+	if ((grant->srg_rights & read) != 0)
+		prot |= PROT_READ;
+	if ((grant->srg_rights & write) != 0)
+		prot |= PROT_WRITE;
+	if ((grant->srg_rights & exec) != 0)
+		prot |= PROT_EXEC;
+	*protp = prot;
+	return (0);
+}
+
+int
+six_resource_mapping_guard_enter(struct six_resource_grant *grant,
+    const struct ucred *subject, struct six_resource_guard *guard)
+{
+	struct six_resource_tag *tag;
+	uint64_t rights;
+
+	if (grant == NULL || subject == NULL || guard == NULL)
+		return (EINVAL);
+	tag = grant->srg_tag;
+	switch (tag->srt_key.srk_class) {
+	case SIX_RESOURCE_FILE:
+	case SIX_RESOURCE_STATE:
+		rights = SIX_RIGHT_FILE_MAP;
+		break;
+	case SIX_RESOURCE_IPC:
+		rights = MAC_SIX_RESOURCE_MAP;
+		break;
+	case SIX_RESOURCE_DEVICE:
+	case SIX_RESOURCE_DISPLAY:
+		rights = SIX_RIGHT_DEVICE_MAP;
+		break;
+	case SIX_RESOURCE_MEMORY:
+		rights = SIX_RIGHT_MEMORY_MAP;
+		break;
+	default:
+		return (ENOTCAPABLE);
+	}
+	return (six_resource_guard_enter(tag, grant, subject, rights, guard));
 }
 
 int
@@ -522,6 +808,7 @@ six_resource_guard_exit(struct six_resource_guard *guard)
 	mtx_unlock(&tag->srt_lock);
 	guard->srg_tag = NULL;
 	guard->srg_grant = NULL;
+	guard->srg_rights = 0;
 	guard->srg_active = false;
 	mac_six_effect_guard_exit(&guard->srg_domain_guard);
 	six_resource_grant_drop(grant);

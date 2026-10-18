@@ -41,6 +41,8 @@
 #include <sys/time.h>
 
 #ifdef _KERNEL
+struct six_domain_charge;
+
 /*
  * Structures used to manage POSIX timers in a process.
  */
@@ -56,6 +58,9 @@ struct itimer {
 	int	it_clockid;
 	ksiginfo_t	it_ksi;
 	struct callout it_callout;
+	struct six_domain_charge *it_memory;
+	uint64_t it_generation;
+	uint64_t it_policy_epoch;
 };
 
 #define	ITF_DELETING	0x01
@@ -69,6 +74,7 @@ struct itimer {
 
 struct	itimers {
 	struct itimer		*its_timers[TIMER_MAX];
+	struct six_domain_charge *its_memory;
 };
 
 struct	kclock {

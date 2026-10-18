@@ -95,6 +95,10 @@
 
 #include <sys/extattr.h>
 #include <sys/priv.h>
+#ifdef SIX
+#include <sys/proc.h>
+#include <six/six_vfs.h>
+#endif
 
 #ifndef VN_OPEN_INVFS
 #define	VN_OPEN_INVFS	0x0
@@ -5571,6 +5575,9 @@ zfs_freebsd_symlink(struct vop_symlink_args *ap)
 	char *symlink;
 	size_t symlink_len;
 	int rc;
+#ifdef SIX
+	struct cache_allocation allocation = { 0 };
+#endif
 
 #if __FreeBSD_version < 1400068
 	ASSERT(cnp->cn_flags & SAVENAME);
@@ -5587,13 +5594,26 @@ zfs_freebsd_symlink(struct vop_symlink_args *ap)
 		ASSERT_VOP_ELOCKED(ZTOV(zp), __func__);
 		MPASS(zp->z_cached_symlink == NULL);
 		symlink_len = strlen(ap->a_target);
+#ifdef SIX
+		if (cache_allocation_bind(curthread->td_proc, cnp->cn_cred,
+		    &allocation) != 0) {
+			cache_allocation_exit(&allocation);
+			return (rc);
+		}
+		symlink = cache_symlink_alloc_guarded(symlink_len + 1, M_WAITOK,
+		    &allocation);
+#else
 		symlink = cache_symlink_alloc(symlink_len + 1, M_WAITOK);
+#endif
 		if (symlink != NULL) {
 			memcpy(symlink, ap->a_target, symlink_len);
 			symlink[symlink_len] = '\0';
 			atomic_store_rel_ptr((uintptr_t *)&zp->z_cached_symlink,
 			    (uintptr_t)symlink);
 		}
+#ifdef SIX
+		cache_allocation_exit(&allocation);
+#endif
 	}
 	return (rc);
 }
@@ -5615,6 +5635,9 @@ zfs_freebsd_readlink(struct vop_readlink_args *ap)
 	char *symlink, *base;
 	size_t symlink_len;
 	bool trycache;
+#ifdef SIX
+	struct cache_allocation allocation = { 0 };
+#endif
 
 	zfs_uio_init(&uio, ap->a_uio);
 	trycache = false;
@@ -5630,7 +5653,17 @@ zfs_freebsd_readlink(struct vop_readlink_args *ap)
 		return (error);
 	}
 	symlink_len -= zfs_uio_resid(&uio);
+#ifdef SIX
+	if (cache_allocation_bind(curthread->td_proc, ap->a_cred,
+	    &allocation) != 0) {
+		cache_allocation_exit(&allocation);
+		return (error);
+	}
+	symlink = cache_symlink_alloc_guarded(symlink_len + 1, M_WAITOK,
+	    &allocation);
+#else
 	symlink = cache_symlink_alloc(symlink_len + 1, M_WAITOK);
+#endif
 	if (symlink != NULL) {
 		memcpy(symlink, base, symlink_len);
 		symlink[symlink_len] = '\0';
@@ -5639,6 +5672,9 @@ zfs_freebsd_readlink(struct vop_readlink_args *ap)
 			cache_symlink_free(symlink, symlink_len + 1);
 		}
 	}
+#ifdef SIX
+	cache_allocation_exit(&allocation);
+#endif
 	return (error);
 }
 

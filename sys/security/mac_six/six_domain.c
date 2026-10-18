@@ -31,11 +31,13 @@
 #include <sys/mutex.h>
 #include <sys/refcount.h>
 #include <sys/systm.h>
+#include <sys/timerfd.h>
 
 #include <machine/atomic.h>
 
 #include <security/mac_six/mac_six.h>
 #include <six/six_channel.h>
+#include <six/six_device.h>
 #include <six/six_wait.h>
 #endif
 
@@ -239,6 +241,7 @@ six_domain_snapshot(struct six_domain *domain,
 	status->sds_controller_bound = domain->sdm_controller_bound;
 	status->sds_successor_taken =
 	    domain->sdm_successor == SIX_DOMAIN_SUCCESSOR_TAKEN;
+	status->sds_epoch_retiring = domain->sdm_epoch_retiring;
 	mtx_unlock(&domain->sdm_lock);
 }
 
@@ -389,6 +392,18 @@ out:
 	return (error);
 }
 
+struct six_domain *
+six_domain_cache_owner_hold(struct six_domain *domain)
+{
+	struct six_domain *owner;
+
+	/* Creation fixes the supervisor before publishing a child domain. */
+	owner = domain->sdm_owner_charge != NULL ?
+	    domain->sdm_owner_charge->sdg_domain : domain;
+	six_domain_hold(owner);
+	return (owner);
+}
+
 int
 six_domain_epoch_precheck(const struct six_domain_controller *controller,
     uint64_t policy_epoch)
@@ -416,6 +431,17 @@ six_domain_epoch_precheck(const struct six_domain_controller *controller,
 	mtx_unlock(&domain->sdm_lock);
 	return (error);
 }
+
+#ifndef SIX_DOMAIN_HOST_HARNESS
+static int
+six_domain_devices_revoke(void *arg)
+{
+	struct six_domain *domain;
+
+	domain = arg;
+	return (six_device_domain_revoke(domain, domain->sdm_generation));
+}
+#endif
 
 int
 six_domain_advance_epoch(const struct six_domain_controller *controller,
@@ -451,16 +477,36 @@ six_domain_advance_epoch(const struct six_domain_controller *controller,
 		return (error);
 
 	/* Resource revocation may sleep or release domain charges. */
+#ifdef SIX_DOMAIN_HOST_HARNESS
 	error = mac_six_grant_set_advance_epoch(domain->sdm_grant_set,
-	    policy_epoch);
+	    policy_epoch, NULL, NULL);
+#else
+	error = mac_six_grant_set_advance_epoch(domain->sdm_grant_set,
+	    policy_epoch, six_domain_devices_revoke, domain);
+#endif
 	if (error == 0) {
 		mtx_lock(&domain->sdm_lock);
-		atomic_store_rel_64(&domain->sdm_policy_epoch, policy_epoch);
+		if (domain->sdm_state == SIX_DOMAIN_ACTIVE)
+			atomic_store_rel_64(&domain->sdm_policy_epoch, policy_epoch);
+		else
+			error = ECANCELED;
 		mtx_unlock(&domain->sdm_lock);
+		if (error != 0)
+			(void)mac_six_grant_set_retire(domain->sdm_grant_set);
 	}
 #ifndef SIX_DOMAIN_HOST_HARNESS
-	if (error == 0)
+	if (error == 0) {
+		timerfd_six_retire(domain, policy_epoch);
 		six_channel_retire(domain, policy_epoch);
+	} else {
+		enum mac_six_grant_set_state state;
+
+		mac_six_grant_set_snapshot(domain->sdm_grant_set, &state, NULL);
+		if (state != MAC_SIX_GRANT_SET_ACTIVE) {
+			six_domain_quarantine(domain);
+			timerfd_six_retire(domain, 0);
+		}
+	}
 #endif
 	mtx_lock(&domain->sdm_lock);
 	domain->sdm_epoch_retiring = false;
@@ -468,6 +514,8 @@ six_domain_advance_epoch(const struct six_domain_controller *controller,
 	mtx_unlock(&domain->sdm_lock);
 #ifndef SIX_DOMAIN_HOST_HARNESS
 	six_wait_notify(domain);
+	sigwait_six_notify();
+	six_wait_authority_notify();
 #endif
 	return (error);
 }
@@ -546,9 +594,20 @@ six_domain_teardown(const struct six_domain_controller *controller)
 	}
 
 #ifndef SIX_DOMAIN_HOST_HARNESS
-	six_channel_retire(domain, 0);
+	six_wait_notify(domain);
+	sigwait_six_notify();
+	six_wait_authority_notify();
+	timerfd_six_retire(domain, 0);
 #endif
-	error = release != NULL ? release(release_arg) : 0;
+	error = mac_six_grant_set_retire(domain->sdm_grant_set);
+#ifndef SIX_DOMAIN_HOST_HARNESS
+	if (error == 0) {
+		six_channel_retire(domain, 0);
+		error = six_device_domain_revoke(domain, domain->sdm_generation);
+	}
+#endif
+	if (error == 0 && release != NULL)
+		error = release(release_arg);
 	if (error == 0)
 		error = mac_six_grant_set_revoke(domain->sdm_grant_set);
 
@@ -558,6 +617,9 @@ six_domain_teardown(const struct six_domain_controller *controller)
 	domain->sdm_teardown_active = false;
 	cv_broadcast(&domain->sdm_drain);
 	mtx_unlock(&domain->sdm_lock);
+#ifndef SIX_DOMAIN_HOST_HARNESS
+	six_wait_authority_notify();
+#endif
 	return (error);
 }
 
@@ -575,6 +637,12 @@ six_domain_quarantine(struct six_domain *domain)
 #endif
 	cv_broadcast(&domain->sdm_drain);
 	mtx_unlock(&domain->sdm_lock);
+	mac_six_grant_set_quarantine(domain->sdm_grant_set);
+#ifndef SIX_DOMAIN_HOST_HARNESS
+	timerfd_six_quarantine();
+	sigwait_six_notify();
+	six_wait_authority_notify();
+#endif
 }
 
 /*
@@ -748,6 +816,20 @@ six_domain_successor(const struct six_domain_controller *controller,
 	return (error);
 }
 
+static void
+six_domain_charge_unreserve(struct six_domain *domain,
+    enum six_domain_charge_class class, uint64_t amount)
+{
+
+	mtx_lock(&domain->sdm_lock);
+	KASSERT(domain->sdm_used[class] >= amount,
+	    ("SIX domain charge underflow"));
+	domain->sdm_used[class] -= amount;
+	cv_broadcast(&domain->sdm_drain);
+	mtx_unlock(&domain->sdm_lock);
+	six_domain_drop(domain);
+}
+
 static int
 six_domain_charge_acquire_flags(struct six_domain *domain,
     enum six_domain_charge_class class, uint64_t amount, uint64_t generation,
@@ -756,13 +838,12 @@ six_domain_charge_acquire_flags(struct six_domain *domain,
 	struct six_domain_charge *charge;
 	int error;
 
-	if (chargep == NULL || amount == 0 ||
-	    (u_int)class >= SIX_DOMAIN_CHARGE_COUNT)
+	if (chargep == NULL)
 		return (EINVAL);
 	*chargep = NULL;
-	charge = malloc(sizeof(*charge), M_SIX_DOMAIN, flags | M_ZERO);
-	if (charge == NULL)
-		return (ENOMEM);
+	if (domain == NULL || amount == 0 ||
+	    (u_int)class >= SIX_DOMAIN_CHARGE_COUNT)
+		return (EINVAL);
 	mtx_lock(&domain->sdm_lock);
 	if (domain->sdm_state != SIX_DOMAIN_ACTIVE)
 		error = ECANCELED;
@@ -775,15 +856,18 @@ six_domain_charge_acquire_flags(struct six_domain *domain,
 		error = EDQUOT;
 	else {
 		domain->sdm_used[class] += amount;
+		six_domain_hold(domain);
 		error = 0;
 	}
 	mtx_unlock(&domain->sdm_lock);
-	if (error != 0) {
-		free(charge, M_SIX_DOMAIN);
+	if (error != 0)
 		return (error);
+	charge = malloc(sizeof(*charge), M_SIX_DOMAIN, flags | M_ZERO);
+	if (charge == NULL) {
+		six_domain_charge_unreserve(domain, class, amount);
+		return (ENOMEM);
 	}
 	refcount_init(&charge->sdg_refs, 1);
-	six_domain_hold(domain);
 	charge->sdg_domain = domain;
 	charge->sdg_amount = amount;
 	charge->sdg_class = class;
@@ -822,20 +906,25 @@ void
 six_domain_charge_release(struct six_domain_charge *charge)
 {
 	struct six_domain *domain;
+	uint64_t amount;
+	enum six_domain_charge_class class;
 
 	if (charge == NULL)
 		return;
 	if (!refcount_release(&charge->sdg_refs))
 		return;
 	domain = charge->sdg_domain;
-	mtx_lock(&domain->sdm_lock);
-	KASSERT(domain->sdm_used[charge->sdg_class] >= charge->sdg_amount,
-	    ("SIX domain charge underflow"));
-	domain->sdm_used[charge->sdg_class] -= charge->sdg_amount;
-	cv_broadcast(&domain->sdm_drain);
-	mtx_unlock(&domain->sdm_lock);
+	amount = charge->sdg_amount;
+	class = charge->sdg_class;
 	free(charge, M_SIX_DOMAIN);
-	six_domain_drop(domain);
+	six_domain_charge_unreserve(domain, class, amount);
+}
+
+struct six_domain *
+six_domain_charge_domain(const struct six_domain_charge *charge)
+{
+
+	return (charge->sdg_domain);
 }
 
 uint64_t

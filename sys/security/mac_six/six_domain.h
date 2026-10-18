@@ -138,10 +138,13 @@ struct six_domain_status {
 	uint32_t	sds_references;
 	bool		sds_controller_bound;
 	bool		sds_successor_taken;
+	bool		sds_epoch_retiring;
 };
 
 void	six_domain_limits_default(struct six_domain_limits *);
 struct six_domain *six_domain_alloc(const struct six_domain_config *);
+/* The caller holds the domain; the returned supervisor reference is held. */
+struct six_domain *six_domain_cache_owner_hold(struct six_domain *);
 void	six_domain_hold(struct six_domain *);
 void	six_domain_drop(struct six_domain *);
 
@@ -185,6 +188,8 @@ int	six_domain_charge_try_acquire(struct six_domain *,
 	    struct six_domain_charge **);
 void	six_domain_charge_ref(struct six_domain_charge *);
 void	six_domain_charge_release(struct six_domain_charge *);
+/* The caller must retain the charge while using this borrowed domain. */
+struct six_domain *six_domain_charge_domain(const struct six_domain_charge *);
 uint64_t six_domain_charge_amount(const struct six_domain_charge *);
 enum six_domain_charge_class six_domain_charge_class(
 	    const struct six_domain_charge *);

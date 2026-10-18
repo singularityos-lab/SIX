@@ -771,8 +771,13 @@ siginfo_to_lsiginfo(const siginfo_t *si, l_siginfo_t *lsi, l_int sig)
 
 static int
 lsiginfo_to_siginfo(struct thread *td, const l_siginfo_t *lsi,
-    siginfo_t *si, int sig)
+    ksiginfo_t *ksi, int sig)
 {
+	siginfo_t *si;
+
+	si = &ksi->ksi_info;
+	ksi->ksi_flags |= KSI_SIGQ | KSI_LINUX;
+	ksi->ksi_linux_errno = lsi->lsi_errno;
 
 	switch (lsi->lsi_code) {
 	case LINUX_SI_TKILL:
@@ -781,11 +786,19 @@ lsiginfo_to_siginfo(struct thread *td, const l_siginfo_t *lsi,
 			return (EPERM);
 		}
 		si->si_code = SI_LWP;
+		break;
 	case LINUX_SI_QUEUE:
 		si->si_code = SI_QUEUE;
 		break;
 	case LINUX_SI_TIMER:
 		si->si_code = SI_TIMER;
+		si->si_timerid = lsi->lsi_tid;
+		si->si_overrun = lsi->lsi_overrun;
+		break;
+	case LINUX_SI_SIGIO:
+		si->si_code = LINUX_SI_SIGIO;
+		si->si_band = lsi->lsi_band;
+		ksi->ksi_fd = lsi->lsi_fd;
 		break;
 	case LINUX_SI_MESGQ:
 		si->si_code = SI_MESGQ;
@@ -826,7 +839,7 @@ linux_rt_sigqueueinfo(struct thread *td, struct linux_rt_sigqueueinfo_args *args
 
 	sig = linux_to_bsd_signal(args->sig);
 	ksiginfo_init(&ksi);
-	error = lsiginfo_to_siginfo(td, &linfo, &ksi.ksi_info, sig);
+	error = lsiginfo_to_siginfo(td, &linfo, &ksi, sig);
 	if (error != 0)
 		return (error);
 
@@ -853,7 +866,7 @@ linux_rt_tgsigqueueinfo(struct thread *td, struct linux_rt_tgsigqueueinfo_args *
 
 	sig = linux_to_bsd_signal(args->sig);
 	ksiginfo_init(&ksi);
-	error = lsiginfo_to_siginfo(td, &linfo, &ksi.ksi_info, sig);
+	error = lsiginfo_to_siginfo(td, &linfo, &ksi, sig);
 	if (error != 0)
 		return (error);
 
@@ -895,7 +908,7 @@ linux_tdksignal(struct thread *td, lwpid_t tid, int tgid, int sig,
 	if (error != 0 || sig == 0)
 		goto out;
 
-	tdksignal(tdt, sig, ksi);
+	error = tdsendsignal(p, tdt, sig, ksi);
 
 out:
 	PROC_UNLOCK(p);
@@ -935,7 +948,7 @@ linux_pksignal(struct thread *td, int pid, int sig, ksiginfo_t *ksi)
 	if (error != 0 || sig == 0)
 		goto out;
 
-	pksignal(p, sig, ksi);
+	error = pksignal(p, sig, ksi);
 
 out:
 	PROC_UNLOCK(p);

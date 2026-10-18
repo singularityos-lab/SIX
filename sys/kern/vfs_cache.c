@@ -75,6 +75,13 @@
 #endif
 
 #include <vm/uma.h>
+#ifdef SIX
+#include <security/mac_six/mac_six.h>
+#include <security/mac_six/six_domain.h>
+#include <six/six_handle.h>
+#include <six/six_vfs.h>
+#include <six/six_wait.h>
+#endif
 
 /*
  * High level overview of name caching in the VFS layer.
@@ -746,20 +753,218 @@ static uma_zone_t __read_mostly cache_zone_small_ts;
 static uma_zone_t __read_mostly cache_zone_large;
 static uma_zone_t __read_mostly cache_zone_large_ts;
 
-char *
-cache_symlink_alloc(size_t size, int flags)
+struct cache_allocation;
+#ifdef SIX
+/* Symlink strings share these zones, so ownership precedes the payload. */
+struct cache_storage {
+	struct six_domain_charge *cs_memory;
+};
+
+_Static_assert(sizeof(struct cache_storage) % (CACHE_ZONE_ALIGNMENT + 1) == 0,
+    "cache storage prefix misaligns its payload");
+
+static volatile u_long cache_owned_storage;
+
+#define	CACHE_STORAGE_SIZE(size)	((size) + sizeof(struct cache_storage))
+#define	CACHE_STORAGE_DTOR	cache_storage_dtor
+
+static void
+cache_storage_dtor(void *item, int size __unused, void *arg __unused)
+{
+	struct cache_storage *storage = item;
+	struct six_domain_charge *memory;
+
+	/* UMA calls this only after the VFS SMR grace period. */
+	memory = storage->cs_memory;
+	storage->cs_memory = NULL;
+	if (memory != NULL)
+		atomic_subtract_long(&cache_owned_storage, 1);
+	six_domain_charge_release(memory);
+}
+
+static bool
+cache_owner_retired(struct six_domain *owner)
+{
+	struct six_domain_status status;
+	enum mac_six_grant_set_state state;
+
+	six_domain_snapshot(owner, &status);
+	mac_six_grant_set_snapshot(six_domain_grant_set(owner), &state, NULL);
+	return (status.sds_state != SIX_DOMAIN_ACTIVE ||
+	    state != MAC_SIX_GRANT_SET_ACTIVE);
+}
+
+void
+cache_allocation_exit(struct cache_allocation *allocation)
+{
+	bool retired;
+
+	retired = allocation->ca_owner != NULL &&
+	    cache_owner_retired(allocation->ca_owner);
+	mac_six_effect_guard_exit(&allocation->ca_owner_mac);
+	six_domain_effect_exit(&allocation->ca_owner_effect);
+	if (allocation->ca_owner != NULL)
+		six_domain_drop(allocation->ca_owner);
+	mac_six_effect_guard_exit(&allocation->ca_mac);
+	six_domain_effect_exit(&allocation->ca_effect);
+	if (allocation->ca_domain != NULL)
+		six_domain_drop(allocation->ca_domain);
+	/* A quarantine scan may have preceded an already-admitted publication. */
+	if (retired)
+		six_wait_authority_notify();
+}
+
+int
+cache_allocation_bind(struct proc *p, struct ucred *cred,
+    struct cache_allocation *allocation)
+{
+	struct mac_six_subject_token subject;
+	uint64_t generation = 0, policy_epoch = 0;
+	int error;
+
+	error = mac_six_cred_domain(cred, &allocation->ca_domain);
+	if (error != 0)
+		return (error);
+	if (allocation->ca_domain != NULL) {
+		error = mac_six_subject_token(cred, &subject);
+		if (error != 0)
+			return (error);
+		generation = subject.mst_domain_generation;
+		policy_epoch = subject.mst_policy_epoch;
+	} else {
+		allocation->ca_domain = six_handle_domain_borrow_epoch(p,
+		    &generation, &policy_epoch);
+		if (allocation->ca_domain == NULL &&
+		    mac_six_cred_is_managed(cred))
+			return (EAUTH);
+	}
+	if (allocation->ca_domain == NULL)
+		return (0);
+	error = six_domain_effect_enter(allocation->ca_domain, generation,
+	    policy_epoch, &allocation->ca_effect);
+	if (error == 0)
+		error = mac_six_effect_guard_enter(
+		    six_domain_grant_set(allocation->ca_domain), generation,
+		    policy_epoch, &allocation->ca_mac);
+	if (error != 0)
+		return (error);
+	/* Shared cache state must not retain the application's generation. */
+	allocation->ca_owner = six_domain_cache_owner_hold(allocation->ca_domain);
+	allocation->ca_owner_generation =
+	    six_domain_generation(allocation->ca_owner);
+	if (allocation->ca_owner == allocation->ca_domain)
+		return (0);
+	policy_epoch = six_domain_policy_epoch(allocation->ca_owner);
+	error = six_domain_effect_enter(allocation->ca_owner,
+	    allocation->ca_owner_generation, policy_epoch,
+	    &allocation->ca_owner_effect);
+	if (error == 0)
+		error = mac_six_effect_guard_enter(
+		    six_domain_grant_set(allocation->ca_owner),
+		    allocation->ca_owner_generation, policy_epoch,
+		    &allocation->ca_owner_mac);
+	return (error);
+}
+#else
+#define	CACHE_STORAGE_SIZE(size)	(size)
+#define	CACHE_STORAGE_DTOR	NULL
+#endif
+
+static void *
+cache_storage_alloc(uma_zone_t zone, size_t size __unused, int flags,
+    struct cache_allocation *allocation __unused)
+{
+#ifdef SIX
+	struct cache_storage *storage;
+	struct six_domain_charge *memory = NULL;
+	int error;
+
+	if (allocation != NULL && allocation->ca_owner != NULL) {
+		error = six_domain_charge_try_acquire(allocation->ca_owner,
+		    SIX_DOMAIN_CHARGE_MEMORY, CACHE_STORAGE_SIZE(size),
+		    allocation->ca_owner_generation, &memory);
+		if (error != 0)
+			return (NULL);
+		flags = (flags & ~M_WAITOK) | M_NOWAIT;
+	}
+	storage = uma_zalloc_smr(zone, flags);
+	if (storage == NULL) {
+		six_domain_charge_release(memory);
+		return (NULL);
+	}
+	storage->cs_memory = memory;
+	if (memory != NULL)
+		atomic_add_long(&cache_owned_storage, 1);
+	return (storage + 1);
+#else
+	return (uma_zalloc_smr(zone, flags));
+#endif
+}
+
+static void
+cache_storage_free(uma_zone_t zone, void *item)
+{
+
+#ifdef SIX
+	item = (struct cache_storage *)item - 1;
+#endif
+	uma_zfree_smr(zone, item);
+}
+
+static char *
+cache_symlink_alloc_impl(size_t size, int flags,
+    struct cache_allocation *allocation)
 {
 
 	if (size < CACHE_ZONE_SMALL_SIZE) {
-		return (uma_zalloc_smr(cache_zone_small, flags));
+		return (cache_storage_alloc(cache_zone_small,
+		    CACHE_ZONE_SMALL_SIZE, flags, allocation));
 	}
 	if (size < CACHE_ZONE_LARGE_SIZE) {
-		return (uma_zalloc_smr(cache_zone_large, flags));
+		return (cache_storage_alloc(cache_zone_large,
+		    CACHE_ZONE_LARGE_SIZE, flags, allocation));
 	}
 	counter_u64_add(symlinktoobig, 1);
 	SDT_PROBE1(vfs, namecache, symlink, alloc__fail, size);
 	return (NULL);
 }
+
+char *
+cache_symlink_alloc(size_t size, int flags)
+{
+#ifdef SIX
+	struct cache_allocation allocation = { 0 };
+	bool bound;
+	int error;
+
+	error = cache_allocation_bind(curthread->td_proc, curthread->td_ucred,
+	    &allocation);
+	bound = allocation.ca_domain != NULL;
+	cache_allocation_exit(&allocation);
+	/* Bound callers must retain admission through their own publication. */
+	if (error != 0 || bound)
+		return (NULL);
+#endif
+	return (cache_symlink_alloc_impl(size, flags, NULL));
+}
+
+#ifdef SIX
+char *
+cache_symlink_alloc_guarded(size_t size, int flags,
+    struct cache_allocation *allocation)
+{
+
+	KASSERT(allocation != NULL, ("symlink allocation without caller context"));
+	KASSERT(allocation->ca_owner == NULL ||
+	    (allocation->ca_effect.sde_active && allocation->ca_mac.meg_active),
+	    ("symlink allocation without caller admission"));
+	KASSERT(allocation->ca_owner == allocation->ca_domain ||
+	    (allocation->ca_owner_effect.sde_active &&
+	    allocation->ca_owner_mac.meg_active),
+	    ("symlink allocation without payer admission"));
+	return (cache_symlink_alloc_impl(size, flags, allocation));
+}
+#endif
 
 void
 cache_symlink_free(char *string, size_t size)
@@ -770,33 +975,39 @@ cache_symlink_free(char *string, size_t size)
 	    ("%s: size %zu too big", __func__, size));
 
 	if (size < CACHE_ZONE_SMALL_SIZE) {
-		uma_zfree_smr(cache_zone_small, string);
+		cache_storage_free(cache_zone_small, string);
 		return;
 	}
 	if (size < CACHE_ZONE_LARGE_SIZE) {
-		uma_zfree_smr(cache_zone_large, string);
+		cache_storage_free(cache_zone_large, string);
 		return;
 	}
 	__assert_unreachable();
 }
 
 static struct namecache *
-cache_alloc_uma(int len, bool ts)
+cache_alloc_uma(int len, bool ts, struct cache_allocation *allocation)
 {
 	struct namecache_ts *ncp_ts;
 	struct namecache *ncp;
 
 	if (__predict_false(ts)) {
 		if (len <= CACHE_PATH_CUTOFF)
-			ncp_ts = uma_zalloc_smr(cache_zone_small_ts, M_WAITOK);
+			ncp_ts = cache_storage_alloc(cache_zone_small_ts,
+			    CACHE_ZONE_SMALL_TS_SIZE, M_WAITOK, allocation);
 		else
-			ncp_ts = uma_zalloc_smr(cache_zone_large_ts, M_WAITOK);
+			ncp_ts = cache_storage_alloc(cache_zone_large_ts,
+			    CACHE_ZONE_LARGE_TS_SIZE, M_WAITOK, allocation);
+		if (ncp_ts == NULL)
+			return (NULL);
 		ncp = &ncp_ts->nc_nc;
 	} else {
 		if (len <= CACHE_PATH_CUTOFF)
-			ncp = uma_zalloc_smr(cache_zone_small, M_WAITOK);
+			ncp = cache_storage_alloc(cache_zone_small,
+			    CACHE_ZONE_SMALL_SIZE, M_WAITOK, allocation);
 		else
-			ncp = uma_zalloc_smr(cache_zone_large, M_WAITOK);
+			ncp = cache_storage_alloc(cache_zone_large,
+			    CACHE_ZONE_LARGE_SIZE, M_WAITOK, allocation);
 	}
 	return (ncp);
 }
@@ -809,20 +1020,21 @@ cache_free_uma(struct namecache *ncp)
 	if (__predict_false(ncp->nc_flag & NCF_TS)) {
 		ncp_ts = __containerof(ncp, struct namecache_ts, nc_nc);
 		if (ncp->nc_nlen <= CACHE_PATH_CUTOFF)
-			uma_zfree_smr(cache_zone_small_ts, ncp_ts);
+			cache_storage_free(cache_zone_small_ts, ncp_ts);
 		else
-			uma_zfree_smr(cache_zone_large_ts, ncp_ts);
+			cache_storage_free(cache_zone_large_ts, ncp_ts);
 	} else {
 		if (ncp->nc_nlen <= CACHE_PATH_CUTOFF)
-			uma_zfree_smr(cache_zone_small, ncp);
+			cache_storage_free(cache_zone_small, ncp);
 		else
-			uma_zfree_smr(cache_zone_large, ncp);
+			cache_storage_free(cache_zone_large, ncp);
 	}
 }
 
 static struct namecache *
-cache_alloc(int len, bool ts)
+cache_alloc(int len, bool ts, struct cache_allocation *allocation)
 {
+	struct namecache *ncp;
 	u_long lnumcache;
 
 	/*
@@ -846,7 +1058,12 @@ cache_alloc(int len, bool ts)
 		counter_u64_add(numdrops, 1);
 		return (NULL);
 	}
-	return (cache_alloc_uma(len, ts));
+	ncp = cache_alloc_uma(len, ts, allocation);
+	if (ncp == NULL) {
+		atomic_subtract_long(&numcache, 1);
+		counter_u64_add(numdrops, 1);
+	}
+	return (ncp);
 }
 
 static void
@@ -2503,6 +2720,11 @@ cache_enter_time(struct vnode *dvp, struct vnode *vp, struct componentname *cnp,
 	uint32_t hash;
 	int flag;
 	int len;
+#ifdef SIX
+	struct cache_allocation allocation = { 0 };
+	struct ucred *cred;
+	int error;
+#endif
 
 	KASSERT(cnp->cn_namelen <= NAME_MAX,
 	    ("%s: passed len %ld exceeds NAME_MAX (%d)", __func__, cnp->cn_namelen,
@@ -2538,9 +2760,23 @@ cache_enter_time(struct vnode *dvp, struct vnode *vp, struct componentname *cnp,
 		}
 	}
 
-	ncp = cache_alloc(cnp->cn_namelen, tsp != NULL);
+#ifdef SIX
+	cred = cnp->cn_cred != NULL ? cnp->cn_cred : curthread->td_ucred;
+	error = cache_allocation_bind(curthread->td_proc, cred, &allocation);
+	if (error != 0) {
+		cache_allocation_exit(&allocation);
+		return;
+	}
+	ncp = cache_alloc(cnp->cn_namelen, tsp != NULL, &allocation);
+	if (ncp == NULL) {
+		cache_allocation_exit(&allocation);
+		return;
+	}
+#else
+	ncp = cache_alloc(cnp->cn_namelen, tsp != NULL, NULL);
 	if (ncp == NULL)
 		return;
+#endif
 
 	cache_celockstate_init(&cel);
 	ndd = NULL;
@@ -2693,10 +2929,16 @@ cache_enter_time(struct vnode *dvp, struct vnode *vp, struct componentname *cnp,
 	cache_enter_unlock(&cel);
 	if (ndd != NULL)
 		cache_free(ndd);
+#ifdef SIX
+	cache_allocation_exit(&allocation);
+#endif
 	return;
 out_unlock_free:
 	cache_enter_unlock(&cel);
 	cache_free(ncp);
+#ifdef SIX
+	cache_allocation_exit(&allocation);
+#endif
 	return;
 }
 
@@ -2757,6 +2999,51 @@ ncfreetbl(struct nchashhead *hashtbl)
 	free(hashtbl, M_VFSCACHE);
 }
 
+#ifdef SIX
+static void
+cache_authority_changed(void *arg __unused)
+{
+	struct cache_freebatch batch;
+	struct cache_storage *storage;
+	struct namecache *ncp, *next;
+	struct six_domain *owner;
+	void *item;
+	u_long i;
+
+	if (atomic_load_long(&cache_owned_storage) == 0)
+		return;
+	TAILQ_INIT(&batch);
+	/* Use the same order as hash-table resizing; no SMR wait under locks. */
+	cache_lock_all_vnodes();
+	cache_lock_all_buckets();
+	for (i = 0; i <= nchash; i++) {
+		for (ncp = CK_SLIST_FIRST(&nchashtbl[i]); ncp != NULL;
+		    ncp = next) {
+			next = CK_SLIST_NEXT(ncp, nc_hash);
+			item = ncp;
+			if ((ncp->nc_flag & NCF_TS) != 0)
+				item = __containerof(ncp, struct namecache_ts, nc_nc);
+			storage = (struct cache_storage *)item - 1;
+			if (storage->cs_memory == NULL)
+				continue;
+			owner = six_domain_charge_domain(storage->cs_memory);
+			if (!cache_owner_retired(owner))
+				continue;
+			cache_zap_locked(ncp);
+			TAILQ_INSERT_TAIL(&batch, ncp, nc_dst);
+		}
+	}
+	cache_unlock_all_buckets();
+	cache_unlock_all_vnodes();
+	cache_free_batch(&batch);
+	/* Also drain entries already evicted into per-CPU SMR buckets. */
+	uma_zone_reclaim(cache_zone_small, UMA_RECLAIM_DRAIN_CPU);
+	uma_zone_reclaim(cache_zone_small_ts, UMA_RECLAIM_DRAIN_CPU);
+	uma_zone_reclaim(cache_zone_large, UMA_RECLAIM_DRAIN_CPU);
+	uma_zone_reclaim(cache_zone_large_ts, UMA_RECLAIM_DRAIN_CPU);
+}
+#endif
+
 /*
  * Name cache initialization, from vfs_init() when we are booting
  */
@@ -2765,14 +3052,18 @@ nchinit(void *dummy __unused)
 {
 	u_int i;
 
-	cache_zone_small = uma_zcreate("S VFS Cache", CACHE_ZONE_SMALL_SIZE,
-	    NULL, NULL, NULL, NULL, CACHE_ZONE_ALIGNMENT, UMA_ZONE_ZINIT);
-	cache_zone_small_ts = uma_zcreate("STS VFS Cache", CACHE_ZONE_SMALL_TS_SIZE,
-	    NULL, NULL, NULL, NULL, CACHE_ZONE_ALIGNMENT, UMA_ZONE_ZINIT);
-	cache_zone_large = uma_zcreate("L VFS Cache", CACHE_ZONE_LARGE_SIZE,
-	    NULL, NULL, NULL, NULL, CACHE_ZONE_ALIGNMENT, UMA_ZONE_ZINIT);
-	cache_zone_large_ts = uma_zcreate("LTS VFS Cache", CACHE_ZONE_LARGE_TS_SIZE,
-	    NULL, NULL, NULL, NULL, CACHE_ZONE_ALIGNMENT, UMA_ZONE_ZINIT);
+	cache_zone_small = uma_zcreate("S VFS Cache",
+	    CACHE_STORAGE_SIZE(CACHE_ZONE_SMALL_SIZE), NULL, CACHE_STORAGE_DTOR,
+	    NULL, NULL, CACHE_ZONE_ALIGNMENT, UMA_ZONE_ZINIT);
+	cache_zone_small_ts = uma_zcreate("STS VFS Cache",
+	    CACHE_STORAGE_SIZE(CACHE_ZONE_SMALL_TS_SIZE), NULL, CACHE_STORAGE_DTOR,
+	    NULL, NULL, CACHE_ZONE_ALIGNMENT, UMA_ZONE_ZINIT);
+	cache_zone_large = uma_zcreate("L VFS Cache",
+	    CACHE_STORAGE_SIZE(CACHE_ZONE_LARGE_SIZE), NULL, CACHE_STORAGE_DTOR,
+	    NULL, NULL, CACHE_ZONE_ALIGNMENT, UMA_ZONE_ZINIT);
+	cache_zone_large_ts = uma_zcreate("LTS VFS Cache",
+	    CACHE_STORAGE_SIZE(CACHE_ZONE_LARGE_TS_SIZE), NULL, CACHE_STORAGE_DTOR,
+	    NULL, NULL, CACHE_ZONE_ALIGNMENT, UMA_ZONE_ZINIT);
 
 	VFS_SMR_ZONE_SET(cache_zone_small);
 	VFS_SMR_ZONE_SET(cache_zone_small_ts);
@@ -2803,6 +3094,10 @@ nchinit(void *dummy __unused)
 		TAILQ_INIT(&neglists[i].nl_list);
 		TAILQ_INIT(&neglists[i].nl_hotlist);
 	}
+#ifdef SIX
+	EVENTHANDLER_REGISTER(six_authority_changed, cache_authority_changed,
+	    NULL, EVENTHANDLER_PRI_ANY);
+#endif
 }
 SYSINIT(vfs, SI_SUB_VFS, SI_ORDER_SECOND, nchinit, NULL);
 
@@ -3322,31 +3617,48 @@ sys___realpathat(struct thread *td, struct __realpathat_args *uap)
 }
 
 static int
+vn_fullpath_up_to_pwd_vnode_buf(struct vnode *vp,
+    struct vnode *(*const get_pwd_vnode)(const struct pwd *),
+    char *buf, char **retbuf, size_t *buflen)
+{
+	struct pwd *pwd;
+	int error;
+
+	if (__predict_false(vp == NULL || buf == NULL || retbuf == NULL ||
+	    buflen == NULL || *buflen < 2))
+		return (EINVAL);
+	if (*buflen > MAXPATHLEN)
+		*buflen = MAXPATHLEN;
+
+	vfs_smr_enter();
+	pwd = pwd_get_smr();
+	error = vn_fullpath_any_smr(vp, get_pwd_vnode(pwd), buf, retbuf,
+	    buflen, 0);
+	VFS_SMR_ASSERT_NOT_ENTERED();
+	if (error < 0) {
+		pwd = pwd_hold(curthread);
+		error = vn_fullpath_any(vp, get_pwd_vnode(pwd), buf, retbuf,
+		    buflen);
+		pwd_drop(pwd);
+	}
+	return (error);
+}
+
+static int
 vn_fullpath_up_to_pwd_vnode(struct vnode *vp,
     struct vnode *(*const get_pwd_vnode)(const struct pwd *),
     char **retbuf, char **freebuf)
 {
-	struct pwd *pwd;
 	char *buf;
 	size_t buflen;
 	int error;
 
 	if (__predict_false(vp == NULL))
 		return (EINVAL);
-
 	buflen = MAXPATHLEN;
 	buf = malloc(buflen, M_TEMP, M_WAITOK);
-	vfs_smr_enter();
-	pwd = pwd_get_smr();
-	error = vn_fullpath_any_smr(vp, get_pwd_vnode(pwd), buf, retbuf,
-	    &buflen, 0);
-	VFS_SMR_ASSERT_NOT_ENTERED();
-	if (error < 0) {
-		pwd = pwd_hold(curthread);
-		error = vn_fullpath_any(vp, get_pwd_vnode(pwd), buf, retbuf,
-		    &buflen);
-		pwd_drop(pwd);
-	}
+	error = vn_fullpath_up_to_pwd_vnode_buf(vp, get_pwd_vnode, buf,
+	    retbuf, &buflen);
 	if (error == 0)
 		*freebuf = buf;
 	else
@@ -3358,6 +3670,15 @@ static inline struct vnode *
 get_rdir(const struct pwd *pwd)
 {
 	return (pwd->pwd_rdir);
+}
+
+/* The returned path lies within buf; buflen includes its terminating NUL. */
+int
+vn_fullpath_buf(struct vnode *vp, char *buf, char **retbuf, size_t *buflen)
+{
+
+	return (vn_fullpath_up_to_pwd_vnode_buf(vp, get_rdir, buf, retbuf,
+	    buflen));
 }
 
 /*

@@ -31,6 +31,8 @@ _start:
 	b.ne	.Lbad_identity
 	bl	six_linux_pipe_probe
 	cbnz	x0, .Lexit
+	bl	six_linux_memory_probe
+	cbnz	x0, .Lexit
 #endif
 	mov	x21, #32
 	ldr	x0, [sp]

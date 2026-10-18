@@ -21,6 +21,11 @@ struct thread;
 struct vnode;
 
 struct six_domain *six_handle_domain_borrow(struct proc *, uint64_t *);
+struct six_domain *six_handle_domain_borrow_locked(struct proc *, uint64_t *);
+struct six_domain *six_handle_domain_borrow_epoch(struct proc *, uint64_t *,
+	    uint64_t *);
+struct six_domain *six_handle_domain_borrow_epoch_locked(struct proc *,
+	    uint64_t *, uint64_t *);
 int	six_network_handle_import(struct proc *, struct file *,
 	    const struct six_endpoint_policy *, bool, struct six_handle *);
 int	six_portal_complete(struct proc *, const struct six_handle *,

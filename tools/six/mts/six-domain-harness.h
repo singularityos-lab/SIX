@@ -113,6 +113,8 @@ refcount_load(u_int *count)
 void	*six_harness_malloc(size_t, int);
 void	six_harness_free(void *);
 size_t	six_harness_outstanding(void);
+size_t	six_harness_allocations(void);
+void	six_harness_fail_next_nowait(void);
 
 #define	malloc(size, type, flags)	six_harness_malloc((size), (flags))
 #define	free(pointer, type)		six_harness_free((pointer))
@@ -127,7 +129,10 @@ struct six_grant_set *mac_six_grant_set_alloc(uint64_t, uint64_t);
 void	mac_six_grant_set_hold(struct six_grant_set *);
 void	mac_six_grant_set_drop(struct six_grant_set *);
 int	mac_six_grant_set_epoch_check(struct six_grant_set *, uint64_t);
-int	mac_six_grant_set_advance_epoch(struct six_grant_set *, uint64_t);
+int	mac_six_grant_set_advance_epoch(struct six_grant_set *, uint64_t,
+	    int (*)(void *), void *);
+void	mac_six_grant_set_quarantine(struct six_grant_set *);
+int	mac_six_grant_set_retire(struct six_grant_set *);
 int	mac_six_grant_set_revoke(struct six_grant_set *);
 uint64_t mac_six_grant_set_policy_epoch(struct six_grant_set *);
 int	mac_six_grant_set_state(struct six_grant_set *);

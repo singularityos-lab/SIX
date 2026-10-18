@@ -54,6 +54,37 @@
 
 #define	LINUX_EFD_SEMAPHORE	(1 << 0)
 
+#define	LINUX_SFD_CLOEXEC	LINUX_O_CLOEXEC
+#define	LINUX_SFD_NONBLOCK	LINUX_O_NONBLOCK
+
+struct linux_signalfd_siginfo {
+	uint32_t	ssi_signo;
+	int32_t		ssi_errno;
+	int32_t		ssi_code;
+	uint32_t	ssi_pid;
+	uint32_t	ssi_uid;
+	int32_t		ssi_fd;
+	uint32_t	ssi_tid;
+	uint32_t	ssi_band;
+	uint32_t	ssi_overrun;
+	uint32_t	ssi_trapno;
+	int32_t		ssi_status;
+	int32_t		ssi_int;
+	uint64_t	ssi_ptr;
+	uint64_t	ssi_utime;
+	uint64_t	ssi_stime;
+	uint64_t	ssi_addr;
+	uint16_t	ssi_addr_lsb;
+	uint16_t	_pad2;
+	int32_t		ssi_syscall;
+	uint64_t	ssi_call_addr;
+	uint32_t	ssi_arch;
+	uint8_t		_pad[28];
+};
+
+_Static_assert(sizeof(struct linux_signalfd_siginfo) == 128,
+    "Linux signal descriptor record size changed");
+
 #define	LINUX_TFD_CLOEXEC	LINUX_O_CLOEXEC
 #define	LINUX_TFD_NONBLOCK	LINUX_O_NONBLOCK
 

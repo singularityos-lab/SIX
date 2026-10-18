@@ -3,7 +3,7 @@
 KMOD=	mqueuefs
 SRCS=	uipc_mqueue.c \
 	vnode_if.h \
-	opt_posix.h opt_capsicum.h
+	opt_posix.h opt_capsicum.h opt_six.h
 
 EXPORT_SYMS=	\
 	kern_kmq_notify \

@@ -603,7 +603,12 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 	}
 	/* linux_signalfd4 */
 	case 74: {
-		*n_args = 0;
+		struct linux_signalfd4_args *p = params;
+		iarg[a++] = p->fd; /* l_int */
+		uarg[a++] = (intptr_t)p->mask; /* l_sigset_t * */
+		iarg[a++] = p->sigsetsize; /* l_size_t */
+		iarg[a++] = p->flags; /* l_int */
+		*n_args = 4;
 		break;
 	}
 	/* linux_vmsplice */
@@ -3480,6 +3485,22 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* linux_signalfd4 */
 	case 74:
+		switch (ndx) {
+		case 0:
+			p = "l_int";
+			break;
+		case 1:
+			p = "userland l_sigset_t *";
+			break;
+		case 2:
+			p = "l_size_t";
+			break;
+		case 3:
+			p = "l_int";
+			break;
+		default:
+			break;
+		};
 		break;
 	/* linux_vmsplice */
 	case 75:
@@ -6699,6 +6720,9 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* linux_signalfd4 */
 	case 74:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* linux_vmsplice */
 	case 75:
 	/* linux_splice */

@@ -259,6 +259,7 @@ _vm_object_allocate(objtype_t type, vm_pindex_t size, u_short flags,
 	object->memattr = VM_MEMATTR_DEFAULT;
 	object->cred = NULL;
 	object->handle = handle;
+	object->six_memory_charge = NULL;
 	object->backing_object = NULL;
 	object->backing_object_offset = (vm_ooffset_t) 0;
 #if VM_NRESERVLEVEL > 0
@@ -437,10 +438,20 @@ vm_object_allocate(objtype_t type, vm_pindex_t size)
 vm_object_t
 vm_object_allocate_dyn(objtype_t dyntype, vm_pindex_t size, u_short flags)
 {
+
+	return (vm_object_allocate_dyn_flags(dyntype, size, flags, M_WAITOK));
+}
+
+vm_object_t
+vm_object_allocate_dyn_flags(objtype_t dyntype, vm_pindex_t size, u_short flags,
+    int mflags)
+{
 	vm_object_t object;
 
 	MPASS(dyntype >= OBJT_FIRST_DYN /* && dyntype < nitems(pagertab) */);
-	object = (vm_object_t)uma_zalloc(obj_zone, M_WAITOK);
+	object = (vm_object_t)uma_zalloc(obj_zone, mflags);
+	if (object == NULL)
+		return (NULL);
 	_vm_object_allocate(dyntype, size, flags, object, NULL);
 
 	return (object);
@@ -460,12 +471,9 @@ vm_object_allocate_anon_impl(vm_pindex_t size, vm_object_t backing_object,
 	vm_object_t handle, object;
 
 #ifdef SIX
-	if (domain != NULL || (backing_object != NULL &&
-	    (backing_object->flags & OBJ_SIX_MTS) != 0)) {
+	if (domain != NULL || six_mts_is_object(backing_object)) {
 		object = six_mts_object_alloc_anon(size, backing_object, cred,
 		    domain, generation);
-		KASSERT(object != NULL,
-		    ("managed anonymous object allocation failed"));
 		return (object);
 	}
 #else
@@ -709,8 +717,9 @@ vm_object_deallocate(vm_object_t object)
 		umtx_shm_object_terminated(object);
 		temp = object->backing_object;
 		if (temp != NULL) {
-			KASSERT(object->type == OBJT_SWAP,
-			    ("shadowed tmpfs v_object 2 %p", object));
+			KASSERT((object->flags & (OBJ_ANON | OBJ_SWAP)) ==
+			    (OBJ_ANON | OBJ_SWAP),
+			    ("shadowed non-anonymous object %p", object));
 			vm_object_backing_remove(object);
 		}
 
@@ -725,7 +734,16 @@ vm_object_deallocate(vm_object_t object)
 void
 vm_object_destroy(vm_object_t object)
 {
+#ifdef SIX
+	struct six_domain_charge *memory;
+
+	memory = object->six_memory_charge;
+	object->six_memory_charge = NULL;
+#endif
 	uma_zfree(obj_zone, object);
+#ifdef SIX
+	six_domain_charge_release(memory);
+#endif
 }
 
 static void
@@ -1457,13 +1475,18 @@ next_pindex:
  *	The new object and offset into that object
  *	are returned in the source parameters.
  */
-static void
+static int
 vm_object_shadow_impl(vm_object_t *object, vm_ooffset_t *offset,
     vm_size_t length, struct ucred *cred, bool shared,
     struct six_domain *domain, uint64_t generation)
 {
 	vm_object_t source;
 	vm_object_t result;
+#ifdef SIX
+	struct six_domain *source_domain;
+	uint64_t source_generation;
+#endif
+	bool reuse;
 
 	source = *object;
 
@@ -1475,15 +1498,28 @@ vm_object_shadow_impl(vm_object_t *object, vm_ooffset_t *offset,
 	 * harmless and we will end up with an extra shadow object that
 	 * will be collapsed later.
 	 */
-	if (source != NULL && source->ref_count == 1 &&
-	    (source->flags & OBJ_ANON) != 0)
-		return;
+	reuse = source != NULL && source->ref_count == 1 &&
+	    (source->flags & OBJ_ANON) != 0;
+#ifdef SIX
+	if (reuse && domain != NULL) {
+		source_generation = 0;
+		source_domain = six_mts_object_domain(source, &source_generation,
+		    NULL);
+		reuse = source_domain == domain && source_generation == generation;
+		if (source_domain != NULL)
+			six_domain_drop(source_domain);
+	}
+#endif
+	if (reuse)
+		return (KERN_SUCCESS);
 
 	/*
 	 * Allocate a new object with the given length.
 	 */
 	result = vm_object_allocate_anon_impl(atop(length), source, cred, domain,
 	    generation);
+	if (result == NULL)
+		return (KERN_RESOURCE_SHORTAGE);
 
 	/*
 	 * Store the offset into the source object, and fix up the offset into
@@ -1531,25 +1567,27 @@ vm_object_shadow_impl(vm_object_t *object, vm_ooffset_t *offset,
 	 */
 	*offset = 0;
 	*object = result;
+	return (KERN_SUCCESS);
 }
 
-void
+int
 vm_object_shadow(vm_object_t *object, vm_ooffset_t *offset, vm_size_t length,
     struct ucred *cred, bool shared)
 {
 
-	vm_object_shadow_impl(object, offset, length, cred, shared, NULL, 0);
+	return (vm_object_shadow_impl(object, offset, length, cred, shared, NULL,
+	    0));
 }
 
 #ifdef SIX
-void
+int
 vm_object_shadow_six(vm_object_t *object, vm_ooffset_t *offset,
     vm_size_t length, struct ucred *cred, bool shared,
     struct six_domain *domain, uint64_t generation)
 {
 
-	vm_object_shadow_impl(object, offset, length, cred, shared, domain,
-	    generation);
+	return (vm_object_shadow_impl(object, offset, length, cred, shared, domain,
+	    generation));
 }
 #endif
 
@@ -1564,6 +1602,9 @@ void
 vm_object_split(vm_map_entry_t entry)
 {
 	struct pctrie_iter pages;
+#ifdef SIX
+	struct swap_pager_copy_plan copy_plan;
+#endif
 	vm_page_t m;
 	vm_object_t orig_object, new_object, backing_object;
 	struct ucred *cred;
@@ -1577,6 +1618,10 @@ vm_object_split(vm_map_entry_t entry)
 		return;
 	if (orig_object->ref_count <= 1)
 		return;
+#ifdef SIX
+	if ((orig_object->flags & OBJ_SPLIT) != 0)
+		return;
+#endif
 	VM_OBJECT_WUNLOCK(orig_object);
 
 	offidxstart = OFF_TO_IDX(entry->offset);
@@ -1601,6 +1646,14 @@ vm_object_split(vm_map_entry_t entry)
 	}
 
 	new_object = vm_object_allocate_anon_impl(size, orig_object, cred, NULL, 0);
+	if (new_object == NULL) {
+		if (cred != NULL) {
+			swap_release_by_cred(ptoa(size), cred);
+			crfree(cred);
+		}
+		VM_OBJECT_WLOCK(orig_object);
+		return;
+	}
 
 	/*
 	 * We must wait for the orig_object to complete any in-progress
@@ -1610,6 +1663,14 @@ vm_object_split(vm_map_entry_t entry)
 	 */
 	VM_OBJECT_WLOCK(orig_object);
 	vm_object_collapse_wait(orig_object);
+#ifdef SIX
+	if ((orig_object->flags & OBJ_SPLIT) != 0) {
+		VM_OBJECT_WUNLOCK(orig_object);
+		vm_object_deallocate(new_object);
+		VM_OBJECT_WLOCK(orig_object);
+		return;
+	}
+#endif
 
 	/*
 	 * At this point, the new object is still private, so the order in
@@ -1629,6 +1690,17 @@ vm_object_split(vm_map_entry_t entry)
 	 * that the object is in transition.
 	 */
 	vm_object_set_flag(orig_object, OBJ_SPLIT);
+#ifdef SIX
+	if (swap_pager_copy_prepare(orig_object, new_object, offidxstart,
+	    &copy_plan) != 0) {
+		vm_object_clear_flag(orig_object, OBJ_SPLIT);
+		VM_OBJECT_WUNLOCK(new_object);
+		VM_OBJECT_WUNLOCK(orig_object);
+		vm_object_deallocate(new_object);
+		VM_OBJECT_WLOCK(orig_object);
+		return;
+	}
+#endif
 	vm_page_iter_limit_init(&pages, orig_object, offidxstart + size);
 retry:
 	KASSERT(pctrie_iter_is_reset(&pages),
@@ -1712,6 +1784,9 @@ retry:
 	entry->offset = 0LL;
 	vm_object_deallocate(orig_object);
 	VM_OBJECT_WLOCK(new_object);
+#ifdef SIX
+	swap_pager_copy_finish(new_object, &copy_plan);
+#endif
 }
 
 static vm_page_t
@@ -1887,11 +1962,19 @@ vm_object_collapse_scan(vm_object_t object)
 void
 vm_object_collapse(vm_object_t object)
 {
+#ifdef SIX
+	struct swap_pager_copy_plan copy_plan;
+#endif
 	vm_object_t backing_object, new_backing_object;
 
 	VM_OBJECT_ASSERT_WLOCKED(object);
 
 	while (TRUE) {
+#ifdef SIX
+		/* A split's swap preflight must not gain source assignments. */
+		if ((object->flags & OBJ_SPLIT) != 0)
+			return;
+#endif
 		KASSERT((object->flags & (OBJ_DEAD | OBJ_ANON)) == OBJ_ANON,
 		    ("collapsing invalid object"));
 
@@ -1904,7 +1987,9 @@ vm_object_collapse(vm_object_t object)
 		if (backing_object == NULL)
 			return;
 #ifdef SIX
-		if (!six_mts_object_compatible(object, backing_object)) {
+		if ((object->flags & OBJ_SPLIT) != 0 ||
+		    (backing_object->flags & OBJ_SPLIT) != 0 ||
+		    !six_mts_object_compatible(object, backing_object)) {
 			VM_OBJECT_WUNLOCK(backing_object);
 			return;
 		}
@@ -1935,6 +2020,18 @@ vm_object_collapse(vm_object_t object)
 			vm_object_set_flag(object, OBJ_COLLAPSING);
 			vm_object_pip_add(backing_object, 1);
 			vm_object_set_flag(backing_object, OBJ_DEAD);
+#ifdef SIX
+			if (swap_pager_copy_prepare(backing_object, object,
+			    OFF_TO_IDX(object->backing_object_offset),
+			    &copy_plan) != 0) {
+				vm_object_clear_flag(backing_object, OBJ_DEAD);
+				vm_object_clear_flag(object, OBJ_COLLAPSING);
+				vm_object_pip_wakeup(backing_object);
+				vm_object_pip_wakeup(object);
+				VM_OBJECT_WUNLOCK(backing_object);
+				return;
+			}
+#endif
 
 			/*
 			 * If there is exactly one reference to the backing
@@ -1959,6 +2056,9 @@ vm_object_collapse(vm_object_t object)
 			vm_object_backing_transfer(object, backing_object);
 			object->backing_object_offset +=
 			    backing_object->backing_object_offset;
+#ifdef SIX
+			swap_pager_copy_finish(object, &copy_plan);
+#endif
 			VM_OBJECT_WUNLOCK(object);
 			vm_object_pip_wakeup(object);
 
@@ -2236,6 +2336,10 @@ boolean_t
 vm_object_coalesce(vm_object_t prev_object, vm_ooffset_t prev_offset,
     vm_size_t prev_size, vm_size_t next_size, int cflags)
 {
+#ifdef SIX
+	struct six_domain *domain;
+	bool bound;
+#endif
 	vm_pindex_t next_end, next_pindex;
 
 	if (prev_object == NULL)
@@ -2244,10 +2348,29 @@ vm_object_coalesce(vm_object_t prev_object, vm_ooffset_t prev_offset,
 		return (FALSE);
 
 	VM_OBJECT_WLOCK(prev_object);
+#ifdef SIX
+	domain = six_mts_object_domain(prev_object, NULL, NULL);
+	bound = domain != NULL;
+	if (domain != NULL)
+		six_domain_drop(domain);
+	if (bound && (prev_object->flags &
+	    (OBJ_SPLIT | OBJ_COLLAPSING | OBJ_DEAD)) != 0) {
+		VM_OBJECT_WUNLOCK(prev_object);
+		return (FALSE);
+	}
+#endif
 	/*
 	 * Try to collapse the object first.
 	 */
 	vm_object_collapse(prev_object);
+#ifdef SIX
+	/* Collapse may drop the lock while another transition starts. */
+	if (bound && (prev_object->flags &
+	    (OBJ_SPLIT | OBJ_COLLAPSING | OBJ_DEAD)) != 0) {
+		VM_OBJECT_WUNLOCK(prev_object);
+		return (FALSE);
+	}
+#endif
 
 	/*
 	 * Can't coalesce if: . more than one reference . paged out . shadows
@@ -2262,6 +2385,12 @@ vm_object_coalesce(vm_object_t prev_object, vm_ooffset_t prev_offset,
 	prev_size >>= PAGE_SHIFT;
 	next_size >>= PAGE_SHIFT;
 	next_pindex = OFF_TO_IDX(prev_offset) + prev_size;
+
+	if ((cflags & OBJCO_NO_REMOVE) != 0 &&
+	    next_pindex < prev_object->size) {
+		VM_OBJECT_WUNLOCK(prev_object);
+		return (FALSE);
+	}
 
 	if (prev_object->ref_count > 1 &&
 	    prev_object->size != next_pindex &&

@@ -176,6 +176,8 @@ build_machine()
 	linux_manifest=$root/tools/six/linux-abi/probe-manifest
 	task_source=$root/tools/six/native-abi/task-replace.c
 	atom_source=$root/tools/six/native-abi/native-atom.c
+	state_source=$root/tools/six/native-abi/state-lifecycle.c
+	state_header=$root/tools/six/native-abi/state-lifecycle.h
 	sdk_dir=$root/tools/six/native-sdk
 	sdk_include=$sdk_dir/include
 	sdk_source=$sdk_dir/libsix.c
@@ -189,7 +191,8 @@ build_machine()
 	    "$resources_source" "$developer_source" "$developer_target" \
 	    "$memory_source" "$linux_source" \
 	    "$linux_manifest" \
-	    "$task_source" "$atom_source" "$compat_launch_source" \
+	    "$task_source" "$atom_source" "$state_source" "$state_header" \
+	    "$compat_launch_source" \
 	    "$compat_target_source" "$sxi_entry_source" "$sdk_source" \
 	    "$sdk_internal" \
 	    "$sdk_syscall_source" "$sdk_include/six/six.h" \
@@ -324,8 +327,9 @@ build_machine()
 	    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
 	    "$developer_source"
 	build_native native-developer-linux-spawn -DSIX_AUTHORITY_START \
-	    -DSIX_DEVELOPER_LINUX -ffreestanding -fno-stack-protector \
-	    -Wall -Wextra -Werror "$developer_source"
+	    -DSIX_DEVELOPER_LINUX -DSIX_DEVELOPER_BOOT_LINUX \
+	    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
+	    "$developer_source"
 	build_native native-developer-dynamic-linux -DSIX_AUTHORITY_START \
 	    -DSIX_DEVELOPER_LINUX -DSIX_DEVELOPER_DYNAMIC \
 	    -DSIX_DEVELOPER_BOOT_LINUX -ffreestanding -fno-stack-protector \
@@ -355,6 +359,10 @@ build_machine()
 	build_native native-sxi-launch -DSIX_AUTHORITY_START \
 	    -DSIX_SXI_RUNTIME_TEST -ffreestanding -fno-stack-protector \
 	    -Wall -Wextra -Werror "$atom_source"
+	build_native native-state-launch -DSIX_AUTHORITY_START \
+	    -DSIX_SXI_RUNTIME_TEST -DSIX_STATE_RUNTIME_TEST \
+	    -ffreestanding -fno-stack-protector \
+	    -Wall -Wextra -Werror "$atom_source" "$state_source"
 	build_native native-compat-launch -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror \
 	    "$compat_launch_source"
@@ -387,6 +395,7 @@ build_machine()
 	    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
 	    -Wl,-e,_start "$linux_source" \
 	    "$root/tools/six/native-abi/linux-pipe.c" \
+	    "$root/tools/six/native-abi/linux-memory.c" \
 	    -o "$out/developer-linux-target"
 	printf '\003' | dd of="$out/developer-linux-target" bs=1 seek=7 \
 	    conv=notrunc status=none
@@ -412,6 +421,7 @@ build_machine()
 		    -Wl,--build-id=none -Wl,-e,_start \
 		    "$root/tools/six/native-abi/linux-i386.S" \
 		    "$root/tools/six/native-abi/linux-pipe.c" \
+		    "$root/tools/six/native-abi/linux-memory.c" \
 		    -o "$out/developer-linux32-target"
 		printf '\003' | dd of="$out/developer-linux32-target" bs=1 seek=7 \
 		    conv=notrunc status=none
@@ -435,7 +445,8 @@ build_machine()
 		fi
 	done
 	build_native native-sxi-entry -DSIX_AUTHORITY_START -ffreestanding \
-	    -fno-stack-protector -Wall -Wextra -Werror "$sxi_entry_source"
+	    -fno-stack-protector -Wall -Wextra -Werror "$sxi_entry_source" \
+	    "$state_source"
 	"$cc" --target="$target" --sysroot="$toolsysroot" -B"$toolbin" \
 	    --ld-path="$linker" -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
 	    "$compat_target_source" -o "$out/compat-freebsd-target"
@@ -523,6 +534,7 @@ build_machine()
 	"$readelf" -l "$out/native-resources" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-atom" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-sxi-launch" | grep -q ' NOTE '
+	"$readelf" -l "$out/native-state-launch" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-compat-launch" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-linux-launch" | grep -q ' NOTE '
 	"$readelf" -l "$out/native-sxi-entry" | grep -q ' NOTE '
@@ -541,6 +553,12 @@ build_machine()
 	fi
 	if "$readelf" -l "$out/native-sxi-launch" | grep -q ' INTERP '; then
 		echo "$arch native SXI launcher contains an ELF interpreter" >&2
+		exit 1
+	fi
+	if "$readelf" -l -d "$out/native-state-launch" |
+	    grep -Eq 'INTERP|NEEDED' ||
+	    [ -n "$("$nm" --undefined-only "$out/native-state-launch")" ]; then
+		echo "$arch native state launcher is not freestanding" >&2
 		exit 1
 	fi
 	if "$readelf" -l "$out/native-compat-launch" | grep -q ' INTERP '; then
@@ -661,6 +679,8 @@ build_machine()
 		    "$(sha256sum "$out/native-atom" | awk '{ print $1 }')"
 		printf 'native_sxi_launch_sha256=%s\n' \
 		    "$(sha256sum "$out/native-sxi-launch" | awk '{ print $1 }')"
+		printf 'native_state_launch_sha256=%s\n' \
+		    "$(sha256sum "$out/native-state-launch" | awk '{ print $1 }')"
 		printf 'native_compat_launch_sha256=%s\n' \
 		    "$(sha256sum "$out/native-compat-launch" | awk '{ print $1 }')"
 		printf 'native_linux_launch_sha256=%s\n' \

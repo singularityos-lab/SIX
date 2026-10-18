@@ -11,12 +11,18 @@
 /* Tracked allocator.                                                  */
 /* ------------------------------------------------------------------ */
 static _Atomic(size_t) six_mts_live;
+static _Atomic(size_t) six_mts_fail_size;
 
 void *
 six_mts_malloc(size_t size, int flags)
 {
 	void *pointer;
+	size_t expected;
 
+	expected = size;
+	if ((flags & M_NOWAIT) != 0 &&
+	    atomic_compare_exchange_strong(&six_mts_fail_size, &expected, 0))
+		return (NULL);
 	pointer = (flags & M_ZERO) != 0 ? calloc(1, size) : malloc(size);
 	if (pointer == NULL) {
 		(void)fprintf(stderr, "harness allocation failed\n");
@@ -24,6 +30,13 @@ six_mts_malloc(size_t size, int flags)
 	}
 	atomic_fetch_add(&six_mts_live, 1);
 	return (pointer);
+}
+
+void
+six_mts_fail_next_nowait(size_t size)
+{
+
+	atomic_store(&six_mts_fail_size, size);
 }
 
 void
@@ -70,6 +83,29 @@ six_mts_mtx_assert(struct mtx *mp, int what, const char *file, int line)
 /* ------------------------------------------------------------------ */
 /* Modelled domainset (Phase 3).                                       */
 /* ------------------------------------------------------------------ */
+/* Size model only; no kernel trie allocation or SMR reclamation is modelled. */
+size_t
+pctrie_node_size(void)
+{
+	struct {
+		uint64_t owner;
+#ifdef __LP64__
+		uint16_t popmap;
+#else
+		uint8_t popmap;
+#endif
+		uint8_t level;
+		void *parent;
+#ifdef __LP64__
+		void *children[16];
+#else
+		void *children[8];
+#endif
+	} node;
+
+	return (sizeof(node));
+}
+
 int vm_ndomains = 1;
 
 static struct domainset six_mts_prefer[SIX_MTS_HARNESS_MAXDOM];
@@ -101,6 +137,8 @@ struct six_domain {
 	pthread_mutex_t	sdm_lock;
 	uint64_t	sdm_id;
 	uint64_t	sdm_generation;
+	uint64_t	sdm_policy_epoch;
+	u_int		sdm_active_effects;
 	int		sdm_state;	/* 1 == ACTIVE */
 	uint64_t	sdm_used[SIX_DOMAIN_CHARGE_COUNT];
 	uint64_t	sdm_limit[SIX_DOMAIN_CHARGE_COUNT];
@@ -122,6 +160,7 @@ six_mts_domain_create(uint64_t id, uint64_t generation, uint64_t memory_limit)
 	(void)pthread_mutex_init(&domain->sdm_lock, NULL);
 	domain->sdm_id = id;
 	domain->sdm_generation = generation;
+	domain->sdm_policy_epoch = 1;
 	domain->sdm_state = 1;
 	for (class = 0; class < SIX_DOMAIN_CHARGE_COUNT; class++)
 		domain->sdm_limit[class] = UINT64_MAX;
@@ -133,6 +172,8 @@ void
 six_mts_domain_destroy(struct six_domain *domain)
 {
 
+	KASSERT(domain->sdm_active_effects == 0,
+	    ("harness domain destroyed with active effects"));
 	(void)pthread_mutex_destroy(&domain->sdm_lock);
 	six_mts_free(domain);
 }
@@ -155,6 +196,81 @@ six_mts_domain_used_memory(struct six_domain *domain)
 	used = domain->sdm_used[SIX_DOMAIN_CHARGE_MEMORY];
 	(void)pthread_mutex_unlock(&domain->sdm_lock);
 	return (used);
+}
+
+u_int
+six_mts_domain_active_effects(struct six_domain *domain)
+{
+	u_int active;
+
+	(void)pthread_mutex_lock(&domain->sdm_lock);
+	active = domain->sdm_active_effects;
+	(void)pthread_mutex_unlock(&domain->sdm_lock);
+	return (active);
+}
+
+/* Model the domain admission boundary, not MAC/device teardown callbacks. */
+int
+six_mts_domain_advance_epoch(struct six_domain *domain)
+{
+	int error;
+
+	(void)pthread_mutex_lock(&domain->sdm_lock);
+	if (domain->sdm_state != SIX_DOMAIN_ACTIVE)
+		error = ECANCELED;
+	else if (domain->sdm_active_effects != 0)
+		error = EBUSY;
+	else if (domain->sdm_policy_epoch == UINT64_MAX)
+		error = EOVERFLOW;
+	else {
+		domain->sdm_policy_epoch++;
+		error = 0;
+	}
+	(void)pthread_mutex_unlock(&domain->sdm_lock);
+	return (error);
+}
+
+int
+six_domain_effect_enter(struct six_domain *domain, uint64_t generation,
+    uint64_t policy_epoch, struct six_domain_effect *effect)
+{
+	int error;
+
+	memset(effect, 0, sizeof(*effect));
+	(void)pthread_mutex_lock(&domain->sdm_lock);
+	if (domain->sdm_state != SIX_DOMAIN_ACTIVE)
+		error = ECANCELED;
+	else if (generation != domain->sdm_generation ||
+	    policy_epoch != domain->sdm_policy_epoch)
+		error = ESTALE;
+	else if (domain->sdm_active_effects == UINT_MAX)
+		error = EOVERFLOW;
+	else {
+		domain->sdm_active_effects++;
+		effect->sde_domain = domain;
+		effect->sde_generation = generation;
+		effect->sde_policy_epoch = policy_epoch;
+		effect->sde_active = true;
+		error = 0;
+	}
+	(void)pthread_mutex_unlock(&domain->sdm_lock);
+	return (error);
+}
+
+void
+six_domain_effect_exit(struct six_domain_effect *effect)
+{
+	struct six_domain *domain;
+
+	if (!effect->sde_active)
+		return;
+	domain = effect->sde_domain;
+	(void)pthread_mutex_lock(&domain->sdm_lock);
+	KASSERT(domain->sdm_active_effects != 0,
+	    ("harness domain effect underflow"));
+	domain->sdm_active_effects--;
+	(void)pthread_mutex_unlock(&domain->sdm_lock);
+	memset(effect, 0, sizeof(*effect));
 }
 
 int
@@ -227,6 +343,8 @@ six_domain_snapshot(struct six_domain *domain, struct six_domain_status *status)
 	(void)pthread_mutex_lock(&domain->sdm_lock);
 	status->sds_id = domain->sdm_id;
 	status->sds_generation = domain->sdm_generation;
+	status->sds_policy_epoch = domain->sdm_policy_epoch;
+	status->sds_active_effects = domain->sdm_active_effects;
 	status->sds_state = domain->sdm_state;
 	for (class = 0; class < SIX_DOMAIN_CHARGE_COUNT; class++) {
 		status->sds_used[class] = domain->sdm_used[class];
@@ -240,6 +358,17 @@ six_domain_id(const struct six_domain *domain)
 {
 
 	return (domain->sdm_id);
+}
+
+uint64_t
+six_domain_policy_epoch(struct six_domain *domain)
+{
+	uint64_t epoch;
+
+	(void)pthread_mutex_lock(&domain->sdm_lock);
+	epoch = domain->sdm_policy_epoch;
+	(void)pthread_mutex_unlock(&domain->sdm_lock);
+	return (epoch);
 }
 
 /* ------------------------------------------------------------------ */
@@ -268,6 +397,7 @@ six_mts_object_create(vm_pindex_t size, struct six_domain *domain,
 	sc->sm_tier = -1;
 	mtx_init(&sc->sm_lock, "six mts", NULL, MTX_DEF);
 	SLIST_INIT(&sc->sm_charges);
+	SLIST_INIT(&sc->sm_pending);
 	object->un_pager.swp.swp_priv = sc;
 	object->flags |= OBJ_SIX_MTS;
 	return (object);

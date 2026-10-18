@@ -424,8 +424,18 @@ require(tag_alloc, "return (ENOMEM)", "tag allocation ENOMEM result")
 if "M_WAITOK" in tag_alloc:
     raise SystemExit("procdesc tag allocation may sleep under a process lock")
 bind = function(handle, "six_task_procdesc_bind")
-require(bind, "mac_six_procdesc_tag_alloc(p->p_ucred, &tag)",
+require(bind, "mac_six_procdesc_tag_alloc(p->p_ucred, owner,",
         "tag allocation result bridge")
+require(bind, "owner = six_domain_charge_domain(grant->sg_memory_charge)",
+        "supervisor-funded procdesc metadata")
+for allocator in (tag_alloc, grant_alloc):
+    require(allocator, "six_domain_charge_try_acquire(owner,",
+            "procdesc metadata admission")
+    if allocator.find("six_domain_charge_try_acquire(") > allocator.find("malloc("):
+        raise SystemExit("procdesc metadata is allocated before admission")
+for name in ("mac_six_procdesc_tag_drop", "mac_six_procdesc_grant_drop"):
+    require(function(mac, name), "six_domain_charge_release(memory)",
+            "procdesc metadata release")
 require(bind, "return (error)", "tag allocation error propagation")
 guard_exit = function(mac, "mac_six_procdesc_guard_exit")
 require(guard_exit, "guard->mpg_close", "close guard exit")

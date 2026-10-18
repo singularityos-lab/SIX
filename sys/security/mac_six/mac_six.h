@@ -80,16 +80,28 @@ struct mac_six_procdesc_guard {
 uint64_t mac_six_random_cookie(void);
 
 struct six_grant_set *mac_six_grant_set_alloc(uint64_t, uint64_t);
+/* The supervisor funds the set independently of the target domain lifetime. */
+int	mac_six_grant_set_alloc_owned(struct six_domain *, uint64_t, uint64_t,
+	    uint64_t, struct six_grant_set **);
 void	mac_six_grant_set_hold(struct six_grant_set *);
 void	mac_six_grant_set_drop(struct six_grant_set *);
 uint64_t mac_six_grant_set_domain_generation(struct six_grant_set *);
 uint64_t mac_six_grant_set_policy_epoch(struct six_grant_set *);
 int	mac_six_grant_set_epoch_check(struct six_grant_set *, uint64_t);
-int	mac_six_grant_set_advance_epoch(struct six_grant_set *, uint64_t);
+/* Prepare runs with admissions closed, before backing release, without locks. */
+int	mac_six_grant_set_advance_epoch(struct six_grant_set *, uint64_t,
+	    int (*)(void *), void *);
+/* Close admissions without waiting on a caller-owned effect guard. */
+void	mac_six_grant_set_quarantine(struct six_grant_set *);
+/* Drain admissions without releasing resource backing. */
+int	mac_six_grant_set_retire(struct six_grant_set *);
 int	mac_six_grant_set_revoke(struct six_grant_set *);
 void	mac_six_grant_set_snapshot(struct six_grant_set *,
 	    enum mac_six_grant_set_state *, u_int *);
+bool	mac_six_grant_set_subject_retired(struct six_grant_set *, uint64_t,
+    uint64_t);
 
+#ifdef SIX_DEVELOPMENT_NATIVE
 /*
  * mac_six_cred_bind() holds a guard until context publication completes.
  * mac_six_cred_bind_guarded() requires a caller-owned guard that remains
@@ -100,6 +112,12 @@ int	mac_six_cred_bind(struct ucred *, struct six_grant_set *, uint64_t,
 int	mac_six_cred_bind_guarded(struct ucred *, struct six_grant_set *,
 	    uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t,
 	    const struct mac_six_effect_guard *);
+#endif
+/* A NULL guard acquires a local guard; a caller-owned guard is not retired. */
+int	mac_six_cred_bind_domain(struct ucred *, struct six_domain *, uint64_t,
+	    uint64_t, uint64_t, uint32_t, uint32_t,
+	    const struct mac_six_effect_guard *);
+int	mac_six_cred_domain(const struct ucred *, struct six_domain **);
 int	mac_six_cred_match(const struct ucred *, struct six_grant_set *,
 	    uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t);
 int	mac_six_cred_verify(const struct ucred *, struct six_grant_set *,
@@ -118,10 +136,15 @@ int	mac_six_developer_domain(const struct ucred *, struct six_domain **);
 int	mac_six_developer_exec(const struct ucred *, uint32_t, bool);
 int	mac_six_process_check(const struct ucred *, const struct ucred *);
 
+/* Preparation holds a tag without publishing it; the vnode stays exclusive. */
+int	mac_six_vnode_resource_prepare(struct vnode *,
+	    const struct six_resource_key *, struct six_domain *, uint64_t,
+	    struct six_resource_tag **);
 int	mac_six_vnode_resource_acquire(struct vnode *,
-	    const struct six_resource_key *, struct six_resource_tag **);
-int	mac_six_vnode_resource_persist(struct vnode *,
-	    const struct six_resource_key *, struct six_resource_tag **);
+	    const struct six_resource_key *, struct six_domain *, uint64_t,
+	    struct six_resource_tag **);
+int	mac_six_vnode_resource_persist(struct vnode *, struct six_resource_tag *);
+int	mac_six_vnode_bind_ipc(struct vnode *, struct six_resource_tag *);
 int	mac_six_vnode_resource_hold(struct vnode *, uint32_t,
 	    struct six_resource_tag **);
 int	mac_six_resource_label_grant(struct label *, const struct ucred *,
@@ -141,11 +164,13 @@ int	mac_six_posixshm_mapping_enter(const struct ucred *, struct shmfd *,
 	    int, int, struct six_resource_guard *);
 
 int	mac_six_procdesc_tag_alloc(const struct ucred *,
+	    struct six_domain *, uint64_t,
 	    struct mac_six_procdesc_tag **);
 void	mac_six_procdesc_tag_hold(struct mac_six_procdesc_tag *);
 void	mac_six_procdesc_tag_drop(struct mac_six_procdesc_tag *);
 int	mac_six_procdesc_grant_alloc(struct mac_six_procdesc_tag *,
 	    struct mac_six_procdesc_grant *, uint32_t,
+	    struct six_domain *, uint64_t,
 	    struct mac_six_procdesc_grant **);
 void	mac_six_procdesc_grant_drop(struct mac_six_procdesc_grant *);
 int	mac_six_procdesc_grant_update_begin(

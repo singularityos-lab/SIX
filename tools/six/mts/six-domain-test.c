@@ -239,6 +239,115 @@ six_test_epoch_precheck(void)
 }
 
 static void
+six_test_grant_epoch_prepare_check(struct six_grant_set *grant_set)
+{
+
+	CHECK(mac_six_grant_set_state(grant_set) == SIX_HARNESS_GRANT_SET_REVOKING);
+	CHECK(mac_six_grant_set_policy_epoch(grant_set) == 1);
+	CHECK(mac_six_grant_set_epoch_check(grant_set, 3) == ECANCELED);
+}
+
+static int
+six_test_grant_epoch_prepare(void *arg)
+{
+
+	six_test_grant_epoch_prepare_check(arg);
+	return (0);
+}
+
+static int
+six_test_grant_epoch_failure(void *arg)
+{
+
+	six_test_grant_epoch_prepare_check(arg);
+	return (EIO);
+}
+
+static int
+six_test_grant_epoch_quarantine(void *arg)
+{
+
+	six_test_grant_epoch_prepare_check(arg);
+	mac_six_grant_set_quarantine(arg);
+	return (0);
+}
+
+static void
+six_test_grant_epoch(void)
+{
+	struct six_grant_set *grant_set;
+
+	grant_set = mac_six_grant_set_alloc(1, 1);
+	CHECK(grant_set != NULL);
+	if (grant_set == NULL)
+		return;
+	CHECK(mac_six_grant_set_advance_epoch(grant_set, 2,
+	    six_test_grant_epoch_prepare, grant_set) == 0);
+	CHECK(mac_six_grant_set_state(grant_set) == SIX_HARNESS_GRANT_SET_ACTIVE);
+	CHECK(mac_six_grant_set_policy_epoch(grant_set) == 2);
+	CHECK(mac_six_grant_set_revoke(grant_set) == 0);
+	mac_six_grant_set_drop(grant_set);
+	grant_set = mac_six_grant_set_alloc(1, 1);
+	CHECK(grant_set != NULL);
+	if (grant_set == NULL)
+		return;
+	CHECK(mac_six_grant_set_advance_epoch(grant_set, 2,
+	    six_test_grant_epoch_failure, grant_set) == EIO);
+	CHECK(mac_six_grant_set_state(grant_set) == SIX_HARNESS_GRANT_SET_REVOKING);
+	CHECK(mac_six_grant_set_policy_epoch(grant_set) == 1);
+	CHECK(mac_six_grant_set_advance_epoch(grant_set, 3, NULL, NULL) == ECANCELED);
+	CHECK(mac_six_grant_set_revoke(grant_set) == 0);
+	mac_six_grant_set_drop(grant_set);
+	grant_set = mac_six_grant_set_alloc(1, 1);
+	CHECK(grant_set != NULL);
+	if (grant_set == NULL)
+		return;
+	CHECK(mac_six_grant_set_advance_epoch(grant_set, 2,
+	    six_test_grant_epoch_quarantine, grant_set) == ECANCELED);
+	CHECK(mac_six_grant_set_state(grant_set) == SIX_HARNESS_GRANT_SET_REVOKING);
+	CHECK(mac_six_grant_set_policy_epoch(grant_set) == 1);
+	CHECK(mac_six_grant_set_advance_epoch(grant_set, 3, NULL, NULL) == ECANCELED);
+	CHECK(mac_six_grant_set_revoke(grant_set) == 0);
+	mac_six_grant_set_quarantine(grant_set);
+	CHECK(mac_six_grant_set_state(grant_set) == SIX_HARNESS_GRANT_SET_DEAD);
+	mac_six_grant_set_drop(grant_set);
+}
+
+static void
+six_test_quarantine(void)
+{
+	struct six_domain_controller controller;
+	struct six_domain_config config;
+	struct six_domain_effect effect, rejected;
+	struct six_domain_status status;
+	struct six_domain *domain;
+
+	domain = six_test_domain(&config, 4, &controller);
+	if (domain == NULL)
+		return;
+	memset(&effect, 0, sizeof(effect));
+	CHECK(six_domain_effect_enter(domain, 1, 1, &effect) == 0);
+	six_domain_quarantine(domain);
+	six_domain_snapshot(domain, &status);
+	CHECK(status.sds_state == SIX_DOMAIN_REVOKING);
+	CHECK(status.sds_active_effects == 1);
+	CHECK(mac_six_grant_set_state(six_domain_grant_set(domain)) ==
+	    SIX_HARNESS_GRANT_SET_REVOKING);
+	CHECK(six_domain_effect_enter(domain, 1, 1, &rejected) == ECANCELED);
+	six_domain_effect_exit(&rejected);
+	CHECK(six_domain_advance_epoch(&controller, 2) == ECANCELED);
+	six_domain_effect_exit(&effect);
+	CHECK(six_domain_teardown(&controller) == 0);
+	six_domain_quarantine(domain);
+	six_domain_snapshot(domain, &status);
+	CHECK(status.sds_state == SIX_DOMAIN_DEAD);
+	CHECK(mac_six_grant_set_state(six_domain_grant_set(domain)) ==
+	    SIX_HARNESS_GRANT_SET_DEAD);
+	six_domain_controller_release(&controller);
+	six_domain_drop(domain);
+}
+
+static void
 six_test_policy_epoch(void)
 {
 	struct six_domain_controller controller;
@@ -453,6 +562,69 @@ six_test_request_race(void)
 		    status.sds_references == 2);
 	}
 	CHECK(six_domain_teardown(&controller) == 0);
+	six_domain_controller_release(&controller);
+	six_domain_drop(domain);
+}
+
+static void
+six_test_charge_allocation(void)
+{
+	struct six_domain_controller controller;
+	struct six_domain_config config;
+	struct six_domain_charge *charge;
+	struct six_domain_status status;
+	struct six_domain *domain;
+	size_t attempts, live;
+
+	domain = six_test_domain(&config, 1, &controller);
+	if (domain == NULL)
+		return;
+	CHECK(six_domain_set_limit(&controller, SIX_DOMAIN_CHARGE_MEMORY,
+	    1) == 0);
+	attempts = six_harness_allocations();
+	live = six_harness_outstanding();
+	six_harness_fail_next_nowait();
+
+	charge = (void *)domain;
+	CHECK(six_domain_charge_try_acquire(NULL, SIX_DOMAIN_CHARGE_MEMORY,
+	    1, 1, &charge) == EINVAL);
+	CHECK(charge == NULL);
+	charge = (void *)domain;
+	CHECK(six_domain_charge_try_acquire(domain, SIX_DOMAIN_CHARGE_MEMORY,
+	    1, 2, &charge) == ESTALE);
+	CHECK(charge == NULL);
+	CHECK(six_domain_charge_try_acquire(domain, SIX_DOMAIN_CHARGE_MEMORY,
+	    2, 1, &charge) == EDQUOT);
+	CHECK(charge == NULL);
+	CHECK(six_domain_charge_acquire(domain, SIX_DOMAIN_CHARGE_MEMORY,
+	    2, 1, &charge) == EDQUOT);
+	CHECK(six_harness_allocations() == attempts);
+
+	CHECK(six_domain_charge_try_acquire(domain, SIX_DOMAIN_CHARGE_MEMORY,
+	    1, 1, &charge) == ENOMEM);
+	CHECK(charge == NULL);
+	CHECK(six_harness_allocations() == attempts + 1);
+	CHECK(six_harness_outstanding() == live);
+	six_domain_snapshot(domain, &status);
+	CHECK(status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] == 0);
+	CHECK(six_domain_charge_try_acquire(domain, SIX_DOMAIN_CHARGE_MEMORY,
+	    1, 1, &charge) == 0);
+	if (charge != NULL) {
+		six_domain_charge_ref(charge);
+		six_domain_charge_release(charge);
+		six_domain_snapshot(domain, &status);
+		CHECK(status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] == 1);
+		six_domain_charge_release(charge);
+	}
+	six_domain_snapshot(domain, &status);
+	CHECK(status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] == 0);
+	CHECK(six_harness_outstanding() == live);
+	CHECK(six_domain_teardown(&controller) == 0);
+	attempts = six_harness_allocations();
+	CHECK(six_domain_charge_try_acquire(domain, SIX_DOMAIN_CHARGE_MEMORY,
+	    1, 1, &charge) == ECANCELED);
+	CHECK(charge == NULL);
+	CHECK(six_harness_allocations() == attempts);
 	six_domain_controller_release(&controller);
 	six_domain_drop(domain);
 }
@@ -922,6 +1094,8 @@ six_test_partial_teardown(void)
 	CHECK(six_domain_teardown(&controller) == EIO);
 	six_domain_snapshot(domain, &status);
 	CHECK(status.sds_state == (uint32_t)SIX_DOMAIN_REVOKING);
+	CHECK(mac_six_grant_set_state(six_domain_grant_set(domain)) ==
+	    SIX_HARNESS_GRANT_SET_REVOKING);
 
 	/* A domain stuck in REVOKING cannot hand out a successor. */
 	six_test_config(&successor_config, six_test_domain_id + 1, 2, 1, 4);
@@ -1198,8 +1372,11 @@ main(void)
 	six_test_unauthorized_control();
 	six_test_stale_generation();
 	six_test_epoch_precheck();
+	six_test_grant_epoch();
+	six_test_quarantine();
 	six_test_policy_epoch();
 	six_test_request_race();
+	six_test_charge_allocation();
 	six_test_budget();
 	six_test_release_races();
 	six_test_bidirectional_churn();
@@ -1221,7 +1398,8 @@ main(void)
 	}
 	(void)printf("SIX_S2_DOMAIN_OK checks=%u control=1 stale=1 "
 	    "epoch_precheck=1 epoch=1 "
-	    "request_race=1 budget=1 release_races=1 bidirectional_churn=1 "
+	    "request_race=1 charge_allocation=1 budget=1 release_races=1 "
+	    "bidirectional_churn=1 "
 	    "teardown=1 rollback=1 "
 	    "reuse=1 "
 	    "successor_single_use=1 "

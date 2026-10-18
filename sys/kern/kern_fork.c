@@ -403,7 +403,9 @@ fork_norfproc(struct thread *td, int flags)
 	 * Unshare file descriptors (from parent).
 	 */
 	if ((flags & RFFDG) != 0) {
-		fdunshare(td);
+		error = fdunshare(td);
+		if (error != 0)
+			goto fail;
 		pdunshare(td);
 	}
 
@@ -417,7 +419,7 @@ fail:
 	return (error);
 }
 
-static void
+static int
 do_fork(struct thread *td, struct fork_req *fr, struct proc *p2, struct thread *td2,
     struct vmspace *vm2, struct file *fp_procdesc,
     struct six_domain_charge *task_charge)
@@ -427,6 +429,7 @@ do_fork(struct thread *td, struct fork_req *fr, struct proc *p2, struct thread *
 	struct filedesc_to_leader *fdtol;
 	struct pwddesc *pd;
 	struct sigacts *newsigacts;
+	int error;
 
 	p1 = td->td_proc;
 
@@ -439,28 +442,12 @@ do_fork(struct thread *td, struct fork_req *fr, struct proc *p2, struct thread *
 	bzero(&p2->p_startzero,
 	    __rangeof(struct proc, p_startzero, p_endzero));
 	p2->p_six_handles = NULL;
-	p2->p_six_task_charge = task_charge;
+	p2->p_six_task_charge = NULL;
 	p2->p_execblock = 0;
-
-	/* Tell the prison that we exist. */
-	prison_proc_hold(p2->p_ucred->cr_prison);
-
-	p2->p_state = PRS_NEW;		/* protect against others */
-	p2->p_pid = fork_findpid(fr->fr_flags);
-	AUDIT_ARG_PID(p2->p_pid);
-	TSFORK(p2->p_pid, p1->p_pid);
-
-	sx_xlock(&allproc_lock);
-	LIST_INSERT_HEAD(&allproc, p2, p_list);
-	allproc_gen++;
-	prison_proc_link(p2->p_ucred->cr_prison, p2);
-	sx_xunlock(&allproc_lock);
-
-	sx_xlock(PIDHASHLOCK(p2->p_pid));
-	LIST_INSERT_HEAD(PIDHASH(p2->p_pid), p2, p_hash);
-	sx_xunlock(PIDHASHLOCK(p2->p_pid));
-
-	tidhash_add(td2);
+	/* Copied timer callbacks may inspect the otherwise-private process. */
+	p2->p_flag = P_INMEM;
+	p2->p_flag2 = 0;
+	p2->p_state = PRS_NEW;
 
 	/*
 	 * Malloc things while we don't hold any locks.
@@ -482,7 +469,15 @@ do_fork(struct thread *td, struct fork_req *fr, struct proc *p2, struct thread *
 			pd = pdshare(p1->p_pd);
 		else
 			pd = pdcopy(p1->p_pd);
-		fd = fdcopy(p1->p_fd, p2);
+		error = fdcopy(p1->p_fd, p2, &fd);
+		if (error != 0) {
+			pddrop(pd);
+			if (newsigacts != NULL)
+				sigacts_free(newsigacts);
+			pargs_drop(p2->p_args);
+			p2->p_args = NULL;
+			return (error);
+		}
 		fdtol = NULL;
 	} else {
 		if (fr->fr_flags2 & FR2_SHARE_PATHS)
@@ -508,6 +503,24 @@ do_fork(struct thread *td, struct fork_req *fr, struct proc *p2, struct thread *
 			    p1->p_fd, p2);
 		}
 	}
+	/* No fallible descriptor copy remains when the child becomes visible. */
+	p2->p_six_task_charge = task_charge;
+	prison_proc_hold(p2->p_ucred->cr_prison);
+	p2->p_pid = fork_findpid(fr->fr_flags);
+	AUDIT_ARG_PID(p2->p_pid);
+	TSFORK(p2->p_pid, p1->p_pid);
+
+	sx_xlock(&allproc_lock);
+	LIST_INSERT_HEAD(&allproc, p2, p_list);
+	allproc_gen++;
+	prison_proc_link(p2->p_ucred->cr_prison, p2);
+	sx_xunlock(&allproc_lock);
+
+	sx_xlock(PIDHASHLOCK(p2->p_pid));
+	LIST_INSERT_HEAD(PIDHASH(p2->p_pid), p2, p_hash);
+	sx_xunlock(PIDHASHLOCK(p2->p_pid));
+
+	tidhash_add(td2);
 	/*
 	 * Make a proc table entry for the new process.
 	 * Start by zeroing the section of proc that is zero-initialized,
@@ -860,6 +873,7 @@ do_fork(struct thread *td, struct fork_req *fr, struct proc *p2, struct thread *
 	} else {
 		*fr->fr_procp = p2;
 	}
+	return (0);
 }
 
 static void
@@ -912,8 +926,13 @@ fork1(struct thread *td, struct fork_req *fr)
 {
 	struct six_domain_charge *task_charge;
 #ifdef SIX
-	struct six_domain *developer_domain;
-	struct six_domain_effect developer_effect;
+	struct six_domain *developer_domain, *signal_domain;
+	struct six_domain_charge *signal_memory;
+	struct six_domain_effect developer_effect, signal_effect;
+	struct mac_six_effect_guard signal_guard;
+	struct mac_six_subject_token subject;
+	ksiginfo_t *signal_record;
+	uint64_t signal_generation, signal_epoch;
 #endif
 	struct proc *p1, *newproc;
 	struct thread *td2;
@@ -995,16 +1014,23 @@ fork1(struct thread *td, struct fork_req *fr)
 	task_charge = NULL;
 #ifdef SIX
 	memset(&developer_effect, 0, sizeof(developer_effect));
+	memset(&signal_effect, 0, sizeof(signal_effect));
+	memset(&signal_guard, 0, sizeof(signal_guard));
+	signal_memory = NULL;
+	signal_record = NULL;
 	error = mac_six_developer_domain(td->td_ucred, &developer_domain);
 	if (error != 0)
 		return (error);
 	if (developer_domain != NULL) {
 		if (fr->fr_six_domain != NULL)
 			error = ENOTCAPABLE;
-		else
-			error = six_domain_effect_enter(developer_domain,
-			    six_domain_generation(developer_domain),
-			    six_domain_policy_epoch(developer_domain), &developer_effect);
+		else {
+			error = mac_six_subject_token(td->td_ucred, &subject);
+			if (error == 0)
+				error = six_domain_effect_enter(developer_domain,
+				    subject.mst_domain_generation,
+				    subject.mst_policy_epoch, &developer_effect);
+		}
 		if (error == 0)
 			error = six_domain_charge_acquire(developer_domain,
 			    SIX_DOMAIN_CHARGE_TASK, 1,
@@ -1014,6 +1040,37 @@ fork1(struct thread *td, struct fork_req *fr)
 			six_domain_drop(developer_domain);
 			return (error);
 		}
+	}
+	if (developer_domain != NULL) {
+		signal_domain = developer_domain;
+		signal_generation = developer_effect.sde_generation;
+		signal_epoch = developer_effect.sde_policy_epoch;
+	} else {
+		signal_domain = fr->fr_six_domain;
+		signal_generation = fr->fr_six_domain_generation;
+		signal_epoch = fr->fr_six_policy_epoch;
+	}
+	if (signal_domain != NULL) {
+		error = six_domain_effect_enter(signal_domain, signal_generation,
+		    signal_epoch, &signal_effect);
+		if (error == 0)
+			error = mac_six_effect_guard_enter(six_domain_grant_set(
+			    signal_domain), signal_generation, signal_epoch,
+			    &signal_guard);
+		if (error == 0)
+			error = six_domain_charge_try_acquire(signal_domain,
+			    SIX_DOMAIN_CHARGE_MEMORY, sizeof(*signal_record),
+			    signal_generation, &signal_memory);
+		if (error != 0)
+			goto cleanup;
+		signal_record = ksiginfo_alloc(M_NOWAIT);
+		if (signal_record == NULL) {
+			error = ENOMEM;
+			goto cleanup;
+		}
+		signal_record->ksi_memory = signal_memory;
+		signal_memory = NULL;
+		signal_record->ksi_flags = KSI_EXT | KSI_INS;
 	}
 #endif
 
@@ -1123,11 +1180,33 @@ fork1(struct thread *td, struct fork_req *fr)
 			error = ENOMEM;
 			goto fail2;
 		}
-		proc_linkup(newproc, td2);
+#ifdef SIX
+		if (signal_record != NULL) {
+			proc_linkup_ksi(newproc, td2, signal_record);
+			signal_record = NULL;
+		} else
+#endif
+			proc_linkup(newproc, td2);
 	} else {
 		error = thread_recycle(td2, pages);
 		if (error != 0)
 			goto fail2;
+#ifdef SIX
+		if (signal_record != NULL) {
+			if (newproc->p_ksi != NULL) {
+				KASSERT(!KSI_ONQ(newproc->p_ksi),
+				    ("recycled SIGCHLD record queued"));
+				ksiginfo_free(newproc->p_ksi);
+			}
+			newproc->p_ksi = signal_record;
+			signal_record = NULL;
+		} else
+#endif
+		if (newproc->p_ksi == NULL) {
+			newproc->p_ksi = ksiginfo_alloc(M_WAITOK);
+			if (newproc->p_ksi != NULL)
+				newproc->p_ksi->ksi_flags = KSI_EXT | KSI_INS;
+		}
 	}
 
 	if ((flags & RFMEM) == 0) {
@@ -1153,9 +1232,15 @@ fork1(struct thread *td, struct fork_req *fr)
 			 * reservation there.
 			 */
 			swap_reserve_force(mem_charged);
+#ifdef SIX
+			vmspace_fork_complete(p1->p_vmspace, vm2);
+#endif
 			error = ENOMEM;
 			goto fail2;
 		}
+#ifdef SIX
+		vmspace_fork_complete(p1->p_vmspace, vm2);
+#endif
 	} else
 		vm2 = NULL;
 
@@ -1189,14 +1274,33 @@ fork1(struct thread *td, struct fork_req *fr)
 		chgproccnt(cred->cr_ruidinfo, 1, 0);
 	}
 
-	newproc->p_klist = knlist_alloc(&newproc->p_mtx);
+#ifdef SIX
+	if (signal_domain != NULL) {
+		newproc->p_klist = knlist_alloc_six(&newproc->p_mtx,
+		    signal_domain, signal_generation, &error);
+		if (newproc->p_klist == NULL) {
+			chgproccnt(cred->cr_ruidinfo, -1, 0);
+			goto fail_klist;
+		}
+	} else
+#endif
+		newproc->p_klist = knlist_alloc(&newproc->p_mtx);
 
-	do_fork(td, fr, newproc, td2, vm2, fp_procdesc, task_charge);
+	error = do_fork(td, fr, newproc, td2, vm2, fp_procdesc, task_charge);
+	if (error != 0) {
+		PROC_LOCK(newproc);
+		knlist_detach(newproc->p_klist);
+		newproc->p_klist = NULL;
+		PROC_UNLOCK(newproc);
+		chgproccnt(cred->cr_ruidinfo, -1, 0);
+		goto fail_klist;
+	}
 	task_charge = NULL;
 	error = 0;
 	goto cleanup;
 fail0:
 	error = EAGAIN;
+fail_klist:
 #ifdef MAC
 	mac_proc_destroy(newproc);
 #endif
@@ -1215,6 +1319,11 @@ fail2:
 	atomic_add_int(&nprocs, -1);
 cleanup:
 #ifdef SIX
+	if (signal_record != NULL)
+		ksiginfo_free(signal_record);
+	six_domain_charge_release(signal_memory);
+	mac_six_effect_guard_exit(&signal_guard);
+	six_domain_effect_exit(&signal_effect);
 	six_domain_charge_release(task_charge);
 	six_domain_effect_exit(&developer_effect);
 	if (developer_domain != NULL)

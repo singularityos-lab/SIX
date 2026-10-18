@@ -1672,7 +1672,11 @@
 		);
 	}
 282	AUE_NULL	STD {
-		int linux_signalfd(void);
+		int linux_signalfd(
+		    l_int fd,
+		    l_sigset_t *mask,
+		    l_size_t sigsetsize
+		);
 	}
 283	AUE_NULL	STD {
 		int linux_timerfd_create(
@@ -1717,7 +1721,12 @@
 	}
 ; Linux 2.6.27:
 289	AUE_NULL	STD {
-		int linux_signalfd4(void);
+		int linux_signalfd4(
+		    l_int fd,
+		    l_sigset_t *mask,
+		    l_size_t sigsetsize,
+		    l_int flags
+		);
 	}
 290	AUE_NULL	STD {
 		int linux_eventfd2(

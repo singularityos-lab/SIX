@@ -45,7 +45,7 @@ struct six_domain {
     void *grants;
 };
 struct mac_six_context {
-    struct six_domain *msc_developer_domain;
+    struct six_domain *msc_domain;
     unsigned int msc_confinement_flags, msc_personality;
     uint64_t msc_principal_id, msc_domain_id, msc_domain_generation;
     void *msc_grant_set;
@@ -107,7 +107,7 @@ int main(void)
         case 13: label.msc_domain_generation++; break;
         case 14: label.msc_domain_id++; break;
         case 15: label.msc_grant_set = NULL; break;
-        case 16: label.msc_developer_domain = NULL; break;
+        case 16: label.msc_domain = NULL; break;
         case 17: label.msc_confinement_flags = MAC_SIX_CONTEXT_COMPAT; break;
         }
         before = cred;

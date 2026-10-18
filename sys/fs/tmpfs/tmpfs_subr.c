@@ -69,6 +69,9 @@
 #include <fs/tmpfs/tmpfs.h>
 #include <fs/tmpfs/tmpfs_fifoops.h>
 #include <fs/tmpfs/tmpfs_vnops.h>
+#ifdef SIX
+#include <six/six_vfs.h>
+#endif
 
 SYSCTL_NODE(_vfs, OID_AUTO, tmpfs, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
     "tmpfs file system");
@@ -540,11 +543,16 @@ tmpfs_ref_node(struct tmpfs_node *node)
 int
 tmpfs_alloc_node(struct mount *mp, struct tmpfs_mount *tmp, __enum_uint8(vtype) type,
     uid_t uid, gid_t gid, mode_t mode, struct tmpfs_node *parent,
-    const char *target, dev_t rdev, struct tmpfs_node **node)
+    const char *target, dev_t rdev, struct cache_allocation *allocation __unused,
+    struct tmpfs_node **node)
 {
 	struct tmpfs_node *nnode;
 	char *symlink;
 	char symlink_smr;
+	int mflags;
+#ifdef SIX
+	int error;
+#endif
 
 	/* If the root directory of the 'tmp' file system is not yet
 	 * allocated, this must be the request to do it. */
@@ -552,6 +560,10 @@ tmpfs_alloc_node(struct mount *mp, struct tmpfs_mount *tmp, __enum_uint8(vtype) 
 
 	MPASS((type == VLNK) ^ (target == NULL));
 	MPASS(VTYPE_ISDEV(type) ^ (rdev == VNOVAL));
+#ifdef SIX
+	KASSERT(type != VLNK || allocation != NULL,
+	    ("tmpfs symlink without caller context"));
+#endif
 
 	if (tmp->tm_nodes_inuse >= tmp->tm_nodes_max)
 		return (ENOSPC);
@@ -578,7 +590,14 @@ tmpfs_alloc_node(struct mount *mp, struct tmpfs_mount *tmp, __enum_uint8(vtype) 
 	if ((mp->mnt_kern_flag & MNT_RDONLY) != 0)
 		return (EROFS);
 
-	nnode = uma_zalloc_smr(tmpfs_node_pool, M_WAITOK);
+	mflags = M_WAITOK;
+#ifdef SIX
+	if (allocation != NULL && allocation->ca_owner != NULL)
+		mflags = M_NOWAIT;
+#endif
+	nnode = uma_zalloc_smr(tmpfs_node_pool, mflags);
+	if (nnode == NULL)
+		return (ENOMEM);
 
 	/* Generic initialization. */
 	nnode->tn_type = type;
@@ -624,14 +643,41 @@ tmpfs_alloc_node(struct mount *mp, struct tmpfs_mount *tmp, __enum_uint8(vtype) 
 		nnode->tn_size = strlen(target);
 
 		symlink = NULL;
+#ifdef SIX
+		nnode->tn_link_memory = NULL;
+#endif
 		if (!tmp->tm_nonc) {
+#ifdef SIX
+			symlink = cache_symlink_alloc_guarded(nnode->tn_size + 1,
+			    mflags, allocation);
+#else
 			symlink = cache_symlink_alloc(nnode->tn_size + 1,
 			    M_WAITOK);
+#endif
 			symlink_smr = true;
 		}
 		if (symlink == NULL) {
+#ifdef SIX
+			if (allocation != NULL && allocation->ca_owner != NULL) {
+				error = six_domain_charge_try_acquire(allocation->ca_owner,
+				    SIX_DOMAIN_CHARGE_MEMORY,
+				    malloc_size(nnode->tn_size + 1, M_TMPFSNAME),
+				    allocation->ca_owner_generation,
+				    &nnode->tn_link_memory);
+				if (error != 0)
+					goto out_free_node;
+			}
+#endif
 			symlink = malloc(nnode->tn_size + 1, M_TMPFSNAME,
-			    M_WAITOK);
+			    mflags);
+#ifdef SIX
+			if (symlink == NULL) {
+				six_domain_charge_release(nnode->tn_link_memory);
+				nnode->tn_link_memory = NULL;
+				error = ENOMEM;
+				goto out_free_node;
+			}
+#endif
 			symlink_smr = false;
 		}
 		memcpy(symlink, target, nnode->tn_size + 1);
@@ -683,6 +729,13 @@ tmpfs_alloc_node(struct mount *mp, struct tmpfs_mount *tmp, __enum_uint8(vtype) 
 
 	*node = nnode;
 	return (0);
+#ifdef SIX
+out_free_node:
+	/* The failed symlink has not entered the mount's node list. */
+	nnode->tn_size = 0;
+	uma_zfree_smr(tmpfs_node_pool, nnode);
+	return (error);
+#endif
 }
 
 /*
@@ -797,6 +850,10 @@ tmpfs_free_node_locked(struct tmpfs_mount *tmp, struct tmpfs_node *node,
 			cache_symlink_free(symlink, node->tn_size + 1);
 		} else {
 			free(symlink, M_TMPFSNAME);
+#ifdef SIX
+			six_domain_charge_release(node->tn_link_memory);
+			node->tn_link_memory = NULL;
+#endif
 		}
 		break;
 	default:
@@ -1172,12 +1229,27 @@ tmpfs_alloc_file(struct vnode *dvp, struct vnode **vpp, struct vattr *vap,
 	struct tmpfs_node *dnode;
 	struct tmpfs_node *node;
 	struct tmpfs_node *parent;
+	struct cache_allocation *allocationp = NULL;
+#ifdef SIX
+	struct cache_allocation allocation = { 0 };
+#endif
 
 	ASSERT_VOP_ELOCKED(dvp, "tmpfs_alloc_file");
 
 	tmp = VFS_TO_TMPFS(dvp->v_mount);
 	dnode = VP_TO_TMPFS_DIR(dvp);
 	*vpp = NULL;
+#ifdef SIX
+	if (vap->va_type == VLNK) {
+		error = cache_allocation_bind(curthread->td_proc, cnp->cn_cred,
+		    &allocation);
+		if (error != 0) {
+			cache_allocation_exit(&allocation);
+			return (error);
+		}
+		allocationp = &allocation;
+	}
+#endif
 
 	/* If the entry we are creating is a directory, we cannot overflow
 	 * the number of links of its parent, because it will get a new
@@ -1198,16 +1270,16 @@ tmpfs_alloc_file(struct vnode *dvp, struct vnode **vpp, struct vattr *vap,
 	/* Allocate a node that represents the new file. */
 	error = tmpfs_alloc_node(dvp->v_mount, tmp, vap->va_type,
 	    cnp->cn_cred->cr_uid, dnode->tn_gid, vap->va_mode, parent,
-	    target, vap->va_rdev, &node);
+	    target, vap->va_rdev, allocationp, &node);
 	if (error != 0)
-		return (error);
+		goto out;
 
 	/* Allocate a directory entry that points to the new file. */
 	error = tmpfs_alloc_dirent(tmp, node, cnp->cn_nameptr, cnp->cn_namelen,
 	    &de);
 	if (error != 0) {
 		tmpfs_free_node(tmp, node);
-		return (error);
+		goto out;
 	}
 
 	/* Allocate a vnode for the new file. */
@@ -1215,7 +1287,7 @@ tmpfs_alloc_file(struct vnode *dvp, struct vnode **vpp, struct vattr *vap,
 	if (error != 0) {
 		tmpfs_free_dirent(tmp, de);
 		tmpfs_free_node(tmp, node);
-		return (error);
+		goto out;
 	}
 
 	/* Now that all required items are allocated, we can proceed to
@@ -1224,7 +1296,12 @@ tmpfs_alloc_file(struct vnode *dvp, struct vnode **vpp, struct vattr *vap,
 	if (cnp->cn_flags & ISWHITEOUT)
 		tmpfs_dir_whiteout_remove(dvp, cnp);
 	tmpfs_dir_attach(dvp, de);
-	return (0);
+out:
+#ifdef SIX
+	if (allocationp != NULL)
+		cache_allocation_exit(allocationp);
+#endif
+	return (error);
 }
 
 struct tmpfs_dirent *

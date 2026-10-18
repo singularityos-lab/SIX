@@ -563,6 +563,8 @@ vm_page_t vm_page_alloc_domain_iter(vm_object_t object, vm_pindex_t pindex,
     int domain, int req, struct pctrie_iter *pages);
 vm_page_t vm_page_alloc_iter(vm_object_t object, vm_pindex_t pindex, int req,
     struct pctrie_iter *pages);
+vm_page_t vm_page_alloc_iter_err(vm_object_t, vm_pindex_t, int,
+    struct pctrie_iter *, int *);
 vm_page_t vm_page_alloc_noobj(int);
 vm_page_t vm_page_alloc_noobj_domain(int, int);
 vm_page_t vm_page_alloc_noobj_contig(int req, u_long npages, vm_paddr_t low,

@@ -302,11 +302,11 @@ select_out:
 int
 linux_mremap(struct thread *td, struct linux_mremap_args *args)
 {
-	uintptr_t addr;
-	size_t len;
-	int error = 0;
+	vm_offset_t destination;
+	int error;
 
-	if (args->flags & ~(LINUX_MREMAP_FIXED | LINUX_MREMAP_MAYMOVE)) {
+	if (args->flags & ~(LINUX_MREMAP_FIXED | LINUX_MREMAP_MAYMOVE |
+	    LINUX_MREMAP_DONTUNMAP)) {
 		td->td_retval[0] = 0;
 		return (EINVAL);
 	}
@@ -320,21 +320,29 @@ linux_mremap(struct thread *td, struct linux_mremap_args *args)
 		return (EINVAL);
 	}
 
+	if (args->new_len == 0 ||
+	    ((args->flags & LINUX_MREMAP_DONTUNMAP) != 0 &&
+	    ((args->flags & LINUX_MREMAP_MAYMOVE) == 0 ||
+	    args->old_len != args->new_len)) ||
+	    args->new_len > (l_size_t)-1 - PAGE_MASK ||
+	    args->old_len > (l_size_t)-1 - PAGE_MASK ||
+	    ((args->flags & LINUX_MREMAP_FIXED) != 0 &&
+	    ((args->flags & LINUX_MREMAP_MAYMOVE) == 0 ||
+	    (args->new_addr & PAGE_MASK) != 0))) {
+		td->td_retval[0] = 0;
+		return (EINVAL);
+	}
+
 	args->new_len = round_page(args->new_len);
 	args->old_len = round_page(args->old_len);
 
-	if (args->new_len > args->old_len) {
-		td->td_retval[0] = 0;
-		return (ENOMEM);
-	}
-
-	if (args->new_len < args->old_len) {
-		addr = args->addr + args->new_len;
-		len = args->old_len - args->new_len;
-		error = kern_munmap(td, addr, len);
-	}
-
-	td->td_retval[0] = error ? 0 : (uintptr_t)args->addr;
+	destination = args->new_addr;
+	error = vm_map_remap(&td->td_proc->p_vmspace->vm_map,
+	    args->addr, args->old_len, args->new_len, &destination,
+	    (args->flags & LINUX_MREMAP_MAYMOVE) != 0,
+	    (args->flags & LINUX_MREMAP_FIXED) != 0,
+	    (args->flags & LINUX_MREMAP_DONTUNMAP) != 0);
+	td->td_retval[0] = error == 0 ? destination : 0;
 	return (error);
 }
 

@@ -38,6 +38,7 @@ SIX_MTS_RACED(six_mts_page_removed, "P1b remove phase and mixed phase");
 SIX_MTS_RACED(six_mts_charged, "P1b mixed phase concurrent reader");
 SIX_MTS_RACED(six_mts_page_reserve, "P1b insert phase and mixed phase");
 SIX_MTS_RACED(six_mts_page_transfer, "P2e bidirectional charge transfer");
+SIX_MTS_RACED(six_mts_page_abort, "P2i concurrent reserve and cancellation");
 
 #define	N_THREADS	8
 #define	N_OPS		2000
@@ -80,8 +81,9 @@ test_p1a(void)
 	}
 	CHECK(six_mts_charged(sc) == pages * PAGE_SIZE,
 	    "P1a: pager charged K*PAGE_SIZE after K inserts");
-	CHECK(six_mts_domain_used_memory(domain) == pages * PAGE_SIZE,
-	    "P1a: domain used[MEMORY] == K*PAGE_SIZE after K inserts");
+	CHECK(six_mts_domain_used_memory(domain) ==
+	    pages * six_mts_page_charge_size(),
+	    "P1a: domain usage includes K frames and K list nodes");
 
 	for (k = 0; k < pages; k++) {
 		m = six_mts_page_create(k);
@@ -199,8 +201,8 @@ test_p1b(void)
 	CHECK(six_mts_charged(sc) == (uint64_t)N_THREADS * N_OPS * PAGE_SIZE,
 	    "P1b: charged == N*M*PAGE_SIZE after concurrent inserts");
 	CHECK(six_mts_domain_used_memory(domain) ==
-	    (uint64_t)N_THREADS * N_OPS * PAGE_SIZE,
-	    "P1b: domain used == N*M*PAGE_SIZE after concurrent inserts");
+	    (uint64_t)N_THREADS * N_OPS * six_mts_page_charge_size(),
+	    "P1b: domain usage includes every concurrent frame and list node");
 
 	/* Concurrent decrements: exact total back to zero (R2). */
 	(void)pthread_barrier_init(&ctx.barrier, NULL, N_THREADS);
@@ -277,7 +279,8 @@ test_p2a(void)
 	const uint64_t limit_pages = 16;
 	int admitted;
 
-	domain = six_mts_domain_create(4, 1, limit_pages * PAGE_SIZE);
+	domain = six_mts_domain_create(4, 1,
+	    limit_pages * six_mts_page_charge_size());
 	object = six_mts_object_create(limit_pages + 2, domain, 1);
 
 	admitted = 1;
@@ -302,21 +305,17 @@ test_p2a(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* P2b -- the one callback, three caller semantics.                    */
-/*                                                                     */
-/* A false return from pgo_can_alloc_page is FAULT_FAILURE (a kill) at */
-/* vm_fault.c:1359 but NULL -> FAULT_RESTART at vm_page.c:2117.  The   */
-/* test models both callers and asserts the SAME veto yields different */
-/* outcomes, documenting the kill-not-throttle semantics.              */
+/* P2b -- modelled fault failure versus a nullable page allocator.     */
+/* The native fixture, not this model, covers actual VM caller errors. */
 /* ------------------------------------------------------------------ */
-enum fault_outcome { OUTCOME_CONTINUE, OUTCOME_FAILURE, OUTCOME_RESTART };
+enum fault_outcome { OUTCOME_CONTINUE, OUTCOME_FAILURE, OUTCOME_NULL };
 
 static enum fault_outcome
 caller_vm_fault(vm_object_t object, vm_pindex_t pindex)
 {
 
 	if (!six_mts_can_alloc_page(object, pindex))
-		return (OUTCOME_FAILURE);	/* vm_fault.c:1359 */
+		return (OUTCOME_FAILURE);
 	return (OUTCOME_CONTINUE);
 }
 
@@ -325,7 +324,7 @@ caller_vm_page_alloc(vm_object_t object, vm_pindex_t pindex)
 {
 
 	if (!six_mts_can_alloc_page(object, pindex))
-		return (OUTCOME_RESTART);	/* vm_page.c:2117 -> NULL */
+		return (OUTCOME_NULL);
 	return (OUTCOME_CONTINUE);
 }
 
@@ -338,7 +337,8 @@ test_p2b(void)
 	uint64_t k;
 	const uint64_t limit_pages = 4;
 
-	domain = six_mts_domain_create(5, 1, limit_pages * PAGE_SIZE);
+	domain = six_mts_domain_create(5, 1,
+	    limit_pages * six_mts_page_charge_size());
 	object = six_mts_object_create(limit_pages + 1, domain, 1);
 	for (k = 0; k < limit_pages; k++) {
 		(void)six_mts_page_reserve(object, k);
@@ -349,8 +349,8 @@ test_p2b(void)
 	/* Over quota, the two callers disagree on the meaning of the veto. */
 	CHECK(caller_vm_fault(object, limit_pages) == OUTCOME_FAILURE,
 	    "P2b: fault-path veto is FAULT_FAILURE (a kill)");
-	CHECK(caller_vm_page_alloc(object, limit_pages) == OUTCOME_RESTART,
-	    "P2b: page-alloc-path veto is a restart");
+	CHECK(caller_vm_page_alloc(object, limit_pages) == OUTCOME_NULL,
+	    "P2b: page-alloc-path veto returns no page");
 	CHECK(caller_vm_fault(object, limit_pages) !=
 	    caller_vm_page_alloc(object, limit_pages),
 	    "P2b: one veto, two different caller outcomes");
@@ -403,7 +403,7 @@ test_p2d(void)
 	vm_object_t candidate, consumer, stale, missing, unmanaged;
 	struct six_mts_vm_page page;
 
-	domain = six_mts_domain_create(9, 1, PAGE_SIZE);
+	domain = six_mts_domain_create(9, 1, six_mts_page_charge_size());
 	candidate = six_mts_object_create(2, domain, 1);
 	consumer = six_mts_object_create(1, domain, 1);
 
@@ -855,7 +855,8 @@ test_p2e(void)
 	_Atomic(int) failures;
 	int admitted, i;
 
-	domain = six_mts_domain_create(10, 1, 2 * N_THREADS * PAGE_SIZE);
+	domain = six_mts_domain_create(10, 1,
+	    2 * N_THREADS * six_mts_page_charge_size());
 	other_domain = six_mts_domain_create(11, 1, MEMORY_LIMIT);
 	left = six_mts_object_create(N_THREADS, domain, 1);
 	right = six_mts_object_create(N_THREADS, domain, 1);
@@ -896,7 +897,8 @@ test_p2e(void)
 	CHECK(six_mts_charged(left_sc) == (N_THREADS - 1) * PAGE_SIZE &&
 	    six_mts_charged(right_sc) == (N_THREADS + 1) * PAGE_SIZE,
 	    "P2e: transfer moves one page of ownership");
-	CHECK(six_mts_domain_used_memory(domain) == 2 * N_THREADS * PAGE_SIZE,
+	CHECK(six_mts_domain_used_memory(domain) ==
+	    2 * N_THREADS * six_mts_page_charge_size(),
 	    "P2e: transfer preserves domain memory usage");
 	six_mts_page_removed(left, &page);
 	six_mts_page_inserted(right, &page);
@@ -925,7 +927,8 @@ test_p2e(void)
 	CHECK(six_mts_charged(left_sc) == N_THREADS * PAGE_SIZE &&
 	    six_mts_charged(right_sc) == N_THREADS * PAGE_SIZE,
 	    "P2e: concurrent round trips preserve per-object charges");
-	CHECK(six_mts_domain_used_memory(domain) == 2 * N_THREADS * PAGE_SIZE,
+	CHECK(six_mts_domain_used_memory(domain) ==
+	    2 * N_THREADS * six_mts_page_charge_size(),
 	    "P2e: concurrent transfer never duplicates domain charges");
 	six_mts_object_destroy(left);
 	six_mts_object_destroy(right);
@@ -935,6 +938,254 @@ test_p2e(void)
 	    "P2e: teardown releases every transferred charge");
 	six_mts_domain_destroy(domain);
 	six_mts_domain_destroy(other_domain);
+}
+
+/* Frame headroom alone must not admit an unaccounted list node. */
+static void
+test_p2g(void)
+{
+	struct six_domain *domain;
+	struct six_mts_softc *sc;
+	struct six_mts_vm_page page;
+	vm_object_t object;
+	uint64_t cost, resident_before;
+	size_t allocated_before, node_baseline;
+	boolean_t reserved;
+
+	allocated_before = six_mts_outstanding();
+	resident_before = atomic_load_64(&six_mts_total_charged);
+	cost = six_mts_page_charge_size();
+	CHECK(cost > PAGE_SIZE, "P2g: admission includes list-node metadata");
+	CHECK(cost == PAGE_SIZE + malloc_size(sizeof(struct six_mts_charge_node)) +
+	    pctrie_node_size(), "P2g: admission includes a live radix-node reserve");
+	domain = six_mts_domain_create(73, 1, PAGE_SIZE);
+	object = six_mts_object_create(1, domain, 1);
+	sc = object->un_pager.swp.swp_priv;
+	CHECK(six_mts_can_alloc_page(object, 0) == FALSE,
+	    "P2g: frame-only budget refuses advisory admission");
+	CHECK(six_mts_page_reserve(object, 0) == FALSE,
+	    "P2g: frame-only budget refuses authoritative reservation");
+	CHECK(six_mts_domain_used_memory(domain) == 0,
+	    "P2g: refused metadata leaves no domain charge");
+	CHECK(six_mts_charged(sc) == 0 && sc->sm_reserved == 0,
+	    "P2g: refused metadata leaves no resident reservation");
+	six_mts_object_destroy(object);
+	six_mts_domain_destroy(domain);
+
+	domain = six_mts_domain_create(74, 1, cost);
+	object = six_mts_object_create(1, domain, 1);
+	sc = object->un_pager.swp.swp_priv;
+	CHECK(six_mts_can_alloc_page(object, 0) == TRUE,
+	    "P2g: exact frame and node budget passes advisory admission");
+	node_baseline = six_mts_outstanding();
+	six_mts_fail_next_nowait(sizeof(struct six_mts_charge_node));
+	CHECK(six_mts_page_reserve(object, 0) == FALSE,
+	    "P2g: injected node allocation failure refuses publication");
+	CHECK(six_mts_domain_used_memory(domain) == 0 &&
+	    six_mts_charged(sc) == 0 && sc->sm_reserved == 0,
+	    "P2g: failed node allocation refunds the complete reservation");
+	CHECK(six_mts_outstanding() == node_baseline,
+	    "P2g: failed node allocation releases its charge record");
+	reserved = six_mts_page_reserve(object, 0);
+	CHECK(reserved == TRUE, "P2g: retry uses the refunded exact budget");
+	page.pindex = 0;
+	if (reserved)
+		six_mts_page_inserted(object, &page);
+	CHECK(six_mts_domain_used_memory(domain) == cost,
+	    "P2g: published page retains frame and node quota");
+	CHECK(six_mts_charged(sc) == PAGE_SIZE &&
+	    atomic_load_64(&six_mts_total_charged) == resident_before + PAGE_SIZE,
+	    "P2g: resident counters exclude metadata");
+	if (reserved)
+		six_mts_page_removed(object, &page);
+	CHECK(six_mts_domain_used_memory(domain) == 0 &&
+	    six_mts_charged(sc) == 0 && sc->sm_reserved == 0,
+	    "P2g: removal releases both frame and node quota");
+	CHECK(atomic_load_64(&six_mts_total_charged) == resident_before,
+	    "P2g: removal restores the global resident counter");
+	six_mts_object_destroy(object);
+	six_mts_domain_destroy(domain);
+	CHECK(six_mts_outstanding() == allocated_before,
+	    "P2g: fixture retains no allocations");
+}
+
+/* Primitive model: publication drain, not native revoke/PTE completion. */
+static void
+test_p2h(void)
+{
+	struct six_domain *domain;
+	struct six_mts_softc *sc;
+	struct six_mts_vm_page page;
+	vm_object_t left, right;
+	size_t baseline;
+	boolean_t reserved;
+	bool transferred;
+
+	baseline = six_mts_outstanding();
+	domain = six_mts_domain_create(75, 1,
+	    2 * six_mts_page_charge_size());
+	left = six_mts_object_create(2, domain, 1);
+	right = six_mts_object_create(2, domain, 1);
+	sc = left->un_pager.swp.swp_priv;
+	page.pindex = 0;
+	six_mts_fail_next_nowait(sizeof(struct six_mts_charge_node));
+	(void)six_mts_page_reserve(left, 0);
+	CHECK(six_mts_domain_active_effects(domain) == 0,
+	    "P2h: failed node allocation retires its publication effect");
+	reserved = six_mts_page_reserve(left, 0);
+	CHECK(reserved == TRUE, "P2h: fresh reservation admitted");
+	CHECK(six_mts_domain_active_effects(domain) == 1,
+	    "P2h: unpublished page retains one domain effect");
+	CHECK(six_mts_domain_advance_epoch(domain) == EBUSY,
+	    "P2h: pending publication prevents epoch advance");
+	CHECK(!six_mts_page_transfer(left, right),
+	    "P2h: transfer cannot consume an unpublished charge");
+	six_mts_uncharge(sc, 1);
+	CHECK(six_mts_domain_active_effects(domain) == 1 &&
+	    six_mts_domain_used_memory(domain) == six_mts_page_charge_size(),
+	    "P2h: resident removal cannot consume a pending reservation");
+	six_mts_domain_set_state(domain, SIX_DOMAIN_REVOKING);
+	CHECK(six_mts_page_reserve(left, 1) == FALSE,
+	    "P2h: revocation refuses fresh admission");
+	CHECK(six_mts_domain_active_effects(domain) == 1,
+	    "P2h: revocation leaves the admitted effect for publication");
+	if (reserved)
+		six_mts_page_inserted(left, &page);
+	CHECK(six_mts_domain_active_effects(domain) == 0 &&
+	    sc->sm_reserved == 0,
+	    "P2h: publication retires the admitted effect");
+	transferred = six_mts_page_transfer(left, right);
+	CHECK(transferred, "P2h: existing charge moves during revocation");
+	CHECK(six_mts_domain_active_effects(domain) == 0,
+	    "P2h: ownership transfer needs no new domain effect");
+	if (transferred) {
+		six_mts_page_removed(left, &page);
+		six_mts_page_inserted(right, &page);
+	}
+	CHECK(six_mts_charged(sc) == 0 &&
+	    six_mts_domain_used_memory(domain) == six_mts_page_charge_size(),
+	    "P2h: transfer callbacks preserve the existing domain charge");
+	six_mts_object_destroy(left);
+	six_mts_object_destroy(right);
+	CHECK(six_mts_domain_used_memory(domain) == 0,
+	    "P2h: revoked objects release their resident charges");
+	six_mts_domain_destroy(domain);
+
+	domain = six_mts_domain_create(76, 1,
+	    2 * six_mts_page_charge_size());
+	left = six_mts_object_create(2, domain, 1);
+	sc = left->un_pager.swp.swp_priv;
+	CHECK(six_mts_page_reserve(left, 0) && six_mts_page_reserve(left, 1),
+	    "P2h: independent pending reservations admitted");
+	CHECK(six_mts_domain_active_effects(domain) == 2,
+	    "P2h: each pending reservation owns its effect");
+	six_mts_uncharge(sc, SIX_MTS_UNCHARGE_ALL);
+	CHECK(six_mts_domain_active_effects(domain) == 0 &&
+	    six_mts_domain_used_memory(domain) == 0 && sc->sm_reserved == 0,
+	    "P2h: full cancellation drains pending charges and effects");
+	CHECK(six_mts_domain_advance_epoch(domain) == 0,
+	    "P2h: cancelled publication no longer blocks epoch advance");
+	six_mts_object_destroy(left);
+	six_mts_domain_destroy(domain);
+	CHECK(six_mts_outstanding() == baseline,
+	    "P2h: fixture retains no allocations");
+}
+
+struct cancel_ctx {
+	vm_object_t object;
+	pthread_barrier_t barrier;
+	_Atomic(int) failures;
+};
+
+static void *
+p2i_cancel_worker(void *arg)
+{
+	struct cancel_ctx *ctx;
+	int i;
+
+	ctx = arg;
+	(void)pthread_barrier_wait(&ctx->barrier);
+	for (i = 0; i < N_OPS; i++) {
+		if (!six_mts_page_reserve(ctx->object, 0)) {
+			atomic_fetch_add(&ctx->failures, 1);
+			continue;
+		}
+		six_mts_page_abort(ctx->object, 0);
+	}
+	return (NULL);
+}
+
+/* Cancellation primitives, not injected native radix-allocation failures. */
+static void
+test_p2i(void)
+{
+	struct six_domain *domain;
+	struct six_mts_softc *sc;
+	struct cancel_ctx ctx;
+	pthread_t thread[N_THREADS];
+	vm_object_t object;
+	uint64_t resident_before;
+	size_t baseline, node_baseline;
+	boolean_t reserved;
+	int i;
+
+	baseline = six_mts_outstanding();
+	resident_before = atomic_load_64(&six_mts_total_charged);
+	domain = six_mts_domain_create(77, 1,
+	    2 * six_mts_page_charge_size());
+	object = six_mts_object_create(1, domain, 1);
+	sc = object->un_pager.swp.swp_priv;
+	node_baseline = six_mts_outstanding();
+	reserved = six_mts_page_reserve(object, 0);
+	CHECK(reserved == TRUE, "P2i: insertion reservation admitted");
+	CHECK(six_mts_domain_active_effects(domain) == 1 &&
+	    six_mts_charged(sc) == PAGE_SIZE && sc->sm_reserved == 1,
+	    "P2i: reservation owns quota and publication guard");
+	if (reserved)
+		six_mts_page_abort(object, 0);
+	CHECK(six_mts_domain_used_memory(domain) == 0 &&
+	    six_mts_domain_active_effects(domain) == 0 && sc->sm_reserved == 0,
+	    "P2i: abort refunds quota and retires its guard");
+	reserved = six_mts_page_reserve(object, 0);
+	CHECK(reserved == TRUE, "P2i: cancelled quota can be reserved again");
+	six_mts_domain_set_state(domain, SIX_DOMAIN_REVOKING);
+	if (reserved)
+		six_mts_page_abort(object, 0);
+	CHECK(six_mts_domain_used_memory(domain) == 0 &&
+	    six_mts_domain_active_effects(domain) == 0 && sc->sm_reserved == 0,
+	    "P2i: cancellation remains available during revocation");
+	CHECK(six_mts_outstanding() == node_baseline,
+	    "P2i: cancellation frees both node and charge record");
+	six_mts_object_destroy(object);
+	six_mts_domain_destroy(domain);
+
+	domain = six_mts_domain_create(78, 1, MEMORY_LIMIT);
+	object = six_mts_object_create(1, domain, 1);
+	sc = object->un_pager.swp.swp_priv;
+	ctx.object = object;
+	atomic_init(&ctx.failures, 0);
+	(void)pthread_barrier_init(&ctx.barrier, NULL, N_THREADS);
+	for (i = 0; i < N_THREADS; i++) {
+		if (pthread_create(&thread[i], NULL, p2i_cancel_worker, &ctx) != 0)
+			abort();
+	}
+	CHECK(i == N_THREADS, "P2i: every cancellation worker was started");
+	join_workers(thread);
+	(void)pthread_barrier_destroy(&ctx.barrier);
+	CHECK(atomic_load(&ctx.failures) == 0,
+	    "P2i: concurrent reservations and cancellations complete");
+	CHECK(six_mts_domain_used_memory(domain) == 0,
+	    "P2i: concurrent cancellation refunds all domain quota");
+	CHECK(six_mts_charged(sc) == 0 && sc->sm_reserved == 0,
+	    "P2i: concurrent cancellation drains pending page counters");
+	CHECK(six_mts_domain_active_effects(domain) == 0,
+	    "P2i: concurrent cancellation drains every publication guard");
+	CHECK(atomic_load_64(&six_mts_total_charged) == resident_before,
+	    "P2i: cancellation restores the global page counter");
+	six_mts_object_destroy(object);
+	six_mts_domain_destroy(domain);
+	CHECK(six_mts_outstanding() == baseline,
+	    "P2i: fixture retains no allocations");
 }
 
 /* ------------------------------------------------------------------ */
@@ -951,6 +1202,9 @@ main(void)
 	test_p2d();
 	test_p2f();
 	test_p2e();
+	test_p2g();
+	test_p2h();
+	test_p2i();
 	test_p3a();
 	test_p3b();
 	test_p4a();
@@ -969,7 +1223,7 @@ main(void)
 		return (1);
 	}
 	(void)printf("SIX_MTS_PAGER_OK checks=%d p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 "
-	    "p2c=1 p2d=1 p2e=1 p2f=1 p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0\n",
+	    "p2c=1 p2d=1 p2e=1 p2f=1 p2g=1 p2h=1 p2i=1 p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0\n",
 	    six_mts_checks);
 	return (0);
 }

@@ -254,6 +254,7 @@ int	falloc_caps(struct thread *td, struct file **resultfp, int *resultfd,
 	    int flags, struct filecaps *fcaps);
 void	falloc_abort(struct thread *td, struct file *fp);
 int	_falloc_noinstall(struct thread *td, struct file **resultfp, u_int n);
+int	falloc_noinstall_nowait(struct thread *td, struct file **resultfp);
 #define	falloc_noinstall(td, resultfp) _falloc_noinstall(td, resultfp, 1)
 void	_finstall(struct filedesc *fdp, struct file *fp, int fd, int flags,
 	    struct filecaps *fcaps);
@@ -267,8 +268,8 @@ int	fdcheckstd(struct thread *td);
 void	fdclose(struct thread *td, struct file *fp, int idx);
 void	fdcloseexec(struct thread *td);
 void	fdsetugidsafety(struct thread *td);
-struct	filedesc *fdcopy(struct filedesc *fdp, struct proc *p1);
-void	fdunshare(struct thread *td);
+int	fdcopy(struct filedesc *fdp, struct proc *p1, struct filedesc **newfdp);
+int	fdunshare(struct thread *td);
 void	fdescfree(struct thread *td);
 int	fdlastfile(struct filedesc *fdp);
 int	fdlastfile_single(struct filedesc *fdp);
@@ -363,6 +364,7 @@ int	proc_nfiles(struct proc *p);
 
 /* cdir/rdir/jdir manipulation functions. */
 struct pwddesc *pdcopy(struct pwddesc *pdp);
+void	pddrop(struct pwddesc *pdp);
 void	pdescfree(struct thread *td);
 struct pwddesc *pdinit(struct pwddesc *pdp, bool keeplock);
 struct pwddesc *pdshare(struct pwddesc *pdp);

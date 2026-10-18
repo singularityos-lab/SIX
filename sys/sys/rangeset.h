@@ -36,6 +36,7 @@
 #include <sys/_rangeset.h>
 
 typedef bool (*rs_pred_t)(void *ctx, void *r);
+typedef bool (*rs_match_t)(void *ctx, void *present, void *proposed);
 
 /*
  * This structure must be embedded at the start of the rangeset element.
@@ -43,6 +44,11 @@ typedef bool (*rs_pred_t)(void *ctx, void *r);
 struct rs_el {
 	uint64_t	re_start;	/* pctrie key */
 	uint64_t	re_end;
+};
+
+struct rangeset_remove_reservation {
+	struct rs_el	*data;
+	void		*node;
 };
 
 void	rangeset_init(struct rangeset *rs, rs_dup_data_t dup_data,
@@ -69,6 +75,18 @@ int	rangeset_remove_pred(struct rangeset *rs, uint64_t start,
 	    uint64_t end, rs_pred_t pred);
 
 /*
+ * Prepare may sleep.  Serialize writers through prepare and removal with the
+ * same range and predicate.  Removal consumes the reservation without
+ * allocating.  NULL pred removes all.
+ */
+void	rangeset_remove_prepare(struct rangeset *rs, uint64_t start,
+	    uint64_t end, rs_pred_t pred,
+	    struct rangeset_remove_reservation *reserve);
+void	rangeset_remove_prepared(struct rangeset *rs, uint64_t start,
+	    uint64_t end, rs_pred_t pred,
+	    struct rangeset_remove_reservation *reserve);
+
+/*
  * Finds the range that contains place, if any.
  */
 void	*rangeset_containing(struct rangeset *rs, uint64_t place);
@@ -82,12 +100,18 @@ bool	rangeset_empty(struct rangeset *rs, uint64_t start, uint64_t end);
  * Finds the range that begins at place, if any.
  */
 void	*rangeset_beginning(struct rangeset *rs, uint64_t place);
+void	*rangeset_next(struct rangeset *rs, uint64_t place);
 
 /*
  * Copies src_rs entries into dst_rs.  dst_rs must be empty.
  * Leaves dst_rs empty on failure.
  */
 int	rangeset_copy(struct rangeset *dst_rs, struct rangeset *src_rs);
+
+/* Builds an empty dst_rs transactionally; src_rs is never modified. */
+int	rangeset_remap(struct rangeset *dst_rs, struct rangeset *src_rs,
+	    uint64_t start, uint64_t size, uint64_t destination, uint64_t new_size,
+	    bool copy, rs_pred_t remove_pred, rs_match_t match);
 
 #endif
 

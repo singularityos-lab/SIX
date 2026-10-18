@@ -277,10 +277,18 @@ test "$(manifest_value "$root_trust_evidence" tampered_log_sha256)" = \
     "$(sha256sum "$root_trust_tampered" | awk '{ print $1 }')"
 
 require_line 'SIX_MTS_PAGER_KERNEL_OK pager=registered object=swap page=resident migration=checked' "$mts_log"
+require_line 'SIX_MTS_PAGER_METADATA_OK admission=bounded lifetime=last-reference stale=denied revoked=denied shadow=checked wait=denied page_node=accounted page_abort=checked radix=reserved object_bucket=accounted swap_constructor=checked swap_reserve=denied swap_io_record=checked pager_identity=checked swap_copy_pin=checked coalesce_transition=checked' "$mts_log"
 require_line 'SIX_S2_DOMAIN_KERNEL_OK charge=1 budget=1 stale=1 unauthorized=3 transfer=1 exit_release=1' "$mts_log"
 require_line 'SIX_EFFECT_GUARD_OK domain_revoke=1 active_drain=1 new_ops=denied post_return=denied' "$mts_log"
 require_line 'SIX_AUTHORITY_RACE_OK close_reuse=1 revoke_drain=1 restrict_consume=1 derive_revoke=2' "$mts_log"
 require_line 'SIX_S7_DMA_OK iommu=required quiesce=1 unmap=1 reset=1 quarantine=device,domain mediated=1' "$mts_log"
+require_line 'SIX_S7_DMA_IDENTITY_OK domain=1 generation=1 context=1 stale_cleanup=1 overflow=1 refs=1' "$mts_log"
+require_line 'SIX_S7_DMA_DOMAIN_OK backends=2 unrelated=1 admission=closed failure=retained' "$mts_log"
+require_line 'SIX_S7_DMA_EPOCH_OK drain=1 admission=closed publish=after_drain failure=retained' "$mts_log"
+require_line 'SIX_MAC_QUARANTINE_OK active_guards=2 admission=closed epoch_reopen=denied dead=preserved' "$mts_log"
+require_line 'SIX_S7_DETACH_OK lookup=closed dma=drained failure=retained repeat=denied' "$mts_log"
+require_line 'SIX_S7_SUBJECT_OK guard=live context=bound lineage=checked mediated_map=denied refs=returned' "$mts_log"
+require_line 'SIX_S7_ASSIGN_OK activation=before_publish identity=exact failure=drained quarantine=retained' "$mts_log"
 require_line 'SIX_S8_PORTAL_OK identity=kernel nonce=kernel one_shot=1 rights=subset scope=bound stale=denied cross_domain=denied audit=sanitized' "$mts_log"
 test "$(manifest_value "$mts_evidence" device_dma_lifecycle)" = mock-backend-passed
 test "$(manifest_value "$mts_evidence" portal_authority)" = passed
@@ -346,7 +354,7 @@ start_ns=$(date +%s%N)
 "$root/tools/six/build-mts-pager-tests.sh" "$work/mts-pager" >/dev/null
 timeout 30 "$work/mts-pager" > "$run_dir/mts-pager.log"
 pager_ns=$(($(date +%s%N) - start_ns))
-require_line 'SIX_MTS_PAGER_OK checks=101 p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 p2c=1 p2d=1 p2e=1 p2f=1 p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0' "$run_dir/mts-pager.log"
+require_line 'SIX_MTS_PAGER_OK checks=148 p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 p2c=1 p2d=1 p2e=1 p2f=1 p2g=1 p2h=1 p2i=1 p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0' "$run_dir/mts-pager.log"
 
 start_ns=$(date +%s%N)
 "$root/tools/six/build-mts-domain-tests.sh" "$work/mts-domain" >/dev/null

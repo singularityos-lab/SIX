@@ -41,7 +41,8 @@
  * OBJ_PAGERPRIV1 (vm/vm_object.h:201), exactly as tmpfs aliases the same bit
  * for OBJ_TMPFS (fs/tmpfs/tmpfs.h:46).  The bit is only interpreted by the
  * owning pager, and a single object is never both a tmpfs object and an MTS
- * object, so sharing the numeric bit value is safe.
+ * object.  Generic VM and swap paths must also check the dynamic pager type
+ * with six_mts_is_object() before interpreting the private state.
  */
 #define	OBJ_SIX_MTS	OBJ_PAGERPRIV1
 
@@ -54,13 +55,14 @@
 #define	SIX_MTS_UNCHARGE_ALL	((u_int)~0U)
 
 /*
- * One outstanding MEMORY charge for one resident page.  Every page charge is
- * exactly PAGE_SIZE, so the records are fungible: a release can pop any node.
- * Kept on a LIFO stack in the softc under sm_lock.
+ * MEMORY reservation for one page, its list node and one live radix node.
+ * Published charges are fungible.  Pending charges retain their publication
+ * effect until the insertion callback and cannot be removed as resident pages.
  */
 struct six_mts_charge_node {
 	SLIST_ENTRY(six_mts_charge_node) scn_link;
 	struct six_domain_charge	*scn_charge;
+	struct six_domain_effect scn_effect;
 };
 
 SLIST_HEAD(six_mts_charge_list, six_mts_charge_node);
@@ -82,13 +84,14 @@ struct six_mts_softc {
 	vm_object_t	sm_object;	/* owning object (back pointer) */
 	vm_pindex_t	sm_size;	/* object size in pages at pgo_alloc */
 	int		sm_tier;	/* NUMA tier (domain id) or -1 */
-	struct mtx	sm_lock;	/* guards sm_charged and sm_charges */
+	struct mtx	sm_lock;	/* guards counters and both charge lists */
 	struct six_domain *sm_domain;	/* bound domain, held; NULL = no charge */
 	uint64_t	sm_generation;	/* domain generation at bind time */
-	uint64_t	sm_charged;	/* bytes currently charged to MEMORY */
+	uint64_t	sm_charged;	/* resident-page bytes, excluding metadata */
 	u_int		sm_reserved;	/* admitted pages not yet published */
 	u_int		sm_transfer_out; /* removals already moved to a peer */
-	struct six_mts_charge_list sm_charges; /* outstanding PAGE_SIZE charges */
+	struct six_mts_charge_list sm_charges; /* page and list-node charges */
+	struct six_mts_charge_list sm_pending; /* unpublished reservations */
 };
 
 /*
@@ -96,7 +99,9 @@ struct six_mts_softc {
  * are compiled both into the kernel and into the host harness.
  */
 void	six_mts_charge(struct six_mts_softc *sc, u_int npages);
+bool	six_mts_is_object(vm_object_t object);
 void	six_mts_uncharge(struct six_mts_softc *sc, u_int npages);
+uint64_t six_mts_page_charge_size(void);
 uint64_t six_mts_charged(struct six_mts_softc *sc);
 
 void	six_mts_page_inserted(vm_object_t object, vm_page_t m);
@@ -104,6 +109,7 @@ void	six_mts_page_removed(vm_object_t object, vm_page_t m);
 void	six_mts_freespace(vm_object_t object, vm_pindex_t start, vm_size_t size);
 boolean_t six_mts_can_alloc_page(vm_object_t object, vm_pindex_t pindex);
 boolean_t six_mts_page_reserve(vm_object_t object, vm_pindex_t pindex);
+void	six_mts_page_abort(vm_object_t object, vm_pindex_t pindex);
 bool	six_mts_object_compatible(vm_object_t, vm_object_t);
 bool	six_mts_page_transfer(vm_object_t, vm_object_t);
 

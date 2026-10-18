@@ -159,7 +159,19 @@ bool	pmap_ps_enabled(pmap_t pmap);
 bool	pmap_vs_enabled(void);
 uint64_t pmap_to_ttbr0(pmap_t pmap);
 void	pmap_disable_promotion(vm_offset_t sva, vm_size_t size);
-void	pmap_map_delete(pmap_t, vm_offset_t, vm_offset_t);
+struct rangeset_remove_reservation;
+struct vm_map;
+#define	PMAP_MAP_DELETE_RESERVE	1
+void	pmap_map_delete_prepare(struct vm_map *, vm_offset_t, vm_offset_t,
+	    struct rangeset_remove_reservation *);
+void	pmap_map_delete(pmap_t, vm_offset_t, vm_offset_t,
+	    struct rangeset_remove_reservation *);
+#define	PMAP_MAP_REMAP	1
+int	pmap_map_remap_prepare(pmap_t, vm_offset_t, vm_size_t, vm_offset_t,
+	    vm_size_t, bool, void **);
+int	pmap_map_remap_enter(pmap_t, vm_offset_t, vm_page_t, vm_prot_t, void *);
+void	pmap_map_remap_commit(void *);
+void	pmap_map_remap_abort(void *);
 
 void	*pmap_mapdev(vm_paddr_t, vm_size_t);
 void	*pmap_mapbios(vm_paddr_t, vm_size_t);

@@ -24,8 +24,8 @@ def check(text):
         "VOP_UNLOCK(admission_nd.ni_vp)",
         "if (resid != 0)",
         "six_sxi_admit_desc_check(desc, table->sht_policy_epoch)",
-        "six_sxi_image_alloc(td, admission_nd.ni_vp",
-        "six_handle_install_locked(",
+        "six_sxi_image_alloc(td, table, admission_nd.ni_vp",
+        "six_handle_install_object(table, object, SIX_RIGHTS_SXI_IMAGE,",
         "mac_six_effect_guard_exit(&effect_guard)",
     )
     if any(text.count(operation) != 1 for operation in operations):

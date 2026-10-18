@@ -241,6 +241,7 @@ proc_dtor(void *mem, int size, void *arg)
 	/* INVARIANTS checks go here */
 	p = (struct proc *)mem;
 	td = FIRST_THREAD_IN_PROC(p);
+	seldrain(&p->p_sigsel);
 	if (td != NULL) {
 		KASSERT((p->p_numthreads == 1),
 		    ("too many threads in exiting process"));
@@ -257,8 +258,14 @@ proc_dtor(void *mem, int size, void *arg)
 #ifdef KDTRACE_HOOKS
 	kdtrace_proc_dtor(p);
 #endif
-	if (p->p_ksi != NULL)
+	if (p->p_ksi != NULL) {
 		KASSERT(! KSI_ONQ(p->p_ksi), ("SIGCHLD queue"));
+		/* Domain-owned records must not remain in the type-stable pool. */
+		if (p->p_ksi->ksi_memory != NULL) {
+			ksiginfo_free(p->p_ksi);
+			p->p_ksi = NULL;
+		}
+	}
 }
 
 /*
@@ -271,6 +278,7 @@ proc_init(void *mem, int size, int flags)
 
 	p = (struct proc *)mem;
 	mtx_init(&p->p_mtx, "process lock", NULL, MTX_DEF | MTX_DUPOK | MTX_NEW);
+	bzero(&p->p_sigsel, sizeof(p->p_sigsel));
 	mtx_init(&p->p_slock, "process slock", NULL, MTX_SPIN | MTX_NEW);
 	mtx_init(&p->p_statmtx, "pstatl", NULL, MTX_SPIN | MTX_NEW);
 	mtx_init(&p->p_itimmtx, "pitiml", NULL, MTX_SPIN | MTX_NEW);
@@ -279,6 +287,7 @@ proc_init(void *mem, int size, int flags)
 	TAILQ_INIT(&p->p_threads);	     /* all threads in proc */
 	EVENTHANDLER_DIRECT_INVOKE(process_init, p);
 	p->p_stats = pstats_alloc();
+	p->p_ksi = NULL;
 	p->p_pgrp = NULL;
 	TAILQ_INIT(&p->p_kqtim_stop);
 	STAILQ_INIT(&p->p_ktr);

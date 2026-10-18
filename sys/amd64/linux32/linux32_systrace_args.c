@@ -2299,7 +2299,11 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 	}
 	/* linux_signalfd */
 	case 321: {
-		*n_args = 0;
+		struct linux_signalfd_args *p = params;
+		iarg[a++] = p->fd; /* l_int */
+		uarg[a++] = (intptr_t)p->mask; /* l_sigset_t * */
+		iarg[a++] = p->sigsetsize; /* l_size_t */
+		*n_args = 3;
 		break;
 	}
 	/* linux_timerfd_create */
@@ -2349,7 +2353,12 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 	}
 	/* linux_signalfd4 */
 	case 327: {
-		*n_args = 0;
+		struct linux_signalfd4_args *p = params;
+		iarg[a++] = p->fd; /* l_int */
+		uarg[a++] = (intptr_t)p->mask; /* l_sigset_t * */
+		iarg[a++] = p->sigsetsize; /* l_size_t */
+		iarg[a++] = p->flags; /* l_int */
+		*n_args = 4;
 		break;
 	}
 	/* linux_eventfd2 */
@@ -7010,6 +7019,19 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* linux_signalfd */
 	case 321:
+		switch (ndx) {
+		case 0:
+			p = "l_int";
+			break;
+		case 1:
+			p = "userland l_sigset_t *";
+			break;
+		case 2:
+			p = "l_size_t";
+			break;
+		default:
+			break;
+		};
 		break;
 	/* linux_timerfd_create */
 	case 322:
@@ -7093,6 +7115,22 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* linux_signalfd4 */
 	case 327:
+		switch (ndx) {
+		case 0:
+			p = "l_int";
+			break;
+		case 1:
+			p = "userland l_sigset_t *";
+			break;
+		case 2:
+			p = "l_size_t";
+			break;
+		case 3:
+			p = "l_int";
+			break;
+		default:
+			break;
+		};
 		break;
 	/* linux_eventfd2 */
 	case 328:
@@ -9978,6 +10016,9 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* linux_signalfd */
 	case 321:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* linux_timerfd_create */
 	case 322:
 		if (ndx == 0 || ndx == 1)
@@ -10005,6 +10046,9 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* linux_signalfd4 */
 	case 327:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* linux_eventfd2 */
 	case 328:
 		if (ndx == 0 || ndx == 1)

@@ -160,7 +160,7 @@ six_mts_migrate_object(vm_object_t object, int tier)
 	int migrated;
 
 	VM_OBJECT_ASSERT_WLOCKED(object);
-	KASSERT((object->flags & OBJ_SIX_MTS) != 0,
+	KASSERT(six_mts_is_object(object),
 	    ("six mts: migrate on non-MTS object %p", object));
 
 	if (tier < 0 || tier >= vm_ndomains)

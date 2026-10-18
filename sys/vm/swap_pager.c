@@ -66,6 +66,7 @@
  */
 
 #include "opt_vm.h"
+#include "opt_six.h"
 
 #define	EXTERR_CATEGORY		EXTERR_CAT_SWAP
 #include <sys/param.h>
@@ -117,6 +118,11 @@
 #include <vm/vm_extern.h>
 #include <vm/uma.h>
 
+#ifdef SIX
+#include <security/mac_six/six_domain.h>
+#include <vm/six_mts_pager.h>
+#endif
+
 #include <geom/geom.h>
 
 /*
@@ -142,6 +148,11 @@
 struct swblk {
 	vm_pindex_t	p;
 	daddr_t		d[SWAP_META_PAGES];
+#ifdef SIX
+	struct six_domain_charge *six_memory;
+	struct swblk	*six_next;
+	struct swap_pager_copy_plan *six_copy;
+#endif
 };
 
 /*
@@ -153,11 +164,19 @@ struct page_range {
 	daddr_t num;
 };
 
+#ifdef SIX
+struct swp_mts_io {
+	struct six_domain_effect effect;
+	struct six_domain_charge *memory;
+};
+#endif
+
 static MALLOC_DEFINE(M_VMPGDATA, "vm_pgdata", "swap pager private data");
 static struct mtx sw_dev_mtx;
 static TAILQ_HEAD(, swdevt) swtailq = TAILQ_HEAD_INITIALIZER(swtailq);
 static struct swdevt *swdevhd;	/* Allocate from here next */
 static int nswapdev;		/* Number of swap devices */
+static int nswapdev_draining;	/* Devices with capacity already withdrawn */
 int swap_pager_avail;
 static struct sx swdev_syscall_lock;	/* serialize swap(on|off) */
 
@@ -445,7 +464,7 @@ static boolean_t
 		swap_pager_haspage(vm_object_t object, vm_pindex_t pindex, int *before, int *after);
 static void	swap_pager_init(void);
 static void	swap_pager_unswapped(vm_page_t);
-static void	swap_pager_swapoff(struct swdevt *sp);
+static int	swap_pager_swapoff(struct swdevt *sp);
 static void	swap_pager_update_writecount(vm_object_t object,
     vm_offset_t start, vm_offset_t end);
 static void	swap_pager_release_writecount(vm_object_t object,
@@ -481,6 +500,8 @@ SYSCTL_INT(_vm, OID_AUTO, dmmax, CTLFLAG_RD, &nsw_cluster_max, 0,
 static void	swp_sizecheck(void);
 static void	swp_pager_async_iodone(struct buf *bp);
 static bool	swp_pager_swblk_empty(struct swblk *sb, int start, int limit);
+static bool	swp_pager_swblk_pinned(struct swblk *sb);
+static void	swp_pager_swblk_free(struct swblk *sb);
 static void	swp_pager_free_empty_swblk(vm_object_t, struct swblk *sb);
 static int	swapongeom(struct vnode *);
 static int	swaponvp(struct thread *, struct vnode *, u_long);
@@ -504,6 +525,31 @@ static void swp_pager_meta_transfer(vm_object_t src, vm_object_t dst,
     vm_pindex_t pindex, vm_pindex_t count);
 static void swp_pager_meta_free_all(vm_object_t);
 static daddr_t swp_pager_meta_lookup(struct pctrie_iter *, vm_pindex_t);
+#ifdef SIX
+static int swp_pager_mts_meta_prepare(struct pctrie_iter *, vm_object_t,
+    vm_pindex_t, struct swblk **);
+static int swp_pager_mts_io_begin(vm_object_t, bool, struct swp_mts_io **);
+static void swp_pager_mts_io_finish(struct swp_mts_io *);
+static int swp_pager_mts_reserve_prepare(vm_object_t, vm_pindex_t,
+    vm_pindex_t, struct swblk **);
+static void swp_pager_mts_reserve_finish(vm_object_t, struct swblk *);
+#endif
+
+/* Charge ownership survives page eviction and pager-private-state teardown. */
+static void
+swp_pager_swblk_free(struct swblk *sb)
+{
+#ifdef SIX
+	struct six_domain_charge *memory;
+
+	KASSERT(sb->six_copy == NULL, ("freeing copy-pinned swap metadata"));
+	memory = sb->six_memory;
+#endif
+	uma_zfree(swblk_zone, sb);
+#ifdef SIX
+	six_domain_charge_release(memory);
+#endif
+}
 
 static void
 swp_pager_init_freerange(struct page_range *range)
@@ -1116,18 +1162,58 @@ swap_pager_reserve(vm_object_t object, vm_pindex_t start, vm_pindex_t size)
 {
 	struct pctrie_iter blks;
 	struct page_range range;
+#ifdef SIX
+	struct six_domain_effect effect;
+	struct six_mts_softc *sc;
+	struct swblk *staged;
+#endif
 	daddr_t addr, blk;
 	vm_pindex_t i, j;
 	int n;
 
+#ifdef SIX
+	memset(&effect, 0, sizeof(effect));
+	staged = NULL;
+#endif
 	swp_pager_init_freerange(&range);
 	VM_OBJECT_WLOCK(object);
+	if (start > object->size || size > object->size - start) {
+		VM_OBJECT_WUNLOCK(object);
+		return (-1);
+	}
+#ifdef SIX
+	if (size != 0 && six_mts_is_object(object)) {
+		sc = object->un_pager.swp.swp_priv;
+		if (sc == NULL)
+			goto refused;
+		if (sc->sm_domain != NULL) {
+			if ((object->flags & (OBJ_SPLIT | OBJ_DEAD)) != 0)
+				goto refused;
+			if (six_domain_effect_enter(sc->sm_domain,
+			    sc->sm_generation, six_domain_policy_epoch(sc->sm_domain),
+			    &effect) != 0)
+				goto refused;
+			if (swp_pager_mts_reserve_prepare(object, start, size,
+			    &staged) != 0)
+				goto refused;
+		}
+	}
+#endif
 	swblk_iter_init_only(&blks, object);
 	for (i = 0; i < size; i += n) {
 		n = MIN(size - i, INT_MAX);
 		blk = swp_pager_getswapspace(&n);
 		if (blk == SWAPBLK_NONE) {
+			/* Old assignments replaced by this reservation are pending. */
+			swp_pager_freeswapspace(&range);
+#ifdef SIX
+			/* Remove unused staging before prefix cleanup can free it. */
+			swp_pager_mts_reserve_finish(object, staged);
+#endif
 			swp_pager_meta_free(object, start, i, NULL);
+#ifdef SIX
+			six_domain_effect_exit(&effect);
+#endif
 			VM_OBJECT_WUNLOCK(object);
 			return (-1);
 		}
@@ -1139,8 +1225,19 @@ swap_pager_reserve(vm_object_t object, vm_pindex_t start, vm_pindex_t size)
 		}
 	}
 	swp_pager_freeswapspace(&range);
+#ifdef SIX
+	swp_pager_mts_reserve_finish(object, staged);
+	six_domain_effect_exit(&effect);
+#endif
 	VM_OBJECT_WUNLOCK(object);
 	return (0);
+#ifdef SIX
+refused:
+	swp_pager_mts_reserve_finish(object, staged);
+	six_domain_effect_exit(&effect);
+	VM_OBJECT_WUNLOCK(object);
+	return (-1);
+#endif
 }
 
 /*
@@ -1163,6 +1260,8 @@ void
 swap_pager_copy(vm_object_t srcobject, vm_object_t dstobject,
     vm_pindex_t offset, int destroysource)
 {
+	vm_pindex_t count;
+
 	VM_OBJECT_ASSERT_WLOCKED(srcobject);
 	VM_OBJECT_ASSERT_WLOCKED(dstobject);
 
@@ -1185,7 +1284,9 @@ swap_pager_copy(vm_object_t srcobject, vm_object_t dstobject,
 	/*
 	 * Transfer source to destination.
 	 */
-	swp_pager_meta_transfer(srcobject, dstobject, offset, dstobject->size);
+	count = offset >= srcobject->size ? 0 :
+	    MIN(dstobject->size, srcobject->size - offset);
+	swp_pager_meta_transfer(srcobject, dstobject, offset, count);
 
 	/*
 	 * Free left over swap blocks in source.
@@ -1360,13 +1461,20 @@ swap_pager_unswapped(vm_page_t m)
  */
 static int
 swap_pager_getpages_locked(struct pctrie_iter *blks, vm_object_t object,
-    vm_page_t *ma, int count, int *a_rbehind, int *a_rahead, struct buf *bp)
+    vm_page_t *ma, int count, int *a_rbehind, int *a_rahead, struct buf *bp,
+    int *errorp)
 {
+#ifdef SIX
+	struct swp_mts_io *io;
+	int error;
+#endif
 	vm_page_t m;
 	vm_pindex_t pindex;
 	int i, rahead, rbehind;
 
 	VM_OBJECT_ASSERT_WLOCKED(object);
+	if (errorp != NULL)
+		*errorp = 0;
 
 	KASSERT((object->flags & OBJ_SWAP) != 0,
 	    ("%s: object not swappable", __func__));
@@ -1386,6 +1494,18 @@ swap_pager_getpages_locked(struct pctrie_iter *blks, vm_object_t object,
 
 	KASSERT(count - 1 <= rahead,
 	    ("page count %d extends beyond swap block", count));
+
+#ifdef SIX
+	error = swp_pager_mts_io_begin(object, false, &io);
+	if (error != 0) {
+		if (errorp != NULL)
+			*errorp = error;
+		VM_OBJECT_WUNLOCK(object);
+		uma_zfree(swrbuf_zone, bp);
+		/* FAIL permits a backing search and can synthesize a zero page. */
+		return (VM_PAGER_ERROR);
+	}
+#endif
 
 	/*
 	 * Do not transfer any pages other than those that are xbusied
@@ -1428,6 +1548,9 @@ swap_pager_getpages_locked(struct pctrie_iter *blks, vm_object_t object,
 
 	bp->b_flags |= B_PAGING;
 	bp->b_iocmd = BIO_READ;
+#ifdef SIX
+	bp->b_fsprivate2 = io;
+#endif
 	bp->b_iodone = swp_pager_async_iodone;
 	bp->b_rcred = crhold(thread0.td_ucred);
 	bp->b_wcred = crhold(thread0.td_ucred);
@@ -1506,7 +1629,7 @@ swap_pager_getpages(vm_object_t object, vm_page_t *ma, int count,
 	VM_OBJECT_WLOCK(object);
 	swblk_iter_init_only(&blks, object);
 	return (swap_pager_getpages_locked(&blks, object, ma, count, rbehind,
-	    rahead, bp));
+	    rahead, bp, NULL));
 }
 
 /*
@@ -1566,6 +1689,13 @@ swap_pager_putpages(vm_object_t object, vm_page_t *ma, int count,
 	struct pctrie_iter blks;
 	struct page_range range;
 	struct buf *bp;
+#ifdef SIX
+	struct page_range unused;
+	struct swp_mts_io *io;
+	struct swblk *sb, *staged;
+	int error;
+	bool existing;
+#endif
 	daddr_t addr, blk;
 	vm_page_t mreq;
 	int i, j, n;
@@ -1599,17 +1729,41 @@ swap_pager_putpages(vm_object_t object, vm_page_t *ma, int count,
 
 		/* Get a block of swap of size up to size n. */
 		blk = swp_pager_getswapspace(&n);
-		if (blk == SWAPBLK_NONE) {
-			mtx_lock(&swbuf_mtx);
-			if (++nsw_wcount_async == 1)
-				wakeup(&nsw_wcount_async);
-			mtx_unlock(&swbuf_mtx);
-			for (j = 0; j < n; ++j)
-				rtvals[i + j] = VM_PAGER_FAIL;
-			continue;
-		}
+		if (blk == SWAPBLK_NONE)
+			goto failed;
 		VM_OBJECT_WLOCK(object);
 		swblk_iter_init_only(&blks, object);
+#ifdef SIX
+		staged = NULL;
+		error = swp_pager_mts_io_begin(object, true, &io);
+		if (error == 0 && io != NULL) {
+			for (j = 0; j < n; j++) {
+				mreq = ma[i + j];
+				if (mreq->object != object) {
+					error = EINVAL;
+					break;
+				}
+				existing = swblk_iter_lookup(&blks, mreq->pindex) != NULL;
+				error = swp_pager_mts_meta_prepare(&blks, object,
+				    mreq->pindex, &sb);
+				if (error != 0)
+					break;
+				if (!existing) {
+					sb->six_next = staged;
+					staged = sb;
+				}
+			}
+		}
+		if (error != 0) {
+			swp_pager_mts_reserve_finish(object, staged);
+			VM_OBJECT_WUNLOCK(object);
+			unused.start = blk;
+			unused.num = n;
+			swp_pager_freeswapspace(&unused);
+			swp_pager_mts_io_finish(io);
+			goto failed;
+		}
+#endif
 		for (j = 0; j < n; ++j) {
 			mreq = ma[i + j];
 			vm_page_aflag_clear(mreq, PGA_SWAP_FREE);
@@ -1623,9 +1777,16 @@ swap_pager_putpages(vm_object_t object, vm_page_t *ma, int count,
 			MPASS(mreq->dirty == VM_PAGE_BITS_ALL);
 			mreq->oflags |= VPO_SWAPINPROG;
 		}
+#ifdef SIX
+		swp_pager_mts_reserve_finish(object, staged);
+#endif
 		VM_OBJECT_WUNLOCK(object);
 
 		bp = uma_zalloc(swwbuf_zone, M_WAITOK);
+#ifdef SIX
+		/* The effect belongs to completion after this handoff. */
+		bp->b_fsprivate2 = io;
+#endif
 		MPASS((bp->b_flags & B_MAXPHYS) != 0);
 		if (async)
 			bp->b_flags |= B_ASYNC;
@@ -1690,6 +1851,17 @@ swap_pager_putpages(vm_object_t object, vm_page_t *ma, int count,
 		 * normal async completion, which frees everything up.
 		 */
 		swp_pager_async_iodone(bp);
+		continue;
+
+failed:
+		if (async) {
+			mtx_lock(&swbuf_mtx);
+			if (++nsw_wcount_async == 1)
+				wakeup(&nsw_wcount_async);
+			mtx_unlock(&swbuf_mtx);
+		}
+		for (j = 0; j < n; ++j)
+			rtvals[i + j] = VM_PAGER_FAIL;
 	}
 	swp_pager_freeswapspace(&range);
 	VM_OBJECT_WLOCK(object);
@@ -1706,9 +1878,16 @@ swap_pager_putpages(vm_object_t object, vm_page_t *ma, int count,
 static void
 swp_pager_async_iodone(struct buf *bp)
 {
+#ifdef SIX
+	struct swp_mts_io *io;
+#endif
 	int i;
 	vm_object_t object = NULL;
 
+#ifdef SIX
+	io = bp->b_fsprivate2;
+	bp->b_fsprivate2 = NULL;
+#endif
 	/*
 	 * Report error - unless we ran out of memory, in which case
 	 * we've already logged it in swapgeom_strategy().
@@ -1854,6 +2033,9 @@ swp_pager_async_iodone(struct buf *bp)
 		mtx_unlock(&swbuf_mtx);
 	}
 	uma_zfree((bp->b_iocmd == BIO_READ) ? swrbuf_zone : swwbuf_zone, bp);
+#ifdef SIX
+	swp_pager_mts_io_finish(io);
+#endif
 }
 
 int
@@ -1903,7 +2085,7 @@ swap_pager_swapped_pages(vm_object_t object)
  *	Page in all of the pages that have been paged out for an object
  *	to a swap device.
  */
-static void
+static int
 swap_pager_swapoff_object(struct swdevt *sp, vm_object_t object,
     struct buf **bp)
 {
@@ -1911,7 +2093,7 @@ swap_pager_swapoff_object(struct swdevt *sp, vm_object_t object,
 	struct page_range range;
 	struct swblk *sb;
 	vm_page_t m;
-	int i, rahead, rv;
+	int error, i, page_error, rahead, rv;
 	bool sb_empty;
 
 	VM_OBJECT_ASSERT_WLOCKED(object);
@@ -1924,6 +2106,7 @@ swap_pager_swapoff_object(struct swdevt *sp, vm_object_t object,
 
 	vm_page_iter_init(&pages, object);
 	swp_pager_init_freerange(&range);
+	error = 0;
 	sb = swblk_iter_init(&blks, object, 0);
 	while (sb != NULL) {
 		sb_empty = true;
@@ -1963,9 +2146,13 @@ swap_pager_swapoff_object(struct swdevt *sp, vm_object_t object,
 				if (!vm_page_busy_acquire(m, VM_ALLOC_WAITFAIL))
 					break;
 			} else {
-				m = vm_page_alloc_iter(object, blks.index + i,
+				m = vm_page_alloc_iter_err(object, blks.index + i,
 				    VM_ALLOC_NORMAL | VM_ALLOC_WAITFAIL,
-				    &pages);
+				    &pages, &page_error);
+				if (m == NULL && page_error == EDQUOT) {
+					error = ENOMEM;
+					goto out;
+				}
 				if (m == NULL)
 					break;
 			}
@@ -1974,7 +2161,19 @@ swap_pager_swapoff_object(struct swdevt *sp, vm_object_t object,
 			vm_object_pip_add(object, 1);
 			rahead = SWAP_META_PAGES;
 			rv = swap_pager_getpages_locked(&blks, object, &m, 1,
-			    NULL, &rahead, *bp);
+			    NULL, &rahead, *bp, &page_error);
+			if (page_error != 0) {
+				/* The reader consumed the buffer but submitted no I/O. */
+				*bp = NULL;
+				VM_OBJECT_WLOCK(object);
+				if (vm_page_none_valid(m))
+					vm_page_free_invalid(m);
+				else
+					vm_page_xunbusy(m);
+				vm_object_pip_wakeupn(object, 1);
+				error = page_error == EDQUOT ? ENOMEM : page_error;
+				goto out;
+			}
 			if (rv != VM_PAGER_OK)
 				panic("%s: read from swap failed: %d",
 				    __func__, rv);
@@ -2011,9 +2210,9 @@ swap_pager_swapoff_object(struct swdevt *sp, vm_object_t object,
 			sb = swblk_iter_init(&blks, object, blks.index);
 			continue;
 		}
-		if (sb_empty) {
+		if (sb_empty && !swp_pager_swblk_pinned(sb)) {
 			swblk_iter_remove(&blks);
-			uma_zfree(swblk_zone, sb);
+			swp_pager_swblk_free(sb);
 		}
 
 		/*
@@ -2023,7 +2222,9 @@ swap_pager_swapoff_object(struct swdevt *sp, vm_object_t object,
 		 */
 		sb = swblk_iter_next(&blks);
 	}
+out:
 	swp_pager_freeswapspace(&range);
+	return (error);
 }
 
 /*
@@ -2036,12 +2237,12 @@ swap_pager_swapoff_object(struct swdevt *sp, vm_object_t object,
  *
  *	This routine may block.
  */
-static void
+static int
 swap_pager_swapoff(struct swdevt *sp)
 {
 	vm_object_t object;
 	struct buf *bp;
-	int retries;
+	int error, retries;
 
 	sx_assert(&swdev_syscall_lock, SA_XLOCKED);
 
@@ -2072,7 +2273,13 @@ full_rescan:
 		if ((object->flags & OBJ_SWAP) == 0)
 			goto next_obj;
 
-		swap_pager_swapoff_object(sp, object, &bp);
+		error = swap_pager_swapoff_object(sp, object, &bp);
+		if (error != 0) {
+			VM_OBJECT_WUNLOCK(object);
+			if (bp != NULL)
+				uma_zfree(swrbuf_zone, bp);
+			return (error);
+		}
 next_obj:
 		VM_OBJECT_WUNLOCK(object);
 		mtx_lock(&vm_object_list_mtx);
@@ -2096,6 +2303,7 @@ next_obj:
 		goto full_rescan;
 	}
 	EVENTHANDLER_INVOKE(swapoff, sp);
+	return (0);
 }
 
 /************************************************************************
@@ -2126,6 +2334,728 @@ swp_pager_swblk_empty(struct swblk *sb, int start, int limit)
 	return (true);
 }
 
+static bool
+swp_pager_swblk_pinned(struct swblk *sb __unused)
+{
+
+#ifdef SIX
+	return (sb->six_copy != NULL);
+#else
+	return (false);
+#endif
+}
+
+#ifdef SIX
+static int
+swp_pager_mts_io_begin(vm_object_t object, bool writing,
+    struct swp_mts_io **iop)
+{
+	struct six_domain_charge *memory;
+	struct six_domain_effect effect;
+	struct six_mts_softc *sc;
+	struct swp_mts_io *io;
+	int error;
+
+	VM_OBJECT_ASSERT_WLOCKED(object);
+	*iop = NULL;
+	if (!six_mts_is_object(object))
+		return (0);
+	sc = object->un_pager.swp.swp_priv;
+	if (sc == NULL)
+		return (EINVAL);
+	if (sc->sm_domain == NULL)
+		return (0);
+	/* Reads retain busy-page ownership but do not add backing assignments. */
+	if (writing && (object->flags & (OBJ_SPLIT | OBJ_DEAD)) != 0)
+		return (EBUSY);
+	error = six_domain_effect_enter(sc->sm_domain, sc->sm_generation,
+	    six_domain_policy_epoch(sc->sm_domain), &effect);
+	if (error != 0)
+		return (error);
+	error = six_domain_charge_try_acquire(sc->sm_domain,
+	    SIX_DOMAIN_CHARGE_MEMORY, malloc_size(sizeof(*io)),
+	    sc->sm_generation, &memory);
+	if (error != 0) {
+		six_domain_effect_exit(&effect);
+		return (error);
+	}
+	io = malloc(sizeof(*io), M_VMPGDATA, M_NOWAIT);
+	if (io == NULL) {
+		six_domain_charge_release(memory);
+		six_domain_effect_exit(&effect);
+		return (ENOMEM);
+	}
+	io->effect = effect;
+	io->memory = memory;
+	*iop = io;
+	return (0);
+}
+
+static void
+swp_pager_mts_io_finish(struct swp_mts_io *io)
+{
+	struct six_domain *domain;
+	struct six_domain_charge *memory;
+	struct six_domain_effect effect;
+
+	if (io == NULL)
+		return;
+	memory = io->memory;
+	effect = io->effect;
+	domain = six_domain_charge_domain(memory);
+	/* PIP wakeup may already have released the object's last domain hold. */
+	six_domain_hold(domain);
+	free(io, M_VMPGDATA);
+	six_domain_charge_release(memory);
+	six_domain_effect_exit(&effect);
+	six_domain_drop(domain);
+}
+
+/* Prepare an empty metadata leaf without replacing any backing assignment. */
+static int
+swp_pager_mts_meta_prepare(struct pctrie_iter *blks, vm_object_t object,
+    vm_pindex_t pindex, struct swblk **sbp)
+{
+	struct six_mts_softc *sc;
+	struct six_domain_charge *memory;
+	struct six_domain_effect effect;
+	struct swblk *sb;
+	int error, i;
+
+	VM_OBJECT_ASSERT_WLOCKED(object);
+	*sbp = NULL;
+	if (!six_mts_is_object(object) || pindex >= object->size)
+		return (EINVAL);
+	sc = object->un_pager.swp.swp_priv;
+	if (sc == NULL || sc->sm_domain == NULL)
+		return (EINVAL);
+	sb = swblk_iter_lookup(blks, pindex);
+	if (sb != NULL) {
+		if (sb->six_memory == NULL ||
+		    six_domain_charge_domain(sb->six_memory) != sc->sm_domain)
+			return (EIO);
+		*sbp = sb;
+		return (0);
+	}
+	error = six_domain_effect_enter(sc->sm_domain, sc->sm_generation,
+	    six_domain_policy_epoch(sc->sm_domain), &effect);
+	if (error != 0)
+		return (error);
+	error = six_domain_charge_try_acquire(sc->sm_domain,
+	    SIX_DOMAIN_CHARGE_MEMORY, sizeof(*sb) + pctrie_node_size(),
+	    sc->sm_generation, &memory);
+	if (error != 0) {
+		six_domain_effect_exit(&effect);
+		return (error);
+	}
+	sb = uma_zalloc(swblk_zone, M_NOWAIT |
+	    (curproc == pageproc ? M_USE_RESERVE : 0));
+	if (sb == NULL) {
+		six_domain_charge_release(memory);
+		six_domain_effect_exit(&effect);
+		return (ENOMEM);
+	}
+	sb->six_memory = memory;
+	sb->six_next = NULL;
+	sb->six_copy = NULL;
+	sb->p = rounddown(pindex, SWAP_META_PAGES);
+	for (i = 0; i < SWAP_META_PAGES; i++)
+		sb->d[i] = SWAPBLK_NONE;
+	error = swblk_iter_insert(blks, sb);
+	if (error != 0) {
+		swp_pager_swblk_free(sb);
+		six_domain_effect_exit(&effect);
+		return (error);
+	}
+	*sbp = sb;
+	six_domain_effect_exit(&effect);
+	return (0);
+}
+
+static int
+swp_pager_mts_reserve_prepare(vm_object_t object, vm_pindex_t start,
+    vm_pindex_t count, struct swblk **stagedp)
+{
+	struct pctrie_iter blks;
+	struct swblk *sb;
+	vm_pindex_t i, step;
+	bool existing;
+	int error;
+
+	VM_OBJECT_ASSERT_WLOCKED(object);
+	MPASS(start <= object->size && count <= object->size - start);
+	swblk_iter_init_only(&blks, object);
+	for (i = 0; i < count; i += step) {
+		existing = swblk_iter_lookup(&blks, start + i) != NULL;
+		error = swp_pager_mts_meta_prepare(&blks, object, start + i, &sb);
+		if (error != 0)
+			return (error);
+		if (!existing) {
+			sb->six_next = *stagedp;
+			*stagedp = sb;
+		}
+		step = MIN(count - i,
+		    SWAP_META_PAGES - (start + i) % SWAP_META_PAGES);
+	}
+	return (0);
+}
+
+static void
+swp_pager_mts_reserve_finish(vm_object_t object, struct swblk *staged)
+{
+	struct swblk *next;
+
+	VM_OBJECT_ASSERT_WLOCKED(object);
+	for (; staged != NULL; staged = next) {
+		next = staged->six_next;
+		staged->six_next = NULL;
+		swp_pager_free_empty_swblk(object, staged);
+	}
+}
+
+/* Admission precedes resident moves; pinned leaves survive all lock drops. */
+int
+swap_pager_copy_prepare(vm_object_t srcobject, vm_object_t dstobject,
+    vm_pindex_t offset, struct swap_pager_copy_plan *plan)
+{
+	struct pctrie_iter srcblks, dstblks;
+	struct six_mts_softc *sc;
+	struct swblk *sb, *dst;
+	vm_pindex_t count, last, index;
+	int error, i, limit, start;
+
+	VM_OBJECT_ASSERT_WLOCKED(srcobject);
+	VM_OBJECT_ASSERT_WLOCKED(dstobject);
+	memset(plan, 0, sizeof(*plan));
+	if (!six_mts_is_object(dstobject))
+		return (0);
+	sc = dstobject->un_pager.swp.swp_priv;
+	if (sc == NULL)
+		return (EINVAL);
+	if (sc->sm_domain == NULL)
+		return (0);
+	if (srcobject == dstobject ||
+	    (dstobject->flags & (OBJ_SPLIT | OBJ_DEAD)) != 0 ||
+	    !six_mts_object_compatible(srcobject, dstobject) ||
+	    (srcobject->flags & (OBJ_SPLIT | OBJ_DEAD)) == 0)
+		return (EINVAL);
+	error = six_domain_effect_enter(sc->sm_domain, sc->sm_generation,
+	    six_domain_policy_epoch(sc->sm_domain), &plan->effect);
+	if (error != 0)
+		return (error);
+	count = offset >= srcobject->size ? 0 :
+	    MIN(dstobject->size, srcobject->size - offset);
+	if (count == 0)
+		return (0);
+	last = offset + count;
+	swblk_iter_init_only(&dstblks, dstobject);
+	for (sb = swblk_iter_limit_init(&srcblks, srcobject, offset, last),
+	    start = swblk_start(sb, offset); sb != NULL;
+	    sb = swblk_iter_next(&srcblks), start = 0) {
+		limit = MIN(last - srcblks.index, SWAP_META_PAGES);
+		for (i = start; i < limit; i++) {
+			if (sb->d[i] == SWAPBLK_NONE)
+				continue;
+			index = srcblks.index + i - offset;
+			error = swp_pager_mts_meta_prepare(&dstblks, dstobject,
+			    index, &dst);
+			if (error != 0)
+				goto refused;
+			if (dst->six_copy == plan)
+				continue;
+			if (dst->six_copy != NULL) {
+				error = EBUSY;
+				goto refused;
+			}
+			dst->six_copy = plan;
+			dst->six_next = plan->head;
+			plan->head = dst;
+		}
+	}
+	return (0);
+refused:
+	swap_pager_copy_finish(dstobject, plan);
+	return (error);
+}
+
+void
+swap_pager_copy_finish(vm_object_t object, struct swap_pager_copy_plan *plan)
+{
+	struct swblk *sb, *next;
+
+	VM_OBJECT_ASSERT_WLOCKED(object);
+	for (sb = plan->head; sb != NULL; sb = next) {
+		KASSERT(sb->six_copy == plan, ("swap copy metadata owner changed"));
+		next = sb->six_next;
+		sb->six_copy = NULL;
+		sb->six_next = NULL;
+		swp_pager_free_empty_swblk(object, sb);
+	}
+	plan->head = NULL;
+	six_domain_effect_exit(&plan->effect);
+}
+
+#ifdef SIX_DEVELOPMENT_NATIVE
+/* Real reserved backing, no page I/O or fabricated physical block numbers. */
+int
+swap_pager_mts_copy_test(struct six_domain *domain,
+    struct six_domain_controller *controller)
+{
+	struct pctrie_iter srcblks, dstblks;
+	struct swap_pager_copy_plan plan;
+	struct six_domain_status status;
+	struct swblk *sb;
+	vm_object_t src, dst;
+	daddr_t original[SWAP_META_PAGES + 2], kept;
+	uint64_t baseline, before, cost, limit;
+	vm_pindex_t i, count;
+	bool locked;
+	int error, restore_error;
+
+	src = dst = NULL;
+	locked = false;
+	memset(&plan, 0, sizeof(plan));
+	six_domain_snapshot(domain, &status);
+	baseline = status.sds_used[SIX_DOMAIN_CHARGE_MEMORY];
+	limit = status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY];
+	cost = sizeof(*sb) + pctrie_node_size();
+	count = nitems(original);
+	/* Swapoff must not import the fixture's unwritten reserved blocks. */
+	sx_slock(&swdev_syscall_lock);
+	if (swap_pager_nswapdev() == 0) {
+		error = ENXIO;
+		goto out;
+	}
+	src = six_mts_object_alloc_anon(count, NULL, NULL, domain,
+	    six_domain_generation(domain));
+	dst = six_mts_object_alloc_anon(count - 1, NULL, NULL, domain,
+	    six_domain_generation(domain));
+	if (src == NULL || dst == NULL) {
+		error = ENOMEM;
+		goto out;
+	}
+	if (swap_pager_reserve(src, 0, count) != 0) {
+		error = ENOSPC;
+		goto out;
+	}
+	VM_OBJECT_WLOCK(src);
+	VM_OBJECT_WLOCK(dst);
+	locked = true;
+	swblk_iter_init_only(&srcblks, src);
+	for (i = 0; i < count; i++) {
+		original[i] = swp_pager_meta_lookup(&srcblks, i);
+		if (original[i] == SWAPBLK_NONE) {
+			error = EIO;
+			goto out;
+		}
+	}
+	six_domain_snapshot(domain, &status);
+	before = status.sds_used[SIX_DOMAIN_CHARGE_MEMORY];
+	if (before > UINT64_MAX - cost) {
+		error = EOVERFLOW;
+		goto out;
+	}
+	/* Two destination leaves need admission; allow only the first. */
+	error = six_domain_set_limit(controller, SIX_DOMAIN_CHARGE_MEMORY,
+	    before + cost);
+	if (error != 0)
+		goto out;
+	vm_object_set_flag(src, OBJ_SPLIT);
+	error = swap_pager_copy_prepare(src, dst, 1, &plan);
+	six_domain_snapshot(domain, &status);
+	if (error != EDQUOT || plan.head != NULL || plan.effect.sde_active ||
+	    !swblk_is_empty(dst) ||
+	    swap_pager_swapped_pages(src) != count ||
+	    status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != before ||
+	    status.sds_active_effects != 0) {
+		error = EIO;
+		goto out;
+	}
+	for (i = 0; i < count; i++) {
+		if (swp_pager_meta_lookup(&srcblks, i) != original[i]) {
+			error = EIO;
+			goto out;
+		}
+	}
+	vm_object_clear_flag(src, OBJ_SPLIT);
+	VM_OBJECT_WUNLOCK(dst);
+	VM_OBJECT_WUNLOCK(src);
+	locked = false;
+	error = six_domain_set_limit(controller, SIX_DOMAIN_CHARGE_MEMORY, limit);
+	if (error != 0)
+		goto out;
+	if (swap_pager_reserve(dst, count - 2, 1) != 0) {
+		error = ENOSPC;
+		goto out;
+	}
+	VM_OBJECT_WLOCK(src);
+	VM_OBJECT_WLOCK(dst);
+	locked = true;
+	swblk_iter_init_only(&dstblks, dst);
+	kept = swp_pager_meta_lookup(&dstblks, count - 2);
+	if (kept == SWAPBLK_NONE) {
+		error = EIO;
+		goto out;
+	}
+	six_domain_snapshot(domain, &status);
+	before = status.sds_used[SIX_DOMAIN_CHARGE_MEMORY];
+	if (before > UINT64_MAX - cost) {
+		error = EOVERFLOW;
+		goto out;
+	}
+	error = six_domain_set_limit(controller, SIX_DOMAIN_CHARGE_MEMORY,
+	    before + cost);
+	if (error != 0)
+		goto out;
+	vm_object_set_flag(src, OBJ_SPLIT);
+	error = swap_pager_copy_prepare(src, dst, 1, &plan);
+	if (error != 0)
+		goto out;
+	six_domain_snapshot(domain, &status);
+	if (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != before + cost ||
+	    status.sds_active_effects != 1) {
+		error = EIO;
+		goto out;
+	}
+	/* Empty staging must survive freespace and a source reserve refusal. */
+	swap_pager_freespace(dst, 0, count - 2, NULL);
+	VM_OBJECT_WUNLOCK(dst);
+	VM_OBJECT_WUNLOCK(src);
+	locked = false;
+	error = swap_pager_reserve(src, 0, 1);
+	VM_OBJECT_WLOCK(src);
+	VM_OBJECT_WLOCK(dst);
+	locked = true;
+	pctrie_iter_reset(&srcblks);
+	pctrie_iter_reset(&dstblks);
+	if (error != -1) {
+		error = EIO;
+		goto out;
+	}
+	for (i = 0; i < count; i++) {
+		if (swp_pager_meta_lookup(&srcblks, i) != original[i]) {
+			error = EIO;
+			goto out;
+		}
+	}
+	/* Transfer must use admitted records even with no new budget available. */
+	error = six_domain_set_limit(controller, SIX_DOMAIN_CHARGE_MEMORY, 0);
+	if (error != 0)
+		goto out;
+	swap_pager_copy(src, dst, 1, 0);
+	pctrie_iter_reset(&srcblks);
+	pctrie_iter_reset(&dstblks);
+	for (i = 0; i < count - 1; i++) {
+		if (swp_pager_meta_lookup(&dstblks, i) !=
+		    (i == count - 2 ? kept : original[i + 1]) ||
+		    swp_pager_meta_lookup(&srcblks, i + 1) != SWAPBLK_NONE) {
+			error = EIO;
+			goto out;
+		}
+		sb = swblk_iter_lookup(&dstblks, i);
+		if (sb == NULL || sb->six_copy != &plan ||
+		    sb->six_memory == NULL ||
+		    six_domain_charge_domain(sb->six_memory) != domain) {
+			error = EIO;
+			goto out;
+		}
+	}
+	if (swp_pager_meta_lookup(&srcblks, 0) != original[0] ||
+	    swap_pager_swapped_pages(src) != 1 ||
+	    swap_pager_swapped_pages(dst) != count - 1 ||
+	    src->resident_page_count != 0 || dst->resident_page_count != 0) {
+		error = EIO;
+		goto out;
+	}
+	six_domain_snapshot(domain, &status);
+	if (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != before ||
+	    status.sds_active_effects != 1) {
+		error = EIO;
+		goto out;
+	}
+	error = 0;
+out:
+	if (locked) {
+		swap_pager_copy_finish(dst, &plan);
+		vm_object_clear_flag(src, OBJ_SPLIT);
+		VM_OBJECT_WUNLOCK(dst);
+		VM_OBJECT_WUNLOCK(src);
+	}
+	if (dst != NULL)
+		vm_object_deallocate(dst);
+	if (src != NULL)
+		vm_object_deallocate(src);
+	/* Destruction returns every reserved physical block before swapoff resumes. */
+	sx_sunlock(&swdev_syscall_lock);
+	restore_error = six_domain_set_limit(controller,
+	    SIX_DOMAIN_CHARGE_MEMORY, limit);
+	if (error == 0)
+		error = restore_error;
+	six_domain_snapshot(domain, &status);
+	if (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != baseline ||
+	    status.sds_active_effects != 0)
+		error = EIO;
+	return (error);
+}
+
+static int
+swp_pager_mts_identity_test(vm_object_t object)
+{
+	struct pctrie_iter blks;
+	struct swap_pager_copy_plan plan;
+	struct swp_mts_io *io;
+	struct swblk *sb;
+	vm_object_t legacy;
+	int error;
+
+	VM_OBJECT_ASSERT_WLOCKED(object);
+	VM_OBJECT_WUNLOCK(object);
+	legacy = vm_object_allocate(OBJT_SWAP, 1);
+	VM_OBJECT_WLOCK(object);
+	VM_OBJECT_WLOCK(legacy);
+	vm_object_set_flag(legacy, OBJ_SIX_MTS);
+	/* Another pager may use the same bit and an unrelated private type. */
+	legacy->un_pager.swp.swp_priv = (void *)(uintptr_t)1;
+	error = 0;
+	if (six_mts_is_object(legacy) ||
+	    six_mts_object_domain(legacy, NULL, NULL) != NULL ||
+	    six_mts_object_compatible(legacy, object) ||
+	    six_mts_page_transfer(legacy, object))
+		error = EIO;
+	if (swp_pager_mts_io_begin(legacy, true, &io) != 0 || io != NULL)
+		error = EIO;
+	swblk_iter_init_only(&blks, legacy);
+	if (swp_pager_mts_meta_prepare(&blks, legacy, 0, &sb) != EINVAL ||
+	    sb != NULL || !swblk_is_empty(legacy))
+		error = EIO;
+	vm_object_set_flag(legacy, OBJ_SPLIT);
+	if (swap_pager_copy_prepare(legacy, object, 0, &plan) != EINVAL ||
+	    plan.head != NULL || plan.effect.sde_active)
+		error = EIO;
+	swap_pager_copy_finish(object, &plan);
+	legacy->un_pager.swp.swp_priv = NULL;
+	vm_object_clear_flag(legacy, OBJ_SIX_MTS | OBJ_SPLIT);
+	VM_OBJECT_WUNLOCK(legacy);
+	VM_OBJECT_WUNLOCK(object);
+	vm_object_deallocate(legacy);
+	VM_OBJECT_WLOCK(object);
+	return (error);
+}
+
+/* No swap I/O: metadata lifetime, reserve denial and I/O guard admission. */
+int
+swap_pager_mts_metadata_test(vm_object_t object,
+    struct six_domain_controller *controller, uint64_t *retainedp)
+{
+	const u_short transitions[] = { OBJ_SPLIT, OBJ_DEAD };
+	struct pctrie_iter blks;
+	struct swap_pager_copy_plan plan;
+	struct six_mts_softc *sc;
+	struct six_domain_status status;
+	struct swp_mts_io *io;
+	struct swblk *sb, *same;
+	uint64_t before, cost, io_cost, limit;
+	u_int i;
+	int error, restore_error;
+
+	VM_OBJECT_ASSERT_WLOCKED(object);
+	*retainedp = 0;
+	if (!six_mts_is_object(object) || object->size == 0 ||
+	    object->resident_page_count != 0 || !swblk_is_empty(object) ||
+	    (object->flags & (OBJ_SPLIT | OBJ_DEAD)) != 0)
+		return (EINVAL);
+	sc = object->un_pager.swp.swp_priv;
+	if (sc == NULL || sc->sm_domain == NULL)
+		return (EINVAL);
+	error = swp_pager_mts_identity_test(object);
+	if (error != 0)
+		return (error);
+	six_domain_snapshot(sc->sm_domain, &status);
+	before = status.sds_used[SIX_DOMAIN_CHARGE_MEMORY];
+	limit = status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY];
+	cost = sizeof(*sb) + pctrie_node_size();
+	io_cost = malloc_size(sizeof(*io));
+	io = NULL;
+	memset(&plan, 0, sizeof(plan));
+	if (before > UINT64_MAX - cost || before > UINT64_MAX - io_cost)
+		return (EOVERFLOW);
+	error = six_domain_set_limit(controller, SIX_DOMAIN_CHARGE_MEMORY, before);
+	if (error != 0)
+		return (error);
+	error = swp_pager_mts_io_begin(object, true, &io);
+	six_domain_snapshot(sc->sm_domain, &status);
+	if (error != EDQUOT || io != NULL ||
+	    status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != before ||
+	    status.sds_active_effects != 0) {
+		error = EIO;
+		goto out;
+	}
+	error = swp_pager_mts_io_begin(object, false, &io);
+	six_domain_snapshot(sc->sm_domain, &status);
+	if (error != EDQUOT || io != NULL ||
+	    status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != before ||
+	    status.sds_active_effects != 0) {
+		error = EIO;
+		goto out;
+	}
+	error = six_domain_set_limit(controller, SIX_DOMAIN_CHARGE_MEMORY,
+	    before + io_cost);
+	if (error != 0)
+		goto out;
+	error = swp_pager_mts_io_begin(object, true, &io);
+	if (error != 0)
+		goto out;
+	six_domain_snapshot(sc->sm_domain, &status);
+	if (io == NULL || status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] !=
+	    before + io_cost || status.sds_active_effects != 1) {
+		error = EIO;
+		goto out;
+	}
+	swp_pager_mts_io_finish(io);
+	io = NULL;
+	six_domain_snapshot(sc->sm_domain, &status);
+	if (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != before ||
+	    status.sds_active_effects != 0) {
+		error = EIO;
+		goto out;
+	}
+	for (i = 0; i < nitems(transitions); i++) {
+		vm_object_set_flag(object, transitions[i]);
+		error = swp_pager_mts_io_begin(object, true, &io);
+		if (error != EBUSY || io != NULL) {
+			error = EIO;
+			goto out;
+		}
+		error = swp_pager_mts_io_begin(object, false, &io);
+		if (error != 0)
+			goto out;
+		six_domain_snapshot(sc->sm_domain, &status);
+		if (io == NULL || status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] !=
+		    before + io_cost || status.sds_active_effects != 1) {
+			error = EIO;
+			goto out;
+		}
+		swp_pager_mts_io_finish(io);
+		io = NULL;
+		vm_object_clear_flag(object, transitions[i]);
+		six_domain_snapshot(sc->sm_domain, &status);
+		if (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != before ||
+		    status.sds_active_effects != 0) {
+			error = EIO;
+			goto out;
+		}
+	}
+	error = six_domain_set_limit(controller, SIX_DOMAIN_CHARGE_MEMORY,
+	    before + cost - 1);
+	if (error != 0)
+		goto out;
+	swblk_iter_init_only(&blks, object);
+	error = swp_pager_mts_meta_prepare(&blks, object, 0, &sb);
+	six_domain_snapshot(sc->sm_domain, &status);
+	if (error != EDQUOT || sb != NULL || !swblk_is_empty(object) ||
+	    status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != before ||
+	    status.sds_active_effects != 0) {
+		error = EIO;
+		goto out;
+	}
+	VM_OBJECT_WUNLOCK(object);
+	error = swap_pager_reserve(object, 0, 1);
+	VM_OBJECT_WLOCK(object);
+	six_domain_snapshot(sc->sm_domain, &status);
+	if (error != -1 || !swblk_is_empty(object) ||
+	    status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != before ||
+	    status.sds_active_effects != 0) {
+		error = EIO;
+		goto out;
+	}
+	error = six_domain_set_limit(controller, SIX_DOMAIN_CHARGE_MEMORY,
+	    before + cost);
+	if (error != 0)
+		goto out;
+	swblk_iter_init_only(&blks, object);
+	error = swp_pager_mts_meta_prepare(&blks, object, 0, &sb);
+	if (error != 0)
+		goto out;
+	six_domain_snapshot(sc->sm_domain, &status);
+	if (sb == NULL || sb->six_memory == NULL ||
+	    !swp_pager_swblk_empty(sb, 0, SWAP_META_PAGES) ||
+	    object->resident_page_count != 0 || six_mts_charged(sc) != 0 ||
+	    status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != before + cost ||
+	    status.sds_active_effects != 0) {
+		error = EIO;
+		goto out;
+	}
+	error = swp_pager_mts_meta_prepare(&blks, object, 0, &same);
+	six_domain_snapshot(sc->sm_domain, &status);
+	if (error == 0 && (same != sb ||
+	    status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != before + cost ||
+	    status.sds_active_effects != 0))
+		error = EIO;
+	if (error != 0)
+		goto out;
+	error = six_domain_effect_enter(sc->sm_domain, sc->sm_generation,
+	    six_domain_policy_epoch(sc->sm_domain), &plan.effect);
+	if (error != 0)
+		goto out;
+	/* Exercise retention only, without inventing physical swap assignments. */
+	plan.head = sb;
+	sb->six_copy = &plan;
+	VM_OBJECT_WUNLOCK(object);
+	VM_OBJECT_WLOCK(object);
+	swap_pager_freespace(object, 0, object->size, NULL);
+	six_domain_snapshot(sc->sm_domain, &status);
+	if (swblk_lookup(object, 0) != sb ||
+	    status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != before + cost ||
+	    status.sds_active_effects != 1) {
+		error = EIO;
+		goto out;
+	}
+	swap_pager_copy_finish(object, &plan);
+	six_domain_snapshot(sc->sm_domain, &status);
+	if (!swblk_is_empty(object) ||
+	    status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != before ||
+	    status.sds_active_effects != 0)
+		error = EIO;
+out:
+	vm_object_clear_flag(object, OBJ_SPLIT | OBJ_DEAD);
+	swp_pager_mts_io_finish(io);
+	swap_pager_copy_finish(object, &plan);
+	swp_pager_meta_free(object, 0, object->size, NULL);
+	six_domain_snapshot(sc->sm_domain, &status);
+	if (!swblk_is_empty(object) ||
+	    status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != before ||
+	    status.sds_active_effects != 0)
+		error = EIO;
+	restore_error = six_domain_set_limit(controller,
+	    SIX_DOMAIN_CHARGE_MEMORY, limit);
+	if (error == 0)
+		error = restore_error;
+	if (error != 0)
+		return (error);
+
+	/* Leave one record for the caller's last-reference destruction check. */
+	error = six_domain_set_limit(controller, SIX_DOMAIN_CHARGE_MEMORY,
+	    before + cost);
+	if (error != 0)
+		return (error);
+	swblk_iter_init_only(&blks, object);
+	error = swp_pager_mts_meta_prepare(&blks, object, 0, &sb);
+	six_domain_snapshot(sc->sm_domain, &status);
+	if (error == 0 && (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] !=
+	    before + cost || status.sds_active_effects != 0))
+		error = EIO;
+	if (error != 0) {
+		swp_pager_meta_free(object, 0, object->size, NULL);
+		(void)six_domain_set_limit(controller, SIX_DOMAIN_CHARGE_MEMORY,
+		    limit);
+		return (error);
+	}
+	*retainedp = cost;
+	return (0);
+}
+#endif
+#endif
+
 /*
  * SWP_PAGER_FREE_EMPTY_SWBLK() - frees if a block is free
  *
@@ -2135,9 +3065,10 @@ static void
 swp_pager_free_empty_swblk(vm_object_t object, struct swblk *sb)
 {
 
-	if (swp_pager_swblk_empty(sb, 0, SWAP_META_PAGES)) {
+	if (!swp_pager_swblk_pinned(sb) &&
+	    swp_pager_swblk_empty(sb, 0, SWAP_META_PAGES)) {
 		swblk_lookup_remove(object, sb);
-		uma_zfree(swblk_zone, sb);
+		swp_pager_swblk_free(sb);
 	}
 }
 
@@ -2173,6 +3104,11 @@ swp_pager_meta_build(struct pctrie_iter *blks, vm_object_t object,
 			sb = uma_zalloc(swblk_zone, M_NOWAIT | (curproc ==
 			    pageproc ? M_USE_RESERVE : 0));
 			if (sb != NULL) {
+#ifdef SIX
+				sb->six_memory = NULL;
+				sb->six_next = NULL;
+				sb->six_copy = NULL;
+#endif
 				sb->p = rounddown(pindex, SWAP_META_PAGES);
 				for (i = 0; i < SWAP_META_PAGES; i++)
 					sb->d[i] = SWAPBLK_NONE;
@@ -2212,7 +3148,7 @@ swp_pager_meta_build(struct pctrie_iter *blks, vm_object_t object,
 				break;
 			}
 			if (nowait_noreplace) {
-				uma_zfree(swblk_zone, sb);
+				swp_pager_swblk_free(sb);
 				return (swapblk);
 			}
 			VM_OBJECT_WUNLOCK(object);
@@ -2228,7 +3164,7 @@ swp_pager_meta_build(struct pctrie_iter *blks, vm_object_t object,
 			VM_OBJECT_WLOCK(object);
 			sb1 = swblk_iter_reinit(blks, object, pindex);
 			if (sb1 != NULL) {
-				uma_zfree(swblk_zone, sb);
+				swp_pager_swblk_free(sb);
 				sb = sb1;
 				goto allocated;
 			}
@@ -2248,9 +3184,10 @@ allocated:
 		 * Free the swblk if we end up with the empty page run.
 		 */
 		if (swapblk == SWAPBLK_NONE &&
+		    !swp_pager_swblk_pinned(sb) &&
 		    swp_pager_swblk_empty(sb, 0, SWAP_META_PAGES)) {
 			swblk_iter_remove(blks);
-			uma_zfree(swblk_zone, sb);
+			swp_pager_swblk_free(sb);
 		}
 	}
 	return (prev_swapblk);
@@ -2309,10 +3246,11 @@ swp_pager_meta_transfer(vm_object_t srcobject, vm_object_t dstobject,
 			}
 			sb->d[i] = SWAPBLK_NONE;
 		}
-		if (swp_pager_swblk_empty(sb, 0, start) &&
+		if (!swp_pager_swblk_pinned(sb) &&
+		    swp_pager_swblk_empty(sb, 0, start) &&
 		    swp_pager_swblk_empty(sb, limit, SWAP_META_PAGES)) {
 			swblk_iter_remove(&srcblks);
-			uma_zfree(swblk_zone, sb);
+			swp_pager_swblk_free(sb);
 		}
 		if (d_mask != 0) {
 			/* Finish block transfer, with the lock released. */
@@ -2378,10 +3316,11 @@ swp_pager_meta_free(vm_object_t object, vm_pindex_t pindex, vm_pindex_t count,
 			}
 			sb->d[i] = SWAPBLK_NONE;
 		}
-		if (swp_pager_swblk_empty(sb, 0, start) &&
+		if (!swp_pager_swblk_pinned(sb) &&
+		    swp_pager_swblk_empty(sb, 0, start) &&
 		    swp_pager_swblk_empty(sb, limit, SWAP_META_PAGES)) {
 			swblk_iter_remove(&blks);
-			uma_zfree(swblk_zone, sb);
+			swp_pager_swblk_free(sb);
 		}
 	}
 	swp_pager_freeswapspace(&range);
@@ -2399,7 +3338,7 @@ swp_pager_meta_free_block(struct swblk *sb, void *rangev)
 		if (sb->d[i] != SWAPBLK_NONE)
 			swp_pager_update_freerange(range, sb->d[i]);
 	}
-	uma_zfree(swblk_zone, sb);
+	swp_pager_swblk_free(sb);
 }
 
 /*
@@ -2844,9 +3783,7 @@ static int
 swapoff_one(struct swdevt *sp, struct ucred *cred, u_int flags)
 {
 	u_long nblks;
-#ifdef MAC
 	int error;
-#endif
 
 	sx_assert(&swdev_syscall_lock, SA_XLOCKED);
 #ifdef MAC
@@ -2879,21 +3816,29 @@ swapoff_one(struct swdevt *sp, struct ucred *cred, u_int flags)
 	 * Prevent further allocations on this device.
 	 */
 	mtx_lock(&sw_dev_mtx);
-	sp->sw_flags |= SW_CLOSING;
-	swap_pager_avail -= blist_fill(sp->sw_blist, 0, nblks);
-	swap_total -= nblks;
+	if ((sp->sw_flags & SW_DRAINING) == 0) {
+		sp->sw_flags |= SW_CLOSING | SW_DRAINING;
+		nswapdev_draining++;
+		swap_pager_avail -= blist_fill(sp->sw_blist, 0, nblks);
+		swap_total -= nblks;
+	}
 	mtx_unlock(&sw_dev_mtx);
 
 	/*
 	 * Page in the contents of the device and close it.
 	 */
-	swap_pager_swapoff(sp);
+	error = swap_pager_swapoff(sp);
+	if (error != 0) {
+		/* Retain backing for unread pages, with new allocations closed. */
+		return (error);
+	}
 
 	sp->sw_close(curthread, sp);
 	mtx_lock(&sw_dev_mtx);
 	sp->sw_id = NULL;
 	TAILQ_REMOVE(&swtailq, sp, sw_list);
 	nswapdev--;
+	nswapdev_draining--;
 	if (nswapdev == 0)
 		swap_pager_full = swap_pager_almost_full = true;
 	if (swdevhd == sp)
@@ -2940,7 +3885,7 @@ swap_pager_status(int *total, int *used)
 
 	*total = swap_total;
 	*used = swap_total - swap_pager_avail -
-	    nswapdev * howmany(BBSIZE, PAGE_SIZE);
+	    (nswapdev - nswapdev_draining) * howmany(BBSIZE, PAGE_SIZE);
 }
 
 int

@@ -509,7 +509,9 @@ exit1(struct thread *td, int rval, int signo)
 		wakeup(q->p_reaper);
 	for (; q != NULL; q = nq) {
 		nq = LIST_NEXT(q, p_sibling);
-		ksi = ksiginfo_alloc(M_WAITOK);
+		ksi = NULL;
+		if (q->p_ksi == NULL || q->p_ksi->ksi_memory == NULL)
+			ksi = ksiginfo_alloc(M_WAITOK);
 		PROC_LOCK(q);
 		q->p_sigparent = SIGCHLD;
 
@@ -523,10 +525,13 @@ exit1(struct thread *td, int rval, int signo)
 				 * of the SIGCHLD signal, similar to
 				 * the _exit() behaviour, by providing
 				 * our ksiginfo.  Ksi is freed by the
-				 * signal delivery.
+				 * signal delivery.  Domain-owned records stay
+				 * with the child until reap and are reused.
 				 */
 				if (q->p_ksi == NULL) {
 					ksi1 = NULL;
+				} else if (q->p_ksi->ksi_memory != NULL) {
+					ksi1 = q->p_ksi;
 				} else {
 					ksiginfo_copy(q->p_ksi, ksi);
 					ksi->ksi_flags |= KSI_INS;
@@ -534,6 +539,8 @@ exit1(struct thread *td, int rval, int signo)
 					ksi = NULL;
 				}
 				PROC_LOCK(q->p_reaper);
+				if (ksi1 == q->p_ksi)
+					sigqueue_take(ksi1);
 				pksignal(q->p_reaper, SIGCHLD, ksi1);
 				PROC_UNLOCK(q->p_reaper);
 			} else if (q->p_pdeathsig > 0) {

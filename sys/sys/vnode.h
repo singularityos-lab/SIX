@@ -94,6 +94,9 @@ enum vgetstate {
 struct cache_fpl;
 struct inotify_watch;
 struct namecache;
+#ifdef SIX
+struct six_domain_charge;
+#endif
 
 struct vpollinfo {
 	struct	mtx vpi_lock;		/* lock to protect below */
@@ -101,6 +104,9 @@ struct vpollinfo {
 	struct	selinfo vpi_selinfo;	/* identity of poller(s) */
 	short	vpi_events;		/* what they are looking for */
 	short	vpi_revents;		/* what has happened */
+#ifdef SIX
+	struct six_domain_charge *vpi_memory;
+#endif
 };
 
 /*
@@ -724,6 +730,8 @@ int	speedup_syncer(void);
 int	vn_vptocnp(struct vnode **vp, char *buf, size_t *buflen);
 int	vn_getcwd(char *buf, char **retbuf, size_t *buflen);
 int	vn_fullpath(struct vnode *vp, char **retbuf, char **freebuf);
+int	vn_fullpath_buf(struct vnode *vp, char *buf, char **retbuf,
+	    size_t *buflen);
 int	vn_fullpath_jail(struct vnode *vp, char **retbuf, char **freebuf);
 int	vn_fullpath_global(struct vnode *vp, char **retbuf, char **freebuf);
 int	vn_fullpath_hardlink(struct vnode *vp, struct vnode *dvp,
@@ -1118,7 +1126,7 @@ void	vput(struct vnode *vp);
 void	vrele(struct vnode *vp);
 void	vref(struct vnode *vp);
 void	vrefact(struct vnode *vp);
-void 	v_addpollinfo(struct vnode *vp);
+int 	v_addpollinfo(struct vnode *vp, struct thread *td);
 static __inline int
 vrefcnt(struct vnode *vp)
 {

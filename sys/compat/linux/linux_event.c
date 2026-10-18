@@ -26,26 +26,33 @@
  * SUCH DAMAGE.
  */
 
+#include "opt_six.h"
+
 #include <sys/param.h>
 #include <sys/callout.h>
 #include <sys/capsicum.h>
 #include <sys/errno.h>
 #include <sys/event.h>
 #include <sys/eventfd.h>
+#include <sys/fcntl.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
 #include <sys/filio.h>
 #include <sys/limits.h>
+#include <sys/linker.h>
 #include <sys/lock.h>
+#include <sys/malloc.h>
 #include <sys/mutex.h>
 #include <sys/poll.h>
 #include <sys/proc.h>
 #include <sys/selinfo.h>
 #include <sys/specialfd.h>
+#include <sys/stat.h>
 #include <sys/sx.h>
 #include <sys/syscallsubr.h>
 #include <sys/timerfd.h>
 #include <sys/timespec.h>
+#include <sys/uio.h>
 #include <sys/user.h>
 
 #ifdef COMPAT_LINUX32
@@ -56,12 +63,157 @@
 #include <machine/../linux/linux_proto.h>
 #endif
 
+#include <machine/atomic.h>
+
+#ifdef SIX
+#include <security/mac_six/mac_six.h>
+#include <security/mac_six/six_domain.h>
+#include <six/six_handle.h>
+#include <six/six_wait.h>
+#endif
+
 #include <compat/linux/linux_emul.h>
 #include <compat/linux/linux_event.h>
 #include <compat/linux/linux_file.h>
+#include <compat/linux/linux_misc.h>
 #include <compat/linux/linux_signal.h>
 #include <compat/linux/linux_time.h>
 #include <compat/linux/linux_util.h>
+
+struct linux_signalfd {
+	volatile uint64_t	mask;
+#ifdef SIX
+	struct six_domain_charge *memory;
+	uint64_t generation;
+	uint64_t policy_epoch;
+#endif
+};
+
+#ifdef SIX
+struct linux_signalfd_admission {
+	struct six_domain *domain;
+	uint64_t generation;
+	uint64_t policy_epoch;
+	struct six_domain_effect effects[2];
+	struct mac_six_effect_guard guards[2];
+};
+
+static int
+linux_signalfd_admission_init(struct ucred *cred, struct proc *p,
+    bool locked, struct linux_signalfd_admission *admission)
+{
+	struct mac_six_subject_token subject;
+	int error;
+
+	bzero(admission, sizeof(*admission));
+	error = mac_six_cred_domain(cred, &admission->domain);
+	if (error != 0)
+		return (error);
+	if (admission->domain != NULL) {
+		error = mac_six_subject_token(cred, &subject);
+		if (error != 0)
+			return (error);
+		admission->generation = subject.mst_domain_generation;
+		admission->policy_epoch = subject.mst_policy_epoch;
+	} else if (locked) {
+		admission->domain = six_handle_domain_borrow_epoch_locked(p,
+		    &admission->generation, &admission->policy_epoch);
+	} else {
+		admission->domain = six_handle_domain_borrow_epoch(p,
+		    &admission->generation, &admission->policy_epoch);
+	}
+	if (admission->domain == NULL && mac_six_cred_is_managed(cred))
+		return (EAUTH);
+	return (0);
+}
+
+static int
+linux_signalfd_admission_resume(struct linux_signalfd *sfd,
+    struct linux_signalfd_admission *admission)
+{
+	struct six_domain *domains[2];
+	uint64_t generations[2], epochs[2];
+	u_int i;
+	int error;
+
+	domains[0] = sfd->memory != NULL ?
+	    six_domain_charge_domain(sfd->memory) : NULL;
+	generations[0] = sfd->generation;
+	epochs[0] = sfd->policy_epoch;
+	domains[1] = admission->domain;
+	generations[1] = admission->generation;
+	epochs[1] = admission->policy_epoch;
+	for (i = 0; i < nitems(domains); i++) {
+		if (domains[i] == NULL)
+			continue;
+		error = six_domain_effect_enter(domains[i], generations[i],
+		    epochs[i], &admission->effects[i]);
+		if (error == 0)
+			error = mac_six_effect_guard_enter(
+			    six_domain_grant_set(domains[i]), generations[i],
+			    epochs[i], &admission->guards[i]);
+		if (error != 0)
+			return (error);
+	}
+	return (0);
+}
+
+static void
+linux_signalfd_admission_pause(struct linux_signalfd_admission *admission)
+{
+	int i;
+
+	for (i = nitems(admission->effects) - 1; i >= 0; i--) {
+		mac_six_effect_guard_exit(&admission->guards[i]);
+		six_domain_effect_exit(&admission->effects[i]);
+	}
+}
+
+static void
+linux_signalfd_admission_exit(struct linux_signalfd_admission *admission)
+{
+
+	linux_signalfd_admission_pause(admission);
+	if (admission->domain != NULL)
+		six_domain_drop(admission->domain);
+}
+#endif
+
+_Static_assert(sizeof(l_sigset_t) == sizeof(uint64_t),
+    "Linux signal descriptor mask size changed");
+
+static fo_rdwr_t	linux_signalfd_read;
+static fo_ioctl_t	linux_signalfd_ioctl;
+static fo_poll_t	linux_signalfd_poll;
+static fo_kqfilter_t	linux_signalfd_kqfilter;
+static fo_stat_t	linux_signalfd_stat;
+static fo_close_t	linux_signalfd_close;
+static fo_fill_kinfo_t	linux_signalfd_fill_kinfo;
+static void	filt_linux_signalfd_detach(struct knote *);
+static int	filt_linux_signalfd_read(struct knote *, long);
+
+static const struct fileops linux_signalfdops = {
+	.fo_read = linux_signalfd_read,
+	.fo_write = invfo_rdwr,
+	.fo_truncate = invfo_truncate,
+	.fo_ioctl = linux_signalfd_ioctl,
+	.fo_poll = linux_signalfd_poll,
+	.fo_kqfilter = linux_signalfd_kqfilter,
+	.fo_stat = linux_signalfd_stat,
+	.fo_close = linux_signalfd_close,
+	.fo_chmod = invfo_chmod,
+	.fo_chown = invfo_chown,
+	.fo_sendfile = invfo_sendfile,
+	.fo_fill_kinfo = linux_signalfd_fill_kinfo,
+	.fo_cmp = file_kcmp_generic,
+	.fo_flags = DFLAG_PASSABLE
+};
+
+static const struct filterops linux_signalfd_rfiltops = {
+	.f_isfd = 1,
+	.f_detach = filt_linux_signalfd_detach,
+	.f_event = filt_linux_signalfd_read,
+};
 
 typedef uint64_t	epoll_udata_t;
 
@@ -607,12 +759,591 @@ linux_eventfd2(struct thread *td, struct linux_eventfd2_args *args)
 	return (kern_specialfd(td, SPECIALFD_EVENTFD, &ae));
 }
 
+static void
+linux_signalfd_mask(struct linux_signalfd *sfd, sigset_t *mask)
+{
+	l_sigset_t lmask;
+	uint64_t bits;
+
+	bits = atomic_load_acq_64(&sfd->mask);
+	memcpy(&lmask, &bits, sizeof(lmask));
+	linux_to_bsd_sigset(&lmask, mask);
+	SIG_CANTMASK(*mask);
+}
+
+static void
+linux_signalfd_info(ksiginfo_t *ksi, struct linux_signalfd_siginfo *ssi)
+{
+	l_siginfo_t lsi;
+	int sig;
+
+	bzero(ssi, sizeof(*ssi));
+	bzero(&lsi, sizeof(lsi));
+	sig = bsd_to_linux_signal(ksi->ksi_signo);
+	siginfo_to_lsiginfo(&ksi->ksi_info, &lsi, sig);
+	ssi->ssi_signo = sig;
+	ssi->ssi_code = lsi.lsi_code;
+	if ((ksi->ksi_flags & KSI_LINUX) != 0)
+		ssi->ssi_errno = ksi->ksi_linux_errno;
+	else if (ksi->ksi_errno > 0 && ksi->ksi_errno <= ELAST)
+		ssi->ssi_errno = -bsd_to_linux_errno(ksi->ksi_errno);
+	switch (ksi->ksi_code) {
+	case SI_TIMER:
+		ssi->ssi_tid = ksi->ksi_timerid;
+		ssi->ssi_overrun = ksi->ksi_overrun;
+		/* FALLTHROUGH */
+	case SI_QUEUE:
+	case SI_ASYNCIO:
+	case SI_MESGQ:
+		ssi->ssi_int = ksi->ksi_value.sival_int;
+		ssi->ssi_ptr = (uintptr_t)ksi->ksi_value.sival_ptr;
+		if (ksi->ksi_code == SI_TIMER || ksi->ksi_code == SI_ASYNCIO)
+			break;
+		/* FALLTHROUGH */
+	case SI_USER:
+	case SI_LWP:
+		ssi->ssi_pid = ksi->ksi_pid;
+		ssi->ssi_uid = ksi->ksi_uid;
+		break;
+	case LINUX_SI_SIGIO:
+		ssi->ssi_band = ksi->ksi_band;
+		ssi->ssi_fd = ksi->ksi_fd;
+		break;
+	default:
+		if ((ksi->ksi_flags & KSI_LINUX) != 0 && ksi->ksi_code < 0) {
+			ssi->ssi_pid = ksi->ksi_pid;
+			ssi->ssi_uid = ksi->ksi_uid;
+			ssi->ssi_int = ksi->ksi_value.sival_int;
+			ssi->ssi_ptr = (uintptr_t)ksi->ksi_value.sival_ptr;
+		} else if (sig == LINUX_SIGCHLD) {
+			ssi->ssi_pid = ksi->ksi_pid;
+			ssi->ssi_uid = ksi->ksi_uid;
+			ssi->ssi_status = lsi.lsi_status;
+			if (ksi->ksi_code == CLD_DUMPED || ksi->ksi_code == CLD_TRAPPED)
+				ssi->ssi_status = bsd_to_linux_signal(ksi->ksi_status);
+			ssi->ssi_utime = ksi->ksi_utime / 1000000 * stclohz +
+			    ksi->ksi_utime % 1000000 * stclohz / 1000000;
+			ssi->ssi_stime = ksi->ksi_stime / 1000000 * stclohz +
+			    ksi->ksi_stime % 1000000 * stclohz / 1000000;
+		} else if (sig == LINUX_SIGPOLL) {
+			ssi->ssi_band = ksi->ksi_band;
+		} else if (sig == LINUX_SIGILL || sig == LINUX_SIGFPE ||
+		    sig == LINUX_SIGSEGV || sig == LINUX_SIGBUS ||
+		    sig == LINUX_SIGTRAP) {
+			ssi->ssi_addr = (uintptr_t)ksi->ksi_addr;
+			ssi->ssi_trapno = ksi->ksi_trapno;
+		}
+		break;
+	}
+}
+
+/* Do not report a partial record when a later readv segment faults. */
+static int
+linux_signalfd_move(struct linux_signalfd_siginfo *ssi, struct uio *uio)
+{
+	struct uio part;
+	struct iovec iov;
+	char *cp;
+	size_t cnt, left;
+	int error, i;
+
+	cp = (char *)ssi;
+	left = sizeof(*ssi);
+	for (i = 0; i < uio->uio_iovcnt && left != 0; i++) {
+		iov = uio->uio_iov[i];
+		if (iov.iov_len == 0)
+			continue;
+		cnt = MIN(iov.iov_len, left);
+		iov.iov_len = cnt;
+		part = *uio;
+		part.uio_iov = &iov;
+		part.uio_iovcnt = 1;
+		part.uio_resid = cnt;
+		error = uiomove(cp, cnt, &part);
+		if (error != 0)
+			return (error);
+		cp += cnt;
+		left -= cnt;
+	}
+	if (left != 0)
+		return (EINVAL);
+	uioadvance(uio, sizeof(*ssi));
+	return (0);
+}
+
+static int
+linux_signalfd_read(struct file *fp, struct uio *uio,
+    struct ucred *active_cred, int flags, struct thread *td)
+{
+	struct linux_signalfd_siginfo ssi;
+	struct linux_signalfd *sfd;
+	struct proc *p;
+	ksiginfo_t ksi;
+	sigset_t mask;
+	int error, records;
+#ifdef SIX
+	struct linux_signalfd_admission admission;
+	struct six_waiter waiter;
+	struct six_wait_link links[6];
+	struct six_domain *domain;
+	int linked;
+	bool bound;
+#endif
+
+	if (uio->uio_resid < sizeof(ssi))
+		return (EINVAL);
+	sfd = fp->f_data;
+	p = td->td_proc;
+	records = 0;
+	error = 0;
+#ifdef SIX
+	error = linux_signalfd_admission_init(active_cred, p, false, &admission);
+	if (error != 0) {
+		linux_signalfd_admission_exit(&admission);
+		return (error);
+	}
+	bound = sfd->memory != NULL || admission.domain != NULL;
+	linked = 0;
+	if (bound) {
+		six_waiter_init(&waiter);
+		six_wait_link(&links[linked++], &waiter, &p->p_sigsel);
+		six_wait_link(&links[linked++], &waiter, sfd);
+		if (sfd->memory != NULL) {
+			domain = six_domain_charge_domain(sfd->memory);
+			six_wait_link(&links[linked++], &waiter, domain);
+			six_wait_link(&links[linked++], &waiter,
+			    six_domain_grant_set(domain));
+		}
+		if (admission.domain != NULL) {
+			six_wait_link(&links[linked++], &waiter, admission.domain);
+			six_wait_link(&links[linked++], &waiter,
+			    six_domain_grant_set(admission.domain));
+		}
+	}
+#endif
+	PROC_LOCK(p);
+	while (uio->uio_resid >= sizeof(ssi)) {
+#ifdef SIX
+		if (bound)
+			six_waiter_prepare(&waiter);
+		error = linux_signalfd_admission_resume(sfd, &admission);
+		if (error != 0)
+			break;
+#endif
+		linux_signalfd_mask(sfd, &mask);
+		if (sigwait_dequeue(td, &mask, &ksi) == 0) {
+#ifdef SIX
+			linux_signalfd_admission_pause(&admission);
+#endif
+			if (records != 0)
+				break;
+			if ((fp->f_flag & FNONBLOCK) != 0) {
+				error = EAGAIN;
+				break;
+			}
+#ifdef SIX
+			if (bound) {
+				PROC_UNLOCK(p);
+				error = six_waiter_sleep(&waiter, 0);
+				PROC_LOCK(p);
+			} else
+#endif
+				error = msleep(&p->p_sigsel, &p->p_mtx,
+				    PPAUSE | PCATCH, "lsigfd", 0);
+			if (error != 0)
+				break;
+			continue;
+		}
+		PROC_UNLOCK(p);
+		linux_signalfd_info(&ksi, &ssi);
+		error = linux_signalfd_move(&ssi, uio);
+#ifdef SIX
+		linux_signalfd_admission_pause(&admission);
+#endif
+		PROC_LOCK(p);
+		if (error != 0)
+			break;
+		records++;
+	}
+	PROC_UNLOCK(p);
+#ifdef SIX
+	if (bound) {
+		while (linked != 0)
+			six_wait_unlink(&links[--linked]);
+		six_waiter_destroy(&waiter);
+	}
+	linux_signalfd_admission_exit(&admission);
+#endif
+	return (records != 0 ? 0 : error);
+}
+
+static int
+linux_signalfd_poll(struct file *fp, int events, struct ucred *active_cred,
+    struct thread *td)
+{
+	sigset_t mask;
+	int revents;
+#ifdef SIX
+	struct linux_signalfd_admission admission;
+	int error;
+#endif
+
+	revents = 0;
+	PROC_LOCK(td->td_proc);
+#ifdef SIX
+	error = linux_signalfd_admission_init(active_cred, td->td_proc, true,
+	    &admission);
+	if (error == 0)
+		error = linux_signalfd_admission_resume(fp->f_data, &admission);
+	if (error != 0) {
+		revents = POLLERR;
+		if (error != EAGAIN && error != EOVERFLOW)
+			revents |= POLLHUP;
+		goto out;
+	}
+#endif
+	linux_signalfd_mask(fp->f_data, &mask);
+	if (sigwait_pending(td, &mask))
+		revents = events & (POLLIN | POLLRDNORM);
+	if (revents == 0 && (events & (POLLIN | POLLRDNORM)) != 0)
+		selrecord(td, &td->td_proc->p_sigsel);
+#ifdef SIX
+out:
+	linux_signalfd_admission_exit(&admission);
+#endif
+	PROC_UNLOCK(td->td_proc);
+	return (revents);
+}
+
+static int
+linux_signalfd_kqfilter(struct file *fp, struct knote *kn)
+{
+	struct proc *p;
+
+	if (kn->kn_filter != EVFILT_READ)
+		return (EINVAL);
+	p = curproc;
+	kn->kn_fop = &linux_signalfd_rfiltops;
+	kn->kn_hook = p;
+	knlist_add(p->p_klist, kn, 0);
+	return (0);
+}
+
+static void
+filt_linux_signalfd_detach(struct knote *kn)
+{
+
+	knlist_remove(kn->kn_knlist, kn, 0);
+}
+
+static int
+filt_linux_signalfd_read(struct knote *kn, long hint)
+{
+	struct proc *p;
+	struct thread *td;
+	sigset_t mask;
+#ifdef SIX
+	struct linux_signalfd_admission admission;
+	int error;
+#endif
+
+	p = kn->kn_hook;
+	if (p == NULL)
+		return (0);
+	PROC_LOCK_ASSERT(p, MA_OWNED);
+	kn->kn_data = 0;
+	if ((hint & NOTE_EXIT) != 0) {
+		kn->kn_hook = NULL;
+		kn->kn_flags |= EV_DROP;
+		return (1);
+	}
+	if (hint != 0 && (hint & NOTE_SIGNAL) == 0)
+		return (0);
+#ifdef SIX
+	error = linux_signalfd_admission_init(p->p_ucred, p, true, &admission);
+	if (error == 0)
+		error = linux_signalfd_admission_resume(kn->kn_ptr.p_fp->f_data,
+		    &admission);
+	if (error != 0) {
+		linux_signalfd_admission_exit(&admission);
+		if (error == EAGAIN || error == EOVERFLOW)
+			return (0);
+		kn->kn_flags |= EV_EOF;
+		kn->kn_fflags = error;
+		return (1);
+	}
+#endif
+	linux_signalfd_mask(kn->kn_ptr.p_fp->f_data, &mask);
+	if (hint == 0) {
+		/* An inherited epoll registration still watches its parent. */
+		if (curproc != p || !sigwait_pending(curthread, &mask))
+			goto notready;
+	} else {
+		/* Wake any waiter, then recheck its own queue during the scan. */
+		FOREACH_THREAD_IN_PROC(p, td) {
+			if (sigwait_pending(td, &mask))
+				break;
+		}
+		if (td == NULL)
+			goto notready;
+	}
+	kn->kn_data = sizeof(struct linux_signalfd_siginfo);
+#ifdef SIX
+	linux_signalfd_admission_exit(&admission);
+#endif
+	return (1);
+notready:
+#ifdef SIX
+	linux_signalfd_admission_exit(&admission);
+#endif
+	return (0);
+}
+
+static int
+linux_signalfd_ioctl(struct file *fp, u_long cmd, void *data,
+    struct ucred *active_cred, struct thread *td)
+{
+
+	return (cmd == FIONBIO ? 0 : ENOTTY);
+}
+
+static int
+linux_signalfd_stat(struct file *fp, struct stat *st,
+    struct ucred *active_cred)
+{
+
+	bzero(st, sizeof(*st));
+	st->st_mode = S_IFIFO;
+	return (0);
+}
+
+static int
+linux_signalfd_fill_kinfo(struct file *fp, struct kinfo_file *kif,
+    struct filedesc *fdp)
+{
+
+	kif->kf_type = KF_TYPE_SIGNALFD;
+	return (0);
+}
+
+static int
+linux_signalfd_close(struct file *fp, struct thread *td)
+{
+	struct linux_signalfd *sfd;
+#ifdef SIX
+	struct six_domain_charge *memory;
+#endif
+
+	sfd = fp->f_data;
+#ifdef SIX
+	memory = sfd->memory;
+#endif
+	free(sfd, M_LINUX);
+#ifdef SIX
+	six_domain_charge_release(memory);
+#endif
+	return (0);
+}
+
+static int
+linux_signalfd_common(struct thread *td, int fd, l_sigset_t *mask,
+    l_size_t sigsetsize, int flags)
+{
+	struct linux_signalfd *sfd;
+	struct file *fp;
+	l_sigset_t lmask;
+	uint64_t bits;
+#ifdef SIX
+	struct six_domain *domain;
+	struct six_domain_charge *memory, *file_memory;
+	struct six_domain_effect effect;
+	struct mac_six_effect_guard guard = { 0 };
+	struct mac_six_subject_token subject;
+	uint64_t generation, policy_epoch;
+	struct linux_signalfd_admission admission;
+#endif
+	int error, fflags;
+
+	if (sigsetsize != sizeof(lmask) ||
+	    (flags & ~(LINUX_SFD_CLOEXEC | LINUX_SFD_NONBLOCK)) != 0)
+		return (EINVAL);
+	error = copyin(mask, &lmask, sizeof(lmask));
+	if (error != 0)
+		return (error);
+	memcpy(&bits, &lmask, sizeof(bits));
+	if (fd != -1) {
+		error = fget(td, fd, &cap_read_rights, &fp);
+		if (error != 0)
+			return (error);
+		if (fp->f_type != DTYPE_SIGNALFD) {
+			fdrop(fp, td);
+			return (EINVAL);
+		}
+		sfd = fp->f_data;
+#ifdef SIX
+		error = linux_signalfd_admission_init(td->td_ucred, td->td_proc,
+		    false, &admission);
+		if (error == 0)
+			error = linux_signalfd_admission_resume(sfd, &admission);
+		if (error != 0) {
+			linux_signalfd_admission_exit(&admission);
+			fdrop(fp, td);
+			return (error);
+		}
+#endif
+		PROC_LOCK(td->td_proc);
+		atomic_store_rel_64(&sfd->mask, bits);
+		sigwait_notify(td->td_proc);
+		PROC_UNLOCK(td->td_proc);
+#ifdef SIX
+		six_wait_notify(sfd);
+		sigwait_six_notify();
+		linux_signalfd_admission_exit(&admission);
+#endif
+		fdrop(fp, td);
+		td->td_retval[0] = fd;
+		return (0);
+	}
+#ifdef SIX
+	memory = NULL;
+	file_memory = NULL;
+	bzero(&effect, sizeof(effect));
+	error = mac_six_cred_domain(td->td_ucred, &domain);
+	if (error != 0)
+		return (error);
+	if (domain != NULL) {
+		error = mac_six_subject_token(td->td_ucred, &subject);
+		if (error != 0)
+			goto out;
+		generation = subject.mst_domain_generation;
+		policy_epoch = subject.mst_policy_epoch;
+	} else {
+		domain = six_handle_domain_borrow_epoch(td->td_proc, &generation,
+		    &policy_epoch);
+	}
+	if (mac_six_cred_is_managed(td->td_ucred) && domain == NULL)
+		return (EACCES);
+	if (domain != NULL) {
+		error = six_domain_effect_enter(domain, generation, policy_epoch,
+		    &effect);
+		if (error == 0)
+			error = mac_six_effect_guard_enter(six_domain_grant_set(domain),
+			    generation, policy_epoch, &guard);
+		if (error != 0)
+			goto out;
+		error = six_domain_charge_try_acquire(domain,
+		    SIX_DOMAIN_CHARGE_MEMORY, malloc_size(sizeof(*sfd)),
+		    generation, &memory);
+		if (error != 0)
+			goto out;
+		error = six_domain_charge_try_acquire(domain,
+		    SIX_DOMAIN_CHARGE_MEMORY, sizeof(*fp), generation,
+		    &file_memory);
+		if (error != 0) {
+			six_domain_charge_release(memory);
+			goto out;
+		}
+	}
+#endif
+	sfd = malloc(sizeof(*sfd), M_LINUX, M_NOWAIT | M_ZERO);
+	if (sfd == NULL) {
+		error = ENOMEM;
+#ifdef SIX
+		six_domain_charge_release(memory);
+		six_domain_charge_release(file_memory);
+		goto out;
+#else
+		return (error);
+#endif
+	}
+	atomic_store_rel_64(&sfd->mask, bits);
+#ifdef SIX
+	sfd->memory = memory;
+	sfd->generation = effect.sde_generation;
+	sfd->policy_epoch = effect.sde_policy_epoch;
+#endif
+	/* Domain admission must not wait on global file-zone pressure. */
+#ifdef SIX
+	if (domain != NULL)
+		error = falloc_noinstall_nowait(td, &fp);
+	else
+#endif
+		error = falloc_noinstall(td, &fp);
+	if (error != 0) {
+		free(sfd, M_LINUX);
+#ifdef SIX
+		six_domain_charge_release(memory);
+		six_domain_charge_release(file_memory);
+		goto out;
+#else
+		return (error);
+#endif
+	}
+	fflags = FREAD;
+	if ((flags & LINUX_SFD_NONBLOCK) != 0)
+		fflags |= FNONBLOCK;
+	finit(fp, fflags, DTYPE_SIGNALFD, sfd, &linux_signalfdops);
+#ifdef SIX
+	fp->f_six_memory = file_memory;
+#endif
+#ifdef KLD_MODULE
+#if defined(COMPAT_LINUX32) || defined(__i386__)
+	error = linker_reference_module("linux", NULL, &fp->f_ops_owner);
+#elif defined(__aarch64__)
+	error = linker_reference_module("linux64elf", NULL, &fp->f_ops_owner);
+#else
+	error = linker_reference_module("linux64", NULL, &fp->f_ops_owner);
+#endif
+	if (error != 0) {
+		fdrop(fp, td);
+#ifdef SIX
+		goto out;
+#else
+		return (error);
+#endif
+	}
+#endif
+	error = finstall(td, fp, &fd,
+	    (flags & LINUX_SFD_CLOEXEC) != 0 ? O_CLOEXEC : 0, NULL);
+	fdrop(fp, td);
+	if (error == 0)
+		td->td_retval[0] = fd;
+#ifdef SIX
+out:
+	mac_six_effect_guard_exit(&guard);
+	six_domain_effect_exit(&effect);
+	if (domain != NULL)
+		six_domain_drop(domain);
+#endif
+	return (error);
+}
+
+#ifdef LINUX_LEGACY_SYSCALLS
+int
+linux_signalfd(struct thread *td, struct linux_signalfd_args *args)
+{
+
+	return (linux_signalfd_common(td, args->fd, args->mask,
+	    args->sigsetsize, 0));
+}
+#endif
+
+int
+linux_signalfd4(struct thread *td, struct linux_signalfd4_args *args)
+{
+
+	return (linux_signalfd_common(td, args->fd, args->mask,
+	    args->sigsetsize, args->flags));
+}
+
 int
 linux_timerfd_create(struct thread *td, struct linux_timerfd_create_args *args)
 {
 	clockid_t clockid;
 	int error, flags;
 
+	if ((args->flags & ~(LINUX_TFD_CLOEXEC | LINUX_TFD_NONBLOCK)) != 0)
+		return (EINVAL);
 	error = linux_to_native_clockid(&clockid, args->clockid);
 	if (error != 0)
 		return (error);

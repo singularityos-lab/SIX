@@ -67,7 +67,8 @@ require(desc, "sdd_flags != SIX_DEVELOPER_UNCONFINED", "sdd_uid == 0",
         "SIX_PERSONALITY_BSD", "SIX_PERSONALITY_LINUX")
 create = function("sys_six_developer_ticket_create")
 require(create, "SIX_OBJECT_DEVELOPER_IMAGE", "six_domain_create(",
-        "mac_six_grant_set_alloc(1, table->sht_policy_epoch)", "six_identity_id()",
+        "mac_six_grant_set_alloc_owned(table->sht_domain_control,",
+        "six_identity_id()",
         "SIX_OBJECT_DEVELOPER_TICKET", "p_six_handles != table",
         "LIST_INSERT_HEAD", "six_launch_domain_free(launch)")
 mark = function("six_developer_ticket_mark")

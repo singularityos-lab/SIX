@@ -67,12 +67,14 @@ typedef void pgo_getvp_t(vm_object_t object, struct vnode **vpp,
 typedef void pgo_freespace_t(vm_object_t object, vm_pindex_t start,
     vm_size_t size);
 /*
- * Runs with the object write-locked after radix insertion but before resident
- * publication.  It must not wait for memory.  FALSE rolls the radix insertion
- * back.
+ * Runs with the object write-locked before resident publication.  Fresh page
+ * insertion admits before radix allocation; rename may already have a staged
+ * destination radix entry.  It must not wait for memory.  A successful admission
+ * ends in page_inserted or page_insert_abort; FALSE leaves no reservation.
  */
 typedef boolean_t pgo_page_insert_pre_t(vm_object_t object,
     vm_pindex_t pindex);
+typedef void pgo_page_insert_abort_t(vm_object_t object, vm_pindex_t pindex);
 typedef void pgo_page_inserted_t(vm_object_t object, vm_page_t m);
 typedef void pgo_page_removed_t(vm_object_t object, vm_page_t m);
 typedef boolean_t pgo_can_alloc_page_t(vm_object_t object, vm_pindex_t pindex);
@@ -95,6 +97,7 @@ struct pagerops {
 	pgo_getvp_t		*pgo_getvp;
 	pgo_freespace_t		*pgo_freespace;
 	pgo_page_insert_pre_t	*pgo_page_insert_pre;
+	pgo_page_insert_abort_t	*pgo_page_insert_abort;
 	pgo_page_inserted_t	*pgo_page_inserted;
 	pgo_page_removed_t	*pgo_page_removed;
 	pgo_can_alloc_page_t	*pgo_can_alloc_page;
@@ -267,6 +270,16 @@ vm_pager_page_insert_pre(vm_object_t object, vm_pindex_t pindex)
 
 	method = pagertab[object->type]->pgo_page_insert_pre;
 	return (method != NULL ? method(object, pindex) : TRUE);
+}
+
+static __inline void
+vm_pager_page_insert_abort(vm_object_t object, vm_pindex_t pindex)
+{
+	pgo_page_insert_abort_t *method;
+
+	method = pagertab[object->type]->pgo_page_insert_abort;
+	if (method != NULL)
+		method(object, pindex);
 }
 
 static __inline void

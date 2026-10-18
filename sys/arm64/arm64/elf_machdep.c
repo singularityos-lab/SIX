@@ -448,6 +448,7 @@ arm64_exec_protect(struct image_params *imgp, int flags __unused)
 {
 	const Elf_Ehdr *hdr;
 	const Elf_Phdr *phdr;
+	vm_map_t map;
 	vm_offset_t sva, eva;
 	int i;
 	bool found;
@@ -471,12 +472,16 @@ arm64_exec_protect(struct image_params *imgp, int flags __unused)
 	if (!found)
 		return;
 
+	map = &imgp->proc->p_vmspace->vm_map;
+	vm_map_lock(map);
+	vm_map_wait_busy(map);
 	for (i = 0; i < hdr->e_phnum; i++) {
 		if (phdr[i].p_type != PT_LOAD || phdr[i].p_memsz == 0)
 			continue;
 
 		sva = phdr[i].p_vaddr + imgp->et_dyn_addr;
 		eva = sva + phdr[i].p_memsz;
-		pmap_bti_set(vmspace_pmap(imgp->proc->p_vmspace), sva, eva);
+		pmap_bti_set(map->pmap, sva, eva);
 	}
+	vm_map_unlock(map);
 }

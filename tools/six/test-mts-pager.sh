@@ -37,7 +37,7 @@ build=$root/tools/six/build-mts-pager-tests.sh
 coverage=$root/tools/six/check-mts-lock-coverage.py
 reservation=$root/tools/six/check-mts-reservation.py
 
-expected='SIX_MTS_PAGER_OK checks=101 p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 p2c=1 p2d=1 p2e=1 p2f=1 '
+expected='SIX_MTS_PAGER_OK checks=148 p1a=1 p1b=1 p1c=1 p2a=1 p2b=1 p2c=1 p2d=1 p2e=1 p2f=1 p2g=1 p2h=1 p2i=1 '
 expected="${expected}p3a=1 p3b=1 p4a=1 p4b=1 p4c=1 leaked=0"
 
 run_env()
@@ -164,17 +164,23 @@ import pathlib, sys
 src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
 old = """\tmtx_lock(&sc->sm_lock);
 \tmtx_assert(&sc->sm_lock, MA_OWNED);
-\tSLIST_INSERT_HEAD(&sc->sm_charges, node, scn_link);
 \tsc->sm_charged += PAGE_SIZE;
-\tif (reserve)
+\tif (reserve) {
+\t\tSLIST_INSERT_HEAD(&sc->sm_pending, node, scn_link);
 \t\tsc->sm_reserved++;
+\t} else {
+\t\tSLIST_INSERT_HEAD(&sc->sm_charges, node, scn_link);
+\t}
 \tmtx_unlock(&sc->sm_lock);
 """
 new = """\tmtx_assert(&sc->sm_lock, MA_OWNED);
-\tSLIST_INSERT_HEAD(&sc->sm_charges, node, scn_link);
 \tsc->sm_charged += PAGE_SIZE;
-\tif (reserve)
+\tif (reserve) {
+\t\tSLIST_INSERT_HEAD(&sc->sm_pending, node, scn_link);
 \t\tsc->sm_reserved++;
+\t} else {
+\t\tSLIST_INSERT_HEAD(&sc->sm_charges, node, scn_link);
+\t}
 """
 if src.count(old) != 1:
     raise SystemExit("P1-N1 anchor count != 1")
@@ -192,21 +198,9 @@ src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
 old = """\t\tmtx_lock(&sc->sm_lock);
 \t\tmtx_assert(&sc->sm_lock, MA_OWNED);
 \t\tnode = SLIST_FIRST(&sc->sm_charges);
-\t\tif (node == NULL) {
-\t\t\tmtx_unlock(&sc->sm_lock);
-\t\t\tbreak;
-\t\t}
-\t\tSLIST_REMOVE_HEAD(&sc->sm_charges, scn_link);
-\t\tsc->sm_charged -= PAGE_SIZE;
-\t\tmtx_unlock(&sc->sm_lock);
 """
 new = """\t\tmtx_assert(&sc->sm_lock, MA_OWNED);
 \t\tnode = SLIST_FIRST(&sc->sm_charges);
-\t\tif (node == NULL) {
-\t\t\tbreak;
-\t\t}
-\t\tSLIST_REMOVE_HEAD(&sc->sm_charges, scn_link);
-\t\tsc->sm_charged -= PAGE_SIZE;
 """
 if src.count(old) != 1:
     raise SystemExit("P1-N2 anchor count != 1")
@@ -262,7 +256,7 @@ import pathlib, sys
 src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
 old = """\tif (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] >
 \t    status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY] ||
-\t    PAGE_SIZE > status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY] -
+\t    charge_size > status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY] -
 \t    status.sds_used[SIX_DOMAIN_CHARGE_MEMORY])
 \t\treturn (FALSE);
 """
@@ -278,13 +272,86 @@ mutant=$work/p2-n2.c
 python3 -B - "$pager" "$mutant" <<'PY'
 import pathlib, sys
 src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
-old = "\t    PAGE_SIZE > status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY] -\n"
-new = "\t    PAGE_SIZE >= status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY] -\n"
+old = "\t    charge_size > status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY] -\n"
+new = "\t    charge_size >= status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY] -\n"
 if src.count(old) != 1:
     raise SystemExit("P2-N2 anchor count != 1")
 pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")
 PY
 gate_mutant p2-n2 "$mutant" 0 SIX_MTS_CHECK_FAIL
+
+# P2-N4: omit list-node metadata from the resident-page reservation.
+mutant=$work/p2-n4.c
+python3 -B - "$pager" "$mutant" <<'PY'
+import pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+old = "\treturn (PAGE_SIZE + malloc_size(sizeof(struct six_mts_charge_node)) +\n\t    pctrie_node_size());\n"
+new = "\treturn (PAGE_SIZE);\n"
+if src.count(old) != 1:
+    raise SystemExit("P2-N4 anchor count != 1")
+pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")
+PY
+gate_mutant p2-n4 "$mutant" 0 SIX_MTS_CHECK_FAIL
+
+# P2-N10: omit the live radix-node reserve without changing the page/list cost.
+mutant=$work/p2-radix-cost.c
+python3 -B - "$pager" "$mutant" <<'PY'
+import pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+old = "\t    pctrie_node_size());\n"
+new = "\t    0);\n"
+if src.count(old) != 1:
+    raise SystemExit("P2 radix cost anchor count != 1")
+pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")
+PY
+gate_mutant p2-radix-cost "$mutant" 0 'P2g: admission includes a live radix-node reserve'
+
+# P2-N7: retire the effect before the VM publishes the admitted page.
+mutant=$work/p2-publication.c
+python3 -B - "$pager" "$mutant" <<'PY'
+import pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+old = "\tif (reserve)\n\t\tnode->scn_effect = effect;\n"
+new = "\tsix_domain_effect_exit(&effect);\n"
+if src.count(old) != 1:
+    raise SystemExit("P2 publication effect anchor count != 1")
+pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")
+PY
+gate_mutant p2-publication "$mutant" 0 'P2h: unpublished page retains one domain effect'
+
+# P2-N8: discard a cancelled node without refunding its charge or guard.
+mutant=$work/p2-abort.c
+python3 -B - "$pager" "$mutant" <<'PY'
+import pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+old = """\tsc->sm_reserved--;
+\tsc->sm_charged -= PAGE_SIZE;
+\tmtx_unlock(&sc->sm_lock);
+\tsix_mts_charge_node_free(node);
+"""
+new = old.replace("\tsix_mts_charge_node_free(node);\n", "\t(void)node;\n")
+if src.count(old) != 1:
+    raise SystemExit("P2 abort refund anchor count != 1")
+pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")
+PY
+gate_mutant p2-abort "$mutant" 0 'P2i: abort refunds quota and retires its guard'
+
+# P2-N9: remove cancellation's leaf mutex; retain the ownership assertion.
+mutant=$work/p2-abort-lock.c
+python3 -B - "$pager" "$mutant" <<'PY'
+import pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="ascii")
+old = """\tmtx_lock(&sc->sm_lock);
+\tmtx_assert(&sc->sm_lock, MA_OWNED);
+\tnode = SLIST_FIRST(&sc->sm_pending);
+"""
+new = old.replace("\tmtx_lock(&sc->sm_lock);\n", "")
+if src.count(old) != 1:
+    raise SystemExit("P2 abort lock anchor count != 1")
+pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")
+PY
+gate_mutant p2-abort-lock "$mutant" 0 SIX_MTS_CHECK_FAIL
+gate_mutant p2-abort-lock "$mutant" 2 SIX_MTS_CHECK_FAIL
 
 # P2-N3: wrongly exempt swap-backed pages from resident reservations.
 mutant=$work/p2-n3.c

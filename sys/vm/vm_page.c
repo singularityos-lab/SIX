@@ -176,6 +176,11 @@ SYSCTL_PROC(_vm, OID_AUTO, page_blacklist, CTLTYPE_STRING | CTLFLAG_RD |
     CTLFLAG_MPSAFE, NULL, 0, sysctl_vm_page_blacklist, "A", "Blacklist pages");
 
 static uma_zone_t fakepg_zone;
+static vm_page_t vm_page_alloc_domain_iter_impl(vm_object_t, vm_pindex_t,
+    int, int, struct pctrie_iter *, int *);
+static vm_page_t vm_page_alloc_contig_domain_impl(vm_object_t, vm_pindex_t,
+    int, int, u_long, vm_paddr_t, vm_paddr_t, u_long, vm_paddr_t,
+    vm_memattr_t, int *);
 
 static void vm_page_alloc_check(vm_page_t m);
 static vm_page_t vm_page_alloc_nofree_domain(int domain, int req);
@@ -1506,6 +1511,8 @@ vm_page_insert_lookup(vm_page_t m, vm_object_t object, vm_pindex_t pindex,
 	VM_OBJECT_ASSERT_WLOCKED(object);
 	KASSERT(m->object == NULL,
 	    ("vm_page_insert: page %p already inserted", m));
+	if (__predict_false(!vm_pager_page_insert_pre(object, pindex)))
+		return (EDQUOT);
 
 	/*
 	 * Record the object/offset pair in this page.
@@ -1525,17 +1532,8 @@ vm_page_insert_lookup(vm_page_t m, vm_object_t object, vm_pindex_t pindex,
 		m->object = NULL;
 		m->pindex = 0;
 		m->ref_count &= ~VPRC_OBJREF;
-		return (1);
-	}
-	if (__predict_false(!vm_pager_page_insert_pre(object, pindex))) {
-		if (iter)
-			vm_radix_iter_remove(pages);
-		else
-			(void)vm_radix_remove(&object->rtree, pindex);
-		m->object = NULL;
-		m->pindex = 0;
-		m->ref_count &= ~VPRC_OBJREF;
-		return (1);
+		vm_pager_page_insert_abort(object, pindex);
+		return (ENOMEM);
 	}
 
 	vm_page_insert_radixdone(m, object);
@@ -1548,7 +1546,8 @@ vm_page_insert_lookup(vm_page_t m, vm_object_t object, vm_pindex_t pindex,
  *
  *	Inserts the given mem entry into the object and object list.
  *
- *	The object must be locked.
+ *	The object must be locked.  ENOMEM means radix allocation failed;
+ *	EDQUOT means the pager refused its reservation.
  */
 int
 vm_page_insert(vm_page_t m, vm_object_t object, vm_pindex_t pindex)
@@ -1561,7 +1560,8 @@ vm_page_insert(vm_page_t m, vm_object_t object, vm_pindex_t pindex)
  *
  *	Tries to insert the page "m" into the specified object at offset
  *	"pindex" using the iterator "pages".  Returns 0 if the insertion was
- *	successful.
+ *	successful, ENOMEM on radix allocation failure, or EDQUOT on pager
+ *	reservation refusal.
  *
  *	The object must be locked.
  */
@@ -2046,17 +2046,28 @@ vm_page_t
 vm_page_alloc_iter(vm_object_t object, vm_pindex_t pindex, int req,
     struct pctrie_iter *pages)
 {
+	int error;
+
+	return (vm_page_alloc_iter_err(object, pindex, req, pages, &error));
+}
+
+/* EDQUOT identifies pager denial; ENOMEM retains the global-pressure path. */
+vm_page_t
+vm_page_alloc_iter_err(vm_object_t object, vm_pindex_t pindex, int req,
+    struct pctrie_iter *pages, int *errorp)
+{
 	struct vm_domainset_iter di;
 	vm_page_t m;
 	int domain;
 
+	*errorp = ENOMEM;
 	if (vm_domainset_iter_page_init(&di, object, pindex, &domain, &req) != 0)
 		return (NULL);
 
 	do {
-		m = vm_page_alloc_domain_iter(object, pindex, domain, req,
-		    pages);
-		if (m != NULL)
+		m = vm_page_alloc_domain_iter_impl(object, pindex, domain, req,
+		    pages, errorp);
+		if (m != NULL || *errorp == EDQUOT)
 			break;
 	} while (vm_domainset_iter_page(&di, object, &domain, pages) == 0);
 
@@ -2120,9 +2131,19 @@ vm_page_t
 vm_page_alloc_domain_iter(vm_object_t object, vm_pindex_t pindex, int domain,
     int req, struct pctrie_iter *pages)
 {
+	int error;
+
+	return (vm_page_alloc_domain_iter_impl(object, pindex, domain, req, pages,
+	    &error));
+}
+
+static vm_page_t
+vm_page_alloc_domain_iter_impl(vm_object_t object, vm_pindex_t pindex,
+    int domain, int req, struct pctrie_iter *pages, int *errorp)
+{
 	struct vm_domain *vmd;
 	vm_page_t m;
-	int flags;
+	int error, flags;
 
 #define	VM_ALLOC_COMMON	(VM_ALLOC_CLASS_MASK | VM_ALLOC_NODUMP |	\
 			 VM_ALLOC_NOWAIT | VM_ALLOC_WAITFAIL |		\
@@ -2139,8 +2160,11 @@ vm_page_alloc_domain_iter(vm_object_t object, vm_pindex_t pindex, int domain,
 
 	flags = 0;
 	m = NULL;
-	if (!vm_pager_can_alloc_page(object, pindex))
+	*errorp = ENOMEM;
+	if (!vm_pager_can_alloc_page(object, pindex)) {
+		*errorp = EDQUOT;
 		return (NULL);
+	}
 #if VM_NRESERVLEVEL > 0
 again:
 #endif
@@ -2224,7 +2248,9 @@ found:
 	}
 	m->a.act_count = 0;
 
-	if (vm_page_iter_insert(m, object, pindex, pages)) {
+	error = vm_page_iter_insert(m, object, pindex, pages);
+	if (error != 0) {
+		*errorp = error;
 		if (req & VM_ALLOC_WIRED) {
 			vm_wire_sub(1);
 			m->ref_count = 0;
@@ -2234,7 +2260,7 @@ found:
 		m->busy_lock = VPB_UNBUSIED;
 		/* Don't change PG_ZERO. */
 		vm_page_free_toq(m);
-		if (req & VM_ALLOC_WAITFAIL) {
+		if ((req & VM_ALLOC_WAITFAIL) != 0 && error == ENOMEM) {
 			VM_OBJECT_WUNLOCK(object);
 			vm_radix_wait();
 			pctrie_iter_reset(pages);
@@ -2248,6 +2274,7 @@ found:
 	    (object->flags & OBJ_FICTITIOUS) == 0)
 		pmap_page_set_memattr(m, object->memattr);
 
+	*errorp = 0;
 	return (m);
 }
 
@@ -2299,8 +2326,7 @@ vm_page_alloc_contig(vm_object_t object, vm_pindex_t pindex, int req,
 	struct vm_domainset_iter di;
 	vm_page_t bounds[2];
 	vm_page_t m;
-	int domain;
-	int start_segind;
+	int domain, error, start_segind;
 
 	start_segind = -1;
 
@@ -2308,9 +2334,9 @@ vm_page_alloc_contig(vm_object_t object, vm_pindex_t pindex, int req,
 		return (NULL);
 
 	do {
-		m = vm_page_alloc_contig_domain(object, pindex, domain, req,
-		    npages, low, high, alignment, boundary, memattr);
-		if (m != NULL)
+		m = vm_page_alloc_contig_domain_impl(object, pindex, domain, req,
+		    npages, low, high, alignment, boundary, memattr, &error);
+		if (m != NULL || error == EDQUOT)
 			break;
 		if (start_segind == -1)
 			start_segind = vm_phys_lookup_segind(low);
@@ -2366,9 +2392,21 @@ vm_page_alloc_contig_domain(vm_object_t object, vm_pindex_t pindex, int domain,
     int req, u_long npages, vm_paddr_t low, vm_paddr_t high, u_long alignment,
     vm_paddr_t boundary, vm_memattr_t memattr)
 {
+	int error;
+
+	return (vm_page_alloc_contig_domain_impl(object, pindex, domain, req,
+	    npages, low, high, alignment, boundary, memattr, &error));
+}
+
+static vm_page_t
+vm_page_alloc_contig_domain_impl(vm_object_t object, vm_pindex_t pindex,
+    int domain, int req, u_long npages, vm_paddr_t low, vm_paddr_t high,
+    u_long alignment, vm_paddr_t boundary, vm_memattr_t memattr, int *errorp)
+{
 	struct pctrie_iter pages;
 	vm_page_t m, m_ret, mpred;
-	u_int busy_lock, flags, oflags;
+	u_int flags, oflags;
+	int error;
 
 #define	VPAC_FLAGS	(VM_ALLOC_COMMON | VM_ALLOC_COUNT_MASK |	\
 			 VM_ALLOC_NOBUSY | VM_ALLOC_NORECLAIM |		\
@@ -2383,6 +2421,11 @@ vm_page_alloc_contig_domain(vm_object_t object, vm_pindex_t pindex, int domain,
 	    ("vm_page_alloc_contig: object %p has fictitious pages",
 	    object));
 	KASSERT(npages > 0, ("vm_page_alloc_contig: npages is zero"));
+	*errorp = ENOMEM;
+	if (!vm_pager_can_alloc_page(object, pindex)) {
+		*errorp = EDQUOT;
+		return (NULL);
+	}
 
 	vm_page_iter_init(&pages, object);
 	m_ret = NULL;
@@ -2411,12 +2454,6 @@ vm_page_alloc_contig_domain(vm_object_t object, vm_pindex_t pindex, int domain,
 	if ((req & VM_ALLOC_NODUMP) != 0)
 		flags |= PG_NODUMP;
 	oflags = (object->flags & OBJ_UNMANAGED) != 0 ? VPO_UNMANAGED : 0;
-	if ((req & (VM_ALLOC_NOBUSY | VM_ALLOC_SBUSY)) == 0)
-		busy_lock = VPB_CURTHREAD_EXCLUSIVE;
-	else if ((req & VM_ALLOC_SBUSY) != 0)
-		busy_lock = VPB_SHARERS_WORD(1);
-	else
-		busy_lock = VPB_UNBUSIED;
 	if ((req & VM_ALLOC_WIRED) != 0)
 		vm_wire_add(npages);
 	if (object->memattr != VM_MEMATTR_DEFAULT &&
@@ -2427,18 +2464,24 @@ vm_page_alloc_contig_domain(vm_object_t object, vm_pindex_t pindex, int domain,
 		vm_page_alloc_check(m);
 		m->a.flags = 0;
 		m->flags = (m->flags | PG_NODUMP) & flags;
-		m->busy_lock = busy_lock;
+		m->busy_lock = VPB_CURTHREAD_EXCLUSIVE;
 		if ((req & VM_ALLOC_WIRED) != 0)
 			m->ref_count = 1;
 		m->a.act_count = 0;
 		m->oflags = oflags;
 		m->pool = VM_FREEPOOL_DEFAULT;
-		if (vm_page_iter_insert(m, object, pindex, &pages)) {
-			if ((req & VM_ALLOC_WIRED) != 0)
-				vm_wire_sub(npages);
+		error = vm_page_iter_insert(m, object, pindex, &pages);
+		if (error != 0) {
+			*errorp = error;
 			KASSERT(m->object == NULL,
 			    ("page %p has object", m));
 			mpred = m;
+			/* Roll back the inserted prefix before returning any pages. */
+			for (m = m_ret; m < mpred; m++)
+				(void)vm_page_remove_xbusy(m);
+			pctrie_iter_reset(&pages);
+			if ((req & VM_ALLOC_WIRED) != 0)
+				vm_wire_sub(npages);
 			for (m = m_ret; m < &m_ret[npages]; m++) {
 				if (m <= mpred &&
 				    (req & VM_ALLOC_WIRED) != 0)
@@ -2448,7 +2491,7 @@ vm_page_alloc_contig_domain(vm_object_t object, vm_pindex_t pindex, int domain,
 				/* Don't change PG_ZERO. */
 				vm_page_free_toq(m);
 			}
-			if (req & VM_ALLOC_WAITFAIL) {
+			if ((req & VM_ALLOC_WAITFAIL) != 0 && error == ENOMEM) {
 				VM_OBJECT_WUNLOCK(object);
 				vm_radix_wait();
 				VM_OBJECT_WLOCK(object);
@@ -2459,6 +2502,14 @@ vm_page_alloc_contig_domain(vm_object_t object, vm_pindex_t pindex, int domain,
 			pmap_page_set_memattr(m, memattr);
 		pindex++;
 	}
+	/* Keep the batch exclusively busy until every insertion has succeeded. */
+	for (m = m_ret; m < &m_ret[npages]; m++) {
+		if ((req & VM_ALLOC_SBUSY) != 0)
+			vm_page_busy_downgrade(m);
+		else if ((req & VM_ALLOC_NOBUSY) != 0)
+			vm_page_xunbusy(m);
+	}
+	*errorp = 0;
 	return (m_ret);
 }
 
@@ -4823,6 +4874,7 @@ vm_page_grab_iter(vm_object_t object, vm_pindex_t pindex, int allocflags,
     struct pctrie_iter *pages)
 {
 	vm_page_t m;
+	int error;
 	bool found;
 
 	VM_OBJECT_ASSERT_WLOCKED(object);
@@ -4835,15 +4887,15 @@ vm_page_grab_iter(vm_object_t object, vm_pindex_t pindex, int allocflags,
 		if (found &&
 		    (allocflags & (VM_ALLOC_NOWAIT | VM_ALLOC_WAITFAIL)) != 0)
 			return (NULL);
-		m = vm_page_alloc_iter(object, pindex,
-		    vm_page_grab_pflags(allocflags), pages);
+		m = vm_page_alloc_iter_err(object, pindex,
+		    vm_page_grab_pflags(allocflags), pages, &error);
 		if (m != NULL) {
 			if ((allocflags & VM_ALLOC_ZERO) != 0 &&
 			    (m->flags & PG_ZERO) == 0)
 				pmap_zero_page(m);
 			break;
 		}
-		if ((allocflags &
+		if (error == EDQUOT || (allocflags &
 		    (VM_ALLOC_NOWAIT | VM_ALLOC_WAITFAIL)) != 0)
 			return (NULL);
 	}
@@ -4858,6 +4910,7 @@ vm_page_grab_iter(vm_object_t object, vm_pindex_t pindex, int allocflags,
  *
  * The object must be locked on entry.  This routine may sleep.  The lock will,
  * however, be released and reacquired if the routine sleeps.
+ * Pager refusal returns NULL even with VM_ALLOC_WAITOK.
  */
 vm_page_t
 vm_page_grab(vm_object_t object, vm_pindex_t pindex, int allocflags)
@@ -4955,7 +5008,7 @@ vm_page_grab_valid_iter(vm_page_t *mp, vm_object_t object, vm_pindex_t pindex,
 {
 	vm_page_t m;
 	vm_page_t ma[VM_INITIAL_PAGEIN];
-	int after, ahead, i, pflags, rv;
+	int after, ahead, error, i, pflags, rv;
 
 	KASSERT((allocflags & VM_ALLOC_SBUSY) == 0 ||
 	    (allocflags & VM_ALLOC_IGN_SBUSY) != 0,
@@ -4997,11 +5050,11 @@ retrylookup:
 		*mp = NULL;
 		return (VM_PAGER_FAIL);
 	} else {
-		m = vm_page_alloc_iter(object, pindex, pflags, pages);
+		m = vm_page_alloc_iter_err(object, pindex, pflags, pages, &error);
 		if (m == NULL) {
-			if (!vm_pager_can_alloc_page(object, pindex)) {
+			if (error == EDQUOT) {
 				*mp = NULL;
-				return (VM_PAGER_AGAIN);
+				return (VM_PAGER_ERROR);
 			}
 			goto retrylookup;
 		}
@@ -5093,6 +5146,7 @@ vm_page_grab_valid(vm_page_t *mp, vm_object_t object, vm_pindex_t pindex,
  *
  * The object must be locked on entry.  This routine may sleep.  The lock will,
  * however, be released and reacquired if the routine sleeps.
+ * Pager refusal returns ENOMEM without modifying the page or dropping the lock.
  */
 int
 vm_page_grab_zero_partial(vm_object_t object, vm_pindex_t pindex, int base,
@@ -5100,7 +5154,7 @@ vm_page_grab_zero_partial(vm_object_t object, vm_pindex_t pindex, int base,
 {
 	struct pctrie_iter pages;
 	vm_page_t m;
-	int allocflags, rv;
+	int allocflags, error, rv;
 	bool found;
 
 	VM_OBJECT_ASSERT_WLOCKED(object);
@@ -5114,8 +5168,10 @@ vm_page_grab_zero_partial(vm_object_t object, vm_pindex_t pindex, int base,
 	    object, pindex, allocflags, &found, &pages)) == NULL) {
 		if (!vm_pager_has_page(object, pindex, NULL, NULL))
 			return (0);
-		m = vm_page_alloc_iter(object, pindex,
-		    vm_page_grab_pflags(allocflags), &pages);
+		m = vm_page_alloc_iter_err(object, pindex,
+		    vm_page_grab_pflags(allocflags), &pages, &error);
+		if (m == NULL && error == EDQUOT)
+			return (ENOMEM);
 		if (m != NULL) {
 			vm_object_pip_add(object, 1);
 			VM_OBJECT_WUNLOCK(object);
@@ -5232,7 +5288,7 @@ vm_page_grab_pages(vm_object_t object, vm_pindex_t pindex, int allocflags,
 {
 	struct pctrie_iter pages;
 	vm_page_t m;
-	int pflags;
+	int error, pflags;
 	int ahead, i;
 
 	VM_OBJECT_ASSERT_WLOCKED(object);
@@ -5265,11 +5321,11 @@ retrylookup:
 		} else {
 			if ((allocflags & VM_ALLOC_NOCREAT) != 0)
 				break;
-			m = vm_page_alloc_iter(object, pindex + i,
-			    pflags | VM_ALLOC_COUNT(count - i), &pages);
+			m = vm_page_alloc_iter_err(object, pindex + i,
+			    pflags | VM_ALLOC_COUNT(count - i), &pages, &error);
 			/* pages was reset if alloc_iter lost the lock. */
 			if (m == NULL) {
-				if ((allocflags & (VM_ALLOC_NOWAIT |
+				if (error == EDQUOT || (allocflags & (VM_ALLOC_NOWAIT |
 				    VM_ALLOC_WAITFAIL)) != 0)
 					break;
 				goto retrylookup;

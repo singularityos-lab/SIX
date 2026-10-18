@@ -48,6 +48,7 @@ sysarch(struct thread *td, struct sysarch_args *uap)
 {
 	struct arm64_guard_page_args gp_args;
 	struct pcb *pcb;
+	vm_map_t map;
 	vm_offset_t eva;
 	unsigned long sve_len;
 	int error;
@@ -76,8 +77,12 @@ sysarch(struct thread *td, struct sysarch_args *uap)
 		if (gp_args.len == 0)
 			return (0);
 
-		error = pmap_bti_set(vmspace_pmap(td->td_proc->p_vmspace),
+		map = &td->td_proc->p_vmspace->vm_map;
+		vm_map_lock(map);
+		vm_map_wait_busy(map);
+		error = pmap_bti_set(map->pmap,
 		    trunc_page(gp_args.addr), round_page(eva));
+		vm_map_unlock(map);
 		break;
 	case ARM64_GET_SVE_VL:
 		pcb = td->td_pcb;

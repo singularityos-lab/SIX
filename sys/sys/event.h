@@ -236,6 +236,9 @@ struct knote;
 SLIST_HEAD(klist, knote);
 struct kqueue;
 TAILQ_HEAD(kqlist, kqueue);
+#if defined(_KERNEL) && defined(SIX)
+struct six_domain_charge;
+#endif
 struct knlist {
 	struct	klist	kl_list;
 	void    (*kl_lock)(void *);	/* lock function */
@@ -243,6 +246,9 @@ struct knlist {
 	void	(*kl_assert_lock)(void *, int);
 	void	*kl_lockarg;		/* argument passed to lock functions */
 	int	kl_autodestroy;
+#if defined(_KERNEL) && defined(SIX)
+	struct six_domain_charge *kl_memory;
+#endif
 };
 
 #ifdef _KERNEL
@@ -277,6 +283,10 @@ struct knlist {
 
 struct kinfo_knote;
 struct proc;
+#ifdef SIX
+struct six_event_delivery;
+struct thread;
+#endif
 
 struct filterops {
 	int	f_isfd;		/* true if ident == filedescriptor */
@@ -287,6 +297,16 @@ struct filterops {
 	int	(*f_userdump)(struct proc *p, struct knote *kn,
 		    struct kinfo_knote *kin);
 	int	(*f_copy)(struct knote *kn, struct proc *p1);
+#ifdef SIX
+	/* Resource admission retained through event copyout, outside list locks. */
+	int	(*f_six_enter)(struct knote *kn, struct thread *td,
+		    struct six_event_delivery *delivery);
+	/* Immutable binding liveness only; no list lock, effects or sampling. */
+	bool	(*f_six_retired)(const struct knote *kn);
+	/* Diagnostic admission must not consume or resample a pending event. */
+	int	(*f_six_dump_enter)(struct knote *kn, struct thread *td,
+		    struct six_event_delivery *delivery);
+#endif
 };
 
 /*
@@ -328,6 +348,11 @@ struct knote {
 		void		*p_v;		/* generic other pointer */
 	} kn_ptr;
 	const struct		filterops *kn_fop;
+#ifdef SIX
+	struct six_domain_charge *kn_memory;
+	uint64_t		kn_generation;
+	uint64_t		kn_policy_epoch;
+#endif
 
 #define kn_id		kn_kevent.ident
 #define kn_filter	kn_kevent.filter
@@ -353,6 +378,11 @@ void	knote(struct knlist *list, long hint, int lockflags);
 void	knote_fork(struct knlist *list, int pid);
 int	knote_triv_copy(struct knote *kn, struct proc *p1);
 struct knlist *knlist_alloc(struct mtx *lock);
+#ifdef SIX
+struct six_domain;
+struct knlist *knlist_alloc_six(struct mtx *, struct six_domain *, uint64_t,
+    int *);
+#endif
 void	knlist_detach(struct knlist *knl);
 void	knlist_add(struct knlist *knl, struct knote *kn, int islocked);
 void	knlist_remove(struct knlist *knl, struct knote *kn, int islocked);

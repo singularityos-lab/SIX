@@ -1598,11 +1598,6 @@ shm_mmap_large(struct shmfd *shmfd, vm_map_t map, vm_offset_t *addr,
 
 	vms = td->td_proc->p_vmspace;
 	curmap = map == &vms->vm_map;
-	if (curmap) {
-		error = kern_mmap_racct_check(td, map, size);
-		if (error != 0)
-			return (error);
-	}
 
 	docow = shmfd->shm_lp_psind << MAP_SPLIT_BOUNDARY_SHIFT;
 	docow |= MAP_INHERIT_SHARE;
@@ -1647,6 +1642,12 @@ shm_mmap_large(struct shmfd *shmfd, vm_map_t map, vm_offset_t *addr,
 	}
 
 	vm_map_lock(map);
+	vm_map_wait_busy(map);
+	if (curmap) {
+		error = kern_mmap_racct_check(td, map, size);
+		if (error != 0)
+			goto fail;
+	}
 	if ((flags & MAP_FIXED) == 0) {
 		try = 1;
 		if (curmap && (*addr == 0 ||
@@ -1673,6 +1674,11 @@ again:
 		rv = vm_map_delete(map, *addr, *addr + size);
 		if (rv != KERN_SUCCESS)
 			goto fail1;
+		if (curmap) {
+			error = kern_mmap_racct_check(td, map, size);
+			if (error != 0)
+				goto fail;
+		}
 	} else {
 		error = ENOSPC;
 		if (vm_map_lookup_entry(map, *addr, &prev_entry))
@@ -1687,6 +1693,8 @@ again:
 fail1:
 	error = vm_mmap_to_errno(rv);
 fail:
+	if (curmap)
+		kern_mmap_racct_reset(td, map);
 	vm_map_unlock(map);
 	return (error);
 }

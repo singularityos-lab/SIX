@@ -32,6 +32,10 @@ _start:
 	movq	%rsp, %r15
 	andq	$-16, %rsp
 	call	six_linux_pipe_probe
+	testl	%eax, %eax
+	jnz	.Lmemory_done
+	call	six_linux_memory_probe
+.Lmemory_done:
 	movq	%r15, %rsp
 	testl	%eax, %eax
 	jz	.Lpipe_ready

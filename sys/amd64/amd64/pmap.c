@@ -637,8 +637,9 @@ static uma_zone_t pmap_pkru_ranges_zone;
 static bool pmap_pkru_same(pmap_t pmap, vm_offset_t sva, vm_offset_t eva,
     pt_entry_t *pte);
 static pt_entry_t pmap_pkru_get(pmap_t pmap, vm_offset_t va);
-static void pmap_pkru_on_remove(pmap_t pmap, vm_offset_t sva, vm_offset_t eva);
-static void *pkru_dup_range(void *ctx, void *data);
+static void pmap_pkru_on_remove(pmap_t pmap, vm_offset_t sva, vm_offset_t eva,
+    struct rangeset_remove_reservation *reserve);
+static void *pkru_dup_range(void *ctx, void *data, int flags);
 static void pkru_free_range(void *ctx, void *node);
 static int pmap_pkru_copy(pmap_t dst_pmap, pmap_t src_pmap);
 static int pmap_pkru_deassign(pmap_t pmap, vm_offset_t sva, vm_offset_t eva);
@@ -6307,7 +6308,8 @@ pmap_remove_ptes(pmap_t pmap, vm_offset_t sva, vm_offset_t eva,
 }
 
 static void
-pmap_remove1(pmap_t pmap, vm_offset_t sva, vm_offset_t eva, bool map_delete)
+pmap_remove1(pmap_t pmap, vm_offset_t sva, vm_offset_t eva,
+    struct rangeset_remove_reservation *reserve)
 {
 	struct rwlock *lock;
 	vm_page_t mt;
@@ -6325,22 +6327,28 @@ pmap_remove1(pmap_t pmap, vm_offset_t sva, vm_offset_t eva, bool map_delete)
 
 	/*
 	 * If there are no resident pages besides the top level page
-	 * table page(s), there is nothing to do.  Kernel pmap always
+	 * table page(s), there are no translations to remove.  Kernel pmap always
 	 * accounts whole preloaded area as resident, which makes its
 	 * resident count > 2.
 	 * Perform an unsynchronized read.  This is, however, safe.
 	 */
 	if (pmap->pm_stats.resident_count <= 1 + (pmap->pm_pmltopu != NULL ?
-	    1 : 0))
+	    1 : 0)) {
+		if (reserve != NULL) {
+			PMAP_LOCK(pmap);
+			pmap_pkru_on_remove(pmap, sva, eva, reserve);
+			PMAP_UNLOCK(pmap);
+		}
 		return;
+	}
 
 	anyvalid = 0;
 	SLIST_INIT(&free);
 
 	pmap_delayed_invl_start();
 	PMAP_LOCK(pmap);
-	if (map_delete)
-		pmap_pkru_on_remove(pmap, sva, eva);
+	if (reserve != NULL)
+		pmap_pkru_on_remove(pmap, sva, eva, reserve);
 
 	/*
 	 * special handling of removing one page.  a very
@@ -6472,7 +6480,7 @@ out:
 void
 pmap_remove(pmap_t pmap, vm_offset_t sva, vm_offset_t eva)
 {
-	pmap_remove1(pmap, sva, eva, false);
+	pmap_remove1(pmap, sva, eva, NULL);
 }
 
 /*
@@ -6482,9 +6490,12 @@ pmap_remove(pmap_t pmap, vm_offset_t sva, vm_offset_t eva)
  *	of a logical mapping.
  */
 void
-pmap_map_delete(pmap_t pmap, vm_offset_t sva, vm_offset_t eva)
+pmap_map_delete(pmap_t pmap, vm_offset_t sva, vm_offset_t eva,
+    struct rangeset_remove_reservation *reserve)
 {
-	pmap_remove1(pmap, sva, eva, true);
+
+	MPASS(reserve != NULL);
+	pmap_remove1(pmap, sva, eva, reserve);
 }
 
 /*
@@ -7101,9 +7112,10 @@ allocf:
  *	performs the TLB invalidation before releasing the PV list
  *	lock, so we do not need pmap_delayed_invl_page() calls here.
  */
-int
-pmap_enter(pmap_t pmap, vm_offset_t va, vm_page_t m, vm_prot_t prot,
-    u_int flags, int8_t psind)
+static int
+pmap_enter1(pmap_t pmap, vm_offset_t va, vm_page_t m, vm_prot_t prot,
+    u_int flags, int8_t psind, pt_entry_t policy, bool remap,
+    pv_entry_t pv_reserve)
 {
 	struct rwlock *lock;
 	pd_entry_t *pde;
@@ -7211,7 +7223,7 @@ retry:
 	origpte = *pte;
 	pv = NULL;
 	if (va < VM_MAXUSER_ADDRESS && pmap->pm_type == PT_X86)
-		newpte |= pmap_pkru_get(pmap, va);
+		newpte |= remap ? policy : pmap_pkru_get(pmap, va);
 
 	/*
 	 * Is the specified virtual address already mapped?
@@ -7314,7 +7326,12 @@ retry:
 	 */
 	if ((newpte & PG_MANAGED) != 0) {
 		if (pv == NULL) {
-			pv = get_pv_entry(pmap, &lock);
+			if (remap) {
+				MPASS(pv_reserve != NULL);
+				pv = pv_reserve;
+				pv_reserve = NULL;
+			} else
+				pv = get_pv_entry(pmap, &lock);
 			pv->pv_va = va;
 		}
 		CHANGE_PV_LIST_LOCK_TO_PHYS(&lock, pa);
@@ -7360,7 +7377,7 @@ unchanged:
 	 * If both the page table page and the reservation are fully
 	 * populated, then attempt promotion.
 	 */
-	if ((mpte == NULL || mpte->ref_count == NPTEPG) &&
+	if (!remap && (mpte == NULL || mpte->ref_count == NPTEPG) &&
 	    (m->flags & PG_FICTITIOUS) == 0 &&
 	    vm_reserv_level_iffullpop(m) == 0)
 		(void)pmap_promote_pde(pmap, pde, va, mpte, &lock);
@@ -7368,10 +7385,20 @@ unchanged:
 
 	rv = KERN_SUCCESS;
 out:
+	if (pv_reserve != NULL)
+		free_pv_entry(pmap, pv_reserve);
 	if (lock != NULL)
 		rw_wunlock(lock);
 	PMAP_UNLOCK(pmap);
 	return (rv);
+}
+
+int
+pmap_enter(pmap_t pmap, vm_offset_t va, vm_page_t m, vm_prot_t prot,
+    u_int flags, int8_t psind)
+{
+
+	return (pmap_enter1(pmap, va, m, prot, flags, psind, 0, false, NULL));
 }
 
 /*
@@ -11399,11 +11426,11 @@ pmap_pti_remove_kva(vm_offset_t sva, vm_offset_t eva)
 }
 
 static void *
-pkru_dup_range(void *ctx __unused, void *data)
+pkru_dup_range(void *ctx __unused, void *data, int flags)
 {
 	struct pmap_pkru_range *node, *new_node;
 
-	new_node = uma_zalloc(pmap_pkru_ranges_zone, M_NOWAIT);
+	new_node = uma_zalloc(pmap_pkru_ranges_zone, flags);
 	if (new_node == NULL)
 		return (NULL);
 	node = data;
@@ -11521,15 +11548,35 @@ pred_pkru_on_remove(void *ctx __unused, void *r)
 }
 
 static void
-pmap_pkru_on_remove(pmap_t pmap, vm_offset_t sva, vm_offset_t eva)
+pmap_pkru_on_remove(pmap_t pmap, vm_offset_t sva, vm_offset_t eva,
+    struct rangeset_remove_reservation *reserve)
 {
 
 	PMAP_LOCK_ASSERT(pmap, MA_OWNED);
 	if (pmap->pm_type == PT_X86 &&
 	    (cpu_stdext_feature2 & CPUID_STDEXT2_PKU) != 0) {
-		rangeset_remove_pred(&pmap->pm_pkru, sva, eva,
-		    pred_pkru_on_remove);
+		rangeset_remove_prepared(&pmap->pm_pkru, sva, eva,
+		    pred_pkru_on_remove, reserve);
 	}
+}
+
+/* The VM map write lock serializes metadata writers while allocation sleeps. */
+void
+pmap_map_delete_prepare(struct vm_map *map, vm_offset_t sva, vm_offset_t eva,
+    struct rangeset_remove_reservation *reserve)
+{
+	pmap_t pmap;
+
+	pmap = map->pmap;
+	reserve->data = NULL;
+	reserve->node = NULL;
+	if (pmap == kernel_pmap || pmap->pm_type != PT_X86 ||
+	    (cpu_stdext_feature2 & CPUID_STDEXT2_PKU) == 0)
+		return;
+	sx_assert(&map->lock, SA_XLOCKED);
+	PMAP_LOCK_ASSERT(pmap, MA_NOTOWNED);
+	rangeset_remove_prepare(&pmap->pm_pkru, sva, eva, pred_pkru_on_remove,
+	    reserve);
 }
 
 static int
@@ -11695,6 +11742,142 @@ pmap_pkru_clear(pmap_t pmap, vm_offset_t sva, vm_offset_t eva)
 		vm_wait(NULL);
 	}
 	return (error);
+}
+
+struct pmap_remap {
+	pmap_t		pmap;
+	struct rangeset	ranges;
+	vm_offset_t	start;
+	vm_offset_t	end;
+};
+
+int
+pmap_map_remap_enter(pmap_t pmap, vm_offset_t va, vm_page_t m,
+    vm_prot_t prot, void *cookie)
+{
+	struct pmap_remap *remap;
+	struct pmap_pkru_range *r;
+	pt_entry_t policy;
+	pv_entry_t pv;
+
+	sx_assert(&curproc->p_vmspace->vm_map.lock, SA_LOCKED);
+	MPASS(pmap == curproc->p_vmspace->vm_map.pmap);
+	MPASS((m->oflags & VPO_UNMANAGED) == 0);
+	policy = 0;
+	if (cookie != NULL) {
+		remap = cookie;
+		MPASS(remap->pmap == pmap && va >= remap->start &&
+		    va < remap->end);
+		r = rangeset_containing(&remap->ranges, va);
+		if (r != NULL)
+			policy = X86_PG_PKU(r->pkru_keyidx);
+	}
+	PMAP_LOCK(pmap);
+	pv = get_pv_entry(pmap, NULL);
+	PMAP_UNLOCK(pmap);
+	if (pv == NULL)
+		return (KERN_RESOURCE_SHORTAGE);
+	return (pmap_enter1(pmap, va, m, prot,
+	    PMAP_ENTER_NOSLEEP | PMAP_ENTER_WIRED, 0, policy, true, pv));
+}
+
+static bool
+pmap_remap_pkru_match(void *ctx __unused, void *present, void *proposed)
+{
+	struct pmap_pkru_range *old, *new;
+
+	old = present;
+	new = proposed;
+	return (old->pkru_keyidx == (new == NULL ? 0 : new->pkru_keyidx));
+}
+
+/* Prepare and commit require the VM map write lock. */
+int
+pmap_map_remap_prepare(pmap_t pmap, vm_offset_t start, vm_size_t size,
+    vm_offset_t destination, vm_size_t new_size, bool copy, void **cookie)
+{
+	struct pmap_remap *remap;
+	int error;
+
+	sx_assert(&curproc->p_vmspace->vm_map.lock, SA_XLOCKED);
+	MPASS(pmap == curproc->p_vmspace->vm_map.pmap);
+	*cookie = NULL;
+	if (pmap->pm_type != PT_X86 ||
+	    (cpu_stdext_feature2 & CPUID_STDEXT2_PKU) == 0)
+		return (0);
+	PMAP_LOCK(pmap);
+	if (rangeset_check_empty(&pmap->pm_pkru, start, start + size) &&
+	    rangeset_check_empty(&pmap->pm_pkru, destination,
+	    destination + new_size)) {
+		PMAP_UNLOCK(pmap);
+		return (0);
+	}
+	remap = malloc(sizeof(*remap), M_DEVBUF, M_NOWAIT);
+	if (remap == NULL) {
+		PMAP_UNLOCK(pmap);
+		return (ENOMEM);
+	}
+	remap->pmap = pmap;
+	remap->start = destination;
+	remap->end = destination + new_size;
+	rangeset_init(&remap->ranges, pkru_dup_range, pkru_free_range, pmap,
+	    M_NOWAIT);
+	error = rangeset_remap(&remap->ranges, &pmap->pm_pkru, start, size,
+	    destination, new_size, copy, pred_pkru_on_remove,
+	    pmap_remap_pkru_match);
+	PMAP_UNLOCK(pmap);
+	if (error != 0)
+		pmap_map_remap_abort(remap);
+	else
+		*cookie = remap;
+	return (error);
+}
+
+void
+pmap_map_remap_commit(void *cookie)
+{
+	struct pmap_remap *remap;
+	struct pmap_pkru_range *r, *next;
+	struct rangeset old;
+	pmap_t pmap;
+	vm_offset_t cursor, limit;
+
+	if (cookie == NULL)
+		return;
+	sx_assert(&curproc->p_vmspace->vm_map.lock, SA_XLOCKED);
+	remap = cookie;
+	pmap = remap->pmap;
+	MPASS(pmap == curproc->p_vmspace->vm_map.pmap);
+	PMAP_LOCK(pmap);
+	old = pmap->pm_pkru;
+	pmap->pm_pkru = remap->ranges;
+	remap->ranges = old;
+	for (cursor = remap->start; cursor < remap->end; cursor = limit) {
+		r = rangeset_containing(&pmap->pm_pkru, cursor);
+		if (r != NULL)
+			limit = MIN(remap->end, r->pkru_rs_el.re_end);
+		else {
+			next = rangeset_next(&pmap->pm_pkru, cursor);
+			limit = next == NULL ? remap->end :
+			    MIN(remap->end, next->pkru_rs_el.re_start);
+		}
+		pmap_pkru_update_range(pmap, cursor, limit,
+		    r == NULL ? 0 : r->pkru_keyidx);
+	}
+	PMAP_UNLOCK(pmap);
+	pmap_map_remap_abort(remap);
+}
+
+void
+pmap_map_remap_abort(void *cookie)
+{
+	struct pmap_remap *remap;
+
+	if (cookie == NULL)
+		return;
+	remap = cookie;
+	rangeset_fini(&remap->ranges);
+	free(remap, M_DEVBUF);
 }
 
 #if defined(KASAN) || defined(KMSAN)

@@ -308,6 +308,9 @@ struct tmpfs_node {
 		struct tn_link {
 			char *			tn_link_target;	/* (c) */
 			char 			tn_link_smr;	/* (c) */
+#ifdef SIX
+			struct six_domain_charge *tn_link_memory;
+#endif
 		} tn_link;
 
 		/* Valid when tn_type == VREG. */
@@ -334,6 +337,9 @@ LIST_HEAD(tmpfs_node_list, tmpfs_node);
 #define tn_dir tn_spec.tn_dir
 #define tn_link_target tn_spec.tn_link.tn_link_target
 #define tn_link_smr tn_spec.tn_link.tn_link_smr
+#ifdef SIX
+#define tn_link_memory tn_spec.tn_link.tn_link_memory
+#endif
 #define tn_reg tn_spec.tn_reg
 #define tn_fifo tn_spec.tn_fifo
 
@@ -459,6 +465,7 @@ struct tmpfs_dir_cursor {
 };
 
 #ifdef _KERNEL
+struct cache_allocation;
 /*
  * Prototypes for tmpfs_subr.c.
  */
@@ -466,7 +473,7 @@ struct tmpfs_dir_cursor {
 void	tmpfs_ref_node(struct tmpfs_node *node);
 int	tmpfs_alloc_node(struct mount *mp, struct tmpfs_mount *, __enum_uint8(vtype),
 	    uid_t uid, gid_t gid, mode_t mode, struct tmpfs_node *,
-	    const char *, dev_t, struct tmpfs_node **);
+	    const char *, dev_t, struct cache_allocation *, struct tmpfs_node **);
 int	tmpfs_fo_close(struct file *fp, struct thread *td);
 void	tmpfs_free_node(struct tmpfs_mount *, struct tmpfs_node *);
 bool	tmpfs_free_node_locked(struct tmpfs_mount *, struct tmpfs_node *, bool);

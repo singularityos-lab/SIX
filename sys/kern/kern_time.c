@@ -31,6 +31,7 @@
 
 #include <sys/cdefs.h>
 #include "opt_ktrace.h"
+#include "opt_six.h"
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -60,6 +61,14 @@
 #include <vm/vm.h>
 #include <vm/vm_extern.h>
 #include <vm/uma.h>
+
+#ifdef SIX
+#include <security/mac_six/mac_six.h>
+#include <security/mac_six/six_domain.h>
+#include <six/six_handle.h>
+#endif
+
+struct six_domain;
 
 #define MAX_CLOCKS 	(CLOCK_TAI+1)
 #define CPUCLOCK_BIT		0x80000000
@@ -96,7 +105,13 @@ static void	itimer_fini(void *, int);
 static void	itimer_enter(struct itimer *);
 static void	itimer_leave(struct itimer *);
 static struct itimer *itimer_find(struct proc *, int);
-static void	itimers_alloc(struct proc *);
+static void	itimer_free(struct itimer *);
+#ifdef SIX
+static int	itimer_effect_enter(struct itimer *, struct six_domain_effect *,
+		    struct mac_six_effect_guard *);
+#endif
+static int	itimers_alloc(struct proc *, struct six_domain *, uint64_t);
+static void	itimers_free(struct itimers *);
 static int	realtimer_create(struct itimer *);
 static int	realtimer_gettime(struct itimer *, struct itimerspec *);
 static int	realtimer_settime(struct itimer *, int,
@@ -1274,8 +1289,17 @@ kern_ktimer_create(struct thread *td, clockid_t clock_id, struct sigevent *evp,
     int *timerid, int preset_id)
 {
 	struct proc *p = td->td_proc;
+	struct six_domain *domain = NULL;
+	struct six_domain_charge *memory = NULL;
 	struct itimer *it;
-	int id;
+	uint64_t generation = 0;
+#ifdef SIX
+	struct six_domain_effect effect = { 0 };
+	struct mac_six_effect_guard mac_guard = { 0 };
+	struct mac_six_subject_token subject;
+	uint64_t policy_epoch;
+#endif
+	int id, mflags;
 	int error;
 
 	if (clock_id < 0 || clock_id >= MAX_CLOCKS)
@@ -1295,10 +1319,60 @@ kern_ktimer_create(struct thread *td, clockid_t clock_id, struct sigevent *evp,
 			return (EINVAL);
 	}
 
-	if (p->p_itimers == NULL)
-		itimers_alloc(p);
-
-	it = uma_zalloc(itimer_zone, M_WAITOK);
+#ifdef SIX
+	error = mac_six_cred_domain(td->td_ucred, &domain);
+	if (error != 0)
+		return (error);
+	if (domain == NULL) {
+		domain = six_handle_domain_borrow_epoch(p, &generation,
+		    &policy_epoch);
+	} else {
+		error = mac_six_subject_token(td->td_ucred, &subject);
+		if (error != 0)
+			goto out_guards;
+		generation = subject.mst_domain_generation;
+		policy_epoch = subject.mst_policy_epoch;
+	}
+	if (mac_six_cred_is_managed(td->td_ucred) && domain == NULL)
+		return (EAUTH);
+	if (domain != NULL) {
+		error = six_domain_effect_enter(domain, generation, policy_epoch,
+		    &effect);
+		if (error != 0)
+			goto out_guards;
+		error = mac_six_effect_guard_enter(six_domain_grant_set(domain),
+		    effect.sde_generation, effect.sde_policy_epoch, &mac_guard);
+		if (error != 0)
+			goto out_guards;
+	}
+#endif
+	error = itimers_alloc(p, domain, generation);
+	if (error != 0)
+		goto out_guards;
+	mflags = M_WAITOK;
+#ifdef SIX
+	if (domain != NULL) {
+		error = six_domain_charge_try_acquire(domain,
+		    SIX_DOMAIN_CHARGE_MEMORY, sizeof(*it), generation, &memory);
+		if (error != 0)
+			goto out_guards;
+		mflags = M_NOWAIT;
+	}
+#endif
+	it = uma_zalloc(itimer_zone, mflags);
+	if (it == NULL) {
+#ifdef SIX
+		six_domain_charge_release(memory);
+#endif
+		error = ENOMEM;
+		goto out_guards;
+	}
+	it->it_memory = memory;
+	it->it_generation = generation;
+	it->it_policy_epoch = 0;
+#ifdef SIX
+	it->it_policy_epoch = effect.sde_policy_epoch;
+#endif
 	it->it_flags = 0;
 	it->it_usecount = 0;
 	timespecclear(&it->it_time.it_value);
@@ -1366,13 +1440,23 @@ kern_ktimer_create(struct thread *td, clockid_t clock_id, struct sigevent *evp,
 	}
 	PROC_UNLOCK(p);
 	*timerid = id;
-	return (0);
+	error = 0;
+	goto out_guards;
 
 out:
 	ITIMER_LOCK(it);
 	CLOCK_CALL(it->it_clockid, timer_delete, (it));
 	ITIMER_UNLOCK(it);
-	uma_zfree(itimer_zone, it);
+	itimer_free(it);
+out_guards:
+#ifdef SIX
+	mac_six_effect_guard_exit(&mac_guard);
+	six_domain_effect_exit(&effect);
+	if (domain != NULL)
+		six_domain_drop(domain);
+#endif
+	if (error == EDQUOT || error == ENOMEM)
+		error = EAGAIN;
 	return (error);
 }
 
@@ -1435,7 +1519,7 @@ kern_ktimer_delete(struct thread *td, int timerid)
 		sigqueue_take(&it->it_ksi);
 	p->p_itimers->its_timers[timerid] = NULL;
 	PROC_UNLOCK(p);
-	uma_zfree(itimer_zone, it);
+	itimer_free(it);
 	return (0);
 }
 
@@ -1469,6 +1553,10 @@ kern_ktimer_settime(struct thread *td, int timer_id, int flags,
 {
 	struct proc *p;
 	struct itimer *it;
+#ifdef SIX
+	struct six_domain_effect effect = { 0 };
+	struct mac_six_effect_guard mac_guard = { 0 };
+#endif
 	int error;
 
 	p = td->td_proc;
@@ -1479,8 +1567,17 @@ kern_ktimer_settime(struct thread *td, int timer_id, int flags,
 	} else {
 		PROC_UNLOCK(p);
 		itimer_enter(it);
-		error = CLOCK_CALL(it->it_clockid, timer_settime, (it,
-		    flags, val, oval));
+		error = 0;
+#ifdef SIX
+		error = itimer_effect_enter(it, &effect, &mac_guard);
+#endif
+		if (error == 0)
+			error = CLOCK_CALL(it->it_clockid, timer_settime, (it,
+			    flags, val, oval));
+#ifdef SIX
+		mac_six_effect_guard_exit(&mac_guard);
+		six_domain_effect_exit(&effect);
+#endif
 		itimer_leave(it);
 		ITIMER_UNLOCK(it);
 	}
@@ -1788,22 +1885,46 @@ realtimer_expire(void *arg)
 	realtimer_expire_l(arg, false);
 }
 
+#ifdef SIX
+static int
+itimer_effect_enter(struct itimer *it, struct six_domain_effect *effect,
+    struct mac_six_effect_guard *mac_guard)
+{
+	struct six_domain *domain;
+	int error;
+
+	if (it->it_memory == NULL)
+		return (0);
+	domain = six_domain_charge_domain(it->it_memory);
+	error = six_domain_effect_enter(domain, it->it_generation,
+	    it->it_policy_epoch, effect);
+	if (error != 0)
+		return (error);
+	error = mac_six_effect_guard_enter(six_domain_grant_set(domain),
+	    it->it_generation, it->it_policy_epoch, mac_guard);
+	if (error != 0)
+		six_domain_effect_exit(effect);
+	return (error);
+}
+#endif
+
 static void
 itimer_fire(struct itimer *it)
 {
 	struct proc *p = it->it_proc;
 	struct thread *td;
+#ifdef SIX
+	struct six_domain_effect effect = { 0 };
+	struct mac_six_effect_guard mac_guard = { 0 };
+
+	if (itimer_effect_enter(it, &effect, &mac_guard) != 0)
+		goto cancel;
+#endif
 
 	if (it->it_sigev.sigev_notify == SIGEV_SIGNAL ||
 	    it->it_sigev.sigev_notify == SIGEV_THREAD_ID) {
-		if (sigev_findtd(p, &it->it_sigev, &td) != 0) {
-			ITIMER_LOCK(it);
-			timespecclear(&it->it_time.it_value);
-			timespecclear(&it->it_time.it_interval);
-			callout_stop(&it->it_callout);
-			ITIMER_UNLOCK(it);
-			return;
-		}
+		if (sigev_findtd(p, &it->it_sigev, &td) != 0)
+			goto cancel;
 		if (!KSI_ONQ(&it->it_ksi)) {
 			it->it_ksi.ksi_errno = 0;
 			ksiginfo_set_sigev(&it->it_ksi, &it->it_sigev);
@@ -1816,14 +1937,71 @@ itimer_fire(struct itimer *it)
 		}
 		PROC_UNLOCK(p);
 	}
+	goto out;
+cancel:
+	ITIMER_LOCK(it);
+	timespecclear(&it->it_time.it_value);
+	timespecclear(&it->it_time.it_interval);
+	callout_stop(&it->it_callout);
+	ITIMER_UNLOCK(it);
+out:
+#ifdef SIX
+	mac_six_effect_guard_exit(&mac_guard);
+	six_domain_effect_exit(&effect);
+#endif
+	return;
 }
 
 static void
-itimers_alloc(struct proc *p)
+itimer_free(struct itimer *it)
+{
+#ifdef SIX
+	struct six_domain_charge *memory;
+
+	memory = it->it_memory;
+#endif
+	uma_zfree(itimer_zone, it);
+#ifdef SIX
+	six_domain_charge_release(memory);
+#endif
+}
+
+static int
+itimers_alloc(struct proc *p, struct six_domain *domain __unused,
+    uint64_t generation __unused)
 {
 	struct itimers *its;
+	struct six_domain_charge *memory = NULL;
+	int mflags;
+#ifdef SIX
+	int error;
+#endif
 
-	its = malloc(sizeof (struct itimers), M_SUBPROC, M_WAITOK | M_ZERO);
+	PROC_LOCK(p);
+	if (p->p_itimers != NULL) {
+		PROC_UNLOCK(p);
+		return (0);
+	}
+	PROC_UNLOCK(p);
+	mflags = M_WAITOK;
+#ifdef SIX
+	if (domain != NULL) {
+		error = six_domain_charge_try_acquire(domain,
+		    SIX_DOMAIN_CHARGE_MEMORY, malloc_size(sizeof(*its)),
+		    generation, &memory);
+		if (error != 0)
+			return (error);
+		mflags = M_NOWAIT;
+	}
+#endif
+	its = malloc(sizeof(*its), M_SUBPROC, mflags | M_ZERO);
+	if (its == NULL) {
+#ifdef SIX
+		six_domain_charge_release(memory);
+#endif
+		return (ENOMEM);
+	}
+	its->its_memory = memory;
 	PROC_LOCK(p);
 	if (p->p_itimers == NULL) {
 		p->p_itimers = its;
@@ -1831,8 +2009,23 @@ itimers_alloc(struct proc *p)
 	}
 	else {
 		PROC_UNLOCK(p);
-		free(its, M_SUBPROC);
+		itimers_free(its);
 	}
+	return (0);
+}
+
+static void
+itimers_free(struct itimers *its)
+{
+#ifdef SIX
+	struct six_domain_charge *memory;
+
+	memory = its->its_memory;
+#endif
+	free(its, M_SUBPROC);
+#ifdef SIX
+	six_domain_charge_release(memory);
+#endif
 }
 
 /* Clean up timers when some process events are being triggered. */
@@ -1857,7 +2050,7 @@ itimers_event_exit_exec(int start_idx, struct proc *p)
 		PROC_LOCK(p);
 		p->p_itimers = NULL;
 		PROC_UNLOCK(p);
-		free(its, M_SUBPROC);
+		itimers_free(its);
 	}
 }
 

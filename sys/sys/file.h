@@ -73,6 +73,7 @@ struct nameidata;
 #define	DTYPE_TIMERFD	14	/* timerfd */
 #define	DTYPE_INOTIFY	15	/* inotify descriptor */
 #define	DTYPE_JAILDESC	16	/* jail descriptor */
+#define	DTYPE_SIGNALFD	17	/* signal descriptor */
 
 #ifdef _KERNEL
 
@@ -202,6 +203,8 @@ struct file {
 	volatile u_int 	f_count;	/* reference count */
 	void		*f_data;	/* file descriptor specific data */
 	const struct fileops *f_ops;	/* File operations */
+	struct linker_file *f_ops_owner;	/* Held until after fo_close. */
+	struct six_domain_charge *f_six_memory;
 	struct vnode 	*f_vnode;	/* NULL or applicable vnode */
 	struct ucred	*f_cred;	/* associated credentials. */
 	short		f_type;		/* descriptor type */

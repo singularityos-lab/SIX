@@ -121,9 +121,13 @@ void	six_mts_mtx_assert(struct mtx *, int, const char *, int);
 void	*six_mts_malloc(size_t, int);
 void	 six_mts_free(void *);
 size_t	 six_mts_outstanding(void);
+void	 six_mts_fail_next_nowait(size_t);
 
 #define	malloc(size, type, flags)	six_mts_malloc((size), (flags))
 #define	free(pointer, type)		six_mts_free((pointer))
+/* This allocator models requested bytes, not kernel UMA bucket sizes. */
+#define	malloc_size(size)		(size)
+size_t	pctrie_node_size(void);
 
 /* ------------------------------------------------------------------ */
 /* Modelled domainset (Phase 3).                                       */
@@ -279,6 +283,8 @@ struct six_domain *six_mts_domain_create(uint64_t id, uint64_t generation,
 void	six_mts_domain_set_state(struct six_domain *, int);
 void	six_mts_domain_destroy(struct six_domain *);
 uint64_t six_mts_domain_used_memory(struct six_domain *);
+u_int	six_mts_domain_active_effects(struct six_domain *);
+int	six_mts_domain_advance_epoch(struct six_domain *);
 
 /* ------------------------------------------------------------------ */
 /* Test-side vm_object / vm_page factory.                              */

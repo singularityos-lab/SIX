@@ -78,6 +78,7 @@
 #include <sys/systm.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
+#include <sys/malloc.h>
 #include <sys/mman.h>
 #include <sys/mutex.h>
 #include <sys/pctrie.h>
@@ -109,6 +110,9 @@
 #include <vm/vm_radix.h>
 #include <vm/vm_extern.h>
 #include <vm/vm_reserv.h>
+#ifdef SIX
+#include <security/mac_six/six_domain.h>
+#endif
 
 #define PFBAK 4
 #define PFFOR 4
@@ -125,12 +129,15 @@ struct faultstate {
 	vm_prot_t	prot;
 	int		fault_flags;
 	boolean_t	wired;
+	bool		remapping;
+	void		*remap_cookie;
 
 	/* Control state. */
 	struct timeval	oom_start_time;
 	bool		oom_started;
 	int		nera;
 	bool		can_read_lock;
+	bool		wire_failed;
 
 	/* Page reference for cow. */
 	vm_page_t m_cow;
@@ -180,6 +187,8 @@ static void vm_fault_dontneed(const struct faultstate *fs, vm_offset_t vaddr,
 	    int ahead);
 static void vm_fault_prefault(const struct faultstate *fs, vm_offset_t addra,
 	    int backward, int forward, bool obj_locked);
+static int vm_fault1(vm_map_t map, vm_offset_t vaddr, vm_prot_t fault_type,
+	    int fault_flags, vm_page_t *m_hold, bool remapping, void *cookie);
 
 static int vm_pfault_oom_attempts = 3;
 SYSCTL_INT(_vm, OID_AUTO, pfault_oom_attempts, CTLFLAG_RWTUN,
@@ -971,6 +980,27 @@ vm_fault_lookup(struct faultstate *fs)
 
 	MPASS((fs->entry->eflags & MAP_ENTRY_GUARD) == 0);
 
+	if (!fs->wired && (fs->entry->eflags & MAP_ENTRY_LINUX_LOCKED) != 0 &&
+	    (fs->fault_flags & VM_FAULT_WIRE) == 0) {
+		vm_map_unlock_read(fs->map);
+		vm_fault_unlock_vp(fs);
+		result = vm_map_wire_fault(fs->map, fs->vaddr);
+		if (result == KERN_SUCCESS)
+			return (KERN_RESOURCE_SHORTAGE);
+		/* A failed admission must not become an endless lookup retry. */
+		fs->wire_failed = true;
+		return (result == KERN_INVALID_ARGUMENT ?
+		    KERN_PROTECTION_FAILURE : result);
+	}
+
+	if (fs->remapping && (!fs->wired || fs->map->busy == 0 ||
+	    fs->entry->wiring_thread != curthread ||
+	    (fs->entry->eflags & (MAP_ENTRY_IN_TRANSITION |
+	    MAP_ENTRY_SPLIT_BOUNDARY_MASK)) != MAP_ENTRY_IN_TRANSITION)) {
+		vm_map_unlock_read(fs->map);
+		vm_fault_unlock_vp(fs);
+		return (KERN_INVALID_ARGUMENT);
+	}
 	if (fs->wired)
 		fs->fault_type = fs->prot | (fs->fault_type & VM_PROT_COPY);
 	else
@@ -1303,6 +1333,7 @@ vm_fault_allocate(struct faultstate *fs, struct pctrie_iter *pages)
 {
 	struct domainset *dset;
 	enum fault_status res;
+	int error;
 
 	if ((fs->object->flags & OBJ_SIZEVNLOCK) != 0) {
 		res = vm_fault_lock_vnode(fs, true);
@@ -1316,7 +1347,7 @@ vm_fault_allocate(struct faultstate *fs, struct pctrie_iter *pages)
 		return (FAULT_OUT_OF_BOUNDS);
 	}
 
-	if (fs->object == fs->first_object &&
+	if (!fs->remapping && fs->object == fs->first_object &&
 	    (fs->first_object->flags & OBJ_POPULATE) != 0 &&
 	    fs->first_object->shadow_count == 0) {
 		res = vm_fault_populate(fs);
@@ -1353,18 +1384,23 @@ vm_fault_allocate(struct faultstate *fs, struct pctrie_iter *pages)
 	dset = fs->object->domain.dr_policy;
 	if (dset == NULL)
 		dset = curthread->td_domain.dr_policy;
+	if (!vm_pager_can_alloc_page(fs->object, fs->pindex)) {
+		vm_fault_unlock_and_deallocate(fs);
+		return (FAULT_FAILURE);
+	}
+	error = 0;
 	if (!vm_page_count_severe_set(&dset->ds_mask) || P_KILLED(curproc)) {
 #if VM_NRESERVLEVEL > 0
 		vm_object_color(fs->object, atop(fs->vaddr) - fs->pindex);
 #endif
-		if (!vm_pager_can_alloc_page(fs->object, fs->pindex)) {
+		fs->m = vm_page_alloc_iter_err(fs->object, fs->pindex,
+		    P_KILLED(curproc) ? VM_ALLOC_SYSTEM : 0, pages, &error);
+	}
+	if (fs->m == NULL) {
+		if (error == EDQUOT) {
 			vm_fault_unlock_and_deallocate(fs);
 			return (FAULT_FAILURE);
 		}
-		fs->m = vm_page_alloc_iter(fs->object, fs->pindex,
-		    P_KILLED(curproc) ? VM_ALLOC_SYSTEM : 0, pages);
-	}
-	if (fs->m == NULL) {
 		if (vm_fault_allocate_oom(fs))
 			vm_waitpfault(dset, vm_pfault_oom_wait * hz);
 		return (FAULT_RESTART);
@@ -1687,6 +1723,26 @@ int
 vm_fault(vm_map_t map, vm_offset_t vaddr, vm_prot_t fault_type,
     int fault_flags, vm_page_t *m_hold)
 {
+
+	return (vm_fault1(map, vaddr, fault_type, fault_flags, m_hold,
+	    false, NULL));
+}
+
+/* The wiring caller owns the transition and immutable policy cookie. */
+int
+vm_fault_remap(vm_map_t map, vm_offset_t vaddr, void *cookie)
+{
+
+	if (map != &curproc->p_vmspace->vm_map)
+		return (KERN_INVALID_ARGUMENT);
+	return (vm_fault1(map, vaddr, VM_PROT_NONE, VM_FAULT_WIRE, NULL,
+	    true, cookie));
+}
+
+static int
+vm_fault1(vm_map_t map, vm_offset_t vaddr, vm_prot_t fault_type,
+    int fault_flags, vm_page_t *m_hold, bool remapping, void *cookie)
+{
 	struct pctrie_iter pages;
 	struct faultstate fs;
 	int ahead, behind, faultcount, rv;
@@ -1703,6 +1759,8 @@ vm_fault(vm_map_t map, vm_offset_t vaddr, vm_prot_t fault_type,
 	fs.vaddr = vaddr;
 	fs.m_hold = m_hold;
 	fs.fault_flags = fault_flags;
+	fs.remapping = remapping;
+	fs.remap_cookie = cookie;
 	fs.map = map;
 	fs.lookup_still_valid = false;
 	fs.oom_started = false;
@@ -1714,6 +1772,7 @@ vm_fault(vm_map_t map, vm_offset_t vaddr, vm_prot_t fault_type,
 RetryFault:
 	fs.fault_type = fault_type;
 	fs.m_needs_zeroing = true;
+	fs.wire_failed = false;
 
 	/*
 	 * Find the backing store object and offset into it to begin the
@@ -1721,7 +1780,7 @@ RetryFault:
 	 */
 	rv = vm_fault_lookup(&fs);
 	if (rv != KERN_SUCCESS) {
-		if (rv == KERN_RESOURCE_SHORTAGE)
+		if (rv == KERN_RESOURCE_SHORTAGE && !fs.wire_failed)
 			goto RetryFault;
 		return (rv);
 	}
@@ -1928,8 +1987,26 @@ found:
 	 * back on the active queue until later so that the pageout daemon
 	 * won't find it (yet).
 	 */
-	pmap_enter(fs.map->pmap, vaddr, fs.m, fs.prot,
-	    fs.fault_type | (fs.wired ? PMAP_ENTER_WIRED : 0), 0);
+	if (fs.remapping) {
+		if ((fs.m->oflags & VPO_UNMANAGED) != 0 ||
+		    (fs.m->flags & PG_FICTITIOUS) != 0)
+			rv = KERN_INVALID_ARGUMENT;
+		else {
+#ifdef PMAP_MAP_REMAP
+			rv = pmap_map_remap_enter(fs.map->pmap, vaddr, fs.m,
+			    fs.prot, fs.remap_cookie);
+#else
+			rv = pmap_enter(fs.map->pmap, vaddr, fs.m, fs.prot,
+			    fs.fault_type | PMAP_ENTER_NOSLEEP | PMAP_ENTER_WIRED, 0);
+#endif
+		}
+		if (rv != KERN_SUCCESS) {
+			vm_fault_deallocate(&fs);
+			return (rv);
+		}
+	} else
+		pmap_enter(fs.map->pmap, vaddr, fs.m, fs.prot,
+		    fs.fault_type | (fs.wired ? PMAP_ENTER_WIRED : 0), 0);
 	if (faultcount != 1 && (fs.fault_flags & VM_FAULT_WIRE) == 0 &&
 	    fs.wired == 0)
 		vm_fault_prefault(&fs, vaddr,
@@ -2281,20 +2358,46 @@ vm_fault_quick_hold_pages(vm_map_t map, vm_offset_t addr, vm_size_t len,
  *		The source map entry must be wired down (or be a sharing map
  *		entry corresponding to a main map entry that is wired down).
  */
-void
+int
 vm_fault_copy_entry(vm_map_t dst_map, vm_map_t src_map __unused,
     vm_map_entry_t dst_entry, vm_map_entry_t src_entry,
     vm_ooffset_t *fork_charge)
 {
+	struct {
+		vm_page_t source;
+		vm_page_t destination;
+	} *copies;
 	struct pctrie_iter pages;
+#ifdef SIX
+	struct six_domain_charge *copy_charge;
+	struct six_domain_effect effect;
+	struct six_domain_status status;
+	size_t copy_size;
+#endif
 	vm_object_t backing_object, dst_object, object, src_object;
-	vm_pindex_t dst_pindex, pindex, src_pindex;
+	vm_pindex_t dst_pindex, i, pindex, src_pindex;
 	vm_prot_t access, prot;
 	vm_offset_t vaddr;
 	vm_page_t dst_m;
 	vm_page_t src_m;
-	bool upgrade;
+	int rv;
+	bool managed, upgrade;
 
+	copies = NULL;
+	managed = false;
+	rv = KERN_SUCCESS;
+#ifdef SIX
+	copy_charge = NULL;
+	memset(&effect, 0, sizeof(effect));
+	if (dst_map->six_domain != NULL) {
+		six_domain_snapshot(dst_map->six_domain, &status);
+		if (six_domain_effect_enter(dst_map->six_domain,
+		    dst_map->six_domain_generation, status.sds_policy_epoch,
+		    &effect) != 0)
+			return (KERN_PROTECTION_FAILURE);
+		managed = true;
+	}
+#endif
 	upgrade = src_entry == dst_entry;
 	KASSERT(upgrade || dst_entry->object.vm_object == NULL,
 	    ("vm_fault_copy_entry: vm_object not NULL"));
@@ -2334,17 +2437,48 @@ vm_fault_copy_entry(vm_map_t dst_map, vm_map_t src_map __unused,
 #endif
 			dst_object = vm_object_allocate_anon(atop(dst_entry->end -
 			    dst_entry->start), NULL, NULL);
+		if (dst_object == NULL) {
+			rv = KERN_RESOURCE_SHORTAGE;
+			goto out;
+		}
 #if VM_NRESERVLEVEL > 0
 		dst_object->flags |= OBJ_COLORED;
 		dst_object->pg_color = atop(dst_entry->start);
 #endif
 		dst_object->domain = src_object->domain;
+	}
 
+#ifdef SIX
+	if (managed && upgrade) {
+		/* Keep the old PTEs and wire references until every copy exists. */
+		if (atop(dst_entry->end - dst_entry->start) >
+		    SIZE_MAX / sizeof(*copies)) {
+			vm_object_deallocate(dst_object);
+			rv = KERN_RESOURCE_SHORTAGE;
+			goto out;
+		}
+		copy_size = atop(dst_entry->end - dst_entry->start) *
+		    sizeof(*copies);
+		if (six_domain_charge_try_acquire(dst_map->six_domain,
+		    SIX_DOMAIN_CHARGE_MEMORY, copy_size,
+		    dst_map->six_domain_generation, &copy_charge) != 0) {
+			vm_object_deallocate(dst_object);
+			rv = KERN_RESOURCE_SHORTAGE;
+			goto out;
+		}
+		copies = malloc(copy_size, M_TEMP, M_NOWAIT);
+		if (copies == NULL) {
+			vm_object_deallocate(dst_object);
+			rv = KERN_RESOURCE_SHORTAGE;
+			goto out;
+		}
+	}
+#endif
+	if (copies == NULL && dst_object != src_object) {
 		dst_entry->object.vm_object = dst_object;
 		dst_entry->offset = 0;
 		dst_entry->eflags &= ~MAP_ENTRY_VN_EXEC;
 	}
-
 	VM_OBJECT_WLOCK(dst_object);
 	if (fork_charge != NULL) {
 		KASSERT(dst_entry->cred == NULL,
@@ -2352,7 +2486,8 @@ vm_fault_copy_entry(vm_map_t dst_map, vm_map_t src_map __unused,
 		dst_object->cred = curthread->td_ucred;
 		crhold(dst_object->cred);
 		*fork_charge += ptoa(dst_object->size);
-	} else if ((dst_object->flags & OBJ_SWAP) != 0 &&
+	} else if ((copies == NULL || dst_object == src_object) &&
+	    (dst_object->flags & OBJ_SWAP) != 0 &&
 	    dst_object->cred == NULL) {
 		KASSERT(dst_entry->cred != NULL, ("no cred for entry %p",
 		    dst_entry));
@@ -2415,6 +2550,11 @@ again:
 			dst_m = vm_page_alloc_iter(dst_object, pindex,
 			    VM_ALLOC_NORMAL, &pages);
 			if (dst_m == NULL) {
+				if (managed) {
+					VM_OBJECT_RUNLOCK(object);
+					rv = KERN_RESOURCE_SHORTAGE;
+					goto failed;
+				}
 				VM_OBJECT_WUNLOCK(dst_object);
 				VM_OBJECT_RUNLOCK(object);
 				vm_wait(dst_object);
@@ -2426,7 +2566,7 @@ again:
 			/*
 			 * See the comment in vm_fault_cow().
 			 */
-			if (src_object == dst_object &&
+			if (copies == NULL && src_object == dst_object &&
 			    (object->flags & OBJ_ONEMAPPING) == 0)
 				pmap_remove_all(src_m);
 			pmap_copy_page(src_m, dst_m);
@@ -2441,8 +2581,12 @@ again:
 			VM_OBJECT_RUNLOCK(object);
 		} else {
 			dst_m = src_m;
-			if (vm_page_busy_acquire(
-			    dst_m, VM_ALLOC_WAITFAIL) == 0) {
+			if (vm_page_busy_acquire(dst_m, copies != NULL ?
+			    VM_ALLOC_NOWAIT : VM_ALLOC_WAITFAIL) == 0) {
+				if (copies != NULL) {
+					rv = KERN_RESOURCE_SHORTAGE;
+					goto failed;
+				}
 				pctrie_iter_reset(&pages);
 				goto again;
 			}
@@ -2455,6 +2599,11 @@ again:
 				vm_page_xunbusy(dst_m);
 				break;
 			}
+		}
+		if (copies != NULL) {
+			copies[dst_pindex].source = src_m;
+			copies[dst_pindex].destination = dst_m;
+			continue;
 		}
 
 		/*
@@ -2492,11 +2641,77 @@ again:
 		}
 		vm_page_xunbusy(dst_m);
 	}
+	if (copies != NULL) {
+		if (dst_object != src_object) {
+			dst_entry->object.vm_object = dst_object;
+			dst_entry->offset = 0;
+			dst_entry->eflags &= ~MAP_ENTRY_VN_EXEC;
+		}
+		if ((dst_object->flags & OBJ_SWAP) != 0 &&
+		    dst_object->cred == NULL) {
+			KASSERT(dst_entry->cred != NULL, ("no cred for entry %p",
+			    dst_entry));
+			dst_object->cred = dst_entry->cred;
+			dst_entry->cred = NULL;
+		}
+		for (i = 0, vaddr = dst_entry->start; i < dst_pindex;
+		    i++, vaddr += PAGE_SIZE) {
+			src_m = copies[i].source;
+			dst_m = copies[i].destination;
+			if (src_object == dst_object && src_m != dst_m) {
+				object = src_m->object;
+				VM_OBJECT_RLOCK(object);
+				if ((object->flags & OBJ_ONEMAPPING) == 0) {
+					pmap_remove_all(src_m);
+					pmap_copy_page(src_m, dst_m);
+					dst_m->dirty = dst_m->valid = src_m->valid;
+				}
+				VM_OBJECT_RUNLOCK(object);
+			}
+			if (vm_page_all_valid(dst_m)) {
+				VM_OBJECT_WUNLOCK(dst_object);
+				pmap_enter(dst_map->pmap, vaddr, dst_m, prot,
+				    access | PMAP_ENTER_WIRED, 0);
+				VM_OBJECT_WLOCK(dst_object);
+			}
+			if (src_m != dst_m) {
+				vm_page_unwire(src_m, PQ_INACTIVE);
+				vm_page_wire(dst_m);
+			} else {
+				KASSERT(vm_page_wired(dst_m),
+				    ("dst_m %p is not wired", dst_m));
+			}
+			vm_page_xunbusy(dst_m);
+		}
+	}
 	VM_OBJECT_WUNLOCK(dst_object);
 	if (upgrade) {
 		dst_entry->eflags &= ~(MAP_ENTRY_COW | MAP_ENTRY_NEEDS_COPY);
 		vm_object_deallocate(src_object);
 	}
+	goto out;
+
+failed:
+	if (copies != NULL) {
+		/* Staging kept the object locked; new pages were never mapped. */
+		for (i = 0; i < dst_pindex; i++) {
+			dst_m = copies[i].destination;
+			if (copies[i].source != dst_m)
+				vm_page_free(dst_m);
+			else
+				vm_page_xunbusy(dst_m);
+		}
+	}
+	VM_OBJECT_WUNLOCK(dst_object);
+	if (copies != NULL)
+		vm_object_deallocate(dst_object);
+out:
+	free(copies, M_TEMP);
+#ifdef SIX
+	six_domain_charge_release(copy_charge);
+	six_domain_effect_exit(&effect);
+#endif
+	return (rv);
 }
 
 /*

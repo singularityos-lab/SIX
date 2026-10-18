@@ -57,6 +57,7 @@ six_set_syscall_retval(struct thread *td, int error)
 		error = SIX_STATUS_WRONG_OBJECT;
 		break;
 	case EAGAIN:
+	case EBUSY:
 		error = SIX_STATUS_WOULD_BLOCK;
 		break;
 	case EOVERFLOW:

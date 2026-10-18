@@ -83,8 +83,33 @@
 #endif
 
 #include <vm/uma.h>
+#ifdef SIX
+#include <security/mac_six/mac_six.h>
+#include <security/mac_six/six_domain.h>
+#include <security/mac_six/six_resource.h>
+#include <six/six_event.h>
+#include <six/six_handle.h>
+#include <six/six_wait.h>
+#endif
 
 static MALLOC_DEFINE(M_KQUEUE, "kqueue", "memory for kqueue system");
+#ifdef SIX
+struct kqueue_allocation {
+	struct six_domain *ka_domain;
+	uint64_t ka_generation;
+	uint64_t ka_policy_epoch;
+	struct six_domain_effect ka_effect;
+	struct mac_six_effect_guard ka_mac;
+};
+
+static int	kqueue_allocation_bind(struct proc *, struct ucred *,
+		    const struct knote *, struct kqueue_allocation *);
+static int	kqueue_allocation_enter(struct six_domain *, uint64_t, uint64_t,
+		    struct kqueue_allocation *);
+static int	knote_allocation_enter(const struct knote *,
+		    struct kqueue_allocation *);
+static void	kqueue_allocation_exit(struct kqueue_allocation *);
+#endif
 
 /*
  * This lock is used if multiple kq locks are required.  This possibly
@@ -108,7 +133,7 @@ TASKQUEUE_DEFINE_THREAD(kqueue_ctx);
 static int	kevent_copyout(void *arg, struct kevent *kevp, int count);
 static int	kevent_copyin(void *arg, struct kevent *kevp, int count);
 static int	kqueue_register(struct kqueue *kq, struct kevent *kev,
-		    struct thread *td, int mflag);
+		    struct thread *td, int mflag, const struct knote *parent);
 static int	kqueue_acquire(struct file *fp, struct kqueue **kqp);
 static void	kqueue_release(struct kqueue *kq, int locked);
 static void	kqueue_destroy(struct kqueue *kq);
@@ -160,8 +185,10 @@ static void 	knote_drop_detached(struct knote *kn, struct thread *td);
 static void 	knote_enqueue(struct knote *kn);
 static void 	knote_dequeue(struct knote *kn);
 static void 	knote_init(void *);
-static struct 	knote *knote_alloc(int mflag);
+static struct 	knote *knote_alloc(int mflag, struct proc *p,
+		    struct ucred *cred, const struct knote *parent, int *errorp);
 static void 	knote_free(struct knote *kn);
+static void	knlist_free(struct knlist *knl);
 
 static void	filt_kqdetach(struct knote *kn);
 static int	filt_kqueue(struct knote *kn, long hint);
@@ -251,10 +278,18 @@ SYSCTL_UINT(_kern, OID_AUTO, kq_calloutmax, CTLFLAG_RW,
 #define KQ_LOCK(kq) do {						\
 	mtx_lock(&(kq)->kq_lock);					\
 } while (0)
+#ifdef SIX
+#define KQ_SIX_NOTIFY(kq)	six_wait_notify(kq)
+#define KQ_SIX_CHANGED(kq)	six_wait_notify_authority(kq)
+#else
+#define KQ_SIX_NOTIFY(kq)	do { } while (0)
+#define KQ_SIX_CHANGED(kq)	do { } while (0)
+#endif
 #define KQ_FLUX_WAKEUP(kq) do {						\
 	if (((kq)->kq_state & KQ_FLUXWAIT) == KQ_FLUXWAIT) {		\
 		(kq)->kq_state &= ~KQ_FLUXWAIT;				\
 		wakeup((kq));						\
+		KQ_SIX_NOTIFY(kq);					\
 	}								\
 } while (0)
 #define KQ_UNLOCK_FLUX(kq) do {						\
@@ -291,10 +326,8 @@ kn_list_unlock(struct knlist *knl)
 		return;
 	do_free = knl->kl_autodestroy && knlist_empty(knl);
 	knl->kl_unlock(knl->kl_lockarg);
-	if (do_free) {
-		knlist_destroy(knl);
-		free(knl, M_KQUEUE);
-	}
+	if (do_free)
+		knlist_free(knl);
 }
 
 static bool
@@ -320,6 +353,10 @@ kn_leave_flux(struct knote *kn)
 	KQ_OWNED(kn->kn_kq);
 	MPASS(kn->kn_influx > 0);
 	kn->kn_influx--;
+#ifdef SIX
+	/* Drop can wait for one remaining owner, not just zero owners. */
+	KQ_FLUX_WAKEUP(kn->kn_kq);
+#endif
 	return (kn->kn_influx == 0);
 }
 
@@ -612,7 +649,7 @@ knote_fork(struct knlist *list, int pid)
 		kev.fflags = kn->kn_sfflags;
 		kev.data = kn->kn_id;		/* parent */
 		kev.udata = kn->kn_kevent.udata;/* preserve udata */
-		error = kqueue_register(kq, &kev, NULL, M_NOWAIT);
+		error = kqueue_register(kq, &kev, NULL, M_NOWAIT, kn);
 		if (error)
 			kn->kn_fflags |= NOTE_TRACKERR;
 
@@ -626,7 +663,7 @@ knote_fork(struct knlist *list, int pid)
 		kev.fflags = kn->kn_sfflags;
 		kev.data = kn->kn_id;		/* parent */
 		kev.udata = kn->kn_kevent.udata;/* preserve udata */
-		error = kqueue_register(kq, &kev, NULL, M_NOWAIT);
+		error = kqueue_register(kq, &kev, NULL, M_NOWAIT, kn);
 
 		/*
 		 * Serialize updates to the kn_kevent fields with threads
@@ -799,6 +836,9 @@ struct kq_timer_cb_data {
 	TAILQ_ENTRY(kq_timer_cb_data) link;
 	sbintime_t next;	/* next timer event fires at */
 	sbintime_t to;		/* precalculated timer period, 0 for abs */
+#ifdef SIX
+	struct six_domain_charge *memory;
+#endif
 };
 
 #define	KQ_TIMER_CB_ENQUEUED	0x01
@@ -925,6 +965,51 @@ filt_timervalidate(struct knote *kn, sbintime_t *to)
 	return (0);
 }
 
+static struct kq_timer_cb_data *
+kqtimer_alloc(struct knote *kn __unused, int *errorp)
+{
+	struct kq_timer_cb_data *kc;
+	int mflags;
+#ifdef SIX
+	struct six_domain_charge *memory = NULL;
+#endif
+
+	*errorp = 0;
+	if (atomic_fetchadd_int(&kq_ncallouts, 1) + 1 > kq_calloutmax) {
+		atomic_subtract_int(&kq_ncallouts, 1);
+		*errorp = ENOMEM;
+		return (NULL);
+	}
+	mflags = M_WAITOK;
+#ifdef SIX
+	/* The attach/copy caller holds the knote's saved admission effects. */
+	if (kn->kn_memory != NULL) {
+		*errorp = six_domain_charge_try_acquire(
+		    six_domain_charge_domain(kn->kn_memory),
+		    SIX_DOMAIN_CHARGE_MEMORY, malloc_size(sizeof(*kc)),
+		    kn->kn_generation, &memory);
+		if (*errorp != 0)
+			goto fail;
+		mflags = M_NOWAIT;
+	}
+#endif
+	kc = malloc(sizeof(*kc), M_KQUEUE, mflags);
+	if (kc == NULL) {
+		*errorp = ENOMEM;
+		goto fail;
+	}
+#ifdef SIX
+	kc->memory = memory;
+#endif
+	return (kc);
+fail:
+#ifdef SIX
+	six_domain_charge_release(memory);
+#endif
+	atomic_subtract_int(&kq_ncallouts, 1);
+	return (NULL);
+}
+
 static int
 filt_timerattach(struct knote *kn)
 {
@@ -942,15 +1027,14 @@ filt_timerattach(struct knote *kn)
 	KASSERT(to >= 0,
 	    ("%s: timer has a calculated negative timeout", __func__));
 
-	if (atomic_fetchadd_int(&kq_ncallouts, 1) + 1 > kq_calloutmax) {
-		atomic_subtract_int(&kq_ncallouts, 1);
-		return (ENOMEM);
-	}
+	kc = kqtimer_alloc(kn, &error);
+	if (kc == NULL)
+		return (error);
 
 	if ((kn->kn_sfflags & NOTE_ABSTIME) == 0)
 		kn->kn_flags |= EV_CLEAR;	/* automatically set */
 	kn->kn_status &= ~KN_DETACHED;		/* knlist_add clears it */
-	kn->kn_ptr.p_v = kc = malloc(sizeof(*kc), M_KQUEUE, M_WAITOK);
+	kn->kn_ptr.p_v = kc;
 	kc->kn = kn;
 	kc->p = curproc;
 	kc->cpuid = PCPU_GET(cpuid);
@@ -965,15 +1049,15 @@ static int
 filt_timercopy(struct knote *kn, struct proc *p)
 {
 	struct kq_timer_cb_data *kc_src, *kc;
+	int error;
 
-	if (atomic_fetchadd_int(&kq_ncallouts, 1) + 1 > kq_calloutmax) {
-		atomic_subtract_int(&kq_ncallouts, 1);
-		return (ENOMEM);
-	}
+	kc = kqtimer_alloc(kn, &error);
+	if (kc == NULL)
+		return (error);
 
 	kn->kn_status &= ~KN_DETACHED;
 	kc_src = kn->kn_ptr.p_v;
-	kn->kn_ptr.p_v = kc = malloc(sizeof(*kc), M_KQUEUE, M_WAITOK);
+	kn->kn_ptr.p_v = kc;
 	kc->kn = kn;
 	kc->p = p;
 	kc->flags = kc_src->flags & ~KQ_TIMER_CB_ENQUEUED;
@@ -1007,6 +1091,9 @@ filt_timerdetach(struct knote *kn)
 	struct kq_timer_cb_data *kc;
 	unsigned int old __unused;
 	bool pending;
+#ifdef SIX
+	struct six_domain_charge *memory;
+#endif
 
 	kc = kn->kn_ptr.p_v;
 	do {
@@ -1024,7 +1111,13 @@ filt_timerdetach(struct knote *kn)
 		pending = callout_pending(&kc->c);
 		PROC_UNLOCK(kc->p);
 	} while (pending);
+#ifdef SIX
+	memory = kc->memory;
+#endif
 	free(kc, M_KQUEUE);
+#ifdef SIX
+	six_domain_charge_release(memory);
+#endif
 	old = atomic_fetchadd_int(&kq_ncallouts, -1);
 	KASSERT(old > 0, ("Number of callouts cannot become negative"));
 	kn->kn_status |= KN_DETACHED;	/* knlist_remove sets it */
@@ -1226,30 +1319,66 @@ kqueue_init(struct kqueue *kq, bool cponfork)
 }
 
 static int
-kern_kqueue_alloc(struct thread *td, struct filedesc *fdp, int *fdip,
-    struct file **fpp, int flags, struct filecaps *fcaps, bool cponfork,
-    struct kqueue **kqp)
+kern_kqueue_alloc(struct thread *td, struct proc *owner, struct filedesc *fdp,
+    int *fdip, struct file **fpp, int flags, struct filecaps *fcaps,
+    bool cponfork, struct kqueue **kqp)
 {
 	struct ucred *cred;
-	struct kqueue *kq;
-	int error;
+	struct kqueue *kq = NULL;
+	int error, mflags;
+#ifdef SIX
+	struct kqueue_allocation allocation = { 0 };
+	struct six_domain_charge *memory = NULL;
+#endif
 
-	cred = td->td_ucred;
-	if (!chgkqcnt(cred->cr_ruidinfo, 1, lim_cur(td, RLIMIT_KQUEUES)))
+	if (owner == td->td_proc)
+		cred = crhold(td->td_ucred);
+	else {
+		PROC_LOCK(owner);
+		cred = crhold(owner->p_ucred);
+		PROC_UNLOCK(owner);
+	}
+	if (!chgkqcnt(cred->cr_ruidinfo, 1, lim_cur(td, RLIMIT_KQUEUES))) {
+		crfree(cred);
 		return (ENOMEM);
+	}
+	error = 0;
+	mflags = M_WAITOK;
+#ifdef SIX
+	error = kqueue_allocation_bind(owner, cred, NULL, &allocation);
+	if (error != 0)
+		goto out;
+	if (allocation.ka_domain != NULL) {
+		error = six_domain_charge_try_acquire(allocation.ka_domain,
+		    SIX_DOMAIN_CHARGE_MEMORY, malloc_size(sizeof(*kq)),
+		    allocation.ka_generation, &memory);
+		if (error != 0)
+			goto out;
+		mflags = M_NOWAIT;
+	}
+#endif
+	kq = malloc(sizeof(*kq), M_KQUEUE, mflags | M_ZERO);
+	if (kq == NULL) {
+		error = ENOMEM;
+		goto out;
+	}
 
 	error = fdip != NULL ? falloc_caps(td, fpp, fdip, flags, fcaps) :
 	    _falloc_noinstall(td, fpp, 1);
-	if (error != 0) {
-		chgkqcnt(cred->cr_ruidinfo, -1, 0);
-		return (error);
-	}
+	if (error != 0)
+		goto out;
 
 	/* An extra reference on `fp' has been held for us by falloc(). */
-	kq = malloc(sizeof(*kq), M_KQUEUE, M_WAITOK | M_ZERO);
 	kqueue_init(kq, cponfork);
 	kq->kq_fdp = fdp;
-	kq->kq_cred = crhold(cred);
+	kq->kq_cred = cred;
+	cred = NULL;
+#ifdef SIX
+	kq->kq_memory = memory;
+	kq->kq_generation = allocation.ka_generation;
+	kq->kq_policy_epoch = allocation.ka_policy_epoch;
+	memory = NULL;
+#endif
 
 	if (fdip != NULL)
 		FILEDESC_XLOCK(fdp);
@@ -1259,7 +1388,18 @@ kern_kqueue_alloc(struct thread *td, struct filedesc *fdp, int *fdip,
 
 	finit(*fpp, FREAD | FWRITE, DTYPE_KQUEUE, kq, &kqueueops);
 	*kqp = kq;
-	return (0);
+	kq = NULL;
+out:
+	if (error != 0)
+		chgkqcnt(cred->cr_ruidinfo, -1, 0);
+	free(kq, M_KQUEUE);
+#ifdef SIX
+	six_domain_charge_release(memory);
+	kqueue_allocation_exit(&allocation);
+#endif
+	if (cred != NULL)
+		crfree(cred);
+	return (error);
 }
 
 int
@@ -1269,8 +1409,8 @@ kern_kqueue(struct thread *td, int flags, bool cponfork, struct filecaps *fcaps)
 	struct file *fp;
 	int fd, error;
 
-	error = kern_kqueue_alloc(td, td->td_proc->p_fd, &fd, &fp, flags,
-	    fcaps, cponfork, &kq);
+	error = kern_kqueue_alloc(td, td->td_proc, td->td_proc->p_fd, &fd, &fp,
+	    flags, fcaps, cponfork, &kq);
 	if (error != 0)
 		return (error);
 
@@ -1485,6 +1625,35 @@ kern_kevent(struct thread *td, int fd, int nchanges, int nevents,
 }
 
 static int
+kqueue_receipt_copyout(struct kqueue *kq __unused, struct thread *td __unused,
+    struct kevent_copyops *k_ops, struct kevent *kevp)
+{
+#ifdef SIX
+	struct kqueue_allocation caller = { 0 }, queue = { 0 };
+#endif
+	int error;
+
+#ifdef SIX
+	error = kqueue_allocation_bind(td->td_proc, td->td_ucred, NULL,
+	    &caller);
+	if (error != 0)
+		goto out;
+	error = kqueue_allocation_enter(kq->kq_memory != NULL ?
+	    six_domain_charge_domain(kq->kq_memory) : NULL,
+	    kq->kq_generation, kq->kq_policy_epoch, &queue);
+	if (error != 0)
+		goto out;
+#endif
+	error = k_ops->k_copyout(k_ops->arg, kevp, 1);
+#ifdef SIX
+out:
+	kqueue_allocation_exit(&queue);
+	kqueue_allocation_exit(&caller);
+#endif
+	return (error);
+}
+
+static int
 kqueue_kevent(struct kqueue *kq, struct thread *td, int nchanges, int nevents,
     struct kevent_copyops *k_ops, const struct timespec *timeout)
 {
@@ -1492,7 +1661,7 @@ kqueue_kevent(struct kqueue *kq, struct thread *td, int nchanges, int nevents,
 	struct kevent *kevp, *changes;
 	int i, n, nerrors, error;
 
-	if (nchanges < 0)
+	if (nchanges < 0 || nevents < 0)
 		return (EINVAL);
 
 	nerrors = 0;
@@ -1507,13 +1676,15 @@ kqueue_kevent(struct kqueue *kq, struct thread *td, int nchanges, int nevents,
 			if (!kevp->filter)
 				continue;
 			kevp->flags &= ~EV_SYSFLAGS;
-			error = kqueue_register(kq, kevp, td, M_WAITOK);
+			error = kqueue_register(kq, kevp, td, M_WAITOK, NULL);
 			if (error || (kevp->flags & EV_RECEIPT)) {
 				if (nevents == 0)
 					return (error);
 				kevp->flags = EV_ERROR;
 				kevp->data = error;
-				(void)k_ops->k_copyout(k_ops->arg, kevp, 1);
+				error = kqueue_receipt_copyout(kq, td, k_ops, kevp);
+				if (error != 0)
+					return (error);
 				nevents--;
 				nerrors++;
 			}
@@ -1553,12 +1724,38 @@ kern_kevent_anonymous(struct thread *td, int nevents,
 {
 	struct kqueue kq = {};
 	int error;
+#ifdef SIX
+	struct kqueue_allocation allocation = { 0 };
+
+	error = kqueue_allocation_bind(td->td_proc, td->td_ucred, NULL,
+	    &allocation);
+	if (error != 0)
+		goto out;
+	if (allocation.ka_domain != NULL) {
+		error = six_domain_charge_try_acquire(allocation.ka_domain,
+		    SIX_DOMAIN_CHARGE_MEMORY, sizeof(kq),
+		    allocation.ka_generation, &kq.kq_memory);
+		if (error != 0)
+			goto out;
+		kq.kq_generation = allocation.ka_generation;
+		kq.kq_policy_epoch = allocation.ka_policy_epoch;
+	}
+#endif
 
 	kqueue_init(&kq, false);
 	kq.kq_refcnt = 1;
+#ifdef SIX
+	/* Retain ownership, but do not keep allocation effects across polling. */
+	kqueue_allocation_exit(&allocation);
+#endif
 	error = kqueue_kevent(&kq, td, nevents, nevents, k_ops, NULL);
 	kqueue_drain(&kq, td);
 	kqueue_destroy(&kq);
+#ifdef SIX
+out:
+	six_domain_charge_release(kq.kq_memory);
+	kqueue_allocation_exit(&allocation);
+#endif
 	return (error);
 }
 
@@ -1652,14 +1849,17 @@ kqueue_fo_release(int filt)
  */
 static int
 kqueue_register(struct kqueue *kq, struct kevent *kev, struct thread *td,
-    int mflag)
+    int mflag, const struct knote *parent)
 {
 	const struct filterops *fops;
 	struct file *fp;
 	struct knote *kn, *tkn;
 	struct knlist *knl;
-	int error, filt, event;
+	int error, filt, event, allocation_error;
 	int haskqglobal, filedesc_unlock;
+#ifdef SIX
+	struct kqueue_allocation allocation = { 0 };
+#endif
 
 	if ((kev->flags & (EV_ENABLE | EV_DISABLE)) == (EV_ENABLE | EV_DISABLE))
 		return (EINVAL);
@@ -1689,7 +1889,8 @@ kqueue_register(struct kqueue *kq, struct kevent *kev, struct thread *td,
 		 * allocation failures are handled in the loop, only
 		 * if the spare knote appears to be actually required.
 		 */
-		tkn = knote_alloc(mflag);
+		tkn = knote_alloc(mflag, td != NULL ? td->td_proc : NULL,
+		    td != NULL ? td->td_ucred : NULL, parent, &allocation_error);
 	} else {
 		tkn = NULL;
 	}
@@ -1804,7 +2005,7 @@ findkn:
 			tkn = NULL;
 			if (kn == NULL) {
 				KQ_UNLOCK(kq);
-				error = ENOMEM;
+				error = allocation_error;
 				goto done;
 			}
 
@@ -1836,6 +2037,14 @@ findkn:
 				kn->kn_status |= KN_DISABLED;
 			kn_enter_flux(kn);
 
+#ifdef SIX
+			error = knote_allocation_enter(kn, &allocation);
+			if (error != 0) {
+				KQ_UNLOCK(kq);
+				tkn = kn;
+				goto done;
+			}
+#endif
 			error = knote_attach(kn, kq);
 			KQ_UNLOCK(kq);
 			if (error != 0) {
@@ -1926,6 +2135,7 @@ done_ev_add:
 		knote_enqueue(kn);
 	kn->kn_status &= ~KN_SCAN;
 	kn_leave_flux(kn);
+	KQ_SIX_CHANGED(kq);
 	kn_list_unlock(knl);
 	KQ_UNLOCK_FLUX(kq);
 
@@ -1933,6 +2143,9 @@ done:
 	KQ_GLOBAL_UNLOCK(&kq_global, haskqglobal);
 	if (filedesc_unlock)
 		FILEDESC_XUNLOCK(td->td_proc->p_fd);
+#ifdef SIX
+	kqueue_allocation_exit(&allocation);
+#endif
 	if (fp != NULL)
 		fdrop(fp, td);
 	knote_free(tkn);
@@ -2013,23 +2226,54 @@ kqueue_expand(struct kqueue *kq, const struct filterops *fops, uintptr_t ident,
     int mflag)
 {
 	struct klist *list, *tmp_knhash, *to_free;
+	size_t bytes;
 	u_long tmp_knhashmask;
 	int error, fd, size;
+#ifdef SIX
+	struct kqueue_allocation allocation = { 0 };
+	struct six_domain_charge *memory = NULL, *old_memory = NULL;
+	size_t hashsize;
+#endif
 
 	KQ_NOTOWNED(kq);
 
 	error = 0;
 	to_free = NULL;
 	if (fops->f_isfd) {
+		if (ident > INT_MAX)
+			return (EBADF);
 		fd = ident;
 		size = atomic_load_int(&kq->kq_knlistsize);
 		if (size <= fd) {
+			if (fd > INT_MAX - KQEXTENT)
+				return (ENOMEM);
 			do {
 				size += KQEXTENT;
 			} while (size <= fd);
-			list = malloc(size * sizeof(*list), M_KQUEUE, mflag);
-			if (list == NULL)
-				return ENOMEM;
+			if ((size_t)size > SIZE_MAX / sizeof(*list))
+				return (ENOMEM);
+			bytes = (size_t)size * sizeof(*list);
+#ifdef SIX
+			error = kqueue_allocation_enter(kq->kq_memory != NULL ?
+			    six_domain_charge_domain(kq->kq_memory) : NULL,
+			    kq->kq_generation, kq->kq_policy_epoch, &allocation);
+			if (error != 0)
+				goto out;
+			if (allocation.ka_domain != NULL) {
+				error = six_domain_charge_try_acquire(
+				    allocation.ka_domain, SIX_DOMAIN_CHARGE_MEMORY,
+				    malloc_size(bytes), allocation.ka_generation,
+				    &memory);
+				if (error != 0)
+					goto out;
+				mflag = (mflag & ~M_WAITOK) | M_NOWAIT;
+			}
+#endif
+			list = malloc(bytes, M_KQUEUE, mflag);
+			if (list == NULL) {
+				error = ENOMEM;
+				goto out;
+			}
 			KQ_LOCK(kq);
 			if ((kq->kq_state & KQ_CLOSING) != 0) {
 				to_free = list;
@@ -2048,17 +2292,45 @@ kqueue_expand(struct kqueue *kq, const struct filterops *fops, uintptr_t ident,
 				    (size - kq->kq_knlistsize) * sizeof(*list));
 				kq->kq_knlistsize = size;
 				kq->kq_knlist = list;
+#ifdef SIX
+				old_memory = kq->kq_knlist_memory;
+				kq->kq_knlist_memory = memory;
+				memory = NULL;
+#endif
 			}
 			MPASS(error != 0 || kq->kq_knlistsize > fd);
 			KQ_UNLOCK(kq);
 		}
 	} else {
 		if (kq->kq_knhashmask == 0) {
+#ifdef SIX
+			error = kqueue_allocation_enter(kq->kq_memory != NULL ?
+			    six_domain_charge_domain(kq->kq_memory) : NULL,
+			    kq->kq_generation, kq->kq_policy_epoch, &allocation);
+			if (error != 0)
+				goto out;
+			if (allocation.ka_domain != NULL) {
+				/* Match the bucket count selected by hashinit_flags(). */
+				for (hashsize = 1; hashsize <= KN_HASHSIZE / 2;
+				    hashsize <<= 1)
+					continue;
+				bytes = hashsize * sizeof(*tmp_knhash);
+				error = six_domain_charge_try_acquire(
+				    allocation.ka_domain, SIX_DOMAIN_CHARGE_MEMORY,
+				    malloc_size(bytes), allocation.ka_generation,
+				    &memory);
+				if (error != 0)
+					goto out;
+				mflag = (mflag & ~M_WAITOK) | M_NOWAIT;
+			}
+#endif
 			tmp_knhash = hashinit_flags(KN_HASHSIZE, M_KQUEUE,
 			    &tmp_knhashmask, (mflag & M_WAITOK) != 0 ?
 			    HASH_WAITOK : HASH_NOWAIT);
-			if (tmp_knhash == NULL)
-				return (ENOMEM);
+			if (tmp_knhash == NULL) {
+				error = ENOMEM;
+				goto out;
+			}
 			KQ_LOCK(kq);
 			if ((kq->kq_state & KQ_CLOSING) != 0) {
 				to_free = tmp_knhash;
@@ -2066,13 +2338,23 @@ kqueue_expand(struct kqueue *kq, const struct filterops *fops, uintptr_t ident,
 			} else if (kq->kq_knhashmask == 0) {
 				kq->kq_knhash = tmp_knhash;
 				kq->kq_knhashmask = tmp_knhashmask;
+#ifdef SIX
+				kq->kq_knhash_memory = memory;
+				memory = NULL;
+#endif
 			} else {
 				to_free = tmp_knhash;
 			}
 			KQ_UNLOCK(kq);
 		}
 	}
+out:
 	free(to_free, M_KQUEUE);
+#ifdef SIX
+	six_domain_charge_release(old_memory);
+	six_domain_charge_release(memory);
+	kqueue_allocation_exit(&allocation);
+#endif
 
 	KQ_NOTOWNED(kq);
 	return (error);
@@ -2100,6 +2382,229 @@ kqueue_task(void *arg, int pending)
 	KQ_GLOBAL_UNLOCK(&kq_global, haskqglobal);
 }
 
+#ifdef SIX
+struct kqueue_scan_wait {
+	struct six_waiter waiter;
+	struct six_wait_link links[2];
+	struct six_domain *caller;
+	uint64_t generation;
+	uint64_t policy_epoch;
+	bool initialized;
+	bool notes_checked;
+};
+
+static int
+kqueue_scan_wait_init(struct kqueue_scan_wait *wait, struct kqueue *kq,
+    struct thread *td)
+{
+	struct kqueue_allocation allocation = { 0 };
+	int error;
+
+	error = kqueue_allocation_bind(td->td_proc, td->td_ucred, NULL,
+	    &allocation);
+	if (error == 0) {
+		wait->caller = allocation.ka_domain;
+		wait->generation = allocation.ka_generation;
+		wait->policy_epoch = allocation.ka_policy_epoch;
+		if (wait->caller != NULL)
+			six_domain_hold(wait->caller);
+	}
+	kqueue_allocation_exit(&allocation);
+	if (error != 0)
+		return (error);
+	six_waiter_init(&wait->waiter);
+	six_wait_link(&wait->links[0], &wait->waiter, kq);
+	six_wait_link_authority(&wait->links[1], &wait->waiter);
+	wait->initialized = true;
+	return (0);
+}
+
+static void
+kqueue_scan_wait_prepare(struct kqueue_scan_wait *wait)
+{
+
+	if (six_waiter_prepare_authority(&wait->waiter))
+		wait->notes_checked = false;
+}
+
+static void
+kqueue_scan_wait_destroy(struct kqueue_scan_wait *wait)
+{
+
+	if (!wait->initialized)
+		return;
+	six_wait_unlink(&wait->links[1]);
+	six_wait_unlink(&wait->links[0]);
+	six_waiter_destroy(&wait->waiter);
+	if (wait->caller != NULL)
+		six_domain_drop(wait->caller);
+}
+
+static int
+kqueue_scan_wait_check(const struct kqueue_scan_wait *wait, struct kqueue *kq)
+{
+	struct kqueue_allocation caller = { 0 }, queue = { 0 };
+	int error;
+
+	KQ_NOTOWNED(kq);
+	error = kqueue_allocation_enter(wait->caller, wait->generation,
+	    wait->policy_epoch, &caller);
+	if (error == 0)
+		error = kqueue_allocation_enter(kq->kq_memory != NULL ?
+		    six_domain_charge_domain(kq->kq_memory) : NULL,
+		    kq->kq_generation, kq->kq_policy_epoch, &queue);
+	kqueue_allocation_exit(&queue);
+	kqueue_allocation_exit(&caller);
+	return (error);
+}
+
+static bool
+knote_authority_retired(const struct knote *kn)
+{
+	struct six_domain *domain;
+	struct six_domain_status status;
+
+	if (kn->kn_memory != NULL) {
+		domain = six_domain_charge_domain(kn->kn_memory);
+		six_domain_snapshot(domain, &status);
+		if (status.sds_generation != kn->kn_generation ||
+		    status.sds_state != SIX_DOMAIN_ACTIVE)
+			return (true);
+		if (!status.sds_epoch_retiring &&
+		    (status.sds_policy_epoch != kn->kn_policy_epoch ||
+		    mac_six_grant_set_subject_retired(six_domain_grant_set(domain),
+		    kn->kn_generation, kn->kn_policy_epoch)))
+			return (true);
+	}
+	return (kn->kn_fop->f_six_retired != NULL &&
+	    kn->kn_fop->f_six_retired(kn));
+}
+
+/* The pin protects kn_link; table heads can move while the queue is unlocked. */
+static int
+kqueue_scan_wait_note(struct kqueue *kq, struct knote *kn, struct knote **next)
+{
+	bool retired;
+
+	KQ_OWNED(kq);
+	if (kn_in_flux(kn)) {
+		kq->kq_state |= KQ_FLUXWAIT;
+		*next = SLIST_NEXT(kn, kn_link);
+		return (EAGAIN);
+	}
+	if ((kn->kn_status & KN_DISABLED) != 0) {
+		*next = SLIST_NEXT(kn, kn_link);
+		return (0);
+	}
+	kn_enter_flux(kn);
+	kn->kn_status |= KN_SCAN;
+	KQ_UNLOCK(kq);
+	retired = knote_authority_retired(kn);
+	KQ_LOCK(kq);
+	*next = SLIST_NEXT(kn, kn_link);
+	kn->kn_status &= ~KN_SCAN;
+	kn_leave_flux(kn);
+	return (retired ? ECANCELED : 0);
+}
+
+static int
+kqueue_scan_wait_notes(struct kqueue *kq)
+{
+	struct knote *kn, *next;
+	u_long bucket;
+	int fd, error;
+	bool pending;
+
+	KQ_OWNED(kq);
+	pending = false;
+	for (fd = 0; fd < kq->kq_knlistsize; fd++) {
+		kn = SLIST_FIRST(&kq->kq_knlist[fd]);
+		while (kn != NULL) {
+			error = kqueue_scan_wait_note(kq, kn, &next);
+			if (error == EAGAIN)
+				pending = true;
+			else if (error != 0)
+				return (error);
+			kn = next;
+		}
+	}
+	if (kq->kq_knhashmask != 0) {
+		for (bucket = 0; bucket <= kq->kq_knhashmask; bucket++) {
+			kn = SLIST_FIRST(&kq->kq_knhash[bucket]);
+			while (kn != NULL) {
+				error = kqueue_scan_wait_note(kq, kn, &next);
+				if (error == EAGAIN)
+					pending = true;
+				else if (error != 0)
+					return (error);
+				kn = next;
+			}
+		}
+	}
+	return (pending ? EAGAIN : 0);
+}
+
+struct kqueue_scan_admission {
+	struct kqueue_allocation caller;
+	struct kqueue_allocation queue;
+	struct kqueue_allocation notes[KQ_NEVENTS];
+	struct six_event_delivery deliveries[KQ_NEVENTS];
+	bool active;
+};
+
+static int
+kqueue_scan_enter(struct kqueue_scan_admission *admission, struct kqueue *kq,
+    struct knote *kn, struct thread *td, int slot,
+    const struct kqueue_scan_wait *wait)
+{
+	int error;
+
+	KQ_NOTOWNED(kq);
+	MPASS(slot >= 0 && slot < KQ_NEVENTS);
+	if (!admission->active) {
+		error = kqueue_allocation_enter(wait->caller, wait->generation,
+		    wait->policy_epoch, &admission->caller);
+		if (error != 0)
+			return (error);
+		error = kqueue_allocation_enter(kq->kq_memory != NULL ?
+		    six_domain_charge_domain(kq->kq_memory) : NULL,
+		    kq->kq_generation, kq->kq_policy_epoch, &admission->queue);
+		if (error != 0)
+			return (error);
+		admission->active = true;
+	}
+	error = knote_allocation_enter(kn, &admission->notes[slot]);
+	if (error == 0 && kn->kn_fop->f_six_enter != NULL)
+		error = kn->kn_fop->f_six_enter(kn, td,
+		    &admission->deliveries[slot]);
+	return (error);
+}
+
+static void
+kqueue_delivery_exit(struct six_event_delivery *delivery)
+{
+
+	if (delivery->sed_release != NULL)
+		delivery->sed_release(delivery->sed_arg);
+	six_resource_guard_exit(&delivery->sed_resource);
+	memset(delivery, 0, sizeof(*delivery));
+}
+
+static void
+kqueue_scan_exit(struct kqueue_scan_admission *admission)
+{
+	int i;
+
+	for (i = 0; i < KQ_NEVENTS; i++) {
+		kqueue_delivery_exit(&admission->deliveries[i]);
+		kqueue_allocation_exit(&admission->notes[i]);
+	}
+	kqueue_allocation_exit(&admission->queue);
+	kqueue_allocation_exit(&admission->caller);
+	admission->active = false;
+}
+#endif
+
 /*
  * Scan, update kn_data (if not ONESHOT), and copyout triggered events.
  * We treat KN_MARKER knotes as if they are in flux.
@@ -2113,6 +2618,12 @@ kqueue_scan(struct kqueue *kq, int maxevents, struct kevent_copyops *k_ops,
 	struct knlist *knl;
 	sbintime_t asbt, rsbt;
 	int count, error, haskqglobal, influx, nkev, touch;
+#ifdef SIX
+	struct kqueue_scan_admission admission = { 0 };
+	struct kqueue_scan_wait wait = { 0 };
+	struct six_event_delivery *delivery;
+	bool ready, rearm;
+#endif
 
 	count = maxevents;
 	nkev = 0;
@@ -2148,19 +2659,54 @@ kqueue_scan(struct kqueue *kq, int maxevents, struct kevent_copyops *k_ops,
 			asbt = -1;
 	} else
 		asbt = 0;
-	marker = knote_alloc(M_WAITOK);
+#ifdef SIX
+	error = kqueue_scan_wait_init(&wait, kq, td);
+	if (error != 0)
+		goto done_nl;
+#endif
+	marker = knote_alloc(M_WAITOK, td->td_proc, td->td_ucred, NULL,
+	    &error);
+	if (marker == NULL)
+		goto done_nl;
 	marker->kn_status = KN_MARKER;
 	KQ_LOCK(kq);
 
 retry:
+#ifdef SIX
+	/* A retry can sleep. No delivery effects may cross that wait. */
+	MPASS(nkev == 0);
+	KQ_UNLOCK(kq);
+	kqueue_scan_exit(&admission);
+	kqueue_scan_wait_prepare(&wait);
+	error = kqueue_scan_wait_check(&wait, kq);
+	KQ_LOCK(kq);
+	if (error != 0)
+		goto done;
+#endif
 	kevp = keva;
 	if (kq->kq_count == 0) {
+#ifdef SIX
+		if (!wait.notes_checked) {
+			error = kqueue_scan_wait_notes(kq);
+			if (error != 0 && error != EAGAIN)
+				goto done;
+			wait.notes_checked = error == 0;
+			if (kq->kq_count != 0)
+				goto retry;
+		}
+#endif
 		if (asbt == -1) {
 			error = EWOULDBLOCK;
 		} else {
 			kq->kq_state |= KQ_SLEEP;
+#ifdef SIX
+			KQ_UNLOCK(kq);
+			error = six_waiter_sleep_sbt(&wait.waiter, asbt, rsbt, true);
+			KQ_LOCK(kq);
+#else
 			error = msleep_sbt(kq, &kq->kq_lock, PSOCK | PCATCH,
 			    "kqread", asbt, rsbt, C_ABSOLUTE);
+#endif
 		}
 		if (error == 0)
 			goto retry;
@@ -2180,13 +2726,43 @@ retry:
 
 		if ((kn->kn_status == KN_MARKER && kn != marker) ||
 		    kn_in_flux(kn)) {
+#ifdef SIX
+			/* Deliver the admitted batch instead of sleeping with it. */
+			if (nkev != 0)
+				break;
+			if (admission.active) {
+				KQ_UNLOCK_FLUX(kq);
+				kqueue_scan_exit(&admission);
+				KQ_LOCK(kq);
+				influx = 0;
+				continue;
+			}
+#endif
 			if (influx) {
 				influx = 0;
 				KQ_FLUX_WAKEUP(kq);
 			}
 			kq->kq_state |= KQ_FLUXWAIT;
+#ifdef SIX
+			KQ_UNLOCK(kq);
+			kqueue_scan_wait_prepare(&wait);
+			error = kqueue_scan_wait_check(&wait, kq);
+			KQ_LOCK(kq);
+			if (error != 0)
+				break;
+			/* Re-sample after prepare, before releasing the queue lock. */
+			kn = TAILQ_FIRST(&kq->kq_head);
+			if (!((kn->kn_status == KN_MARKER && kn != marker) ||
+			    kn_in_flux(kn)))
+				continue;
+			kq->kq_state |= KQ_FLUXWAIT;
+			KQ_UNLOCK(kq);
+			error = six_waiter_sleep_sbt(&wait.waiter, 0, 0, false);
+			KQ_LOCK(kq);
+#else
 			error = msleep(kq, &kq->kq_lock, PSOCK,
 			    "kqflxwt", 0);
+#endif
 			continue;
 		}
 
@@ -2217,46 +2793,104 @@ retry:
 			knote_drop(kn, td);
 			KQ_LOCK(kq);
 			continue;
-		} else if ((kn->kn_flags & EV_ONESHOT) == EV_ONESHOT) {
+		}
+#ifdef SIX
+		kn_enter_flux(kn);
+		KQ_UNLOCK(kq);
+		error = kqueue_scan_enter(&admission, kq, kn, td, nkev, &wait);
+		KQ_LOCK(kq);
+		if (error != 0) {
+			TAILQ_INSERT_HEAD(&kq->kq_head, kn, kn_tqe);
+			kn_leave_flux(kn);
+			break;
+		}
+		delivery = &admission.deliveries[nkev];
+#endif
+		if ((kn->kn_flags & EV_ONESHOT) == EV_ONESHOT
+#ifdef SIX
+		    && (!delivery->sed_prepared || delivery->sed_ready)
+#endif
+		    ) {
 			kn->kn_status &= ~KN_QUEUED;
+#ifndef SIX
 			kn_enter_flux(kn);
+#endif
 			kq->kq_count--;
 			KQ_UNLOCK(kq);
 			/*
 			 * We don't need to lock the list since we've
 			 * marked the knote as being in flux.
 			 */
-			*kevp = kn->kn_kevent;
+#ifdef SIX
+			if (delivery->sed_prepared)
+				*kevp = delivery->sed_event;
+			else
+#endif
+				*kevp = kn->kn_kevent;
 			knote_drop(kn, td);
 			KQ_LOCK(kq);
 			kn = NULL;
 		} else {
 			kn->kn_status |= KN_SCAN;
+#ifndef SIX
 			kn_enter_flux(kn);
+#endif
 			KQ_UNLOCK(kq);
 			if ((kn->kn_status & KN_KQUEUE) == KN_KQUEUE)
 				KQ_GLOBAL_LOCK(&kq_global, haskqglobal);
 			knl = kn_list_lock(kn);
+#ifdef SIX
+			ready = delivery->sed_prepared ? delivery->sed_ready :
+			    kn->kn_fop->f_event(kn, 0) != 0;
+			rearm = delivery->sed_prepared &&
+			    delivery->sed_rearm != NULL &&
+			    delivery->sed_rearm(kn, delivery->sed_arg);
+			if (!ready) {
+#else
 			if (kn->kn_fop->f_event(kn, 0) == 0) {
+#endif
 				KQ_LOCK(kq);
 				KQ_GLOBAL_UNLOCK(&kq_global, haskqglobal);
-				kn->kn_status &= ~(KN_QUEUED | KN_ACTIVE |
-				    KN_SCAN);
+				kn->kn_status &= ~KN_SCAN;
+#ifdef SIX
+				if (rearm)
+					TAILQ_INSERT_TAIL(&kq->kq_head, kn, kn_tqe);
+				else {
+#endif
+					kn->kn_status &= ~(KN_QUEUED | KN_ACTIVE);
+					kq->kq_count--;
+#ifdef SIX
+				}
+#endif
 				kn_leave_flux(kn);
-				kq->kq_count--;
 				kn_list_unlock(knl);
 				influx = 1;
+#ifdef SIX
+				KQ_UNLOCK(kq);
+				kqueue_delivery_exit(&admission.deliveries[nkev]);
+				kqueue_allocation_exit(&admission.notes[nkev]);
+				KQ_LOCK(kq);
+#endif
 				continue;
 			}
 			touch = (!kn->kn_fop->f_isfd &&
 			    kn->kn_fop->f_touch != NULL);
+#ifdef SIX
+			if (delivery->sed_prepared)
+				*kevp = delivery->sed_event;
+			else
+#endif
 			if (touch)
 				kn->kn_fop->f_touch(kn, kevp, EVENT_PROCESS);
 			else
 				*kevp = kn->kn_kevent;
 			KQ_LOCK(kq);
 			KQ_GLOBAL_UNLOCK(&kq_global, haskqglobal);
-			if (kn->kn_flags & (EV_CLEAR | EV_DISPATCH)) {
+			if ((kn->kn_flags & (EV_CLEAR | EV_DISPATCH)) != 0
+#ifdef SIX
+			    && (!rearm || (kn->kn_flags & EV_DISPATCH) != 0)
+#endif
+			    ) {
 				/*
 				 * Manually clear knotes who weren't
 				 * 'touch'ed.
@@ -2287,6 +2921,9 @@ retry:
 			influx = 0;
 			KQ_UNLOCK_FLUX(kq);
 			error = k_ops->k_copyout(k_ops->arg, keva, nkev);
+#ifdef SIX
+			kqueue_scan_exit(&admission);
+#endif
 			nkev = 0;
 			kevp = keva;
 			KQ_LOCK(kq);
@@ -2303,6 +2940,10 @@ done_nl:
 	KQ_NOTOWNED(kq);
 	if (nkev != 0)
 		error = k_ops->k_copyout(k_ops->arg, keva, nkev);
+#ifdef SIX
+	kqueue_scan_exit(&admission);
+	kqueue_scan_wait_destroy(&wait);
+#endif
 	td->td_retval[0] = maxevents - count;
 	return (error);
 }
@@ -2476,6 +3117,10 @@ kqueue_destroy(struct kqueue *kq)
 		free(kq->kq_knhash, M_KQUEUE);
 	if (kq->kq_knlist != NULL)
 		free(kq->kq_knlist, M_KQUEUE);
+#ifdef SIX
+	six_domain_charge_release(kq->kq_knhash_memory);
+	six_domain_charge_release(kq->kq_knlist_memory);
+#endif
 
 	funsetown(&kq->kq_sigio);
 }
@@ -2488,9 +3133,17 @@ kqueue_close(struct file *fp, struct thread *td)
 	struct filedesc *fdp;
 	int error;
 	int filedesc_unlock;
+#ifdef SIX
+	struct six_domain_charge *memory = kq->kq_memory;
+#endif
 
 	if ((error = kqueue_acquire(fp, &kq)))
 		return error;
+	/* A failed first fork pass can close an unpopulated copied queue. */
+	if (kq->kq_forksrc != NULL) {
+		kqueue_release(kq->kq_forksrc, 0);
+		kq->kq_forksrc = NULL;
+	}
 	kqueue_drain(kq, td);
 
 	/*
@@ -2514,6 +3167,9 @@ kqueue_close(struct file *fp, struct thread *td)
 	chgkqcnt(kq->kq_cred->cr_ruidinfo, -1, 0);
 	crfree(kq->kq_cred);
 	free(kq, M_KQUEUE);
+#ifdef SIX
+	six_domain_charge_release(memory);
+#endif
 	fp->f_data = NULL;
 
 	return (0);
@@ -2535,6 +3191,7 @@ static void
 kqueue_wakeup(struct kqueue *kq)
 {
 	KQ_OWNED(kq);
+	KQ_SIX_NOTIFY(kq);
 
 	if ((kq->kq_state & KQ_SLEEP) == KQ_SLEEP) {
 		kq->kq_state &= ~KQ_SLEEP;
@@ -2738,6 +3395,9 @@ knlist_init(struct knlist *knl, void *lock, void (*kl_lock)(void *),
 		knl->kl_assert_lock = kl_assert_lock;
 
 	knl->kl_autodestroy = 0;
+#ifdef SIX
+	knl->kl_memory = NULL;
+#endif
 	SLIST_INIT(&knl->kl_list);
 }
 
@@ -2758,6 +3418,45 @@ knlist_alloc(struct mtx *lock)
 	return (knl);
 }
 
+#ifdef SIX
+struct knlist *
+knlist_alloc_six(struct mtx *lock, struct six_domain *domain,
+    uint64_t generation, int *errorp)
+{
+	struct six_domain_charge *memory;
+	struct knlist *knl;
+
+	/* The constructor retains its caller's admission through publication. */
+	*errorp = six_domain_charge_try_acquire(domain, SIX_DOMAIN_CHARGE_MEMORY,
+	    malloc_size(sizeof(*knl)), generation, &memory);
+	if (*errorp != 0)
+		return (NULL);
+	knl = malloc(sizeof(*knl), M_KQUEUE, M_NOWAIT);
+	if (knl == NULL) {
+		six_domain_charge_release(memory);
+		*errorp = ENOMEM;
+		return (NULL);
+	}
+	knlist_init_mtx(knl, lock);
+	knl->kl_memory = memory;
+	return (knl);
+}
+#endif
+
+static void
+knlist_free(struct knlist *knl)
+{
+#ifdef SIX
+	struct six_domain_charge *memory = knl->kl_memory;
+#endif
+
+	knlist_destroy(knl);
+	free(knl, M_KQUEUE);
+#ifdef SIX
+	six_domain_charge_release(memory);
+#endif
+}
+
 void
 knlist_destroy(struct knlist *knl)
 {
@@ -2772,10 +3471,8 @@ knlist_detach(struct knlist *knl)
 
 	KNL_ASSERT_LOCKED(knl);
 	knl->kl_autodestroy = 1;
-	if (knlist_empty(knl)) {
-		knlist_destroy(knl);
-		free(knl, M_KQUEUE);
-	}
+	if (knlist_empty(knl))
+		knlist_free(knl);
 }
 
 /*
@@ -2913,6 +3610,7 @@ knote_attach(struct knote *kn, struct kqueue *kq)
 		list = &kq->kq_knhash[KN_HASH(kn->kn_id, kq->kq_knhashmask)];
 	}
 	SLIST_INSERT_HEAD(list, kn, kn_link);
+	KQ_SIX_CHANGED(kq);
 	return (0);
 }
 
@@ -2955,6 +3653,7 @@ knote_drop_detached(struct knote *kn, struct thread *td)
 		list = &kq->kq_knhash[KN_HASH(kn->kn_id, kq->kq_knhashmask)];
 
 	SLIST_REMOVE(list, kn, knote, kn_link);
+	KQ_SIX_CHANGED(kq);
 	if (kn->kn_status & KN_QUEUED)
 		knote_dequeue(kn);
 	KQ_UNLOCK_FLUX(kq);
@@ -3006,18 +3705,151 @@ knote_init(void *dummy __unused)
 }
 SYSINIT(knote, SI_SUB_PSEUDO, SI_ORDER_ANY, knote_init, NULL);
 
-static struct knote *
-knote_alloc(int mflag)
+#ifdef SIX
+static int
+kqueue_allocation_enter(struct six_domain *domain, uint64_t generation,
+    uint64_t policy_epoch, struct kqueue_allocation *allocation)
+{
+	int error;
+
+	if (domain == NULL)
+		return (0);
+	/* Failed publication can free its candidate before guard release. */
+	allocation->ka_domain = domain;
+	allocation->ka_generation = generation;
+	allocation->ka_policy_epoch = policy_epoch;
+	six_domain_hold(domain);
+	error = six_domain_effect_enter(domain, generation, policy_epoch,
+	    &allocation->ka_effect);
+	if (error == 0)
+		error = mac_six_effect_guard_enter(six_domain_grant_set(domain),
+		    generation, policy_epoch, &allocation->ka_mac);
+	return (error);
+}
+
+static int
+knote_allocation_enter(const struct knote *kn,
+    struct kqueue_allocation *allocation)
 {
 
-	return (uma_zalloc(knote_zone, mflag | M_ZERO));
+	return (kqueue_allocation_enter(kn->kn_memory != NULL ?
+	    six_domain_charge_domain(kn->kn_memory) : NULL, kn->kn_generation,
+	    kn->kn_policy_epoch, allocation));
+}
+
+static int
+kqueue_allocation_bind(struct proc *p, struct ucred *cred,
+    const struct knote *parent, struct kqueue_allocation *allocation)
+{
+	struct six_domain *domain = NULL;
+	struct mac_six_subject_token subject;
+	uint64_t generation = 0, policy_epoch = 0;
+	int error;
+
+	KASSERT((p != NULL && cred != NULL) || parent != NULL,
+	    ("kqueue allocation without caller or tracking parent"));
+	if (p != NULL) {
+		error = mac_six_cred_domain(cred, &domain);
+		if (error != 0)
+			goto out;
+		if (domain != NULL) {
+			error = mac_six_subject_token(cred, &subject);
+			if (error != 0)
+				goto out;
+			generation = subject.mst_domain_generation;
+			policy_epoch = subject.mst_policy_epoch;
+		} else {
+			domain = six_handle_domain_borrow_epoch(p, &generation,
+			    &policy_epoch);
+			if (domain == NULL && mac_six_cred_is_managed(cred)) {
+				error = EAUTH;
+				goto out;
+			}
+		}
+	} else if (parent->kn_memory != NULL) {
+		/* The tracking parent is pinned in flux by knote_fork(). */
+		domain = six_domain_charge_domain(parent->kn_memory);
+		six_domain_hold(domain);
+		generation = parent->kn_generation;
+		policy_epoch = parent->kn_policy_epoch;
+	}
+	error = kqueue_allocation_enter(domain, generation, policy_epoch,
+	    allocation);
+out:
+	if (domain != NULL)
+		six_domain_drop(domain);
+	return (error);
+}
+
+static void
+kqueue_allocation_exit(struct kqueue_allocation *allocation)
+{
+
+	mac_six_effect_guard_exit(&allocation->ka_mac);
+	six_domain_effect_exit(&allocation->ka_effect);
+	if (allocation->ka_domain != NULL)
+		six_domain_drop(allocation->ka_domain);
+	memset(allocation, 0, sizeof(*allocation));
+}
+#endif
+
+static struct knote *
+knote_alloc(int mflag, struct proc *p __unused, struct ucred *cred __unused,
+    const struct knote *parent __unused, int *errorp)
+{
+	struct knote *kn = NULL;
+#ifdef SIX
+	struct six_domain_charge *memory = NULL;
+	struct kqueue_allocation allocation = { 0 };
+#endif
+
+	*errorp = 0;
+#ifdef SIX
+	*errorp = kqueue_allocation_bind(p, cred, parent, &allocation);
+	if (*errorp != 0)
+		goto out;
+	if (allocation.ka_domain != NULL) {
+		*errorp = six_domain_charge_try_acquire(allocation.ka_domain,
+		    SIX_DOMAIN_CHARGE_MEMORY, sizeof(*kn),
+		    allocation.ka_generation, &memory);
+		if (*errorp != 0)
+			goto out;
+		mflag = (mflag & ~M_WAITOK) | M_NOWAIT;
+	}
+#endif
+	kn = uma_zalloc(knote_zone, mflag | M_ZERO);
+	if (kn == NULL) {
+		*errorp = ENOMEM;
+		goto out;
+	}
+#ifdef SIX
+	kn->kn_memory = memory;
+	kn->kn_generation = allocation.ka_generation;
+	kn->kn_policy_epoch = allocation.ka_policy_epoch;
+	memory = NULL;
+#endif
+out:
+#ifdef SIX
+	six_domain_charge_release(memory);
+	kqueue_allocation_exit(&allocation);
+#endif
+	return (kn);
 }
 
 static void
 knote_free(struct knote *kn)
 {
+#ifdef SIX
+	struct six_domain_charge *memory;
 
+	if (kn == NULL)
+		return;
+	memory = kn->kn_memory;
+#endif
 	uma_zfree(knote_zone, kn);
+#ifdef SIX
+	six_domain_charge_release(memory);
+#endif
 }
 
 /*
@@ -3038,7 +3870,7 @@ kqfd_register(int fd, struct kevent *kev, struct thread *td, int mflag)
 	if ((error = kqueue_acquire(fp, &kq)) != 0)
 		goto noacquire;
 
-	error = kqueue_register(kq, kev, td, mflag);
+	error = kqueue_register(kq, kev, td, mflag, NULL);
 	kqueue_release(kq, 0);
 
 noacquire:
@@ -3048,7 +3880,7 @@ noacquire:
 
 static int
 kqueue_fork_alloc(struct filedesc *fdp, struct file *fp, struct file **fp1,
-    struct thread *td)
+    struct proc *owner, struct thread *td)
 {
 	struct kqueue *kq, *kq1;
 	int error;
@@ -3060,7 +3892,7 @@ kqueue_fork_alloc(struct filedesc *fdp, struct file *fp, struct file **fp1,
 	error = kqueue_acquire_ref(kq);
 	if (error != 0)
 		return (error);
-	error = kern_kqueue_alloc(td, fdp, NULL, fp1, 0, NULL, true, &kq1);
+	error = kern_kqueue_alloc(td, owner, fdp, NULL, fp1, 0, NULL, true, &kq1);
 	if (error == 0) {
 		kq1->kq_forksrc = kq;
 		(*fp1)->f_flag = fp->f_flag & (FREAD | FWRITE | FEXEC |
@@ -3071,7 +3903,7 @@ kqueue_fork_alloc(struct filedesc *fdp, struct file *fp, struct file **fp1,
 	return (error);
 }
 
-static void
+static int
 kqueue_fork_copy_knote(struct kqueue *kq, struct kqueue *kq1, struct knote *kn,
     struct proc *p1, struct filedesc *fdp)
 {
@@ -3080,6 +3912,12 @@ kqueue_fork_copy_knote(struct kqueue *kq, struct kqueue *kq1, struct knote *kn,
 	const struct filterops *fop;
 	int error;
 	bool enqueue;
+#ifdef SIX
+	struct ucred *cred;
+	struct six_domain_charge *memory;
+	uint64_t generation, policy_epoch;
+	struct kqueue_allocation allocation = { 0 };
+#endif
 
 	KASSERT(kn->kn_influx != 0,
 	    ("%s: knote %p not in flux", __func__, kn));
@@ -3087,44 +3925,73 @@ kqueue_fork_copy_knote(struct kqueue *kq, struct kqueue *kq1, struct knote *kn,
 	    ("%s: knote %p not detached", __func__, kn));
 
 	if ((kn->kn_status & KN_MARKER) != 0)
-		return;
+		return (0);
 	if ((kn->kn_status & KN_KQUEUE) != 0) {
 		/*
 		 * We cannot hold references to a kqueue outside of the process
 		 * itself, kqueue_close() does not handle this possibility.
 		 */
-		return;
+		return (0);
 	}
 	fop = kn->kn_fop;
 	if (fop->f_copy == NULL || (fop->f_isfd &&
 	    fdp->fd_files->fdt_ofiles[kn->kn_kevent.ident].fde_file == NULL))
-		return;
+		return (0);
 	error = kqueue_expand(kq1, fop, kn->kn_kevent.ident, M_WAITOK);
 	if (error != 0)
-		return;
+		return (error);
 
-	kn1 = knote_alloc(M_WAITOK);
+#ifdef SIX
+	PROC_LOCK(p1);
+	cred = crhold(p1->p_ucred);
+	PROC_UNLOCK(p1);
+	kn1 = knote_alloc(M_WAITOK, p1, cred, NULL, &error);
+	crfree(cred);
+#else
+	kn1 = knote_alloc(M_WAITOK, p1, NULL, NULL, &error);
+#endif
+	if (kn1 == NULL)
+		return (error);
+#ifdef SIX
+	memory = kn1->kn_memory;
+	generation = kn1->kn_generation;
+	policy_epoch = kn1->kn_policy_epoch;
+#endif
 
 	knl = kn_list_lock(kn);
 	KQ_LOCK(kq);
 	*kn1 = *kn;
+#ifdef SIX
+	/* The copied record owns the child's reservation, not the parent's. */
+	kn1->kn_memory = memory;
+	kn1->kn_generation = generation;
+	kn1->kn_policy_epoch = policy_epoch;
+#endif
 	KQ_UNLOCK(kq);
 	kn_list_unlock(knl);
 	kn1->kn_status = KN_DETACHED | (kn1->kn_status & KN_CPONFORK);
 	kn1->kn_kq = kq1;
 	kn1->kn_knlist = NULL;
-	error = fop->f_copy(kn1, p1);
+#ifdef SIX
+	error = knote_allocation_enter(kn1, &allocation);
 	if (error != 0) {
 		knote_free(kn1);
-		return;
+		goto out;
+	}
+#endif
+	if (fop->f_isfd && !fhold(kn1->kn_fp)) {
+		error = EBADF;
+		knote_free(kn1);
+		goto out;
+	}
+	error = fop->f_copy(kn1, p1);
+	if (error != 0) {
+		if (fop->f_isfd)
+			fdrop(kn1->kn_fp, curthread);
+		knote_free(kn1);
+		goto out;
 	}
 	(void)kqueue_fo_find(kn->kn_kevent.filter);
-	if (fop->f_isfd && !fhold(kn1->kn_fp)) {
-		fop->f_detach(kn1);
-		kqueue_fo_release(kn->kn_kevent.filter);
-		knote_free(kn1);
-		return;
-	}
 	if (kn->kn_knlist != NULL) {
 		knl = kn_list_lock(kn);
 		knlist_add(kn->kn_knlist, kn1, 1);
@@ -3135,19 +4002,35 @@ kqueue_fork_copy_knote(struct kqueue *kq, struct kqueue *kq1, struct knote *kn,
 	kn_list_unlock(knl);
 
 	KQ_LOCK(kq1);
-	knote_attach(kn1, kq1);
+	error = knote_attach(kn1, kq1);
+	if (error != 0) {
+		KQ_UNLOCK(kq1);
+		fop->f_detach(kn1);
+		if (fop->f_isfd)
+			fdrop(kn1->kn_fp, curthread);
+		kqueue_fo_release(kn->kn_kevent.filter);
+		knote_free(kn1);
+		goto out;
+	}
 	kn1->kn_influx = 0;
+	KQ_SIX_CHANGED(kq1);
 	if (enqueue && (kn1->kn_status & KN_QUEUED) == 0)
 		knote_enqueue(kn1);
 	KQ_UNLOCK(kq1);
+out:
+#ifdef SIX
+	kqueue_allocation_exit(&allocation);
+#endif
+	return (error);
 }
 
-static void
+static int
 kqueue_fork_copy_list(struct klist *knlist, struct knote *marker,
     struct kqueue *kq, struct kqueue *kq1, struct proc *p1,
     struct filedesc *fdp)
 {
 	struct knote *kn;
+	int error;
 
 	KQ_OWNED(kq);
 	kn = SLIST_FIRST(knlist);
@@ -3161,13 +4044,16 @@ kqueue_fork_copy_list(struct klist *knlist, struct knote *marker,
 		kn_enter_flux(kn);
 		SLIST_INSERT_AFTER(kn, marker, kn_link);
 		KQ_UNLOCK(kq);
-		kqueue_fork_copy_knote(kq, kq1, kn, p1, fdp);
+		error = kqueue_fork_copy_knote(kq, kq1, kn, p1, fdp);
 		KQ_LOCK(kq);
 		kn_leave_flux(kn);
 		kn = SLIST_NEXT(marker, kn_link);
 		/* XXXKIB switch kn_link to LIST? */
 		SLIST_REMOVE(knlist, marker, knote, kn_link);
+		if (error != 0)
+			return (error);
 	}
+	return (0);
 }
 
 static int
@@ -3177,6 +4063,9 @@ kqueue_fork_copy(struct filedesc *fdp, struct file *fp, struct file *fp1,
 	struct kqueue *kq, *kq1;
 	struct knote *marker;
 	int error, i;
+#ifdef SIX
+	struct ucred *cred;
+#endif
 
 	error = 0;
 	MPASS(fp == NULL);
@@ -3184,21 +4073,39 @@ kqueue_fork_copy(struct filedesc *fdp, struct file *fp, struct file *fp1,
 
 	kq1 = fp1->f_data;
 	kq = kq1->kq_forksrc;
-	marker = knote_alloc(M_WAITOK);
+#ifdef SIX
+	PROC_LOCK(p1);
+	cred = crhold(p1->p_ucred);
+	PROC_UNLOCK(p1);
+	marker = knote_alloc(M_WAITOK, p1, cred, NULL, &error);
+	crfree(cred);
+#else
+	marker = knote_alloc(M_WAITOK, p1, NULL, NULL, &error);
+#endif
+	if (marker == NULL) {
+		kqueue_release(kq, 0);
+		kq1->kq_forksrc = NULL;
+		return (error);
+	}
 	marker->kn_status = KN_MARKER;
 	marker->kn_kq = kq;
 
 	KQ_LOCK(kq);
 	for (i = 0; i < kq->kq_knlistsize; i++) {
-		kqueue_fork_copy_list(&kq->kq_knlist[i], marker, kq, kq1,
+		error = kqueue_fork_copy_list(&kq->kq_knlist[i], marker, kq, kq1,
 		    p1, fdp);
+		if (error != 0)
+			goto out;
 	}
 	if (kq->kq_knhashmask != 0) {
 		for (i = 0; i <= kq->kq_knhashmask; i++) {
-			kqueue_fork_copy_list(&kq->kq_knhash[i], marker, kq,
+			error = kqueue_fork_copy_list(&kq->kq_knhash[i], marker, kq,
 			    kq1, p1, fdp);
+			if (error != 0)
+				goto out;
 		}
 	}
+out:
 	kqueue_release(kq, 1);
 	kq1->kq_forksrc = NULL;
 	KQ_UNLOCK_FLUX(kq);
@@ -3212,7 +4119,7 @@ kqueue_fork(struct filedesc *fdp, struct file *fp, struct file **fp1,
     struct proc *p1, struct thread *td)
 {
 	if (*fp1 == NULL)
-		return (kqueue_fork_alloc(fdp, fp, fp1, td));
+		return (kqueue_fork_alloc(fdp, fp, fp1, p1, td));
 	return (kqueue_fork_copy(fdp, fp, *fp1, p1, td));
 }
 
@@ -3254,53 +4161,161 @@ knote_status_export(int kn_status)
 	return (res);
 }
 
+struct kqueue_report_context {
+	struct thread *td;
+	struct proc *p;
+	struct sbuf *s;
+	bool compat32;
+#ifdef SIX
+	struct kqueue_allocation caller;
+	struct kqueue_allocation target;
+#endif
+};
+
 static int
-kern_proc_kqueue_report_one(struct sbuf *s, struct proc *p,
-    int kq_fd, struct kqueue *kq, struct knote *kn, bool compat32 __unused)
+kqueue_report_context_init(struct kqueue_report_context *context,
+    struct thread *td, struct proc *p, struct sbuf *s, bool compat32)
+{
+#ifdef SIX
+	struct ucred *cred;
+	int error;
+#endif
+
+	memset(context, 0, sizeof(*context));
+	context->td = td;
+	context->p = p;
+	context->s = s;
+	context->compat32 = compat32;
+#ifdef SIX
+	error = kqueue_allocation_bind(td->td_proc, td->td_ucred, NULL,
+	    &context->caller);
+	if (error != 0)
+		return (error);
+	PROC_LOCK(p);
+	cred = crhold(p->p_ucred);
+	PROC_UNLOCK(p);
+	error = mac_six_process_check(td->td_ucred, cred);
+	if (error == 0)
+		error = kqueue_allocation_bind(p, cred, NULL, &context->target);
+	crfree(cred);
+	return (error);
+#else
+	return (0);
+#endif
+}
+
+static void
+kqueue_report_context_exit(struct kqueue_report_context *context __unused)
+{
+
+#ifdef SIX
+	kqueue_allocation_exit(&context->target);
+	kqueue_allocation_exit(&context->caller);
+#endif
+}
+
+static int
+kern_proc_kqueue_report_one(struct kqueue_report_context *context,
+    int kq_fd, struct kqueue *kq, struct knote *kn)
 {
 	struct kinfo_knote kin;
+	struct knlist *knl;
 #ifdef COMPAT_FREEBSD32
 	struct kinfo_knote32 kin32;
 #endif
-	int error;
+#ifdef SIX
+	struct kqueue_allocation note = { 0 };
+	struct six_event_delivery delivery = { 0 };
+#endif
+	struct sbuf *s;
+	int error, haskqglobal;
 
+	if (kn_in_flux(kn))
+		return (EAGAIN);
 	if (kn->kn_status == KN_MARKER)
 		return (0);
 
+	s = context->s;
+	haskqglobal = 0;
+	error = 0;
+	kn_enter_flux(kn);
+	kn->kn_status |= KN_SCAN;
+	KQ_UNLOCK_FLUX(kq);
+#ifdef SIX
+	error = knote_allocation_enter(kn, &note);
+	if (error == 0 && kn->kn_fop->f_six_dump_enter != NULL)
+		error = kn->kn_fop->f_six_dump_enter(kn, context->td, &delivery);
+	else if (error == 0 && kn->kn_fop->f_six_enter != NULL)
+		error = EACCES;
+	if (error != 0)
+		goto out;
+#endif
+	if ((kn->kn_status & KN_KQUEUE) != 0)
+		KQ_GLOBAL_LOCK(&kq_global, haskqglobal);
+	knl = kn_list_lock(kn);
+	KQ_LOCK(kq);
 	memset(&kin, 0, sizeof(kin));
 	kin.knt_kq_fd = kq_fd;
 	memcpy(&kin.knt_event, &kn->kn_kevent, sizeof(struct kevent));
 	kin.knt_status = knote_status_export(kn->kn_status);
-	kn_enter_flux(kn);
-	KQ_UNLOCK_FLUX(kq);
+	KQ_UNLOCK(kq);
+	kn_list_unlock(knl);
+	KQ_GLOBAL_UNLOCK(&kq_global, haskqglobal);
+#ifdef SIX
+	if (delivery.sed_prepared)
+		kin.knt_event = delivery.sed_event;
+#endif
 	if (kn->kn_fop->f_userdump != NULL)
-		(void)kn->kn_fop->f_userdump(p, kn, &kin);
+		error = kn->kn_fop->f_userdump(context->p, kn, &kin);
+	if (error != 0)
+		goto out;
 #ifdef COMPAT_FREEBSD32
-	if (compat32) {
+	if (context->compat32) {
 		freebsd32_kinfo_knote_to_32(&kin, &kin32);
 		error = sbuf_bcat(s, &kin32, sizeof(kin32));
 	} else
 #endif
 		error = sbuf_bcat(s, &kin, sizeof(kin));
+	if (error != 0)
+		error = sbuf_error(s);
+	/* Do not leave a sysctl record buffered beyond its admission effects. */
+	while (error == 0 && s->s_drain_func != NULL && s->s_len != 0)
+		error = sbuf_drain(s);
+out:
+#ifdef SIX
+	kqueue_delivery_exit(&delivery);
+	kqueue_allocation_exit(&note);
+#endif
 	KQ_LOCK(kq);
+	kn->kn_status &= ~KN_SCAN;
 	kn_leave_flux(kn);
 	return (error);
 }
 
 static int
-kern_proc_kqueue_report(struct sbuf *s, struct proc *p, int kq_fd,
-    struct kqueue *kq, bool compat32)
+kern_proc_kqueue_report(struct kqueue_report_context *context, int kq_fd,
+    struct kqueue *kq)
 {
 	struct knote *kn;
 	int error, i;
+#ifdef SIX
+	struct kqueue_allocation queue = { 0 };
+
+	error = kqueue_allocation_enter(kq->kq_memory != NULL ?
+	    six_domain_charge_domain(kq->kq_memory) : NULL,
+	    kq->kq_generation, kq->kq_policy_epoch, &queue);
+	if (error != 0) {
+		kqueue_allocation_exit(&queue);
+		return (error);
+	}
+#endif
 
 	error = 0;
 	KQ_LOCK(kq);
 	for (i = 0; i < kq->kq_knlistsize; i++) {
 		SLIST_FOREACH(kn, &kq->kq_knlist[i], kn_link) {
 			MPASS(kn->kn_kq == kq);
-			error = kern_proc_kqueue_report_one(s, p, kq_fd,
-			    kq, kn, compat32);
+			error = kern_proc_kqueue_report_one(context, kq_fd, kq, kn);
 			if (error != 0)
 				goto out;
 		}
@@ -3310,44 +4325,69 @@ kern_proc_kqueue_report(struct sbuf *s, struct proc *p, int kq_fd,
 	for (i = 0; i <= kq->kq_knhashmask; i++) {
 		SLIST_FOREACH(kn, &kq->kq_knhash[i], kn_link) {
 			MPASS(kn->kn_kq == kq);
-			error = kern_proc_kqueue_report_one(s, p, kq_fd,
-			    kq, kn, compat32);
+			error = kern_proc_kqueue_report_one(context, kq_fd, kq, kn);
 			if (error != 0)
 				goto out;
 		}
 	}
 out:
 	KQ_UNLOCK_FLUX(kq);
+#ifdef SIX
+	kqueue_allocation_exit(&queue);
+#endif
 	return (error);
 }
 
-struct kern_proc_kqueues_out1_cb_args {
-	struct sbuf *s;
-	bool compat32;
-};
-
 static int
-kern_proc_kqueues_out1_cb(struct proc *p, int fd, struct file *fp, void *arg)
+kern_proc_kqueues_out1_cb(struct proc *p __unused, int fd, struct file *fp,
+    void *arg)
 {
 	struct kqueue *kq;
-	struct kern_proc_kqueues_out1_cb_args *a;
+	struct kqueue_report_context *context = arg;
+	int error;
 
 	if (fp->f_type != DTYPE_KQUEUE)
 		return (0);
-	a = arg;
-	kq = fp->f_data;
-	return (kern_proc_kqueue_report(a->s, p, fd, kq, a->compat32));
+	error = kqueue_acquire(fp, &kq);
+	if (error != 0)
+		return (error);
+	error = kern_proc_kqueue_report(context, fd, kq);
+	kqueue_release(kq, 0);
+	return (error);
 }
 
 static int
 kern_proc_kqueues_out1(struct thread *td, struct proc *p, struct sbuf *s,
     bool compat32)
 {
-	struct kern_proc_kqueues_out1_cb_args a;
+	struct kqueue_report_context context;
+	int error;
 
-	a.s = s;
-	a.compat32 = compat32;
-	return (fget_remote_foreach(td, p, kern_proc_kqueues_out1_cb, &a));
+	error = kqueue_report_context_init(&context, td, p, s, compat32);
+	if (error == 0)
+		error = fget_remote_foreach(td, p, kern_proc_kqueues_out1_cb, &context);
+	kqueue_report_context_exit(&context);
+	return (error);
+}
+
+struct kqueue_report_sink {
+	struct sbuf *target;
+	size_t remaining;
+	bool limited;
+};
+
+static int
+kqueue_report_drain(void *arg, const char *data, int len)
+{
+	struct kqueue_report_sink *sink = arg;
+	size_t take;
+
+	take = sink->limited ? MIN((size_t)len, sink->remaining) : (size_t)len;
+	if (take != 0 && sbuf_bcat(sink->target, data, take) != 0)
+		return (-sbuf_error(sink->target));
+	if (sink->limited)
+		sink->remaining -= take;
+	return (len);
 }
 
 int
@@ -3355,21 +4395,21 @@ kern_proc_kqueues_out(struct proc *p, struct sbuf *sb, size_t maxlen,
     bool compat32)
 {
 	struct sbuf *s, sm;
-	size_t sb_len;
-	int error;
+	struct kqueue_report_sink sink;
+	char buffer[128];
+	int error, error1;
 
-	if (maxlen == -1 || maxlen == 0)
-		sb_len = 128;
-	else
-		sb_len = maxlen;
-	s = sbuf_new(&sm, NULL, sb_len, maxlen == -1 ? SBUF_AUTOEXTEND :
-	    SBUF_FIXEDLEN);
+	sink.target = sb;
+	sink.remaining = maxlen;
+	sink.limited = maxlen != SIZE_T_MAX;
+	s = sbuf_new(&sm, buffer, sizeof(buffer), SBUF_FIXEDLEN);
+	if (s == NULL)
+		return (ENOMEM);
+	sbuf_set_drain(s, kqueue_report_drain, &sink);
 	error = kern_proc_kqueues_out1(curthread, p, s, compat32);
-	sbuf_finish(s);
-	if (error == 0) {
-		sbuf_bcat(sb, sbuf_data(s), MIN(sbuf_len(s), maxlen == -1 ?
-		    SIZE_T_MAX : maxlen));
-	}
+	error1 = sbuf_finish(s);
+	if (error == 0)
+		error = error1;
 	sbuf_delete(s);
 	return (error);
 }
@@ -3380,19 +4420,27 @@ sysctl_kern_proc_kqueue_one(struct thread *td, struct sbuf *s, struct proc *p,
 {
 	struct file *fp;
 	struct kqueue *kq;
+	struct kqueue_report_context context;
 	int error;
 
+	error = kqueue_report_context_init(&context, td, p, s, compat32);
+	if (error != 0)
+		goto out;
 	error = fget_remote(td, p, kq_fd, &fp);
 	if (error == 0) {
 		if (fp->f_type != DTYPE_KQUEUE) {
 			error = EINVAL;
 		} else {
-			kq = fp->f_data;
-			error = kern_proc_kqueue_report(s, p, kq_fd, kq,
-			    compat32);
+			error = kqueue_acquire(fp, &kq);
+			if (error == 0) {
+				error = kern_proc_kqueue_report(&context, kq_fd, kq);
+				kqueue_release(kq, 0);
+			}
 		}
 		fdrop(fp, td);
 	}
+out:
+	kqueue_report_context_exit(&context);
 	return (error);
 }
 
@@ -3402,6 +4450,7 @@ sysctl_kern_proc_kqueue(SYSCTL_HANDLER_ARGS)
 	struct thread *td;
 	struct proc *p;
 	struct sbuf *s, sm;
+	char buffer[64];
 	int error, error1, *name;
 	bool compat32;
 
@@ -3427,7 +4476,7 @@ sysctl_kern_proc_kqueue(SYSCTL_HANDLER_ARGS)
 		goto out1;
 	PROC_UNLOCK(p);
 
-	s = sbuf_new_for_sysctl(&sm, NULL, 0, req);
+	s = sbuf_new_for_sysctl(&sm, buffer, sizeof(buffer), req);
 	if (s == NULL) {
 		error = ENOMEM;
 		goto out;

@@ -107,7 +107,7 @@ require_fixed 'child->sht_kernel_launch_root = false;' "$handle"
 require_fixed 'child->sht_authority_ceiling = SIX_RIGHT_TASK_REPLACE |' \
     "$handle"
 require_fixed 'proc_set_cred(child, child_cred);' "$handle"
-require_fixed 'mac_six_cred_bind_guarded(child_cred,' "$handle"
+require_fixed 'mac_six_cred_bind_domain(child_cred,' "$handle"
 require_fixed 'six_sxi_image_policy_check(td, consumed.sch_object,' "$handle"
 require_fixed 'SIX_SXI_LAUNCH_OK generation=%ju' "$handle"
 require_fixed 'six_sxi_admit_desc_check(desc, table->sht_policy_epoch);' \
@@ -120,7 +120,7 @@ require_fixed 'error = vn_rdwr(UIO_READ, admission_nd.ni_vp, desc,' \
     "$handle"
 python3 -B "$root/tools/six/test-sxi-admission-read.py"
 
-bind_line=$(grep -Fn 'mac_six_cred_bind_guarded(child_cred,' "$handle" |
+bind_line=$(grep -Fn 'mac_six_cred_bind_domain(child_cred,' "$handle" |
     cut -d: -f1)
 publish_line=$(grep -Fn 'child->p_six_handles = child_table;' "$handle" |
     cut -d: -f1)

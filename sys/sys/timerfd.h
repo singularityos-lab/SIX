@@ -59,6 +59,9 @@ __END_DECLS
 #else /* _KERNEL */
 
 void timerfd_jumped(void);
+struct six_domain;
+void timerfd_six_retire(struct six_domain *, uint64_t);
+void timerfd_six_quarantine(void);
 
 #endif /* !_KERNEL */
 

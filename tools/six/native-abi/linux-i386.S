@@ -32,6 +32,10 @@ _start:
 	movl	%esp, %edi
 	andl	$-16, %esp
 	call	six_linux_pipe_probe
+	testl	%eax, %eax
+	jnz	.Lmemory_done
+	call	six_linux_memory_probe
+.Lmemory_done:
 	movl	%edi, %esp
 	testl	%eax, %eax
 	jz	.Lpipe_ready

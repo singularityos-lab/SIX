@@ -80,6 +80,7 @@
 #include <sys/sysent.h>
 #include <sys/syslog.h>
 #include <sys/sysproto.h>
+#include <sys/taskqueue.h>
 #include <sys/timers.h>
 #include <sys/ucoredump.h>
 #include <sys/unistd.h>
@@ -95,6 +96,9 @@
 
 #ifdef SIX
 #include <security/mac_six/mac_six.h>
+#include <security/mac_six/six_domain.h>
+#include <six/six_handle.h>
+#include <six/six_wait.h>
 #endif
 
 #define	ONSIG	32		/* NSIG for osig* syscalls.  XXX. */
@@ -388,18 +392,90 @@ ksiginfo_alloc(int mwait)
 void
 ksiginfo_free(ksiginfo_t *ksi)
 {
+#ifdef SIX
+	struct six_domain_charge *memory;
+
+	memory = ksi->ksi_memory;
+#endif
+
 	uma_zfree(ksiginfo_zone, ksi);
+#ifdef SIX
+	six_domain_charge_release(memory);
+#endif
 }
 
 static __inline bool
 ksiginfo_tryfree(ksiginfo_t *ksi)
 {
 	if ((ksi->ksi_flags & KSI_EXT) == 0) {
-		uma_zfree(ksiginfo_zone, ksi);
+		ksiginfo_free(ksi);
 		return (true);
 	}
 	return (false);
 }
+
+#ifdef SIX
+/* The recipient pays; the held domain remains with effect until publication. */
+static ksiginfo_t *
+sigqueue_alloc(struct proc *p, struct six_domain_effect *effect,
+    struct mac_six_effect_guard *mac_guard)
+{
+	struct six_domain_charge *memory;
+	struct six_domain *domain;
+	struct mac_six_subject_token subject;
+	ksiginfo_t *ksi;
+	uint64_t generation, policy_epoch;
+	int error;
+
+	domain = NULL;
+	generation = 0;
+	policy_epoch = 0;
+	if (p != NULL) {
+		PROC_LOCK_ASSERT(p, MA_OWNED);
+		error = mac_six_cred_domain(p->p_ucred, &domain);
+		if (error != 0)
+			return (NULL);
+		if (domain == NULL) {
+			domain = six_handle_domain_borrow_epoch_locked(p,
+			    &generation, &policy_epoch);
+		} else {
+			error = mac_six_subject_token(p->p_ucred, &subject);
+			if (error != 0)
+				goto out_domain;
+			generation = subject.mst_domain_generation;
+			policy_epoch = subject.mst_policy_epoch;
+		}
+		if (mac_six_cred_is_managed(p->p_ucred) && domain == NULL)
+			return (NULL);
+	}
+	if (domain == NULL)
+		return (ksiginfo_alloc(M_NOWAIT));
+	error = six_domain_effect_enter(domain, generation, policy_epoch, effect);
+	if (error != 0)
+		goto out_domain;
+	error = mac_six_effect_guard_enter(six_domain_grant_set(domain),
+	    effect->sde_generation, effect->sde_policy_epoch, mac_guard);
+	if (error != 0)
+		goto out_effect;
+	error = six_domain_charge_try_acquire(domain, SIX_DOMAIN_CHARGE_MEMORY,
+	    sizeof(*ksi), generation, &memory);
+	if (error != 0)
+		goto out_mac;
+	ksi = ksiginfo_alloc(M_NOWAIT);
+	if (ksi != NULL) {
+		ksi->ksi_memory = memory;
+		return (ksi);
+	}
+	six_domain_charge_release(memory);
+out_mac:
+	mac_six_effect_guard_exit(mac_guard);
+out_effect:
+	six_domain_effect_exit(effect);
+out_domain:
+	six_domain_drop(domain);
+	return (NULL);
+}
+#endif
 
 void
 sigqueue_init(sigqueue_t *list, struct proc *p)
@@ -458,6 +534,7 @@ sigqueue_get(sigqueue_t *sq, int signo, ksiginfo_t *si)
 	if (count <= 1)
 		SIGDELSET(sq->sq_signals, signo);
 	si->ksi_signo = signo;
+	sigwait_notify(p);
 	return (signo);
 }
 
@@ -485,6 +562,7 @@ sigqueue_take(ksiginfo_t *ksi)
 	if (kp == NULL && !SIGISMEMBER(sq->sq_kill, ksi->ksi_signo) &&
 	    !SIGISMEMBER(sq->sq_ptrace, ksi->ksi_signo))
 		SIGDELSET(sq->sq_signals, ksi->ksi_signo);
+	sigwait_notify(p);
 }
 
 static int
@@ -492,6 +570,11 @@ sigqueue_add(sigqueue_t *sq, int signo, ksiginfo_t *si)
 {
 	struct proc *p = sq->sq_proc;
 	struct ksiginfo *ksi;
+#ifdef SIX
+	struct six_domain_effect effect = { 0 };
+	struct mac_six_effect_guard mac_guard = { 0 };
+	struct six_domain *domain;
+#endif
 	int ret = 0;
 
 	KASSERT(sq->sq_flags & SQ_INIT, ("sigqueue not inited"));
@@ -523,7 +606,11 @@ sigqueue_add(sigqueue_t *sq, int signo, ksiginfo_t *si)
 	if (p != NULL && p->p_pendingcnt >= max_pending_per_proc) {
 		signal_overflow++;
 		ret = EAGAIN;
+#ifdef SIX
+	} else if ((ksi = sigqueue_alloc(p, &effect, &mac_guard)) == NULL) {
+#else
 	} else if ((ksi = ksiginfo_alloc(M_NOWAIT)) == NULL) {
+#endif
 		signal_alloc_fail++;
 		ret = EAGAIN;
 	} else {
@@ -549,11 +636,20 @@ sigqueue_add(sigqueue_t *sq, int signo, ksiginfo_t *si)
 			ret = 0;
 			goto out_set_bit;
 		}
-		return (ret);
+		goto out;
 	}
 
 out_set_bit:
 	SIGADDSET(sq->sq_signals, signo);
+	sigwait_notify(p);
+out:
+#ifdef SIX
+	domain = effect.sde_domain;
+	mac_six_effect_guard_exit(&mac_guard);
+	six_domain_effect_exit(&effect);
+	if (domain != NULL)
+		six_domain_drop(domain);
+#endif
 	return (ret);
 }
 
@@ -578,6 +674,7 @@ sigqueue_flush(sigqueue_t *sq)
 	SIGEMPTYSET(sq->sq_signals);
 	SIGEMPTYSET(sq->sq_kill);
 	SIGEMPTYSET(sq->sq_ptrace);
+	sigwait_notify(p);
 }
 
 static void
@@ -619,6 +716,9 @@ sigqueue_move_set(sigqueue_t *src, sigqueue_t *dst, const sigset_t *set)
 	SIGSETAND(tmp, *set);
 	SIGSETOR(dst->sq_signals, tmp);
 	SIGSETNAND(src->sq_signals, tmp);
+	sigwait_notify(p1);
+	if (p2 != p1)
+		sigwait_notify(p2);
 }
 
 #if 0
@@ -653,6 +753,112 @@ sigqueue_delete_set(sigqueue_t *sq, const sigset_t *set)
 	SIGSETNAND(sq->sq_kill, *set);
 	SIGSETNAND(sq->sq_ptrace, *set);
 	SIGSETNAND(sq->sq_signals, *set);
+	sigwait_notify(p);
+}
+
+/* Queue mutation and reader registration share the process lock. */
+void
+sigwait_notify(struct proc *p)
+{
+
+	if (p == NULL)
+		return;
+	PROC_LOCK_ASSERT(p, MA_OWNED);
+	/* A zero signal hint does not increment EVFILT_SIGNAL counters. */
+	KNOTE_LOCKED(p->p_klist, NOTE_SIGNAL);
+	selwakeup(&p->p_sigsel);
+	wakeup(&p->p_sigsel);
+#ifdef SIX
+	six_wait_notify(&p->p_sigsel);
+#endif
+}
+
+#ifdef SIX
+static volatile u_int sigwait_six_ready;
+static volatile u_int sigwait_six_pending;
+
+static void
+sigwait_six_worker(void *arg __unused, int pending __unused)
+{
+	struct proc *p;
+
+	atomic_store_rel_int(&sigwait_six_pending, 0);
+	sx_slock(&allproc_lock);
+	FOREACH_PROC_IN_SYSTEM(p) {
+		PROC_LOCK(p);
+		if (p->p_state != PRS_NEW && p->p_klist != NULL)
+			sigwait_notify(p);
+		PROC_UNLOCK(p);
+	}
+	sx_sunlock(&allproc_lock);
+}
+
+static struct task sigwait_six_task =
+    TASK_INITIALIZER(0, sigwait_six_worker, NULL);
+
+/* Publication may hold authority locks; process callbacks run only in the task. */
+void
+sigwait_six_notify(void)
+{
+
+	atomic_store_rel_int(&sigwait_six_pending, 1);
+	if (atomic_load_acq_int(&sigwait_six_ready) != 0)
+		(void)taskqueue_enqueue(taskqueue_thread, &sigwait_six_task);
+}
+
+static void
+sigwait_six_init(void *arg __unused)
+{
+
+	atomic_store_rel_int(&sigwait_six_ready, 1);
+	if (atomic_load_acq_int(&sigwait_six_pending) != 0)
+		(void)taskqueue_enqueue(taskqueue_thread, &sigwait_six_task);
+}
+SYSINIT(sigwait_six, SI_SUB_VFS, SI_ORDER_ANY, sigwait_six_init, NULL);
+#endif
+
+bool
+sigwait_pending(struct thread *td, const sigset_t *set)
+{
+	sigset_t pending, mask;
+
+	PROC_LOCK_ASSERT(td->td_proc, MA_OWNED);
+	mask = *set;
+	SIG_CANTMASK(mask);
+	pending = td->td_siglist;
+	SIGSETOR(pending, td->td_proc->p_siglist);
+	SIGSETAND(pending, mask);
+	return (!SIGISEMPTY(pending));
+}
+
+/* Consume only the caller's queue or its process queue, without unmasking. */
+int
+sigwait_dequeue(struct thread *td, const sigset_t *set, ksiginfo_t *ksi)
+{
+	struct proc *p;
+	sigset_t pending, mask;
+	int sig, queue;
+
+	p = td->td_proc;
+	PROC_LOCK_ASSERT(p, MA_OWNED);
+	mask = *set;
+	SIG_CANTMASK(mask);
+	ksiginfo_init(ksi);
+	for (queue = 0; queue < 2; queue++) {
+		pending = queue == 0 ? td->td_siglist : p->p_siglist;
+		SIGSETAND(pending, mask);
+		SIG_FOREACH(sig, &pending) {
+			if (sigqueue_get(queue == 0 ? &td->td_sigqueue :
+			    &p->p_sigqueue, sig, ksi) == 0)
+				continue;
+			SDT_PROBE2(proc, , , signal__clear, sig, ksi);
+			if (ksi->ksi_code == SI_TIMER &&
+			    (ksi->ksi_flags & KSI_LINUX) == 0)
+				itimer_accept(p, ksi->ksi_timerid, ksi);
+			return (sig);
+		}
+	}
+	return (0);
 }
 
 void
@@ -1453,7 +1659,8 @@ kern_sigtimedwait(struct thread *td, sigset_t waitset, ksiginfo_t *ksi,
 	if (error == 0) {
 		SDT_PROBE2(proc, , , signal__clear, sig, ksi);
 
-		if (ksi->ksi_code == SI_TIMER)
+		if (ksi->ksi_code == SI_TIMER &&
+		    (ksi->ksi_flags & KSI_LINUX) == 0)
 			itimer_accept(p, ksi->ksi_timerid, ksi);
 
 #ifdef KTRACE
@@ -3473,7 +3680,8 @@ postsig(int sig)
 	    sigqueue_get(&p->p_sigqueue, sig, &ksi) == 0)
 		return (0);
 	ksi.ksi_signo = sig;
-	if (ksi.ksi_code == SI_TIMER)
+	if (ksi.ksi_code == SI_TIMER &&
+	    (ksi.ksi_flags & KSI_LINUX) == 0)
 		itimer_accept(p, ksi.ksi_timerid, &ksi);
 	action = ps->ps_sigact[_SIG_IDX(sig)];
 #ifdef KTRACE
@@ -3665,6 +3873,8 @@ killproc(struct proc *p, const char *why)
 static void
 sigparent(struct proc *p, int reason, int status)
 {
+	struct timeval utime, stime;
+
 	PROC_LOCK_ASSERT(p, MA_OWNED);
 	PROC_LOCK_ASSERT(p->p_pptr, MA_OWNED);
 
@@ -3674,6 +3884,13 @@ sigparent(struct proc *p, int reason, int status)
 		p->p_ksi->ksi_status = status;
 		p->p_ksi->ksi_pid    = p->p_pid;
 		p->p_ksi->ksi_uid    = p->p_ucred->cr_ruid;
+		PROC_STATLOCK(p);
+		calcru(p, &utime, &stime);
+		PROC_STATUNLOCK(p);
+		p->p_ksi->ksi_utime = (uint64_t)utime.tv_sec * 1000000 +
+		    utime.tv_usec;
+		p->p_ksi->ksi_stime = (uint64_t)stime.tv_sec * 1000000 +
+		    stime.tv_usec;
 		if (KSI_ONQ(p->p_ksi))
 			return;
 	}
@@ -3871,7 +4088,7 @@ filt_signal(struct knote *kn, long hint)
 	if (hint & NOTE_SIGNAL) {
 		hint &= ~NOTE_SIGNAL;
 
-		if (kn->kn_id == hint)
+		if (hint != 0 && kn->kn_id == hint)
 			kn->kn_data++;
 	}
 	return (kn->kn_data != 0);

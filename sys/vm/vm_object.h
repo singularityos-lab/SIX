@@ -176,6 +176,7 @@ struct vm_object {
 	} un_pager;
 	struct ucred *cred;
 	void *umtx_data;
+	struct six_domain_charge *six_memory_charge;
 };
 
 /*
@@ -232,6 +233,7 @@ struct vm_object {
  */
 #define	OBJCO_CHARGED	0x1		/* The next_size was charged already */
 #define	OBJCO_NO_CHARGE	0x2		/* Do not do swap accounting at all */
+#define	OBJCO_NO_REMOVE	0x4		/* Preserve existing backing extents */
 
 TAILQ_HEAD(object_q, vm_object);
 
@@ -364,6 +366,7 @@ vm_object_t vm_object_allocate_anon_six(vm_pindex_t, vm_object_t,
     struct ucred *, struct six_domain *, uint64_t);
 #endif
 vm_object_t vm_object_allocate_dyn(objtype_t, vm_pindex_t, u_short);
+vm_object_t vm_object_allocate_dyn_flags(objtype_t, vm_pindex_t, u_short, int);
 boolean_t vm_object_coalesce(vm_object_t, vm_ooffset_t, vm_size_t, vm_size_t,
    int);
 void vm_object_collapse (vm_object_t);
@@ -390,10 +393,11 @@ void vm_object_print(long addr, boolean_t have_addr, long count, char *modif);
 void vm_object_reference (vm_object_t);
 void vm_object_reference_locked(vm_object_t);
 int  vm_object_set_memattr(vm_object_t object, vm_memattr_t memattr);
-void vm_object_shadow(vm_object_t *, vm_ooffset_t *, vm_size_t, struct ucred *,
+/* Failure leaves the source reference, offset and credential with the caller. */
+int vm_object_shadow(vm_object_t *, vm_ooffset_t *, vm_size_t, struct ucred *,
     bool);
 #ifdef SIX
-void vm_object_shadow_six(vm_object_t *, vm_ooffset_t *, vm_size_t,
+int vm_object_shadow_six(vm_object_t *, vm_ooffset_t *, vm_size_t,
     struct ucred *, bool, struct six_domain *, uint64_t);
 #endif
 void vm_object_split(vm_map_entry_t);

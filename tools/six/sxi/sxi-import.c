@@ -162,7 +162,8 @@ metadata_is_exact(int descriptor)
 		return (false);
 	flags = 0;
 	if (ioctl(descriptor, FS_IOC_GETFLAGS, &flags) == 0) {
-		allowed = FS_EXTENT_FL | FS_INDEX_FL | FS_INLINE_DATA_FL;
+		allowed = FS_EXTENT_FL | FS_INDEX_FL | FS_INLINE_DATA_FL |
+		    FS_ENCRYPT_FL;
 		if ((flags & ~allowed) != 0)
 			return (false);
 	} else if (errno != ENOTTY && errno != EOPNOTSUPP && errno != EINVAL) {

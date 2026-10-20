@@ -19,6 +19,7 @@
 #include <sys/filio.h>
 #include <sys/inotify.h>
 #include <sys/kernel.h>
+#include <sys/limits.h>
 #include <sys/lock.h>
 #include <sys/ktrace.h>
 #include <sys/malloc.h>

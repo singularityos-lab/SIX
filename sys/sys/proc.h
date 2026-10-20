@@ -693,7 +693,6 @@ struct proc {
 	struct mtx	p_profmtx;	/* Lock for the profiling */
 	struct ksiginfo *p_ksi;	/* Locked by parent proc lock */
 	sigqueue_t	p_sigqueue;	/* (c) Sigs not delivered to a td. */
-	struct selinfo	p_sigsel;	/* (c) Pending-signal readers. */
 #define p_siglist	p_sigqueue.sq_signals
 	pid_t		p_oppid;	/* (c + e) Real parent pid. */
 
@@ -787,6 +786,7 @@ struct proc {
 	u_int		p_execblock;	/* (c) Blockers for execve. */
 	struct six_handle_table *p_six_handles; /* (x) SIX handles. */
 	struct six_domain_charge *p_six_task_charge; /* (c) Held until reap. */
+	struct selinfo	p_sigsel;	/* (c) Pending-signal readers. */
 };
 
 #define	p_session	p_pgrp->pg_session

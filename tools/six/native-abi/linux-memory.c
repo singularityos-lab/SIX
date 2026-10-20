@@ -1149,7 +1149,7 @@ linux_memory_wire_eof_body(void)
 	    linux_memory_call(LINUX_SYS_linux_mremap, base, 4096,
 	    3 * 4096, 0, 0) != base ||
 	    linux_memory_locked(&locked) != 0 || locked != 12 ||
-	    linux_memory_call(LINUX_SYS_mincore, base, 3 * 4096,
+	    linux_memory_call(LINUX_SYS_linux_mincore, base, 3 * 4096,
 	    (long)resident, 0, 0) != 0 || (resident[0] & 1) == 0 ||
 	    (resident[1] & 1) != 0 || (resident[2] & 1) != 0 ||
 	    data[0] != 0x4a || guard[0] != 0x6b ||
@@ -1228,7 +1228,7 @@ linux_memory_wire_eof_body(void)
 	data[4096] = 0x9e;
 	data[3 * 4096] = 0xaf;
 	if (linux_memory_locked(&locked) != 0 || locked != 16 ||
-	    linux_memory_call(LINUX_SYS_mincore, moved, 4 * 4096,
+	    linux_memory_call(LINUX_SYS_linux_mincore, moved, 4 * 4096,
 	    (long)resident, 0, 0) != 0 || (resident[0] & 1) == 0 ||
 	    (resident[1] & 1) == 0 || (resident[3] & 1) == 0 ||
 	    linux_memory_call(LINUX_SYS_munlock, moved + 4096,
@@ -1324,7 +1324,7 @@ linux_memory_wire_vnode_body(void)
 	    data[0] != (unsigned char)(first ^ 0xff) ||
 	    data[size - 1] != (unsigned char)(last ^ 0xff) ||
 	    file[0] != first || file[size - 1] != last || guard[0] != 0x91 ||
-	    linux_memory_call(LINUX_SYS_mincore, base + length, 2 * 4096,
+	    linux_memory_call(LINUX_SYS_linux_mincore, base + length, 2 * 4096,
 	    (long)resident, 0, 0) != 0 ||
 	    (resident[0] & 1) != 0 || (resident[1] & 1) != 0 ||
 	    linux_memory_call(LINUX_SYS_linux_madvise, base + length,

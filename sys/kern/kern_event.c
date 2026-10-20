@@ -2618,11 +2618,12 @@ kqueue_scan(struct kqueue *kq, int maxevents, struct kevent_copyops *k_ops,
 	struct knlist *knl;
 	sbintime_t asbt, rsbt;
 	int count, error, haskqglobal, influx, nkev, touch;
+	bool ready;
 #ifdef SIX
 	struct kqueue_scan_admission admission = { 0 };
 	struct kqueue_scan_wait wait = { 0 };
 	struct six_event_delivery *delivery;
-	bool ready, rearm;
+	bool rearm;
 #endif
 
 	count = maxevents;
@@ -2845,10 +2846,10 @@ retry:
 			rearm = delivery->sed_prepared &&
 			    delivery->sed_rearm != NULL &&
 			    delivery->sed_rearm(kn, delivery->sed_arg);
-			if (!ready) {
 #else
-			if (kn->kn_fop->f_event(kn, 0) == 0) {
+			ready = kn->kn_fop->f_event(kn, 0) != 0;
 #endif
+			if (!ready) {
 				KQ_LOCK(kq);
 				KQ_GLOBAL_UNLOCK(&kq_global, haskqglobal);
 				kn->kn_status &= ~KN_SCAN;

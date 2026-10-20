@@ -328,7 +328,7 @@ struct vmspace {
 	u_int vm_refcnt;	/* number of references */
 	TAILQ_ENTRY(vmspace) vm_six_link;
 	u_int vm_six_scan_refs;
-	bool vm_six_registered;
+	u_char vm_six_registered;
 	/*
 	 * Keep the PMAP last, so that CPU-specific variations of that
 	 * structure on a single architecture don't result in offset

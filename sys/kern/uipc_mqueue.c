@@ -4983,7 +4983,7 @@ filt_mqready(struct knote *kn, bool write)
 static int
 filt_mqread(struct knote *kn, long hint)
 {
-	struct mqueue *mq = FPTOMQ(kn->kn_fp);
+	struct mqueue *mq __diagused = FPTOMQ(kn->kn_fp);
 
 	mtx_assert(&mq->mq_mutex, MA_OWNED);
 #ifdef SIX
@@ -4996,7 +4996,7 @@ filt_mqread(struct knote *kn, long hint)
 static int
 filt_mqwrite(struct knote *kn, long hint)
 {
-	struct mqueue *mq = FPTOMQ(kn->kn_fp);
+	struct mqueue *mq __diagused = FPTOMQ(kn->kn_fp);
 
 	mtx_assert(&mq->mq_mutex, MA_OWNED);
 #ifdef SIX

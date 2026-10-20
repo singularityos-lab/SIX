@@ -35,7 +35,8 @@ require(issuer, "six_compat_issuer_check(table)",
 admit = function("sys_six_developer_image_admit")
 if not admit.index("six_developer_issuer_check") < admit.index(
         "mac_six_effect_guard_enter") < admit.index("NDINIT(") < admit.index(
-        "six_developer_image_policy_check") < admit.index("six_handle_install_locked"):
+        "six_developer_image_policy_check") < admit.index(
+        "six_handle_install_object") < admit.rindex("mac_six_effect_guard_exit"):
     raise SystemExit("developer admission occurs outside its issuer guard")
 policy = function("six_developer_image_policy_check")
 require(policy, "MNT_RDONLY", "MNT_NOEXEC", "v_writecount", "S_ISUID | S_ISGID",
@@ -83,11 +84,20 @@ require(mark, "so_ticket_consumed", "EALREADY", "ESTALE",
         "six_domain_policy_epoch(launch->sld_domain)",
         "so_ticket_confinement_flags != SIX_DEVELOPER_UNCONFINED")
 args = function("six_developer_args")
-require(args, "SIX_DEVELOPER_VECTOR_MAX", "SIX_DEVELOPER_STRINGS_MAX",
+require(function("six_developer_spawn_desc_check"),
+        "sds_argc > SIX_DEVELOPER_VECTOR_MAX",
+        "sds_envc > SIX_DEVELOPER_VECTOR_MAX",
+        "sds_strings_size > SIX_DEVELOPER_STRINGS_MAX")
+require(args, "six_developer_spawn_desc_check(desc)",
         "copyin(", "memchr(entry, '\\0', end - entry)", "entry != end",
         "exec_args_add_arg", "exec_args_add_env")
+if not args.index("six_developer_spawn_desc_check(desc)") < args.index("copyin("):
+    raise SystemExit("developer argument bounds follow the user copy")
+if not args.index("six_domain_charge_try_acquire(") < args.index("malloc(") or (
+        "six_domain_charge_release(memory)" not in args):
+    raise SystemExit("developer argument strings escape domain memory accounting")
 spawn = function("sys_six_developer_spawn")
-require(spawn, "six_developer_args(start, &desc)", "six_developer_ticket_mark",
+require(spawn, "six_developer_args(table, start, &desc)", "six_developer_ticket_mark",
         "six_domain_effect_enter", "mac_six_effect_guard_enter",
         "mac_six_developer_bind", "SIX_DOMAIN_CHARGE_TASK",
         "RFCFDG | RFPROC | RFSTOPPED | RFPROCDESC",

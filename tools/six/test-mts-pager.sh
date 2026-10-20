@@ -260,7 +260,7 @@ old = """\tif (status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] >
 \t    status.sds_used[SIX_DOMAIN_CHARGE_MEMORY])
 \t\treturn (FALSE);
 """
-new = "\t(void)status;\n"
+new = "\t(void)status;\n\t(void)charge_size;\n"
 if src.count(old) != 1:
     raise SystemExit("P2-N1 anchor count != 1")
 pathlib.Path(sys.argv[2]).write_text(src.replace(old, new), encoding="ascii")

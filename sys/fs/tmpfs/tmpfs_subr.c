@@ -661,7 +661,7 @@ tmpfs_alloc_node(struct mount *mp, struct tmpfs_mount *tmp, __enum_uint8(vtype) 
 			if (allocation != NULL && allocation->ca_owner != NULL) {
 				error = six_domain_charge_try_acquire(allocation->ca_owner,
 				    SIX_DOMAIN_CHARGE_MEMORY,
-				    malloc_size(nnode->tn_size + 1, M_TMPFSNAME),
+				    malloc_size(nnode->tn_size + 1),
 				    allocation->ca_owner_generation,
 				    &nnode->tn_link_memory);
 				if (error != 0)

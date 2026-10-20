@@ -916,7 +916,7 @@ inotify_delivery = function("inotify_delivery_prepare", inotify_source)
 for expected in (
     "inotify_actor_check(&watch->authority, td->td_proc, td->td_ucred)",
     "inotify_operation_enter(sc, td->td_proc, td->td_ucred",
-    "if ((kn->kn_flags & EV_ONESHOT) == 0)",
+    "if (sample && (kn->kn_flags & EV_ONESHOT) == 0)",
     "event = kn->kn_kevent", "refcount_acquire(&snapshot->refs)",
     "event.data > 0", "inotify_memory_acquire(&watch->authority, size, &memory)",
     "prepared->snapshot = snapshot", "prepared->registration = registration",
@@ -1105,11 +1105,16 @@ stages = [typed_find.index(step) for step in (
 if stages != sorted(stages):
     raise SystemExit("typed VM entry is published before its protection ceiling")
 protect = function("vm_map_protect_impl", vm_source)
-stages = [protect.index(step) for step in (
+stages = []
+for step in (
     "six_resource_mapping_guard_enter(entry->six_resource_grant,",
     "old_prot = entry->protection", "vm_fault_copy_entry(",
     "pmap_protect(",
-)]
+):
+    position = protect.find(step, stages[-1] if stages else 0)
+    if position < 0:
+        raise SystemExit("typed mprotect escapes its entry effect guard")
+    stages.append(position)
 stages.append(protect.rindex("six_resource_guard_exit(&resource_guard)"))
 if stages != sorted(stages):
     raise SystemExit("typed mprotect escapes its entry effect guard")
@@ -2301,8 +2306,14 @@ if not assignment_revoke.index("six_resource_grant_retire(resource_grant)") < (
     assignment_revoke.index("backend->sdb_revoking = false")
 ):
     raise SystemExit("DMA context reopens before resource mapping teardown")
-if "if (error == 0 && resource_grant != NULL)" in assignment_revoke or (
-    "if (error == 0)\n\t\tsix_device_mappings_release(backend);"
+if (
+    "resource_grant != NULL)\n\t\tsix_resource_grant_revoke_drain(resource_grant);"
+    not in assignment_revoke
+    or "if (error == 0 && resource_grant != NULL)\n\t\tsix_resource_grant_revoke_drain("
+    in assignment_revoke
+    or "if (error == 0)\n\t\tsix_device_mappings_release(backend);"
+    not in assignment_revoke
+    or "if (error == 0 && resource_grant != NULL)\n\t\tsix_resource_grant_drop(resource_grant);"
     not in assignment_revoke
 ):
     raise SystemExit("failed DMA teardown retains CPU authority or drops backing")

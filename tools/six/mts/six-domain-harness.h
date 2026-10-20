@@ -142,4 +142,6 @@ uint64_t mac_six_random_cookie(void);
 #define	SIX_HARNESS_GRANT_SET_REVOKING	2
 #define	SIX_HARNESS_GRANT_SET_DEAD	3
 
+#define	sigwait_six_notify()	do { } while (0)
+
 #endif /* !_SIX_DOMAIN_HARNESS_H_ */

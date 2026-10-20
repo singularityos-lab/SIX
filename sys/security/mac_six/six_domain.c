@@ -30,6 +30,7 @@
 #include <sys/malloc.h>
 #include <sys/mutex.h>
 #include <sys/refcount.h>
+#include <sys/signalvar.h>
 #include <sys/systm.h>
 #include <sys/timerfd.h>
 

@@ -249,13 +249,13 @@ six_replace_first_generation(void)
 
 #if defined(SIX_NATIVE_ROOT_POWER_RESTRICT)
 	if (six_handle_restrict(&task_info.sti_power, SIX_RIGHT_QUERY) != 0)
-		six_exit(89);
+		six_exit(95);
 #elif defined(SIX_NATIVE_ROOT_POWER_REVOKE)
 	if (six_handle_revoke(&task_info.sti_power) != 0)
-		six_exit(90);
+		six_exit(96);
 #elif defined(SIX_NATIVE_ROOT_POWER_CLOSE)
 	if (six_handle_close(&task_info.sti_power) != 0)
-		six_exit(91);
+		six_exit(97);
 #endif
 
 	replace_desc.str_context[0] = event_handle.sh_table;

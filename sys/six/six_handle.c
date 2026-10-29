@@ -10375,6 +10375,7 @@ sys_six_state_admit(struct thread *td, struct six_state_admit_args *uap)
 	struct nameidata nd;
 	struct vattr attr;
 	fingerprint_status_t fingerprint_status;
+	const char *stage;
 	bool locked, reserved;
 	int error;
 
@@ -10387,14 +10388,18 @@ sys_six_state_admit(struct thread *td, struct six_state_admit_args *uap)
 	error = six_handle_table_get(td->td_proc, &table);
 	if (error != 0)
 		return (error);
+	stage = "issuer";
 	memset(&effect_guard, 0, sizeof(effect_guard));
 	error = six_compat_issuer_check(table);
-	if (error == 0)
+	if (error == 0) {
+		stage = "guard";
 		error = mac_six_effect_guard_enter(table->sht_grant_set,
 		    table->sht_domain_generation, table->sht_policy_epoch,
 		    &effect_guard);
+	}
 	if (error != 0)
 		goto out_table;
+	stage = "lookup";
 
 	nd.ni_vp = NULL;
 	object = NULL;
@@ -10414,6 +10419,8 @@ sys_six_state_admit(struct thread *td, struct six_state_admit_args *uap)
 		error = VOP_GETATTR(nd.ni_vp, &attr, td->td_ucred);
 	fingerprint_status = error == 0 ?
 	    mac_veriexec_get_fingerprint_status(nd.ni_vp) : FINGERPRINT_INVALID;
+	if (error == 0)
+		stage = "fingerprint";
 	if (error == 0 && (VOP_IS_TEXT(nd.ni_vp) ||
 	    fingerprint_status == FINGERPRINT_VALID ||
 	    fingerprint_status == FINGERPRINT_INDIRECT ||
@@ -10422,9 +10429,11 @@ sys_six_state_admit(struct thread *td, struct six_state_admit_args *uap)
 	if (error == 0 && (attr.va_fsid == 0 || attr.va_fileid == 0 ||
 	    attr.va_gen == 0 || attr.va_size < 0))
 		error = EOPNOTSUPP;
-	if (error == 0)
+	if (error == 0) {
+		stage = "alloc";
 		error = six_state_alloc(td, table, nd.ni_vp, &attr,
 		    uap->rights, &object);
+	}
 	if (error == 0)
 		error = six_handle_grant_alloc(table, object, uap->rights, &grant);
 	if (error == 0) {
@@ -10433,9 +10442,11 @@ sys_six_state_admit(struct thread *td, struct six_state_admit_args *uap)
 		mtx_unlock(&table->sht_lock);
 		reserved = error == 0;
 	}
-	if (error == 0)
+	if (error == 0) {
+		stage = "persist";
 		error = mac_six_vnode_resource_persist(nd.ni_vp,
 		    object->so_resource_tag);
+	}
 	if (error == 0) {
 		mtx_lock(&table->sht_lock);
 		six_handle_publish_locked(table, grant, uap->rights, &state);
@@ -10467,6 +10478,13 @@ out_vnode:
 out_guard:
 	mac_six_effect_guard_exit(&effect_guard);
 out_table:
+#ifdef SIX_DEVELOPMENT_NATIVE
+	if (error != 0)
+		printf("SIX_STATE_ADMIT_ERROR stage=%s error=%d\n", stage,
+		    error);
+#else
+	(void)stage;
+#endif
 	six_handle_table_drop(table);
 	return (error);
 }

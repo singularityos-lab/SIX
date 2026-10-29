@@ -3656,9 +3656,12 @@ vm_map_remap(vm_map_t map, vm_offset_t start, vm_size_t old_size,
 		return (!fixed && !duplicate && new_size < old_size ?
 		    EINVAL : EFAULT);
 	old_end = start + old_size;
-	if (fixed && (!vm_map_range_valid(map, *destination,
-	    *destination + new_size) ||
-	    (*destination < old_end && start < *destination + new_size)))
+	if ((fixed && !vm_map_range_valid(map, *destination,
+	    *destination + new_size)) || (keep_source && !fixed &&
+	    (new_size > vm_map_max(map) ||
+	    *destination > vm_map_max(map) - new_size)) ||
+	    ((fixed || keep_source) && *destination < old_end &&
+	    start < *destination + new_size))
 		return (EINVAL);
 	pending = NULL;
 	pmap_remap = NULL;

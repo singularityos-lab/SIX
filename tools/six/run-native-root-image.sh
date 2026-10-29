@@ -1357,10 +1357,16 @@ provision_mode_tpm()
 	rm -f "$capture" "$capture_vars"
 	tr -d '\r' < "$mode_dir/tpm-capture.log" > \
 	    "$mode_dir/tpm-capture.normalized.log"
-	if [ "$mode" != lookalike ]; then
-		test "$(grep -Fc 'six_tpm: unseal refused, rc=0x18b' \
-		    "$mode_dir/tpm-capture.normalized.log")" = 1
-	fi
+	tpm_reached=$(grep -Fc 'six_tpm: unseal refused, rc=0x18b' \
+	    "$mode_dir/tpm-capture.normalized.log" || true)
+	case "$mode:$tpm_reached" in
+	lookalike:0|compatibility:0|*:1)
+		;;
+	*)
+		echo "the $mode capture boot did not reach the TPM gate" >&2
+		exit 1
+		;;
+	esac
 	"$swtpm_env" resume-tools "$tpm_state"
 	TPM2TOOLS_TCTI=$("$swtpm_env" tcti "$tpm_state") \
 	    tpm2_pcrread sha256:7,8,9,10,11 > "$mode_dir/tpm-capture.pcrread"
@@ -1375,7 +1381,7 @@ provision_mode_tpm()
 		exit 1
 	fi
 	pcr_source=$mode_dir/tpm-capture.pcrs
-	if [ "$mode" = lookalike ]; then
+	if [ "$tpm_reached" = 0 ]; then
 		pcr_source=$run_dir/launch-root/tpm-capture.pcrs
 	fi
 	python3 - "$pcr_source" "$mode_dir/tpm-pcr-values.bin" <<'PCR'

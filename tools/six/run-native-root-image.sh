@@ -1577,7 +1577,12 @@ elif [ "$gate_scope" = sxi ]; then
 	    "$measured_boot" "$run_dir" "$run_dir/measured-boot-sxi"
 elif [ "$gate_scope" = sxi-update ]; then
 	update_marker='SIX_NATIVE_ROOT_OK generation=2 authority=handles identity=preserved power=capability personality=six_sysent'
+	update_pcr_mode=observe
+	if [ "$kernel_kernconf" = SIX ]; then
+		update_pcr_mode=unseal-proof
+	fi
 	SIX_ALLOW_TCG=$allow_tcg SIX_TPM_TARGET_MODE=sxi-update \
+	    SIX_TPM_POSITIVE_PCR_MODE=$update_pcr_mode \
 	    SIX_TPM_SUCCESS_MARKER=$update_marker \
 	    "$measured_boot" "$run_dir" "$run_dir/measured-boot-sxi-update"
 	update_log=$run_dir/measured-boot-sxi-update/positive.normalized.log

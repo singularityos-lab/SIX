@@ -444,6 +444,9 @@ static struct pagerlst	swap_pager_object_list[NOBJLISTS];
 static uma_zone_t swwbuf_zone;
 static uma_zone_t swrbuf_zone;
 static uma_zone_t swblk_zone;
+#if defined(SIX) && defined(SIX_DEVELOPMENT_NATIVE)
+static int swap_pager_mts_initialized;
+#endif
 static uma_zone_t swpctrie_zone;
 
 /*
@@ -816,6 +819,9 @@ swap_pager_swap_init(void)
 	if (!uma_zone_reserve_kva(swpctrie_zone, n))
 		printf("Cannot reserve swap pctrie zone, "
 		    "reduce kern.maxswzone.\n");
+#if defined(SIX) && defined(SIX_DEVELOPMENT_NATIVE)
+	atomic_store_rel_int(&swap_pager_mts_initialized, 1);
+#endif
 }
 
 bool
@@ -2840,6 +2846,13 @@ swp_pager_mts_identity_test(vm_object_t object)
 	vm_object_deallocate(legacy);
 	VM_OBJECT_WLOCK(object);
 	return (error);
+}
+
+bool
+swap_pager_mts_ready(void)
+{
+
+	return (atomic_load_acq_int(&swap_pager_mts_initialized) != 0);
 }
 
 /* No swap I/O: metadata lifetime, reserve denial and I/O guard admission. */

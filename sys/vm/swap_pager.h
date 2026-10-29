@@ -107,6 +107,7 @@ bool swap_pager_init_object(vm_object_t object, void *handle,
 struct six_domain_controller;
 int swap_pager_mts_copy_test(struct six_domain *,
     struct six_domain_controller *);
+bool swap_pager_mts_ready(void);
 int swap_pager_mts_metadata_test(vm_object_t,
     struct six_domain_controller *, uint64_t *);
 #endif

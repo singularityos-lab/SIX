@@ -33,6 +33,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
+#include <sys/kthread.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mutex.h>
@@ -1375,8 +1376,29 @@ out:
 		    "swap_copy_pin=checked coalesce_transition=checked\n");
 }
 
+static void
+six_mts_pager_runtime_thread(void *arg __unused)
+{
+
+	while (!swap_pager_mts_ready())
+		pause("sixmtsw", hz / 100);
+	six_mts_pager_runtime_test(NULL);
+	kproc_exit(0);
+}
+
+static void
+six_mts_pager_runtime_start(void *arg __unused)
+{
+	int error;
+
+	error = kproc_create(six_mts_pager_runtime_thread, NULL, NULL, 0, 0,
+	    "sixmtstest");
+	if (error != 0)
+		printf("SIX_MTS_PAGER_KERNEL_FAIL error=%d\n", error);
+}
+
 SYSINIT(six_mts_pager_runtime, SI_SUB_KTHREAD_VM, SI_ORDER_ANY,
-	    six_mts_pager_runtime_test, NULL);
+	    six_mts_pager_runtime_start, NULL);
 #endif
 
 #endif /* !SIX_MTS_HOST_HARNESS */

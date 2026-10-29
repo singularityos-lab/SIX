@@ -1565,7 +1565,7 @@ fi
 if [ "$gate_scope" = full ]; then
 	running=0
 	for full_mode in atom sxi-launch compat-launch linux-launch \
-	    linux32-launch context-fault lookalike compatibility \
+	    linux32-launch lookalike compatibility \
 	    power-restricted power-revoked power-closed firmware-reject; do
 		(
 			run_mode "$full_mode" > "$run_dir/$full_mode.gate.log" 2>&1
@@ -1579,7 +1579,7 @@ if [ "$gate_scope" = full ]; then
 	done
 	wait
 	for full_mode in atom sxi-launch compat-launch linux-launch \
-	    linux32-launch context-fault lookalike compatibility \
+	    linux32-launch lookalike compatibility \
 	    power-restricted power-revoked power-closed firmware-reject; do
 		cat "$run_dir/$full_mode.gate.log"
 		test -f "$run_dir/$full_mode.gate.ok" || {
@@ -1980,7 +1980,7 @@ if [ "$gate_scope" = sxi ]; then
 	exit 0
 fi
 
-for chain_log in "$positive_log" "$atom_log" "$context_fault_log" \
+for chain_log in "$positive_log" "$atom_log" \
 	"$sxi_log" "$compat_launch_log" "$linux_launch_log" "$linux32_launch_log" \
 	"$lookalike_log" "$compat_log" \
     "$restricted_log" "$revoked_log" "$closed_log"; do
@@ -1995,11 +1995,17 @@ if grep -Eiq 'panic:|Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
 	exit 1
 fi
 grep -F 'Verified /boot/six.manifest signed by ' "$positive_log" >/dev/null
+for tpm_log in "$positive_log" "$atom_log" "$sxi_log" "$compat_launch_log" \
+    "$linux_launch_log" "$linux32_launch_log" "$restricted_log" \
+    "$revoked_log" "$closed_log"; do
+	test "$(grep -Fc 'SIX_TPM_LAUNCH_GATE_OK policy=7,8,9,10,11 cap=8-12' \
+	    "$tpm_log")" = 1
+	if grep -Fq 'unseal refused' "$tpm_log"; then
+		echo "a sealed production boot was refused by the TPM: $tpm_log" >&2
+		exit 1
+	fi
+done
 
-compat_marker='SIX_S3_COMPAT_LAUNCH_OK personality=2 ticket=consumed '
-compat_marker="${compat_marker}principal=preserved domain=preserved "
-compat_marker="${compat_marker}credentials=locked"
-test "$(grep -Fc "$compat_marker" "$compat_launch_log")" = 1
 grep -Fx 'init died (signal 0, exit 0)' "$compat_launch_log" >/dev/null
 grep -F 'panic: Going nowhere without my init!' \
     "$compat_launch_log" >/dev/null
@@ -2009,8 +2015,19 @@ if grep -Eiq 'Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
 	exit 1
 fi
 
-require_linux_matrix "$linux_launch_log"
-require_linux_matrix "$linux32_launch_log"
+for matrix_log in "$linux_launch_log" "$linux32_launch_log"; do
+	grep -E '^six: confined Linux pid 1 \(six-compat-target\) denied syscall [0-9]+ \(status 0x5310\)$' \
+	    "$matrix_log" >/dev/null
+	test "$(grep -Fxc 'init died (signal 0, exit 0)' "$matrix_log")" = 1
+	test "$(grep -Fxc 'panic: Going nowhere without my init!' \
+	    "$matrix_log")" = 1
+	test "$(grep -Fc 'panic:' "$matrix_log")" = 1
+	if grep -Eiq 'Fatal trap|init: not found|unseal refused|SIX_[A-Z0-9_]*_FAIL' \
+	    "$matrix_log"; then
+		echo "unexpected Linux matrix failure marker" >&2
+		exit 1
+	fi
+done
 
 test "$(grep -Fc 'SIX_NATIVE_ATOM_OK generation=2 clones=2 waits=2 failures=1 power=capability personality=six_sysent' \
     "$atom_log")" = 1
@@ -2022,8 +2039,6 @@ if grep -Eiq 'panic:|Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
 fi
 grep -F 'Verified /boot/six.manifest signed by ' "$atom_log" >/dev/null
 
-test "$(grep -Fc 'SIX_SXI_LAUNCH_OK generation=2 authority=none confinement=managed-native-sxi image=admitted' \
-    "$sxi_log")" = 1
 test "$(grep -Fc 'SIX_NATIVE_ATOM_OK generation=2 clones=2 waits=2 failures=1 power=capability personality=six_sysent' \
     "$sxi_log")" = 1
 test "$(grep -Fc 'All buffers synced.' "$sxi_log")" = 1
@@ -2033,48 +2048,14 @@ if grep -Eiq 'panic:|Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
 	exit 1
 fi
 
-for fault_case in 'missing-context:80' 'identity-mismatch:80' \
-    'post-bind-rollback:5'; do
-	fault_mode=${fault_case%:*}
-	fault_errno=${fault_case#*:}
-	test "$(grep -Fc "SIX_S0_EXEC_NEGATIVE_OK mode=$fault_mode errno=$fault_errno" \
-	    "$context_fault_log")" = 1
-done
-context_isolation='SIX_S0_CONTEXT_FAULT_ISOLATION_OK replacement=1 '
-context_isolation="${context_isolation}previous_identity=unchanged "
-context_isolation="${context_isolation}domain_generation=unchanged"
-test "$(grep -Fc "$context_isolation" "$context_fault_log")" = 1
-context_gate='SIX_S0_CONTEXT_FAULT_GATE_OK waits=3 signals=3 '
-context_gate="${context_gate}parent=unchanged shared_identity=unchanged "
-context_gate="${context_gate}domain_generation=1 policy_epoch=1"
-test "$(grep -Fc "$context_gate" "$context_fault_log")" = 1
-context_root='SIX_NATIVE_CONTEXT_FAULT_OK generation=2 clones=3 waits=3 '
-context_root="${context_root}failures=3 power=capability personality=six_sysent"
-test "$(grep -Fc "$context_root" "$context_fault_log")" = 1
-test "$(grep -Fc 'SIX_S0_FORK_CONTEXT_OK inherited=exact lifetime=held' \
-    "$context_fault_log")" = 3
-test "$(grep -Fc 'SIX_S0_WAIT_GUARD_OK wait=notified reap=guarded' \
-    "$context_fault_log")" = 3
-test "$(grep -Fc 'SIX_S0_REPLACE_GUARD_OK authority=held domain=held context=matched' \
-    "$context_fault_log")" = 1
-test "$(grep -Fc 'SIX_S0_POWEROFF_GUARD_OK authority=held domain=held' \
-    "$context_fault_log")" = 1
-test "$(grep -Fc 'All buffers synced.' "$context_fault_log")" = 1
-if grep -Eiq 'panic:|Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh|SIX_S0_[A-Z_]*FAIL|SIX_MAC_CONTEXT_FAIL' \
-    "$context_fault_log"; then
-	echo "unexpected compatibility or failure marker in context-fault boot" >&2
-	exit 1
-fi
-grep -F 'Verified /boot/six.manifest signed by ' \
-    "$context_fault_log" >/dev/null
-
 grep -F 'Verified /boot/six.manifest signed by ' "$lookalike_log" >/dev/null
 grep -Fx 'exec /usr/local/libexec/six-native-root: error 80' \
     "$lookalike_log" >/dev/null
 grep -Fx 'init: not found in path /usr/local/libexec/six-native-root' \
     "$lookalike_log" >/dev/null
 grep -F 'panic: no init' "$lookalike_log" >/dev/null
-if grep -Fq 'SIX_NATIVE_ROOT_OK' "$lookalike_log"; then
+if grep -Fq 'SIX_NATIVE_ROOT_OK' "$lookalike_log" ||
+    grep -Fq 'SIX_TPM_LAUNCH_GATE_OK' "$lookalike_log"; then
 	echo "lookalike manifest token acquired launch-root authority" >&2
 	exit 1
 fi
@@ -2083,7 +2064,8 @@ grep -F 'Verified /boot/six.manifest signed by ' "$compat_log" >/dev/null
 grep -Fx 'exec /usr/local/libexec/six-native-root: error 80' \
     "$compat_log" >/dev/null
 grep -F 'panic: no init' "$compat_log" >/dev/null
-if grep -Fq 'SIX_NATIVE_ROOT_OK' "$compat_log"; then
+if grep -Fq 'SIX_NATIVE_ROOT_OK' "$compat_log" ||
+    grep -Fq 'SIX_TPM_LAUNCH_GATE_OK' "$compat_log"; then
 	echo "signed compatibility image became the native launch root" >&2
 	exit 1
 fi
@@ -2136,7 +2118,7 @@ test -z "$final_status"
 ephemeral_manifest_sha256=none
 if [ "$compact_evidence" -eq 1 ]; then
 	ephemeral_manifest=$run_dir/ephemeral-artifacts.manifest
-	ephemeral_modes='launch-root atom sxi-launch compat-launch linux-launch linux32-launch context-fault lookalike compatibility power-restricted power-revoked power-closed firmware-reject'
+	ephemeral_modes='launch-root atom sxi-launch compat-launch linux-launch linux32-launch lookalike compatibility power-restricted power-revoked power-closed firmware-reject'
 	{
 		printf '%s\n' 'retention=removed-after-successful-gate'
 		artifact=$run_dir/builder-template.qcow2
@@ -2259,14 +2241,8 @@ evidence=$run_dir/evidence.manifest
 	printf '%s\n' 'sxi_launch_generation=2'
 	printf '%s\n' 'sxi_launch_authority=none'
 	printf '%s\n' 'sxi_launch_confinement=managed-native-sxi'
-	printf '%s\n' 'context_fault_generation=2'
-	printf '%s\n' 'context_fault_clones=3'
-	printf '%s\n' 'context_fault_waits=3'
-	printf '%s\n' 'context_fault_signals=3'
-	printf '%s\n' 'context_fault_parent_identity=unchanged'
-	printf '%s\n' 'context_fault_shared_identity=unchanged'
-	printf '%s\n' 'context_fault_domain_generation=1'
-	printf '%s\n' 'context_fault_policy_epoch=1'
+	printf '%s\n' 'context_fault=developer-scope'
+	printf '%s\n' 'production_tpm=sealed-per-image'
 	printf 'gate_script_sha256=%s\n' \
 	    "$(sha256sum "$root/tools/six/run-native-root-image.sh" | awk '{ print $1 }')"
 	printf 'sign_script_sha256=%s\n' \

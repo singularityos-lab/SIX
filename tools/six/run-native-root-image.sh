@@ -138,6 +138,8 @@ elif [ -n "$developer_runtime" ]; then
 	exit 2
 fi
 measured_boot=$root/tools/six/tpm/measured-boot-positive.sh
+swtpm_env=$root/tools/six/tpm/swtpm-env.sh
+seal_blob=$root/tools/six/tpm/seal-blob.sh
 
 for setting in "$allow_tcg" "$compact_evidence" "$diagnostic"; do
 	case "$setting" in
@@ -1336,6 +1338,64 @@ grep -Fx 'SIX_NATIVE_ROOT_BUILDER_SETUP_OK' \
     "$run_dir/setup.normalized.log" >/dev/null
 require_overlay_limits "$builder_template"
 
+provision_mode_tpm()
+{
+	tpm_state=$mode_dir/tpm
+	capture=$mode_dir/tpm-capture.qcow2
+	capture_vars=$mode_dir/OVMF_VARS_4M.capture.fd
+	cp "$run_dir/OVMF_VARS_4M.secboot.template.fd" "$capture_vars"
+	qemu-img create -q -f qcow2 -F qcow2 -b "$target" "$capture"
+	"$swtpm_env" start "$tpm_state"
+	# shellcheck disable=SC2046
+	run_vm "$mode_dir/tpm-capture.status" "$mode_dir/tpm-capture.log" 180 \
+	    secure \
+	    -drive "if=pflash,format=raw,unit=0,readonly=on,file=$run_dir/OVMF_CODE_4M.secboot.fd" \
+	    -drive "if=pflash,format=raw,unit=1,file=$capture_vars" \
+	    -drive "if=virtio,format=qcow2,file=$capture" \
+	    $("$swtpm_env" args "$tpm_state")
+	"$swtpm_env" stop "$tpm_state"
+	rm -f "$capture" "$capture_vars"
+	tr -d '\r' < "$mode_dir/tpm-capture.log" > \
+	    "$mode_dir/tpm-capture.normalized.log"
+	if [ "$mode" != lookalike ]; then
+		test "$(grep -Fc 'six_tpm: unseal refused, rc=0x18b' \
+		    "$mode_dir/tpm-capture.normalized.log")" = 1
+	fi
+	"$swtpm_env" resume-tools "$tpm_state"
+	TPM2TOOLS_TCTI=$("$swtpm_env" tcti "$tpm_state") \
+	    tpm2_pcrread sha256:7,8,9,10,11 > "$mode_dir/tpm-capture.pcrread"
+	"$swtpm_env" stop "$tpm_state"
+	sed -n \
+	    's/^[[:space:]]*\(7\|8\|9\|10\|11\)[[:space:]]*:[[:space:]]*0x\([0-9A-Fa-f]*\)$/\2/p' \
+	    "$mode_dir/tpm-capture.pcrread" | tr 'A-F' 'a-f' > \
+	    "$mode_dir/tpm-capture.pcrs"
+	if [ "$(wc -l < "$mode_dir/tpm-capture.pcrs")" -ne 5 ] ||
+	    grep -Ev '^[0-9a-f]{64}$' "$mode_dir/tpm-capture.pcrs" >/dev/null; then
+		echo "missing or ambiguous PCR values for $mode" >&2
+		exit 1
+	fi
+	pcr_source=$mode_dir/tpm-capture.pcrs
+	if [ "$mode" = lookalike ]; then
+		pcr_source=$run_dir/launch-root/tpm-capture.pcrs
+	fi
+	python3 - "$pcr_source" "$mode_dir/tpm-pcr-values.bin" <<'PCR'
+import pathlib
+import sys
+
+values = pathlib.Path(sys.argv[1]).read_text().splitlines()
+payload = b"".join(bytes.fromhex(value) for value in values)
+if len(payload) != 160:
+    raise SystemExit("invalid SIX PCR payload length")
+pathlib.Path(sys.argv[2]).write_bytes(payload)
+PCR
+	printf '%s' 'SIX-MEASURED-BOOT-v1' > "$mode_dir/tpm-secret.bin"
+	"$swtpm_env" start-tools "$tpm_state"
+	TPM2TOOLS_TCTI=$("$swtpm_env" tcti "$tpm_state") \
+	    "$seal_blob" "$mode_dir/tpm-pcr-values.bin" \
+	    "$mode_dir/tpm-secret.bin" > "$mode_dir/tpm-seal.log" 2>&1
+	"$swtpm_env" stop "$tpm_state"
+}
+
 run_mode()
 {
 	mode=$1
@@ -1376,10 +1436,20 @@ run_mode()
 		boot_limit=30
 		expected_status=124
 	fi
+	tpm_args=
+	if [ "$mode" != firmware-reject ]; then
+		provision_mode_tpm
+		"$swtpm_env" start "$tpm_state"
+		tpm_args=$("$swtpm_env" args "$tpm_state")
+	fi
+	# shellcheck disable=SC2086
 	run_vm "$mode_dir/boot.status" "$mode_dir/boot.log" "$boot_limit" secure \
 	    -drive "if=pflash,format=raw,unit=0,readonly=on,file=$run_dir/OVMF_CODE_4M.secboot.fd" \
 	    -drive "if=pflash,format=raw,unit=1,file=$secure_vars" \
-	    -drive "if=virtio,format=qcow2,file=$target"
+	    -drive "if=virtio,format=qcow2,file=$target" $tpm_args
+	if [ "$mode" != firmware-reject ]; then
+		"$swtpm_env" stop "$tpm_state"
+	fi
 	test "$(sed -n '1p' "$mode_dir/boot.status")" = "$expected_status"
 	tr -d '\r' < "$mode_dir/boot.log" > "$mode_dir/boot.normalized.log"
 	qemu-img check "$target" > "$mode_dir/target-check.log"

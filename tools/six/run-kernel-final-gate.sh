@@ -39,10 +39,17 @@ done
 
 run_root=$obj_root/final-gate
 run_dir=$run_root/$run_id
-minimum_kb=$((20 * 1024 * 1024))
+free_floor_gib=${SIX_FREE_FLOOR_GIB:-20}
+case "$free_floor_gib" in
+	''|*[!0-9]*)
+		echo "invalid free-space floor: $free_floor_gib" >&2
+		exit 2
+		;;
+esac
+minimum_kb=$((free_floor_gib * 1024 * 1024))
 available_kb=$(df -Pk "$obj_root" | awk 'NR == 2 { print $4 }')
 if [ "$available_kb" -lt "$minimum_kb" ]; then
-	echo "the SIX final gate requires 20 GiB free" >&2
+	echo "the SIX final gate requires ${free_floor_gib} GiB free" >&2
 	exit 1
 fi
 if [ -e "$run_dir" ]; then
@@ -372,7 +379,7 @@ cmp -s "$run_dir/source.status" "$final_status" || {
 }
 available_kb=$(df -Pk "$obj_root" | awk 'NR == 2 { print $4 }')
 if [ "$available_kb" -lt "$minimum_kb" ]; then
-	echo "the SIX final gate crossed the 20 GiB free-space floor" >&2
+	echo "the SIX final gate crossed the ${free_floor_gib} GiB free-space floor" >&2
 	exit 1
 fi
 

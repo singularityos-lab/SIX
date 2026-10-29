@@ -38,7 +38,14 @@ secure_ovmf_vars=${SIX_SECURE_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.snakeoil.f
 native_dir=$root/tools/six/native-root
 run_root=${SIX_IMAGE_ROOT:-$obj_root/images/amd64}
 run_dir=$run_root/$run_id
-minimum_kb=$((20 * 1024 * 1024))
+free_floor_gib=${SIX_FREE_FLOOR_GIB:-20}
+case "$free_floor_gib" in
+	''|*[!0-9]*)
+		echo "invalid free-space floor: $free_floor_gib" >&2
+		exit 2
+		;;
+esac
+minimum_kb=$((free_floor_gib * 1024 * 1024))
 run_budget_gib=${SIX_RUN_BUDGET_GIB:-6}
 case "$run_budget_gib" in
 	''|0|*[!0-9]*)
@@ -551,7 +558,7 @@ require_initial_capacity()
 	available_kb=$(df -Pk "$run_root" | awk 'NR == 2 { print $4 }')
 	required_kb=$((minimum_kb + run_budget_kb))
 	if [ "$available_kb" -lt "$required_kb" ]; then
-		echo "insufficient space to preserve the 20 GiB SIX reserve" >&2
+		echo "insufficient space to preserve the ${free_floor_gib} GiB SIX reserve" >&2
 		exit 1
 	fi
 }
@@ -560,7 +567,7 @@ require_free_floor()
 {
 	available_kb=$(df -Pk "$run_root" | awk 'NR == 2 { print $4 }')
 	if [ "$available_kb" -lt "$minimum_kb" ]; then
-		echo "the native-root gate crossed the 20 GiB free-space floor" >&2
+		echo "the native-root gate crossed the ${free_floor_gib} GiB free-space floor" >&2
 		exit 1
 	fi
 	if [ -d "$run_dir" ]; then

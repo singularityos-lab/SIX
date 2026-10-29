@@ -3649,7 +3649,7 @@ vm_map_remap(vm_map_t map, vm_offset_t start, vm_size_t old_size,
 		return (!fixed && !duplicate && new_size < old_size ?
 		    EINVAL : EFAULT);
 	old_end = start + old_size;
-	if ((fixed || keep_source) && (!vm_map_range_valid(map, *destination,
+	if (fixed && (!vm_map_range_valid(map, *destination,
 	    *destination + new_size) ||
 	    (*destination < old_end && start < *destination + new_size)))
 		return (EINVAL);

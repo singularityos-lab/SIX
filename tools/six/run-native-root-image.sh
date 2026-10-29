@@ -891,6 +891,7 @@ ovmf_vars_sha256=$(sha256sum /usr/share/OVMF/OVMF_VARS_4M.fd | \
 secure_ovmf_code_sha256=$(sha256sum "$secure_ovmf_code" | awk '{ print $1 }')
 secure_ovmf_vars_sha256=$(sha256sum "$secure_ovmf_vars" | awk '{ print $1 }')
 target_size_bytes=$(manifest_value "$target_inputs" target_size_bytes)
+state_volume_bytes=67108864
 test "$(manifest_value "$kernel_build" kernel_sha256)" = "$kernel_sha256"
 test "$(manifest_value "$kernel_build" stage_kernel_sha256)" = \
     "$kernel_sha256"
@@ -1137,6 +1138,7 @@ write_mode_inputs()
 	{
 		printf 'gate_mode=%s\n' "$mode"
 		printf 'target_size_bytes=%s\n' "$target_size_bytes"
+		printf 'state_volume_bytes=%s\n' "$state_volume_bytes"
 		printf 'kernel_sha256=%s\n' "$kernel_sha256"
 		printf 'kernel_stage_manifest_sha256=%s\n' \
 		    "$(sha256sum "$kernel_files" | awk '{ print $1 }')"
@@ -1412,7 +1414,8 @@ run_mode()
 	builder_vars=$mode_dir/OVMF_VARS_4M.builder.fd
 	secure_vars=$mode_dir/OVMF_VARS_4M.secboot.fd
 	qemu-img create -q -f qcow2 -F qcow2 -b "$builder_template" "$builder"
-	qemu-img create -q -f qcow2 -F qcow2 -b "$target_base" "$target"
+	qemu-img create -q -f qcow2 -F qcow2 -b "$target_base" "$target" \
+	    "$((target_size_bytes + state_volume_bytes))"
 	cp "$run_dir/OVMF_VARS_4M.template.fd" "$builder_vars"
 	run_vm "$mode_dir/provision.status" "$mode_dir/provision.log" 300 builder \
 	    -drive "if=pflash,format=raw,unit=0,readonly=on,file=$run_dir/OVMF_CODE_4M.fd" \

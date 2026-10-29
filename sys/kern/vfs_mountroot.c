@@ -101,6 +101,9 @@ static int parse_mount(char **);
 static struct mntarg *parse_mountroot_options(struct mntarg *, const char *);
 static int sysctl_vfs_root_mount_hold(SYSCTL_HANDLER_ARGS);
 static void vfs_mountroot_wait(void);
+#ifdef SIX
+static void six_state_mount(void);
+#endif
 static int vfs_mountroot_wait_if_neccessary(const char *fs, const char *dev);
 
 /*
@@ -1159,6 +1162,9 @@ vfs_mountroot(void)
 		six_antirollback_enforce(six_root_anchor.sra_sequence);
 	}
 #endif
+#ifdef SIX
+	six_state_mount();
+#endif
 
 	/*
 	 * Iterate over all currently mounted file systems and use
@@ -1192,6 +1198,37 @@ vfs_mountroot(void)
 
 	TSEXIT();
 }
+
+#ifdef SIX
+/*
+ * A verified SIX root is read-only, so durable state lives on its own
+ * volume.  The volume holds data only: it is never a source of programs.
+ */
+static void
+six_state_mount(void)
+{
+	struct mntarg *ma;
+	char errmsg[64];
+	int error;
+
+	errmsg[0] = '\0';
+	ma = mount_arg(NULL, "fstype", "ufs", -1);
+	ma = mount_arg(ma, "fspath", "/var/db", -1);
+	ma = mount_arg(ma, "from", "/dev/gpt/six-state", -1);
+	ma = mount_arg(ma, "errmsg", errmsg, sizeof(errmsg));
+	error = kernel_mount(ma, MNT_NOSUID | MNT_NOEXEC);
+	if (error == ENOENT)
+		return;
+	if (error != 0) {
+		printf("SIX state volume mount failed with error %d", error);
+		if (errmsg[0] != '\0')
+			printf(": %s", errmsg);
+		printf("\n");
+		return;
+	}
+	printf("SIX_STATE_VOLUME_OK path=/var/db\n");
+}
+#endif
 
 static struct mntarg *
 parse_mountroot_options(struct mntarg *ma, const char *options)

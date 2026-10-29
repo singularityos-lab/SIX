@@ -257,7 +257,9 @@ verify_boot_tree "$media/boot"
 verify_boot_links "$media/boot"
 
 test "$(/usr/sbin/diskinfo "/dev/$target" | \
-    /usr/bin/awk '{ print $3 }')" = "$target_size_bytes"
+    /usr/bin/awk '{ print $3 }')" = \
+    "$((target_size_bytes + state_volume_bytes))"
+/sbin/gpart recover "$target" >/dev/null
 /sbin/fsck_ufs -p "$root_device"
 /sbin/fsck_msdosfs -p "$efi_device"
 /bin/mkdir -p "$root" "$efi"
@@ -330,9 +332,13 @@ case "${developer_steam_state:-0}" in
 *) exit 1 ;;
 esac
 if [ "$gate_mode" = atom ] || [ "$gate_mode" = sxi-launch ]; then
-	/bin/mkdir -p "$root/var/db"
-	: > "$root/var/db/six-state-test"
-	/bin/chmod 0600 "$root/var/db/six-state-test"
+	/bin/mkdir -p "$root/var/db" /mnt/six-state
+	/sbin/gpart add -t freebsd-ufs -a 1m -l six-state "$target" >/dev/null
+	/sbin/newfs -O 2 -U /dev/gpt/six-state >/dev/null
+	/sbin/mount -t ufs /dev/gpt/six-state /mnt/six-state
+	: > /mnt/six-state/six-state-test
+	/bin/chmod 0600 /mnt/six-state/six-state-test
+	/sbin/umount /mnt/six-state
 fi
 if [ "$gate_mode" = compat-launch ] || [ "$gate_mode" = linux-launch ] ||
     [ "$gate_mode" = linux32-launch ]; then

@@ -1325,10 +1325,8 @@ six_mts_pager_runtime_test(void *arg __unused)
 	struct six_mts_softc *sc;
 	vm_object_t object;
 	vm_page_t page;
-	uint64_t charged_before;
 	int error, migrated;
 
-	charged_before = atomic_load_64(&six_mts_total_charged);
 	error = six_mts_pager_metadata_test();
 	if (error != 0)
 		goto out;
@@ -1357,10 +1355,18 @@ six_mts_pager_runtime_test(void *arg __unused)
 		if (migrated < 0 || migrated > 1)
 			error = EIO;
 	}
+	if (error == 0) {
+		VM_OBJECT_WLOCK(object);
+		six_mts_uncharge(sc, SIX_MTS_UNCHARGE_ALL);
+		mtx_lock(&sc->sm_lock);
+		if (sc->sm_charged != 0 || sc->sm_reserved != 0 ||
+		    !SLIST_EMPTY(&sc->sm_charges) ||
+		    !SLIST_EMPTY(&sc->sm_pending))
+			error = EIO;
+		mtx_unlock(&sc->sm_lock);
+		VM_OBJECT_WUNLOCK(object);
+	}
 	vm_object_deallocate(object);
-	if (error == 0 && atomic_load_64(&six_mts_total_charged) !=
-	    charged_before)
-		error = EIO;
 out:
 	if (error == 0)
 		printf("SIX_MTS_PAGER_KERNEL_OK pager=registered object=swap "

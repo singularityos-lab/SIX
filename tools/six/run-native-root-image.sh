@@ -154,10 +154,10 @@ for setting in "$allow_tcg" "$compact_evidence" "$diagnostic"; do
 done
 
 case "$gate_scope" in
-	full|s4|s5s6|sxi|sxi-demo|mts|resources|linux|developer)
+	full|s4|s5s6|sxi|sxi-demo|sxi-update|mts|resources|linux|developer)
 		;;
 	*)
-		echo "SIX_GATE_SCOPE must be full, s4, s5s6, sxi, sxi-demo, mts, resources, linux, or developer" >&2
+		echo "SIX_GATE_SCOPE must be full, s4, s5s6, sxi, sxi-demo, sxi-update, mts, resources, linux, or developer" >&2
 		exit 2
 		;;
 esac
@@ -187,7 +187,7 @@ if [ "$diagnostic" -eq 1 ] && [ "$provenance" != candidate ]; then
 	exit 2
 fi
 case "$gate_scope" in
-s4|s5s6|sxi|sxi-demo|mts|resources|linux|developer)
+s4|s5s6|sxi|sxi-demo|sxi-update|mts|resources|linux|developer)
 	if [ "$provenance" != candidate ]; then
 		echo "the focused $gate_scope gate requires candidate provenance" >&2
 		exit 2
@@ -208,7 +208,7 @@ for command_name in awk chmod cloud-localds cmp cp df du find genisoimage git \
 	}
 done
 case "$gate_scope" in
-s4|s5s6|mts|sxi|resources|linux|developer)
+s4|s5s6|mts|sxi|sxi-update|resources|linux|developer)
 	test -x "$measured_boot" || {
 		echo "missing measured-boot harness: $measured_boot" >&2
 		exit 1
@@ -764,6 +764,51 @@ python3 -B "$root/tools/six/sxi/build-admission.py" \
     "$inputs/sxi-publisher" "$sxi_release_id" >/dev/null
 chmod 0444 "$inputs/sxi-admission" "$inputs/sxi-manifest" \
     "$inputs/sxi-publisher"
+cp "$native_artifacts/native-sxi-update" "$inputs/native-sxi-update"
+slots=$inputs/sxi-slots
+mkdir "$slots"
+cp "$inputs/sxi-publisher" "$slots/publisher"
+for release in 1 2; do
+	cp "$native_artifacts/native-sxi-entry-$release" "$slots/slot-$release.entry"
+	printf 'SIX SXI slot %s manifest evidence\n' "$release" > \
+	    "$slots/slot-$release.manifest"
+	python3 -B "$root/tools/six/sxi/build-admission.py" \
+	    "$slots/slot-$release.admission" org.singularity.runtime \
+	    "$release" 1 1 amd64 "/usr/local/libexec/six-sxi-slot-$release" \
+	    "/usr/local/share/six-sxi/slot-$release.manifest" \
+	    /usr/local/share/six-sxi/Publisher.certs \
+	    "$slots/slot-$release.entry" "$slots/slot-$release.manifest" \
+	    "$slots/publisher" \
+	    "$(sha256sum "$slots/slot-$release.entry" | awk '{ print $1 }')" \
+	    >/dev/null
+done
+python3 -B "$root/tools/six/sxi/build-admission.py" \
+    "$slots/slot-forged.admission" org.singularity.runtime 2 1 1 amd64 \
+    /usr/local/libexec/six-sxi-slot-1 \
+    /usr/local/share/six-sxi/slot-1.manifest \
+    /usr/local/share/six-sxi/Publisher.certs \
+    "$slots/slot-2.entry" "$slots/slot-1.manifest" "$slots/publisher" \
+    "$(sha256sum "$slots/slot-2.entry" | awk '{ print $1 }')" >/dev/null
+python3 -I -c 'import sys
+data = bytearray(open(sys.argv[1], "rb").read())
+data[-1] ^= 1
+open(sys.argv[2], "wb").write(data)' "$slots/slot-2.admission" \
+    "$slots/slot-tampered.admission"
+cmp -s "$slots/slot-2.admission" "$slots/slot-tampered.admission" && exit 1
+{
+	for release in 1 2; do
+		printf '/usr/local/share/six-sxi/slot-%s.admission six_sxi_admission slot-%s.admission\n' \
+		    "$release" "$release"
+		printf '/usr/local/libexec/six-sxi-slot-%s six_launch_sxi slot-%s.entry\n' \
+		    "$release" "$release"
+		printf '/usr/local/share/six-sxi/slot-%s.manifest six_sxi_manifest slot-%s.manifest\n' \
+		    "$release" "$release"
+	done
+	printf '%s\n' '/usr/local/share/six-sxi/Publisher.certs six_sxi_publisher publisher'
+	printf '%s\n' '/usr/local/share/six-sxi/slot-forged.admission six_sxi_admission slot-forged.admission'
+	printf '%s\n' '/usr/local/share/six-sxi/slot-tampered.admission unlisted slot-tampered.admission'
+} > "$inputs/sxi-slots.list"
+chmod 0444 "$slots"/* "$inputs/sxi-slots.list"
 
 signed_efi=$run_dir/signed-efi
 "$root/tools/six/sign-efi-loader.sh" \
@@ -1014,6 +1059,13 @@ fi
     "$inputs/native-sxi-entry" "$sxi_entry_guest_path" \
     "$inputs/sxi-manifest" /usr/local/share/six-sxi/Manifest.cose \
     "$inputs/sxi-publisher" /usr/local/share/six-sxi/Publisher.certs
+sxi_update_signed=$run_dir/signed-sxi-update
+"$root/tools/six/sign-launch-manifest.sh" "$inputs/native-sxi-update" \
+    /usr/local/libexec/six-native-root "$signing_key" \
+    "$inputs/signer.certs" "$sxi_update_signed" sxi-update \
+    "$inputs/sxi-slots.list" "$slots"
+test "$(grep -c ' six_sxi_admission$' "$sxi_update_signed/six.manifest")" = 3
+grep -F 'slot-tampered' "$sxi_update_signed/six.manifest" >/dev/null && exit 1
 "$root/tools/six/sign-launch-manifest.sh" \
     "$inputs/native-compat-launch" \
     /usr/local/libexec/six-native-root "$signing_key" \
@@ -1187,6 +1239,10 @@ write_mode_inputs()
 			printf 'sxi_manifest_sha256=%s\n' "$sxi_manifest_sha256"
 			printf 'sxi_publisher_sha256=%s\n' "$sxi_publisher_sha256"
 		fi
+		if [ "$mode" = sxi-update ]; then
+			printf 'sxi_slot_list_sha256=%s\n' \
+			    "$(sha256sum "$inputs/sxi-slots.list" | awk '{ print $1 }')"
+		fi
 		printf 'manifest_sha256=%s\n' \
 		    "$(sha256sum "$signed/six.manifest" | awk '{ print $1 }')"
 		printf 'manifest_signature_sha256=%s\n' \
@@ -1229,6 +1285,9 @@ build_payload()
 		sxi_grafts="$sxi_grafts sxi-entry=$inputs/native-sxi-entry"
 		sxi_grafts="$sxi_grafts sxi-manifest=$inputs/sxi-manifest"
 		sxi_grafts="$sxi_grafts sxi-publisher=$inputs/sxi-publisher"
+	elif [ "$mode" = sxi-update ]; then
+		sxi_grafts="sxi-slots=$inputs/sxi-slots"
+		sxi_grafts="$sxi_grafts sxi-slots.list=$inputs/sxi-slots.list"
 	fi
 	mkdir "$mode_dir"
 	write_mode_inputs "$mode" "$signed" "$root_image" "$mode_inputs"
@@ -1282,6 +1341,8 @@ elif [ "$gate_scope" = linux ]; then
 	    "$inputs/native-linux-launch"
 elif [ "$gate_scope" = sxi ] || [ "$gate_scope" = sxi-demo ]; then
 	build_payload sxi-launch "$sxi_signed" "$inputs/native-sxi-launch"
+elif [ "$gate_scope" = sxi-update ]; then
+	build_payload sxi-update "$sxi_update_signed" "$inputs/native-sxi-update"
 elif [ "$gate_scope" = s4 ] || [ "$gate_scope" = s5s6 ]; then
 	build_payload atom "$atom_signed" "$inputs/native-atom"
 fi
@@ -1435,7 +1496,8 @@ run_mode()
 	    [ "$gate_scope" = mts ] ||
 	    [ "$gate_scope" = resources ] || [ "$gate_scope" = developer ] ||
 	    [ "$gate_scope" = linux ] ||
-	    [ "$gate_scope" = sxi ] || [ "$gate_scope" = sxi-demo ]; then
+	    [ "$gate_scope" = sxi ] || [ "$gate_scope" = sxi-demo ] ||
+	    [ "$gate_scope" = sxi-update ]; then
 		return
 	fi
 
@@ -1475,6 +1537,9 @@ s4|s5s6)
 sxi|sxi-demo)
 	run_mode sxi-launch
 	;;
+sxi-update)
+	run_mode sxi-update
+	;;
 linux)
 	run_mode linux-launch
 	run_mode linux32-launch
@@ -1505,6 +1570,28 @@ elif [ "$gate_scope" = sxi ]; then
 	SIX_ALLOW_TCG=$allow_tcg SIX_TPM_TARGET_MODE=sxi-launch \
 	    SIX_TPM_SUCCESS_MARKER='SIX_SXI_LAUNCH_OK generation=2 authority=none confinement=managed-native-sxi image=admitted' \
 	    "$measured_boot" "$run_dir" "$run_dir/measured-boot-sxi"
+elif [ "$gate_scope" = sxi-update ]; then
+	update_marker='SIX_NATIVE_ROOT_OK generation=2 authority=handles identity=preserved power=capability personality=six_sysent'
+	SIX_ALLOW_TCG=$allow_tcg SIX_TPM_TARGET_MODE=sxi-update \
+	    SIX_TPM_SUCCESS_MARKER=$update_marker \
+	    "$measured_boot" "$run_dir" "$run_dir/measured-boot-sxi-update"
+	update_log=$run_dir/measured-boot-sxi-update/positive.normalized.log
+	grep -F 'SecureBoot: 1, SetupMode: 0' "$update_log" >/dev/null
+	grep -F 'Verified /boot/SIX/kernel' "$update_log" >/dev/null
+	test "$(grep -Fxc "$update_marker" "$update_log")" = 1
+	if grep -Eq 'init died|Unverified|cannot verify' "$update_log"; then
+		echo "the SXI update boot failed" >&2
+		exit 1
+	fi
+	update_launches=0
+	if [ "$kernel_kernconf" = SIX-DEV ]; then
+		update_launches=$(grep -Fxc 'SIX_SXI_LAUNCH_OK generation=2 authority=none confinement=managed-native-sxi image=admitted' \
+		    "$update_log" || true)
+		test "$update_launches" = 4
+	fi
+	printf 'SIX_SXI_UPDATE_GATE_OK install=slot-1 update=slot-2 rollback=slot-1 floor=2 forged=denied tampered=denied stale=denied launches=%s kernel=%s\n' \
+	    "$update_launches" "$kernel_kernconf" | tee "$run_dir/sxi-update.evidence"
+	exit 0
 fi
 if [ "$gate_scope" = sxi-demo ]; then
 	qemu-img check "$run_dir/sxi-launch/target.qcow2" > \

@@ -9,7 +9,7 @@ if [ "$#" -ne 6 ] && [ "$#" -ne 8 ] && [ "$#" -ne 10 ] &&
 	    "interpreter interpreter-path libc libc-path | entry entry-path" \
 	    "runtime-inventory inventory-sha256 | sxi-admission" \
 	    "admission-path sxi-entry entry-path sxi-manifest manifest-path" \
-	    "sxi-publisher publisher-path]" >&2
+	    "sxi-publisher publisher-path | slot-list slot-dir]" >&2
 	exit 2
 fi
 
@@ -36,7 +36,12 @@ sxi_manifest=
 sxi_manifest_path=
 sxi_publisher=
 sxi_publisher_path=
-if [ "$#" -eq 8 ] || [ "$#" -eq 10 ] || [ "$#" -eq 12 ]; then
+slot_list=
+slot_dir=
+if [ "$#" -eq 8 ] && [ "$mode" = sxi-update ]; then
+	slot_list=$7
+	slot_dir=$8
+elif [ "$#" -eq 8 ] || [ "$#" -eq 10 ] || [ "$#" -eq 12 ]; then
 	compat_image=$7
 	compat_path=$8
 fi
@@ -114,6 +119,14 @@ case "$mode" in
 			exit 2
 		}
 		;;
+	sxi-update)
+		manifest_flags=' six_launch_root'
+		[ -n "$slot_list" ] && [ -f "$slot_list" ] &&
+		    [ -n "$slot_dir" ] && [ -d "$slot_dir" ] || {
+			echo "sxi-update mode requires a slot list and directory" >&2
+			exit 2
+		}
+		;;
 	fingerprint-only)
 		manifest_flags=
 		;;
@@ -128,7 +141,7 @@ esac
 if [ "$mode" != compat-launch ] && [ "$mode" != developer-launch ] &&
     [ "$mode" != developer-dynamic-launch ] &&
     [ "$mode" != developer-runtime-launch ] &&
-    [ "$mode" != sxi-launch ] &&
+    [ "$mode" != sxi-launch ] && [ "$mode" != sxi-update ] &&
     [ "$#" -ne 6 ]; then
 	echo "extra image arguments require a launch mode" >&2
 	exit 2
@@ -333,6 +346,47 @@ fi
 if [ -n "$runtime_inventory" ]; then
 	cat "$scratch/runtime-entries" >> "$manifest"
 fi
+if [ -n "$slot_list" ]; then
+	slot_count=0
+	while read -r slot_path slot_class slot_file slot_extra; do
+		test -z "$slot_extra"
+		case "$slot_path" in
+		/usr/local/libexec/six-sxi-slot-*|/usr/local/share/six-sxi/*)
+			;;
+		*)
+			echo "invalid SIX SXI slot path: $slot_path" >&2
+			exit 2
+			;;
+		esac
+		case "$slot_path$slot_file" in
+		*[!A-Za-z0-9_./-]*|*..*)
+			echo "invalid SIX SXI slot entry: $slot_path" >&2
+			exit 2
+			;;
+		esac
+		case "$slot_file" in
+		*/*|'')
+			exit 2
+			;;
+		esac
+		test -f "$slot_dir/$slot_file"
+		case "$slot_class" in
+		six_sxi_admission|six_launch_sxi|six_sxi_manifest|six_sxi_publisher)
+			printf '%s sha256=%s %s\n' "$slot_path" \
+			    "$(sha256sum "$slot_dir/$slot_file" | awk '{ print $1 }')" \
+			    "$slot_class" >> "$manifest"
+			;;
+		unlisted)
+			;;
+		*)
+			echo "invalid SIX SXI slot class: $slot_class" >&2
+			exit 2
+			;;
+		esac
+		slot_count=$((slot_count + 1))
+	done < "$slot_list"
+	test "$slot_count" -gt 0
+fi
 if [ -n "$sxi_entry" ]; then
 	{
 		printf '%s sha256=%s six_sxi_admission\n' \
@@ -375,6 +429,11 @@ openssl dgst -sha256 -verify "$cert_public_pem" \
 		printf 'runtime_inventory_sha256=%s\n' "$runtime_inventory_sha256"
 		printf 'runtime_inventory_entries=%s\n' \
 		    "$(wc -l < "$scratch/runtime-entries" | tr -d ' ')"
+	fi
+	if [ -n "$slot_list" ]; then
+		printf 'sxi_slot_list_sha256=%s\n' \
+		    "$(sha256sum "$slot_list" | awk '{ print $1 }')"
+		printf 'sxi_slot_entries=%s\n' "$slot_count"
 	fi
 	if [ -n "$sxi_entry" ]; then
 		printf 'sxi_admission_sha256=%s\n' "$sxi_admission_sha256"

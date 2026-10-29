@@ -186,6 +186,7 @@ build_machine()
 	compat_launch_source=$root/tools/six/native-abi/compat-launch.c
 	compat_target_source=$root/tools/six/native-abi/compat-freebsd.S
 	sxi_entry_source=$root/tools/six/native-abi/sxi-entry.c
+	sxi_update_source=$root/tools/six/native-abi/sxi-update.c
 
 	for artifact in "$source" "$authority_source" "$context_fault_source" \
 	    "$resources_source" "$developer_source" "$developer_target" \
@@ -193,7 +194,8 @@ build_machine()
 	    "$linux_manifest" \
 	    "$task_source" "$atom_source" "$state_source" "$state_header" \
 	    "$compat_launch_source" \
-	    "$compat_target_source" "$sxi_entry_source" "$sdk_source" \
+	    "$compat_target_source" "$sxi_entry_source" "$sxi_update_source" \
+	    "$sdk_source" \
 	    "$sdk_internal" \
 	    "$sdk_syscall_source" "$sdk_include/six/six.h" \
 	    "$linker"; do
@@ -447,6 +449,14 @@ build_machine()
 	build_native native-sxi-entry -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$sxi_entry_source" \
 	    "$state_source"
+	for release in 1 2; do
+		build_native native-sxi-entry-$release -DSIX_AUTHORITY_START \
+		    -DSIX_SXI_RELEASE=$release -ffreestanding \
+		    -fno-stack-protector -Wall -Wextra -Werror \
+		    "$sxi_entry_source" "$state_source"
+	done
+	build_native native-sxi-update -DSIX_AUTHORITY_START -ffreestanding \
+	    -fno-stack-protector -Wall -Wextra -Werror "$sxi_update_source"
 	"$cc" --target="$target" --sysroot="$toolsysroot" -B"$toolbin" \
 	    --ld-path="$linker" -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
 	    "$compat_target_source" -o "$out/compat-freebsd-target"
@@ -587,7 +597,8 @@ build_machine()
 	    native-developer-spawn native-developer-linux-spawn \
 	    native-developer-boot-linux native-developer-dynamic-linux \
 	    native-developer-steam \
-	    developer-boot-target native-sxi-entry; do
+	    developer-boot-target native-sxi-entry native-sxi-entry-1 \
+	    native-sxi-entry-2 native-sxi-update; do
 		if "$readelf" -l "$out/$sdk_binary" | grep -q ' INTERP '; then
 			echo "$arch $sdk_binary contains an ELF interpreter" >&2
 			exit 1
@@ -695,6 +706,11 @@ build_machine()
 		fi
 		printf 'native_sxi_entry_sha256=%s\n' \
 		    "$(sha256sum "$out/native-sxi-entry" | awk '{ print $1 }')"
+		for sxi_binary in native-sxi-entry-1 native-sxi-entry-2 \
+		    native-sxi-update; do
+			printf '%s_sha256=%s\n' "$(printf '%s' "$sxi_binary" | tr '-' '_')" \
+			    "$(sha256sum "$out/$sxi_binary" | awk '{ print $1 }')"
+		done
 		printf 'compat_freebsd_target_sha256=%s\n' \
 		    "$(sha256sum "$out/compat-freebsd-target" | awk '{ print $1 }')"
 		printf 'native_context_fault_sha256=%s\n' \

@@ -845,10 +845,11 @@ linux_memory_wire_probe(void)
 	    4096, LINUX_MREMAP_MAYMOVE | LINUX_MREMAP_DONTUNMAP, 0);
 	if (linux_memory_error(kept) || kept == moved ||
 	    linux_memory_call(LINUX_SYS_linux_mincore, kept, 4096,
-	    (long)resident, 0, 0) != 0 || (resident[0] & 1) == 0 ||
-	    linux_memory_call(LINUX_SYS_linux_mincore, moved, 4096,
-	    (long)resident, 0, 0) != 0 || (resident[0] & 1) != 0)
+	    (long)resident, 0, 0) != 0 || (resident[0] & 1) == 0)
 		return (218);
+	if (linux_memory_call(LINUX_SYS_linux_mincore, moved, 4096,
+	    (long)resident, 0, 0) != 0 || (resident[0] & 1) != 0)
+		return (129);
 	if (linux_memory_locked(&locked) != 0 || locked != initial + 4)
 		return (226);
 	moved_data = (volatile unsigned char *)kept;

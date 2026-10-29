@@ -3458,6 +3458,13 @@ vm_map_remap_relocate_locked(vm_map_t map, vm_offset_t start,
 		    ("%s: source end not clipped", __func__));
 		next = vm_map_entry_succ(entry);
 		length = entry->end - entry->start;
+		if (entry->object.vm_object != NULL &&
+		    (entry->eflags & MAP_ENTRY_IS_SUB_MAP) == 0) {
+			VM_OBJECT_WLOCK(entry->object.vm_object);
+			vm_object_clear_flag(entry->object.vm_object,
+			    OBJ_ONEMAPPING);
+			VM_OBJECT_WUNLOCK(entry->object.vm_object);
+		}
 		vm_map_entry_unlink(map, entry, UNLINK_MERGE_NONE);
 		entry->start = destination + (entry->start - start);
 		entry->end = entry->start + length;

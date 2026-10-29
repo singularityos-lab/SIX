@@ -3043,7 +3043,18 @@ static int
 mac_six_vnode_check_lookup(struct ucred *cred, struct vnode *dvp __unused,
     struct label *dvplabel, struct componentname *cnp __unused)
 {
+	struct mac_six_subject_token subject;
 
+	/*
+	 * The kernel launch root admits state and images by path, so it may
+	 * search directories that carry no resource tag.  Every other managed
+	 * task still needs a granted tag for each directory it walks.
+	 */
+	if (mac_six_cred_managed(cred) && dvplabel != NULL &&
+	    MAC_SIX_RESOURCE_SLOT(dvplabel) == NULL &&
+	    mac_six_subject_token(cred, &subject) == 0 &&
+	    (subject.mst_confinement_flags & MAC_SIX_CONTEXT_LAUNCH_ROOT) != 0)
+		return (0);
 	return (mac_six_vnode_resource_check(cred, dvplabel,
 	    SIX_RIGHT_FILE_STAT));
 }

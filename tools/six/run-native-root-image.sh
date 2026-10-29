@@ -60,6 +60,7 @@ allow_tcg=${SIX_ALLOW_TCG:-0}
 compact_evidence=${SIX_EVIDENCE_COMPACT:-0}
 diagnostic=${SIX_GATE_DIAGNOSTIC:-0}
 gate_scope=${SIX_GATE_SCOPE:-full}
+gate_parallel=${SIX_GATE_PARALLEL:-1}
 developer_target=${SIX_DEVELOPER_TARGET:-bsd}
 developer_runtime=${SIX_DEVELOPER_RUNTIME:-}
 developer_dynamic=0
@@ -1562,18 +1563,30 @@ if [ "$diagnostic" -eq 1 ]; then
 	exit 0
 fi
 if [ "$gate_scope" = full ]; then
-	run_mode atom
-	run_mode sxi-launch
-	run_mode compat-launch
-	run_mode linux-launch
-	run_mode linux32-launch
-	run_mode context-fault
-	run_mode lookalike
-	run_mode compatibility
-	run_mode power-restricted
-	run_mode power-revoked
-	run_mode power-closed
-	run_mode firmware-reject
+	running=0
+	for full_mode in atom sxi-launch compat-launch linux-launch \
+	    linux32-launch context-fault lookalike compatibility \
+	    power-restricted power-revoked power-closed firmware-reject; do
+		(
+			run_mode "$full_mode" > "$run_dir/$full_mode.gate.log" 2>&1
+			: > "$run_dir/$full_mode.gate.ok"
+		) &
+		running=$((running + 1))
+		if [ "$running" -ge "$gate_parallel" ]; then
+			wait -n 2>/dev/null || wait
+			running=$((running - 1))
+		fi
+	done
+	wait
+	for full_mode in atom sxi-launch compat-launch linux-launch \
+	    linux32-launch context-fault lookalike compatibility \
+	    power-restricted power-revoked power-closed firmware-reject; do
+		cat "$run_dir/$full_mode.gate.log"
+		test -f "$run_dir/$full_mode.gate.ok" || {
+			echo "the $full_mode gate boot did not complete" >&2
+			exit 1
+		}
+	done
 fi
 
 case "$gate_scope" in

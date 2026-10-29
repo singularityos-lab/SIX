@@ -3680,9 +3680,11 @@ mac_six_cred_check_visible(struct ucred *subject, struct ucred *target)
 }
 
 static int
-mac_six_priv_check(struct ucred *cred, int priv __unused)
+mac_six_priv_check(struct ucred *cred, int priv)
 {
 
+	if (priv == PRIV_VM_MLOCK || priv == PRIV_VM_MUNLOCK)
+		return (0);
 	return (mac_six_cred_locked(cred) ? EPERM : 0);
 }
 

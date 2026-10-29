@@ -436,6 +436,11 @@ if [ "$diagnostic" -eq 1 ] || [ "$gate_scope" = s4 ] ||
     [ "$gate_scope" = linux ] ||
     [ "$gate_scope" = sxi ] || [ "$gate_scope" = sxi-demo ]; then
 	test "$kernel_kernconf" = SIX-DEV
+elif [ "$gate_scope" = sxi-update ]; then
+	case "$kernel_kernconf" in
+	SIX|SIX-DEV) ;;
+	*) exit 1 ;;
+	esac
 else
 	test "$kernel_kernconf" = SIX
 fi

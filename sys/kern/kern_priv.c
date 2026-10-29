@@ -101,7 +101,8 @@ priv_check_cred_pre(struct ucred *cred, int priv)
 	int error;
 
 	if ((cred->cr_flags & (CRED_FLAG_SIX_SHADOW |
-	    CRED_FLAG_SIX_DEVELOPER)) != 0)
+	    CRED_FLAG_SIX_DEVELOPER)) != 0 && (!unprivileged_mlock ||
+	    (priv != PRIV_VM_MLOCK && priv != PRIV_VM_MUNLOCK)))
 		return (EPERM);
 #ifdef MAC
 	error = mac_priv_check(cred, priv);

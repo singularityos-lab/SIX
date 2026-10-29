@@ -519,7 +519,7 @@ linux_memory_coalesce_probe(void)
 		base = linux_memory_map(0, 3 * 4096, flags);
 		destination = linux_memory_map(0, 3 * 4096, flags);
 		if (linux_memory_error(base) || linux_memory_error(destination))
-			return (253);
+			return (30);
 		data = (volatile unsigned char *)base;
 		guard = (volatile unsigned char *)destination;
 		data[0] = 0x25;
@@ -531,7 +531,7 @@ linux_memory_coalesce_probe(void)
 		    4096, 4096, LINUX_MREMAP_FIXED | LINUX_MREMAP_MAYMOVE,
 		    destination + 4096);
 		if (result != destination + 4096)
-			return (253);
+			return (31);
 		moved = (volatile unsigned char *)result;
 		if (mode == 0)
 			result = linux_memory_call(LINUX_SYS_linux_mremap, base,
@@ -543,7 +543,7 @@ linux_memory_coalesce_probe(void)
 		    data[0] != 0x25 || data[4096] != 0 ||
 		    data[8192] != 0x49 || moved[0] != 0x37 ||
 		    guard[0] != 0x5b || guard[8192] != 0x6d)
-			return (253);
+			return (32);
 		data[4096] = 0xa1;
 		if (moved[0] != 0x37 || data[0] != 0x25 ||
 		    data[8192] != 0x49 || guard[0] != 0x5b ||
@@ -552,7 +552,7 @@ linux_memory_coalesce_probe(void)
 		    0, 0, 0) != 0 ||
 		    linux_memory_call(LINUX_SYS_munmap, destination, 3 * 4096,
 		    0, 0, 0) != 0)
-			return (253);
+			return (33);
 	}
 	return (0);
 }
@@ -973,7 +973,7 @@ linux_memory_wire_alias_body(void)
 	    (long)limit, 0, 0) != 0 ||
 	    linux_memory_call(LINUX_SYS_linux_prlimit64, 0, 9,
 	    0, (long)address_limit, 0) != 0)
-		return (253);
+		return (34);
 	/* MEMLOCK must win when both growth limits would reject the request. */
 	address_soft = address_limit[0];
 	address_limit[0] = 0;
@@ -983,17 +983,17 @@ linux_memory_wire_alias_body(void)
 	    4096, LINUX_MREMAP_MAYMOVE, 0) != -11 ||
 	    linux_memory_call(LINUX_SYS_linux_mremap, base, 2 * 4096,
 	    3 * 4096, LINUX_MREMAP_MAYMOVE, 0) != -11)
-		return (253);
+		return (35);
 	address_limit[0] = address_soft;
 	if (linux_memory_call(LINUX_SYS_linux_prlimit64, 0, 9,
 	    (long)address_limit, 0, 0) != 0 ||
 	    linux_memory_locked(&locked) != 0 || locked != 8 ||
 	    data[0] != 0x19 || data[4096] != 0x28 || data[2 * 4096] != 0x39)
-		return (253);
+		return (36);
 	destination = linux_memory_map(0, 3 * 4096,
 	    LINUX_MAP_PRIVATE | LINUX_MAP_ANON);
 	if (linux_memory_error(destination))
-		return (253);
+		return (37);
 	guard = (volatile unsigned char *)destination;
 	guard[0] = 0x17;
 	guard[2 * 4096] = 0x28;
@@ -1002,7 +1002,7 @@ linux_memory_wire_alias_body(void)
 	    (long)limit, 0, 0) != 0 ||
 	    linux_memory_call(LINUX_SYS_mlock, destination + 4096,
 	    4096, 0, 0, 0) != 0)
-		return (253);
+		return (38);
 	limit[0] = 8192;
 	if (linux_memory_call(LINUX_SYS_linux_prlimit64, 0, 8,
 	    (long)limit, 0, 0) != 0 ||
@@ -1016,11 +1016,11 @@ linux_memory_wire_alias_body(void)
 	    guard[0] != 0x17 || guard[2 * 4096] != 0x28 ||
 	    linux_memory_call(LINUX_SYS_munmap, destination, 3 * 4096,
 	    0, 0, 0) != 0)
-		return (253);
+		return (39);
 	limit[0] = 4 * 4096;
 	if (linux_memory_call(LINUX_SYS_linux_prlimit64, 0, 8,
 	    (long)limit, 0, 0) != 0)
-		return (253);
+		return (40);
 	duplicate = linux_memory_call(LINUX_SYS_linux_mremap, base, 0,
 	    2 * 4096, LINUX_MREMAP_MAYMOVE, 0);
 	if (linux_memory_error(duplicate) || duplicate == base ||
@@ -1028,10 +1028,10 @@ linux_memory_wire_alias_body(void)
 	    linux_memory_call(LINUX_SYS_linux_mincore, duplicate, 2 * 4096,
 	    (long)resident, 0, 0) != 0 ||
 	    (resident[0] & 1) == 0 || (resident[1] & 1) == 0)
-		return (253);
+		return (41);
 	alias = (volatile unsigned char *)duplicate;
 	if (alias[0] != 0x19 || alias[4096] != 0x28)
-		return (253);
+		return (42);
 	alias[0] = 0x91;
 	if (data[0] != 0x91 ||
 	    linux_memory_call(LINUX_SYS_munlock, duplicate, 2 * 4096,
@@ -1045,7 +1045,7 @@ linux_memory_wire_alias_body(void)
 	    linux_memory_call(LINUX_SYS_linux_mincore, base, 2 * 4096,
 	    (long)resident, 0, 0) != 0 ||
 	    (resident[0] & 1) == 0 || (resident[1] & 1) == 0)
-		return (253);
+		return (43);
 	destination = linux_memory_map(0, 5 * 4096,
 	    LINUX_MAP_PRIVATE | LINUX_MAP_ANON);
 	if (linux_memory_error(destination))
@@ -1155,7 +1155,7 @@ linux_memory_wire_eof_body(void)
 	    (resident[1] & 1) != 0 || (resident[2] & 1) != 0 ||
 	    data[0] != 0x4a || guard[0] != 0x6b ||
 	    linux_memory_expect_bus(data + 4096) != 0)
-		return (253);
+		return (44);
 
 	/* Unpopulated lock intent still consumes the virtual lock quota. */
 	limit[0] = 12288;
@@ -1170,15 +1170,15 @@ linux_memory_wire_eof_body(void)
 	    linux_memory_locked(&locked) != 0 || locked != 12 ||
 	    linux_memory_call(LINUX_SYS_munmap, base + 4 * 4096,
 	    4096, 0, 0, 0) != 0)
-		return (253);
+		return (45);
 	limit[0] = 24576;
 	if (linux_memory_call(LINUX_SYS_linux_prlimit64, 0, 8,
 	    (long)limit, 0, 0) != 0)
-		return (253);
+		return (46);
 	duplicate = linux_memory_call(LINUX_SYS_linux_mremap, base, 0,
 	    3 * 4096, LINUX_MREMAP_MAYMOVE, 0);
 	if (linux_memory_error(duplicate))
-		return (253);
+		return (47);
 	alias = (volatile unsigned char *)duplicate;
 	if (alias[0] != 0x4a ||
 	    linux_memory_locked(&locked) != 0 || locked != 24 ||
@@ -1186,7 +1186,7 @@ linux_memory_wire_eof_body(void)
 	    linux_memory_call(LINUX_SYS_munmap, duplicate,
 	    3 * 4096, 0, 0, 0) != 0 ||
 	    linux_memory_locked(&locked) != 0 || locked != 12)
-		return (253);
+		return (48);
 
 	/* A fork must not inherit either physical wires or lock intent. */
 	child = linux_memory_call(LINUX_SYS_linux_clone, 17, 0, 0, 0, 0);
@@ -1331,12 +1331,12 @@ linux_memory_wire_vnode_body(void)
 	    linux_memory_call(LINUX_SYS_linux_madvise, base + length,
 	    2 * 4096, 4, 0, 0) != -22 ||
 	    linux_memory_expect_bus(data + length) != 0)
-		return (253);
+		return (49);
 	if (size < length && data[size] != 0)
-		return (253);
+		return (50);
 	if (linux_memory_call(LINUX_SYS_close, fd, 0, 0, 0, 0) != 0 ||
 	    linux_memory_call(LINUX_SYS_munmap, control, length, 0, 0, 0) != 0)
-		return (253);
+		return (51);
 
 	/* DONTUNMAP refaults private file content, not the moved COW pages. */
 	destination = linux_memory_map(0, length + 4 * 4096, flags);

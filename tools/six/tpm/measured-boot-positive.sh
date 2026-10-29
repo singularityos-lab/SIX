@@ -43,7 +43,7 @@ compat-launch|linux-launch|linux32-launch)
 		exit 2
 	}
 	;;
-launch-root|positive|atom|sxi-launch)
+launch-root|positive|atom|sxi-launch|sxi-update)
 	;;
 *)
 	echo "invalid measured-boot target mode" >&2

@@ -515,6 +515,9 @@ null_open(struct vop_open_args *ap)
 	ldvp = NULLVPTOLOWERVP(vp);
 	retval = null_bypass(&ap->a_gen);
 	if (retval == 0) {
+		if (vp->v_type == VCHR && ap->a_fp != NULL &&
+		    ap->a_fp->f_vnode == ldvp)
+			ap->a_fp->f_vnode = vp;
 		vp->v_object = ldvp->v_object;
 		if ((vn_irflag_read(ldvp) & VIRF_PGREAD) != 0) {
 			MPASS(vp->v_object != NULL);
@@ -942,6 +945,10 @@ null_reclaim(struct vop_reclaim_args *ap)
 	 * prevent faults in null_lock().
 	 */
 	lockmgr(&vp->v_lock, LK_EXCLUSIVE, NULL);
+	if (vp->v_type == VCHR && vp->v_rdev != NULL) {
+		dev_rel(vp->v_rdev);
+		vp->v_rdev = NULL;
+	}
 	VI_LOCK(vp);
 	vp->v_data = NULL;
 	vp->v_object = NULL;

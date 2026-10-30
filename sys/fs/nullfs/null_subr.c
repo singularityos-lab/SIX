@@ -34,6 +34,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/conf.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/rwlock.h>
@@ -227,6 +228,10 @@ null_nodeget(struct mount *mp, struct vnode *lowervp, struct vnode **vpp)
 	xp->null_lowervp = lowervp;
 	xp->null_flags = 0;
 	vp->v_type = lowervp->v_type;
+	if (vp->v_type == VCHR && lowervp->v_rdev != NULL) {
+		dev_ref(lowervp->v_rdev);
+		vp->v_rdev = lowervp->v_rdev;
+	}
 	vp->v_data = xp;
 	vp->v_vnlock = lowervp->v_vnlock;
 	*vpp = null_hashget_locked(mp, lowervp);

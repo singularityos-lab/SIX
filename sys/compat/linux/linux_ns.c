@@ -490,6 +490,8 @@ linux_ns_collect(struct linux_ns_children *list, const char *prefix,
 	mtx_lock(&mountlist_mtx);
 	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
 		on = mp->mnt_stat.f_mntonname;
+		if (strcmp(mp->mnt_stat.f_fstypename, "fdescfs") == 0)
+			continue;
 		if (strncmp(on, prefix, plen) != 0 || on[plen] != '/' ||
 		    on[plen + 1] == '\0')
 			continue;
@@ -688,8 +690,21 @@ linux_ns_mount(struct thread *td, const char *fstype, const char *from,
 		ma = mount_arg(ma, "gid", number, -1);
 		free(copy, M_TEMP);
 	}
-	return (linux_ns_mount_one(td, ns, fstype,
-	    from[0] != '\0' ? from : fstype, to, ma, fsflags));
+	error = linux_ns_mount_one(td, ns, fstype,
+	    from[0] != '\0' ? from : fstype, to, ma, fsflags);
+#ifdef SIX
+	if (error == 0 && strcmp(fstype, "linprocfs") == 0) {
+		char *fdpath;
+
+		fdpath = malloc(MNAMELEN, M_TEMP, M_WAITOK);
+		snprintf(fdpath, MNAMELEN, "%s/.sixfd", to);
+		ma = mount_arg(NULL, "linrdlnk", NULL, 0);
+		(void)linux_ns_mount_one(td, ns, "fdescfs", "fdescfs", fdpath,
+		    ma, 0);
+		free(fdpath, M_TEMP);
+	}
+#endif
+	return (error);
 }
 
 int

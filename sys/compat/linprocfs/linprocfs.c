@@ -1880,7 +1880,11 @@ linprocfs_dofdescfs(PFS_FILL_ARGS)
 {
 
 	if (p == curproc)
+#ifdef SIX
+		sbuf_printf(sb, "../.sixfd");
+#else
 		sbuf_printf(sb, "/dev/fd");
+#endif
 	else
 		sbuf_printf(sb, "unknown");
 	return (0);
@@ -2589,6 +2593,10 @@ linprocfs_init(PFS_INIT_ARGS)
 	    NULL, NULL, NULL, PFS_RD);
 	pfs_create_file(dir, NULL, "scsi", &linprocfs_doscsiscsi, NULL, NULL,
 	    NULL, PFS_RD);
+
+#ifdef SIX
+	pfs_create_dir(root, NULL, ".sixfd", NULL, NULL, NULL, 0);
+#endif
 
 	/* /proc/sys/... */
 	pfs_create_dir(root, &sys, "sys", NULL, NULL, NULL, 0);

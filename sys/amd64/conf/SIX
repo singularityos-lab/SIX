@@ -18,6 +18,7 @@ options		COMPAT_LINUX
 options		P1003_1B_MQUEUE
 options		UFS_EXTATTR
 options		UFS_EXTATTR_AUTOSTART
+device		pty
 device		mac_veriexec_parser
 device		tpm
 

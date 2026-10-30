@@ -10,6 +10,7 @@ ident		SIX-DEV
 options		SIX
 device		sixdrm
 device		hms
+device		pty
 options		SIX_MTS
 options		MAC_SIX
 options		MAC_VERIEXEC

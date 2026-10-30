@@ -103,6 +103,8 @@ linux_timer_create(struct thread *td, struct linux_timer_create_args *uap)
 	error = linux_to_native_clockid(&nwhich, uap->clock_id);
 	if (error != 0)
 		return (error);
+	if (nwhich == CLOCK_UPTIME)
+		nwhich = CLOCK_MONOTONIC;
 	error = kern_ktimer_create(td, nwhich, evp, &id, -1);
 	if (error == 0) {
 		error = copyout(&id, uap->timerid, sizeof(int));

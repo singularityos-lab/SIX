@@ -1246,14 +1246,24 @@ linux_mount(struct thread *td, struct linux_mount_args *args)
 	char *fstypename, *mntonname, *mntfromname, *data;
 	int error, fsflags;
 
+	/* Mounts here never propagate, whatever the request asks for. */
+	if ((args->rwflag & LINUX_MS_PROPAGATION) != 0 &&
+	    (args->rwflag & (LINUX_MS_BIND | LINUX_MS_REMOUNT)) == 0)
+		return (0);
+
 	fstypename = malloc(MNAMELEN, M_TEMP, M_WAITOK);
 	mntonname = malloc(MNAMELEN, M_TEMP, M_WAITOK);
 	mntfromname = malloc(MNAMELEN, M_TEMP, M_WAITOK);
 	data = NULL;
-	error = copyinstr(args->filesystemtype, fstypename, MNAMELEN - 1,
-	    NULL);
-	if (error != 0)
-		goto out;
+	if ((args->rwflag & (LINUX_MS_BIND | LINUX_MS_REMOUNT)) ==
+	    LINUX_MS_BIND) {
+		strcpy(fstypename, "nullfs");
+	} else {
+		error = copyinstr(args->filesystemtype, fstypename,
+		    MNAMELEN - 1, NULL);
+		if (error != 0)
+			goto out;
+	}
 	if (args->specialfile != NULL) {
 		error = copyinstr(args->specialfile, mntfromname, MNAMELEN - 1, NULL);
 		if (error != 0)

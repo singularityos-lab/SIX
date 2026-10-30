@@ -232,27 +232,13 @@ proc_set_p2_wexit(struct proc *p)
  */
 #ifdef SIX
 /*
- * The native first process owns only the tasks it holds handles for and has
- * no POSIX wait.  Compatibility processes orphaned onto it are reaped here, so
- * their zombies and domain task charges do not outlive them.
+ * The native first process owns only the tasks it spawned itself and has no
+ * POSIX wait.  Any other zombie that ends up under it is reaped here, so its
+ * PID and domain task charge do not outlive it.
  */
 static int six_orphan_chan;
-
-static void
-six_orphan_mark(struct proc *q)
-{
-
-	sx_assert(&proctree_lock, SX_XLOCKED);
-	PROC_LOCK_ASSERT(q, MA_OWNED);
-	if (q->p_reaper != initproc || initproc->p_six_handles == NULL ||
-	    q->p_procdesc != NULL)
-		return;
-	q->p_treeflag |= P_TREE_SIX_ORPHAN;
-	if (q->p_state == PRS_ZOMBIE)
-		wakeup(&six_orphan_chan);
-}
-
 #endif
+
 void
 exit1(struct thread *td, int rval, int signo)
 {
@@ -542,7 +528,8 @@ exit1(struct thread *td, int rval, int signo)
 		if ((q->p_flag & P_TRACED) == 0) {
 			proc_reparent(q, q->p_reaper, true);
 #ifdef SIX
-			six_orphan_mark(q);
+			if (q->p_state == PRS_ZOMBIE)
+				wakeup(&six_orphan_chan);
 #endif
 			if (q->p_state == PRS_ZOMBIE) {
 				/*
@@ -700,9 +687,6 @@ exit1(struct thread *td, int rval, int signo)
 			pp = p->p_pptr;
 			PROC_UNLOCK(pp);
 			proc_reparent(p, p->p_reaper, true);
-#ifdef SIX
-			six_orphan_mark(p);
-#endif
 			p->p_sigparent = SIGCHLD;
 			PROC_LOCK(p->p_pptr);
 
@@ -761,7 +745,7 @@ exit1(struct thread *td, int rval, int signo)
 	 */
 	EVENTHANDLER_DIRECT_INVOKE(process_zombie, p);
 #ifdef SIX
-	if ((p->p_treeflag & P_TREE_SIX_ORPHAN) != 0)
+	if (p->p_pptr == initproc)
 		wakeup(&six_orphan_chan);
 #endif
 	wakeup(p->p_pptr);
@@ -1320,12 +1304,15 @@ six_orphan_reap_one(struct thread *td)
 {
 	struct proc *p;
 
+	if (initproc->p_six_handles == NULL)
+		return (false);
 	sx_xlock(&proctree_lock);
 	LIST_FOREACH(p, &initproc->p_children, p_sibling) {
-		if ((p->p_treeflag & P_TREE_SIX_ORPHAN) == 0)
+		if ((p->p_treeflag & P_TREE_SIX_INIT_CHILD) != 0)
 			continue;
 		PROC_LOCK(p);
 		if (p->p_state != PRS_ZOMBIE ||
+		    p->p_procdesc != NULL ||
 		    (p->p_flag & P_TRACED) != 0) {
 			PROC_UNLOCK(p);
 			continue;

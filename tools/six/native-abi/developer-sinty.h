@@ -11,7 +11,7 @@ static const char sinty_strings[] =
     "set -eu\n"
     "exec </dev/null >/dev/cuau1 2>&1\n"
     "test \"$(/usr/bin/id -u)\" = 1002\n"
-    "test \"$(/usr/bin/id -g)\" = 1002\n"
+    "test \"$(/usr/bin/id -g)\" = 68\n"
     "umask 077\n"
     "session=/usr/local/share/six-sinty/session.sh\n"
     "test -f \"$session\" && test ! -L \"$session\"\n"

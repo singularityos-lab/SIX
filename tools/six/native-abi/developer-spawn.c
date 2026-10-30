@@ -47,7 +47,7 @@ _start(void)
 		.sdd_flags = SIX_DEVELOPER_UNCONFINED,
 		.sdd_personality = DEVELOPER_PERSONALITY,
 		.sdd_uid = 1002,
-#ifdef SIX_DEVELOPER_STEAM
+#if defined(SIX_DEVELOPER_STEAM) || defined(SIX_DEVELOPER_SINTY)
 		.sdd_gid = 68,
 #else
 		.sdd_gid = 1002,

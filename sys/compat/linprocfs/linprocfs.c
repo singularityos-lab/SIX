@@ -629,8 +629,7 @@ linprocfs_doprocmountinfo(PFS_FILL_ARGS)
 			    strncmp(mntto, pto, plen) == 0 &&
 			    (plen == 1 || mntto[plen] == '/')) {
 				best = plen;
-				parent = other->f_fsid.val[0] ^
-				    other->f_fsid.val[1];
+				parent = other - buf + 1;
 			}
 		}
 
@@ -647,7 +646,7 @@ linprocfs_doprocmountinfo(PFS_FILL_ARGS)
 		 * (5) mountto path
 		 */
 		sbuf_printf(sb, "%u %u 0:0 / %s ",
-		    sp->f_fsid.val[0] ^ sp->f_fsid.val[1], parent, mntto);
+		    (u_int)(sp - buf + 1), parent, mntto);
 		/* (6) mount options */
 		_sbuf_mntoptions_helper(sb, sp->f_flags);
 		/*

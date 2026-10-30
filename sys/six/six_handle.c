@@ -8592,7 +8592,7 @@ sys_six_boot_linux_prepare(struct thread *td,
 		    effect.sde_generation, effect.sde_policy_epoch, &guard);
 #ifdef SIX_DEVELOPMENT_NATIVE
 	if (error == 0)
-		printf("SIX_BOOT_LINUX_PREPARE_OK volumes=7 noexec=1 nosuid=1 "
+		printf("SIX_BOOT_LINUX_PREPARE_OK volumes=9 noexec=1 nosuid=1 "
 		    "temporary=bounded caller=native-launch-root\n");
 	else
 		printf("SIX_BOOT_LINUX_PREPARE_ERROR error=%d\n", error);

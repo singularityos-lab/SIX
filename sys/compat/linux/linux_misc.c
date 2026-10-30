@@ -881,8 +881,11 @@ linux_waitid(struct thread *td, struct linux_waitid_args *args)
 		idtype = P_PGID;
 		break;
 	case LINUX_P_PIDFD:
-		LINUX_RATELIMIT_MSG("unsupported waitid P_PIDFD idtype");
-		return (ENOSYS);
+		error = linux_pidfd_to_pid(td, args->id, &id);
+		if (error != 0)
+			return (error);
+		idtype = P_PID;
+		break;
 	default:
 		return (EINVAL);
 	}

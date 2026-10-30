@@ -228,4 +228,6 @@ struct syscall_info {
 #define	LINUX_KCMP_EPOLL_TFD		7
 #define	LINUX_KCMP_TYPES		8
 
+int linux_pidfd_to_pid(struct thread *, int, pid_t *);
+
 #endif	/* _LINUX_MISC_H_ */

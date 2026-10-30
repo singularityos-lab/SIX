@@ -115,7 +115,6 @@ DUMMY(pkey_free);
 /* Linux 4.18: */
 DUMMY(io_pgetevents);
 /* Linux 5.1: */
-DUMMY(pidfd_send_signal);
 DUMMY(io_uring_setup);
 DUMMY(io_uring_enter);
 DUMMY(io_uring_register);
@@ -127,7 +126,6 @@ DUMMY(fsconfig);
 DUMMY(fsmount);
 DUMMY(fspick);
 /* Linux 5.3: */
-DUMMY(pidfd_open);
 /* Linux 5.6: */
 DUMMY(openat2);
 DUMMY(pidfd_getfd);
@@ -150,4 +148,3 @@ DUMMY(set_mempolicy_home_node);
 /* Linux 6.5: */
 DUMMY(cachestat);
 /* Linux 6.6: */
-DUMMY(fchmodat2);

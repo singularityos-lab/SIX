@@ -2540,7 +2540,10 @@
 	}
 ; Linux 5.3:
 434    AUE_NULL		STD {
-		int linux_pidfd_open(void);
+		int linux_pidfd_open(
+		    l_pid_t pid,
+		    l_uint flags
+		);
 	}
 435    AUE_NULL		STD {
 		int linux_clone3(
@@ -2627,7 +2630,12 @@
 	}
 ; Linux 6.6:
 452	AUE_NULL		STD {
-		int linux_fchmodat2(void);
+		int linux_fchmodat2(
+		    l_int dfd,
+		    const char *filename,
+		    l_mode_t mode,
+		    l_uint flags
+		);
 	}
 
  ; vim: syntax=off

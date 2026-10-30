@@ -779,6 +779,24 @@ linux_fchmodat(struct thread *td, struct linux_fchmodat_args *args)
 	    args->mode, 0));
 }
 
+int
+linux_fchmodat2(struct thread *td, struct linux_fchmodat2_args *args)
+{
+	int dfd, flags;
+
+	if ((args->flags & ~(LINUX_AT_SYMLINK_NOFOLLOW |
+	    LINUX_AT_EMPTY_PATH)) != 0)
+		return (EINVAL);
+	flags = 0;
+	if ((args->flags & LINUX_AT_SYMLINK_NOFOLLOW) != 0)
+		flags |= AT_SYMLINK_NOFOLLOW;
+	if ((args->flags & LINUX_AT_EMPTY_PATH) != 0)
+		flags |= AT_EMPTY_PATH;
+	dfd = (args->dfd == LINUX_AT_FDCWD) ? AT_FDCWD : args->dfd;
+	return (kern_fchmodat(td, dfd, args->filename, UIO_USERSPACE,
+	    args->mode, flags));
+}
+
 #ifdef LINUX_LEGACY_SYSCALLS
 int
 linux_mkdir(struct thread *td, struct linux_mkdir_args *args)

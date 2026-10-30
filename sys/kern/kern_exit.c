@@ -725,6 +725,11 @@ exit1(struct thread *td, int rval, int signo)
 	 * sched lock, update the state, and release the parent process'
 	 * proc lock.
 	 */
+	/*
+	 * Both proc locks are held, so a wait(2) issued by a woken listener
+	 * blocks on this process until it is a zombie.
+	 */
+	EVENTHANDLER_DIRECT_INVOKE(process_zombie, p);
 	wakeup(p->p_pptr);
 	cv_broadcast(&p->p_pwait);
 	sched_exit(p->p_pptr, td);

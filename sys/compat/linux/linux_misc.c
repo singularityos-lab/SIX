@@ -2869,7 +2869,7 @@ linux_seccomp_check(struct thread *td)
 	case LINUX_SECCOMP_RET_ERRNO:
 		for (error = 1; error <= ELAST; error++)
 			if (bsd_to_linux_errno(error) ==
-			    (int)(result & LINUX_SECCOMP_RET_DATA))
+			    -(int)(result & LINUX_SECCOMP_RET_DATA))
 				return (error);
 		return (EPERM);
 	case LINUX_SECCOMP_RET_TRAP:

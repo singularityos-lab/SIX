@@ -107,6 +107,7 @@
 #include <vm/vm_pageout.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_pager.h>
+#include <vm/six_mts_pager.h>
 #include <vm/vm_radix.h>
 #include <vm/vm_extern.h>
 #include <vm/vm_reserv.h>
@@ -565,8 +566,10 @@ vm_fault_populate(struct faultstate *fs)
 			return (FAULT_RESTART);
 		return (FAULT_CONTINUE);
 	}
-	if (rv != VM_PAGER_OK)
+	if (rv != VM_PAGER_OK) {
+		printf("SIX_FAULT pager rv=%d\n", rv);
 		return (FAULT_FAILURE); /* AKA SIGSEGV */
+	}
 
 	/* Ensure that the driver is obeying the interface. */
 	MPASS(pager_first <= pager_last);
@@ -1390,6 +1393,7 @@ vm_fault_allocate(struct faultstate *fs, struct pctrie_iter *pages)
 	if (dset == NULL)
 		dset = curthread->td_domain.dr_policy;
 	if (!vm_pager_can_alloc_page(fs->object, fs->pindex)) {
+		six_mts_report_denial("can_alloc", fs->object, fs->pindex);
 		vm_fault_unlock_and_deallocate(fs);
 		return (FAULT_FAILURE);
 	}
@@ -1403,6 +1407,7 @@ vm_fault_allocate(struct faultstate *fs, struct pctrie_iter *pages)
 	}
 	if (fs->m == NULL) {
 		if (error == EDQUOT) {
+			six_mts_report_denial("insert", fs->object, fs->pindex);
 			vm_fault_unlock_and_deallocate(fs);
 			return (FAULT_FAILURE);
 		}

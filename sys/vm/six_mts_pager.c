@@ -386,6 +386,32 @@ six_mts_page_reserve(vm_object_t object, vm_pindex_t pindex)
 	return (six_mts_charge_one(sc, M_NOWAIT, true));
 }
 
+void
+six_mts_report_denial(const char *where, vm_object_t object, vm_pindex_t pindex)
+{
+	struct six_mts_softc *sc;
+	struct six_domain_status status;
+
+	if (!six_mts_is_object(object)) {
+		printf("SIX_FAULT %s plain type=%d pindex=%ju size=%ju\n", where,
+		    object->type, (uintmax_t)pindex, (uintmax_t)object->size);
+		return;
+	}
+	sc = object->un_pager.swp.swp_priv;
+	if (sc == NULL || sc->sm_domain == NULL) {
+		printf("SIX_FAULT %s nodomain sc=%p pindex=%ju size=%ju\n", where,
+		    sc, (uintmax_t)pindex, (uintmax_t)object->size);
+		return;
+	}
+	six_domain_snapshot(sc->sm_domain, &status);
+	printf("SIX_FAULT %s pindex=%ju size=%ju state=%d gen=%ju/%ju used=%ju limit=%ju\n",
+	    where, (uintmax_t)pindex, (uintmax_t)object->size,
+	    (int)status.sds_state, (uintmax_t)status.sds_generation,
+	    (uintmax_t)sc->sm_generation,
+	    (uintmax_t)status.sds_used[SIX_DOMAIN_CHARGE_MEMORY],
+	    (uintmax_t)status.sds_limit[SIX_DOMAIN_CHARGE_MEMORY]);
+}
+
 /* The object lock serializes admission, radix failure and this cancellation. */
 void
 six_mts_page_abort(vm_object_t object, vm_pindex_t pindex)

@@ -177,7 +177,7 @@ linux_fetch_syscall_args(struct thread *td)
 	frame->tf_rcx = frame->tf_rip;
 
 	td->td_retval[0] = 0;
-	return (0);
+	return (linux_seccomp_check(td));
 }
 
 #ifdef SIX

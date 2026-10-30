@@ -69,6 +69,7 @@ struct linux_pemuldata {
 	uint32_t	oom_score_adj;	/* /proc/self/oom_score_adj */
 	uint32_t	so_timestamp;	/* requested timeval */
 	uint32_t	so_timestampns;	/* requested timespec */
+	struct linux_seccomp_filter *pem_seccomp; /* installed filter chain */
 };
 
 #define	LINUX_PEM_XLOCK(p)	sx_xlock(&(p)->pem_sx)
@@ -77,5 +78,8 @@ struct linux_pemuldata {
 #define	LINUX_PEM_SUNLOCK(p)	sx_sunlock(&(p)->pem_sx)
 
 struct linux_pemuldata	*pem_find(struct proc *);
+int	linux_seccomp_check(struct thread *);
+void	linux_seccomp_inherit(struct linux_pemuldata *, struct linux_pemuldata *);
+void	linux_seccomp_release(struct linux_pemuldata *);
 
 #endif	/* !_LINUX_EMUL_H_ */

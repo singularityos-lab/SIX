@@ -42,6 +42,9 @@
 #include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/procctl.h>
+#include <sys/refcount.h>
+#include <sys/sx.h>
+#include <sys/signalvar.h>
 #include <sys/reboot.h>
 #include <sys/random.h>
 #include <sys/resourcevar.h>
@@ -64,6 +67,9 @@
 #include <vm/pmap.h>
 #include <vm/vm_map.h>
 #include <vm/swap_pager.h>
+
+#include <machine/cpu.h>
+#include <net/bpf.h>
 
 #ifdef COMPAT_LINUX32
 #include <machine/../linux32/linux.h>
@@ -1811,11 +1817,15 @@ linux_prctl(struct thread *td, struct linux_prctl_args *args)
 		    strlen(comm) + 1);
 		break;
 	case LINUX_PR_GET_SECCOMP:
+		td->td_retval[0] =
+		    pem_find(td->td_proc)->pem_seccomp != NULL ? 2 : 0;
+		break;
 	case LINUX_PR_SET_SECCOMP:
-		/*
-		 * Same as returned by Linux without CONFIG_SECCOMP enabled.
-		 */
-		error = EINVAL;
+		if (args->arg2 != 2)
+			error = EINVAL;
+		else
+			error = linux_seccomp_install(td,
+			    (const void *)(uintptr_t)args->arg3);
 		break;
 	case LINUX_PR_CAPBSET_READ:
 #if 0
@@ -2612,13 +2622,361 @@ linux_poll(struct thread *td, struct linux_poll_args *args)
 }
 #endif /* __i386__ || __amd64__ */
 
+struct linux_seccomp_data {
+	int		nr;
+	uint32_t	arch;
+	uint64_t	ip;
+	uint64_t	args[6];
+};
+
+struct linux_seccomp_fprog {
+	unsigned short	len;
+	l_uintptr_t	filter;
+};
+
+struct linux_seccomp_filter {
+	u_int				refs;
+	struct linux_seccomp_filter	*prev;
+	u_int				len;
+	struct bpf_insn			insns[];
+};
+
+#define	LINUX_SECCOMP_MAX_INSNS	4096
+#define	LINUX_SECCOMP_MEMWORDS	16
+
+#if defined(__aarch64__)
+#define	LINUX_SECCOMP_ARCH	0xc00000b7U
+#elif defined(COMPAT_LINUX32)
+#define	LINUX_SECCOMP_ARCH	0x40000003U
+#else
+#define	LINUX_SECCOMP_ARCH	0xc000003eU
+#endif
+
+static bool
+linux_seccomp_valid(const struct bpf_insn *insns, u_int len)
+{
+	const struct bpf_insn *in;
+	u_int pc;
+
+	for (pc = 0; pc < len; pc++) {
+		in = &insns[pc];
+		switch (in->code) {
+		case BPF_LD | BPF_W | BPF_ABS:
+			if (in->k > sizeof(struct linux_seccomp_data) - 4 ||
+			    (in->k & 3) != 0)
+				return (false);
+			break;
+		case BPF_LD | BPF_W | BPF_LEN:
+		case BPF_LDX | BPF_W | BPF_LEN:
+		case BPF_LD | BPF_IMM:
+		case BPF_LDX | BPF_IMM:
+		case BPF_MISC | BPF_TAX:
+		case BPF_MISC | BPF_TXA:
+		case BPF_RET | BPF_K:
+		case BPF_RET | BPF_A:
+		case BPF_ALU | BPF_ADD | BPF_K:
+		case BPF_ALU | BPF_ADD | BPF_X:
+		case BPF_ALU | BPF_SUB | BPF_K:
+		case BPF_ALU | BPF_SUB | BPF_X:
+		case BPF_ALU | BPF_MUL | BPF_K:
+		case BPF_ALU | BPF_MUL | BPF_X:
+		case BPF_ALU | BPF_DIV | BPF_X:
+		case BPF_ALU | BPF_AND | BPF_K:
+		case BPF_ALU | BPF_AND | BPF_X:
+		case BPF_ALU | BPF_OR | BPF_K:
+		case BPF_ALU | BPF_OR | BPF_X:
+		case BPF_ALU | BPF_LSH | BPF_K:
+		case BPF_ALU | BPF_LSH | BPF_X:
+		case BPF_ALU | BPF_RSH | BPF_K:
+		case BPF_ALU | BPF_RSH | BPF_X:
+		case BPF_ALU | BPF_NEG:
+			break;
+		case BPF_ALU | BPF_DIV | BPF_K:
+			if (in->k == 0)
+				return (false);
+			break;
+		case BPF_LD | BPF_MEM:
+		case BPF_LDX | BPF_MEM:
+		case BPF_ST:
+		case BPF_STX:
+			if (in->k >= LINUX_SECCOMP_MEMWORDS)
+				return (false);
+			break;
+		case BPF_JMP | BPF_JA:
+			if (in->k >= len - pc - 1)
+				return (false);
+			break;
+		case BPF_JMP | BPF_JEQ | BPF_K:
+		case BPF_JMP | BPF_JEQ | BPF_X:
+		case BPF_JMP | BPF_JGT | BPF_K:
+		case BPF_JMP | BPF_JGT | BPF_X:
+		case BPF_JMP | BPF_JGE | BPF_K:
+		case BPF_JMP | BPF_JGE | BPF_X:
+		case BPF_JMP | BPF_JSET | BPF_K:
+		case BPF_JMP | BPF_JSET | BPF_X:
+			if (pc + 1 + in->jt >= len || pc + 1 + in->jf >= len)
+				return (false);
+			break;
+		default:
+			return (false);
+		}
+	}
+	in = &insns[len - 1];
+	return (in->code == (BPF_RET | BPF_K) || in->code == (BPF_RET | BPF_A));
+}
+
+static uint32_t
+linux_seccomp_run(const struct linux_seccomp_filter *filter,
+    const struct linux_seccomp_data *data)
+{
+	const struct bpf_insn *in;
+	uint32_t a, mem[LINUX_SECCOMP_MEMWORDS], src, x;
+	u_int pc;
+
+	a = x = 0;
+	memset(mem, 0, sizeof(mem));
+	for (pc = 0; pc < filter->len; pc++) {
+		in = &filter->insns[pc];
+		src = BPF_SRC(in->code) == BPF_X ? x : in->k;
+		switch (BPF_CLASS(in->code)) {
+		case BPF_LD:
+			if (BPF_MODE(in->code) == BPF_ABS)
+				memcpy(&a, (const char *)data + in->k, 4);
+			else if (BPF_MODE(in->code) == BPF_LEN)
+				a = sizeof(*data);
+			else if (BPF_MODE(in->code) == BPF_IMM)
+				a = in->k;
+			else
+				a = mem[in->k];
+			break;
+		case BPF_LDX:
+			if (BPF_MODE(in->code) == BPF_LEN)
+				x = sizeof(*data);
+			else if (BPF_MODE(in->code) == BPF_IMM)
+				x = in->k;
+			else
+				x = mem[in->k];
+			break;
+		case BPF_ST:
+			mem[in->k] = a;
+			break;
+		case BPF_STX:
+			mem[in->k] = x;
+			break;
+		case BPF_ALU:
+			switch (BPF_OP(in->code)) {
+			case BPF_ADD:
+				a += src;
+				break;
+			case BPF_SUB:
+				a -= src;
+				break;
+			case BPF_MUL:
+				a *= src;
+				break;
+			case BPF_DIV:
+				if (src == 0)
+					return (LINUX_SECCOMP_RET_KILL_PROCESS);
+				a /= src;
+				break;
+			case BPF_AND:
+				a &= src;
+				break;
+			case BPF_OR:
+				a |= src;
+				break;
+			case BPF_LSH:
+				a = src < 32 ? a << src : 0;
+				break;
+			case BPF_RSH:
+				a = src < 32 ? a >> src : 0;
+				break;
+			case BPF_NEG:
+				a = -a;
+				break;
+			}
+			break;
+		case BPF_JMP:
+			switch (BPF_OP(in->code)) {
+			case BPF_JA:
+				pc += in->k;
+				break;
+			case BPF_JEQ:
+				pc += a == src ? in->jt : in->jf;
+				break;
+			case BPF_JGT:
+				pc += a > src ? in->jt : in->jf;
+				break;
+			case BPF_JGE:
+				pc += a >= src ? in->jt : in->jf;
+				break;
+			case BPF_JSET:
+				pc += (a & src) != 0 ? in->jt : in->jf;
+				break;
+			}
+			break;
+		case BPF_RET:
+			return (BPF_RVAL(in->code) == BPF_A ? a : in->k);
+		case BPF_MISC:
+			if (BPF_MISCOP(in->code) == BPF_TAX)
+				x = a;
+			else
+				a = x;
+			break;
+		}
+	}
+	return (LINUX_SECCOMP_RET_KILL_PROCESS);
+}
+
+int
+linux_seccomp_check(struct thread *td)
+{
+	struct linux_seccomp_data data;
+	const struct linux_seccomp_filter *filter;
+	struct linux_pemuldata *pem;
+	struct syscall_args *sa;
+	ksiginfo_t ksi;
+	uint32_t action, result;
+	int error, i;
+
+	pem = pem_find(td->td_proc);
+	if (pem == NULL)
+		return (0);
+	filter = (const struct linux_seccomp_filter *)atomic_load_acq_ptr(
+	    (uintptr_t *)&pem->pem_seccomp);
+	if (filter == NULL)
+		return (0);
+	sa = &td->td_sa;
+	memset(&data, 0, sizeof(data));
+	data.nr = sa->code;
+	data.arch = LINUX_SECCOMP_ARCH;
+	data.ip = TRAPF_PC(td->td_frame);
+	for (i = 0; i < nitems(data.args); i++)
+		data.args[i] = sa->args[i];
+	result = LINUX_SECCOMP_RET_ALLOW;
+	for (; filter != NULL; filter = filter->prev) {
+		action = linux_seccomp_run(filter, &data);
+		if ((int32_t)(action & LINUX_SECCOMP_RET_ACTION_FULL) <
+		    (int32_t)(result & LINUX_SECCOMP_RET_ACTION_FULL))
+			result = action;
+	}
+	switch (result & LINUX_SECCOMP_RET_ACTION_FULL) {
+	case LINUX_SECCOMP_RET_ALLOW:
+	case LINUX_SECCOMP_RET_LOG:
+		return (0);
+	case LINUX_SECCOMP_RET_ERRNO:
+		for (error = 1; error <= ELAST; error++)
+			if (bsd_to_linux_errno(error) ==
+			    (int)(result & LINUX_SECCOMP_RET_DATA))
+				return (error);
+		return (EPERM);
+	case LINUX_SECCOMP_RET_TRAP:
+		ksiginfo_init_trap(&ksi);
+		ksi.ksi_signo = SIGSYS;
+		ksi.ksi_code = LINUX_SYS_SECCOMP;
+		ksi.ksi_addr = (void *)(uintptr_t)data.ip;
+		trapsignal(td, &ksi);
+		return (ENOSYS);
+	case LINUX_SECCOMP_RET_TRACE:
+	case LINUX_SECCOMP_RET_USER_NOTIF:
+		return (ENOSYS);
+	default:
+		PROC_LOCK(td->td_proc);
+		sigexit(td, SIGSYS);
+	}
+}
+
+void
+linux_seccomp_inherit(struct linux_pemuldata *parent,
+    struct linux_pemuldata *child)
+{
+	struct linux_seccomp_filter *filter;
+
+	if (parent == NULL)
+		return;
+	sx_slock(&parent->pem_sx);
+	filter = parent->pem_seccomp;
+	if (filter != NULL)
+		refcount_acquire(&filter->refs);
+	child->pem_seccomp = filter;
+	sx_sunlock(&parent->pem_sx);
+}
+
+void
+linux_seccomp_release(struct linux_pemuldata *pem)
+{
+	struct linux_seccomp_filter *filter, *prev;
+
+	for (filter = pem->pem_seccomp; filter != NULL; filter = prev) {
+		if (!refcount_release(&filter->refs))
+			break;
+		prev = filter->prev;
+		free(filter, M_LINUX);
+	}
+	pem->pem_seccomp = NULL;
+}
+
+static int
+linux_seccomp_install(struct thread *td, const void *uprog)
+{
+	struct linux_seccomp_fprog prog;
+	struct linux_seccomp_filter *filter;
+	struct linux_pemuldata *pem;
+	int error;
+
+	error = copyin(uprog, &prog, sizeof(prog));
+	if (error != 0)
+		return (error);
+	if (prog.len == 0 || prog.len > LINUX_SECCOMP_MAX_INSNS)
+		return (EINVAL);
+	filter = malloc(sizeof(*filter) + prog.len * sizeof(filter->insns[0]),
+	    M_LINUX, M_WAITOK | M_ZERO);
+	refcount_init(&filter->refs, 1);
+	filter->len = prog.len;
+	error = copyin((const void *)(uintptr_t)prog.filter, filter->insns,
+	    prog.len * sizeof(filter->insns[0]));
+	if (error == 0 && !linux_seccomp_valid(filter->insns, prog.len))
+		error = EINVAL;
+	if (error != 0) {
+		free(filter, M_LINUX);
+		return (error);
+	}
+	pem = pem_find(td->td_proc);
+	sx_xlock(&pem->pem_sx);
+	filter->prev = pem->pem_seccomp;
+	atomic_store_rel_ptr((uintptr_t *)&pem->pem_seccomp, (uintptr_t)filter);
+	sx_xunlock(&pem->pem_sx);
+	return (0);
+}
+
 int
 linux_seccomp(struct thread *td, struct linux_seccomp_args *args)
 {
+	uint32_t action;
+	int error;
 
 	switch (args->op) {
+	case LINUX_SECCOMP_SET_MODE_FILTER:
+		if ((args->flags & ~(LINUX_SECCOMP_FILTER_FLAG_TSYNC |
+		    LINUX_SECCOMP_FILTER_FLAG_LOG |
+		    LINUX_SECCOMP_FILTER_FLAG_SPEC_ALLOW)) != 0)
+			return (EINVAL);
+		return (linux_seccomp_install(td, args->uargs));
 	case LINUX_SECCOMP_GET_ACTION_AVAIL:
-		return (EOPNOTSUPP);
+		error = copyin(args->uargs, &action, sizeof(action));
+		if (error != 0)
+			return (error);
+		switch (action) {
+		case LINUX_SECCOMP_RET_KILL_PROCESS:
+		case LINUX_SECCOMP_RET_KILL_THREAD:
+		case LINUX_SECCOMP_RET_TRAP:
+		case LINUX_SECCOMP_RET_ERRNO:
+		case LINUX_SECCOMP_RET_LOG:
+		case LINUX_SECCOMP_RET_ALLOW:
+			return (0);
+		default:
+			return (EOPNOTSUPP);
+		}
 	default:
 		/*
 		 * Ignore unknown operations, just like Linux kernel built

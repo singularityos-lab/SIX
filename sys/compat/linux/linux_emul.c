@@ -157,6 +157,9 @@ linux_proc_init(struct thread *td, struct thread *newtd, bool init_thread)
 
 			pem = malloc(sizeof(*pem), M_LINUX, M_WAITOK | M_ZERO);
 			sx_init(&pem->pem_sx, "lpemlk");
+			if (td != NULL && td != newtd &&
+			    SV_PROC_ABI(td->td_proc) == SV_ABI_LINUX)
+				linux_seccomp_inherit(pem_find(td->td_proc), pem);
 			p->p_emuldata = pem;
 		}
 		newtd->td_emuldata = em;
@@ -204,6 +207,7 @@ linux_on_exit(struct proc *p)
 
 	p->p_emuldata = NULL;
 
+	linux_seccomp_release(pem);
 	sx_destroy(&pem->pem_sx);
 	free(pem, M_LINUX);
 }

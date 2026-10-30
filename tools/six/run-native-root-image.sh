@@ -1905,7 +1905,7 @@ if [ "$gate_scope" = resources ] || [ "$gate_scope" = developer ]; then
 		test "$(grep -Fxc "SIX_DEVELOPER_SPAWN_OK personality=$developer_personality unconfined=1 identity=unprivileged native_pid1=retained" "$positive_log")" = 1
 	fi
 	if [ "$boot_linux" -eq 1 ]; then
-		test "$(grep -Fxc 'SIX_BOOT_LINUX_PREPARE_OK volumes=7 noexec=1 nosuid=1 temporary=bounded caller=native-launch-root' "$positive_log")" = 2
+		test "$(grep -Fxc 'SIX_BOOT_LINUX_PREPARE_OK volumes=9 noexec=1 nosuid=1 temporary=bounded caller=native-launch-root' "$positive_log")" = 2
 	fi
 	if grep -Eiq 'panic:|Fatal trap|init: not found|SIX_[A-Z0-9_]*_FAIL' \
 	    "$positive_log"; then

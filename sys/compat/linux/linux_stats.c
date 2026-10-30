@@ -146,7 +146,7 @@ newstat_copyout(struct stat *buf, void *ubuf)
 	bzero(&tbuf, sizeof(tbuf));
 	tbuf.st_dev = linux_new_encode_dev(buf->st_dev);
 	tbuf.st_ino = buf->st_ino;
-	tbuf.st_mode = buf->st_mode;
+	tbuf.st_mode = S_ISLNK(buf->st_mode) ? buf->st_mode | 0777 : buf->st_mode;
 	tbuf.st_nlink = buf->st_nlink;
 	tbuf.st_uid = linux_ns_uid(buf->st_uid);
 	tbuf.st_gid = linux_ns_gid(buf->st_gid);
@@ -221,7 +221,7 @@ old_stat_copyout(struct stat *buf, void *ubuf)
 	bzero(&lbuf, sizeof(lbuf));
 	lbuf.st_dev = linux_old_encode_dev(buf->st_dev);
 	lbuf.st_ino = buf->st_ino;
-	lbuf.st_mode = buf->st_mode;
+	lbuf.st_mode = S_ISLNK(buf->st_mode) ? buf->st_mode | 0777 : buf->st_mode;
 	lbuf.st_nlink = buf->st_nlink;
 	lbuf.st_uid = linux_ns_uid(buf->st_uid);
 	lbuf.st_gid = linux_ns_gid(buf->st_gid);
@@ -525,7 +525,7 @@ stat64_copyout(struct stat *buf, void *ubuf)
 	bzero(&lbuf, sizeof(lbuf));
 	lbuf.st_dev = linux_new_encode_dev(buf->st_dev);
 	lbuf.st_ino = buf->st_ino;
-	lbuf.st_mode = buf->st_mode;
+	lbuf.st_mode = S_ISLNK(buf->st_mode) ? buf->st_mode | 0777 : buf->st_mode;
 	lbuf.st_nlink = buf->st_nlink;
 	lbuf.st_uid = linux_ns_uid(buf->st_uid);
 	lbuf.st_gid = linux_ns_gid(buf->st_gid);
@@ -683,7 +683,7 @@ statx_copyout(struct stat *buf, void *ubuf)
 	tbuf.stx_nlink = buf->st_nlink;
 	tbuf.stx_uid = linux_ns_uid(buf->st_uid);
 	tbuf.stx_gid = linux_ns_gid(buf->st_gid);
-	tbuf.stx_mode = buf->st_mode;
+	tbuf.stx_mode = S_ISLNK(buf->st_mode) ? buf->st_mode | 0777 : buf->st_mode;
 	tbuf.stx_ino = buf->st_ino;
 	tbuf.stx_size = buf->st_size;
 	tbuf.stx_blocks = buf->st_blocks;

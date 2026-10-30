@@ -1700,6 +1700,8 @@ linux_capset(struct thread *td, struct linux_capset_args *uap)
 	return (0);
 }
 
+static int linux_seccomp_install(struct thread *, const void *);
+
 int
 linux_prctl(struct thread *td, struct linux_prctl_args *args)
 {

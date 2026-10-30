@@ -111,9 +111,15 @@ verifiedexecioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 	 *
 	 * MAC/veriexec will grant kmem write privs to "trusted" processes.
 	 */
-	error = priv_check(td, PRIV_VERIEXEC_CONTROL);
-	if (error)
-		return (error);
+	sxi_admit = cmd == VERIEXEC_LOAD &&
+	    mac_veriexec_in_state(VERIEXEC_STATE_LOCKED) &&
+	    development_sxi_admit() && td->td_ucred->cr_uid == 0 &&
+	    (td->td_ucred->cr_flags & CRED_FLAG_SIX_SYSTEM) != 0;
+	if (!sxi_admit) {
+		error = priv_check(td, PRIV_VERIEXEC_CONTROL);
+		if (error)
+			return (error);
+	}
 
 	lparams = (struct verified_exec_label_params *)data;
 	switch (cmd) {
@@ -200,9 +206,6 @@ verifiedexecioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 			 */
 			return (EPERM);
 		}
-		sxi_admit = mac_veriexec_in_state(VERIEXEC_STATE_LOCKED) &&
-		    cmd == VERIEXEC_LOAD && development_sxi_admit() &&
-		    (td->td_ucred->cr_flags & CRED_FLAG_SIX_SYSTEM) != 0;
 		if (mac_veriexec_in_state(VERIEXEC_STATE_LOCKED) && !sxi_admit)
 			error = EPERM;
 		else {

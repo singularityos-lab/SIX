@@ -83,6 +83,7 @@ admit(int dev, const char *path)
 int
 main(int argc, char **argv)
 {
+	char path[MAXPATHLEN];
 	char *roots[2];
 	FTS *walk;
 	FTSENT *ent;
@@ -90,6 +91,10 @@ main(int argc, char **argv)
 
 	if (argc != 3)
 		errx(2, "usage: six-sxi-admit mount|unmount directory");
+	if (snprintf(path, sizeof(path), "/compat/linux%s", argv[2]) >=
+	    (int)sizeof(path))
+		errx(1, "path too long");
+	argv[2] = path;
 	if (strcmp(argv[1], "unmount") == 0) {
 		if (unmount(argv[2], 0) != 0 && errno != EINVAL && errno != ENOENT)
 			err(1, "unmount %s", argv[2]);

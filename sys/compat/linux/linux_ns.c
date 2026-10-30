@@ -106,6 +106,7 @@ struct linux_ns {
 	struct linux_ns_extent ln_gid[LINUX_NS_MAX_EXTENTS];
 	SLIST_HEAD(, linux_ns_mount) ln_mounts;
 	struct task	ln_task;
+	char		ln_oldroot[MNAMELEN];
 };
 
 static void
@@ -660,8 +661,20 @@ linux_ns_mount(struct thread *td, const char *fstype, const char *from,
 	if ((rwflag & LINUX_MS_BIND) != 0)
 		return (linux_ns_bind(td, ns, from, to,
 		    (rwflag & LINUX_MS_REC) != 0, fsflags));
-	if (strcmp(fstype, "devpts") == 0)
-		return (linux_ns_bind(td, ns, "/dev/pts", to, false, 0));
+	if (strcmp(fstype, "devpts") == 0) {
+		struct vnode *ptsvp;
+		char *pts;
+
+		if (linux_ns_vnode("/dev/pts", &ptsvp) == 0) {
+			vrele(ptsvp);
+			return (linux_ns_bind(td, ns, "/dev/pts", to, false, 0));
+		}
+		pts = malloc(MNAMELEN, M_TEMP, M_WAITOK);
+		snprintf(pts, MNAMELEN, "%s/dev/pts", ns->ln_oldroot);
+		error = linux_ns_bind(td, ns, pts, to, false, 0);
+		free(pts, M_TEMP);
+		return (error);
+	}
 	if (strcmp(fstype, "tmpfs") != 0 && strcmp(fstype, "linprocfs") != 0 &&
 	    strcmp(fstype, "sysfs") != 0 && strcmp(fstype, "linsysfs") != 0 &&
 	    strcmp(fstype, "mqueue") != 0 && strcmp(fstype, "mqueuefs") != 0)
@@ -786,6 +799,19 @@ linux_pivot_root(struct thread *td, struct linux_pivot_root_args *args __unused)
 			newvp = nd.ni_vp;
 			error = pwd_chroot_ns(td, newvp);
 			if (error == 0) {
+				const char *rel;
+				size_t len;
+
+				rel = put_old;
+				len = strlen(new_root);
+				if (put_old[0] == '/' &&
+				    strncmp(put_old, new_root, len) == 0)
+					rel = put_old + len;
+				while (rel[0] == '/' || (rel[0] == '.' &&
+				    rel[1] == '/'))
+					rel += rel[0] == '/' ? 1 : 2;
+				snprintf(ns->ln_oldroot,
+				    sizeof(ns->ln_oldroot), "/%s", rel);
 				vref(newvp);
 				pwd_chdir(td, newvp);
 			}

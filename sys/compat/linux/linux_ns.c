@@ -460,6 +460,7 @@ linux_ns_vnode(const char *path, struct vnode **vpp)
 struct linux_ns_child {
 	TAILQ_ENTRY(linux_ns_child) lnc_link;
 	char	lnc_path[MNAMELEN];
+	bool	lnc_fdesc;
 };
 TAILQ_HEAD(linux_ns_children, linux_ns_child);
 
@@ -490,8 +491,6 @@ linux_ns_collect(struct linux_ns_children *list, const char *prefix,
 	mtx_lock(&mountlist_mtx);
 	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
 		on = mp->mnt_stat.f_mntonname;
-		if (strcmp(mp->mnt_stat.f_fstypename, "fdescfs") == 0)
-			continue;
 		if (strncmp(on, prefix, plen) != 0 || on[plen] != '/' ||
 		    on[plen + 1] == '\0')
 			continue;
@@ -501,6 +500,7 @@ linux_ns_collect(struct linux_ns_children *list, const char *prefix,
 		if (c == NULL)
 			break;
 		strlcpy(c->lnc_path, on, sizeof(c->lnc_path));
+		c->lnc_fdesc = strcmp(mp->mnt_stat.f_fstypename, "fdescfs") == 0;
 		c = TAILQ_NEXT(c, lnc_link);
 	}
 	mtx_unlock(&mountlist_mtx);
@@ -580,8 +580,12 @@ linux_ns_bind(struct thread *td, struct linux_ns *ns, const char *from,
 			continue;
 		strlcpy(cfrom, c->lnc_path + alen, MNAMELEN);
 		snprintf(cto, MNAMELEN, "%s%s", to, c->lnc_path + glen);
-		(void)linux_ns_mount_one(td, ns, "nullfs", cfrom, cto, NULL,
-		    fsflags);
+		if (c->lnc_fdesc)
+			(void)linux_ns_mount_one(td, ns, "fdescfs", "fdescfs",
+			    cto, mount_arg(NULL, "linrdlnk", NULL, 0), 0);
+		else
+			(void)linux_ns_mount_one(td, ns, "nullfs", cfrom, cto,
+			    NULL, fsflags);
 	}
 	free(cfrom, M_TEMP);
 	free(cto, M_TEMP);

@@ -653,6 +653,25 @@ fdesc_readlink(struct vop_readlink_args *va)
 	case DTYPE_VNODE:
 		vp = fp->f_vnode;
 		error = vn_fullpath(vp, &fullpath, &freepath);
+		if (error == 0) {
+			struct pwd *pwd;
+			char *alt, *altfree;
+			size_t altlen;
+
+			pwd = pwd_hold(td);
+			altfree = NULL;
+			if (pwd->pwd_adir != pwd->pwd_rdir &&
+			    vn_fullpath_global(pwd->pwd_adir, &alt,
+			    &altfree) == 0) {
+				altlen = strlen(alt);
+				if (altlen > 1 &&
+				    strncmp(fullpath, alt, altlen) == 0 &&
+				    fullpath[altlen] == '/')
+					fullpath += altlen;
+			}
+			pwd_drop(pwd);
+			free(altfree, M_TEMP);
+		}
 		break;
 	default:
 		fullpath = "anon_inode:[unknown]";

@@ -59,7 +59,11 @@ _start(void)
 		.sdd_gid = 1002,
 #endif
 #endif
+#if defined(SIX_DEVELOPER_STEAM) || defined(SIX_DEVELOPER_SINTY)
+		.sdd_limits = { 65536, 1ULL << 44, 1ULL << 20, 65536, 4096 },
+#else
 		.sdd_limits = { 64, 1024ULL * 1024 * 1024, 4096, 256, 64 },
+#endif
 	};
 	struct six_developer_spawn_desc spawn = {
 		.sds_size = SIX_DEVELOPER_SPAWN_DESC_SIZE,

@@ -1336,7 +1336,7 @@ six_orphan_reap_one(struct thread *td)
 }
 
 static void
-six_orphan_reaper(void *arg __unused)
+six_orphan_reaper(void)
 {
 	struct thread *td;
 

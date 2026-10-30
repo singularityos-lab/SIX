@@ -4306,9 +4306,26 @@ vn_path_to_global_path(struct thread *td, struct vnode *vp, char *path,
 	NDFREE_PNBUF(&nd);
 	vp1 = nd.ni_vp;
 	vrele(vp);
-	if (vp1 == vp)
-		strcpy(path, rpath);
-	else {
+	if (vp1 == vp) {
+		struct pwd *pwd;
+		char *rootpath, *rootbuf;
+
+		rootpath = rootbuf = NULL;
+		pwd = pwd_hold(td);
+		if (pwd->pwd_rdir != rootvnode &&
+		    vn_fullpath_global(pwd->pwd_rdir, &rootpath, &rootbuf) == 0) {
+			if (strlen(rootpath) + strlen(rpath) < pathlen) {
+				strcpy(path, rootpath);
+				strcat(path, rpath);
+			} else
+				error = ENAMETOOLONG;
+		} else
+			strcpy(path, rpath);
+		pwd_drop(pwd);
+		free(rootbuf, M_TEMP);
+		if (error != 0)
+			vput(vp1);
+	} else {
 		vput(vp1);
 		error = ENOENT;
 	}

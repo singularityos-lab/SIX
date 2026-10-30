@@ -17,6 +17,7 @@
 #include <sys/filedesc.h>
 #include <sys/ioccom.h>
 #include <sys/kernel.h>
+#include <sys/linker.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mman.h>
@@ -25,6 +26,8 @@
 #include <sys/queue.h>
 #include <sys/stat.h>
 #include <sys/sx.h>
+
+#include <machine/metadata.h>
 
 #include <vm/vm.h>
 #include <vm/vm_object.h>
@@ -42,6 +45,16 @@
 #define	SIXDRM_PRIME_CAP_IMPORT		0x1
 #define	SIXDRM_PRIME_CAP_EXPORT		0x2
 #define	SIXDRM_LINUX_O_CLOEXEC		02000000
+
+struct sixdrm_fb_info {
+	uint64_t	size;
+	uint32_t	width;
+	uint32_t	height;
+	uint32_t	stride;
+	uint32_t	mask_red;
+	uint32_t	mask_green;
+	uint32_t	mask_blue;
+};
 
 struct sixdrm_version {
 	int		major;
@@ -111,6 +124,7 @@ struct sixdrm_destroy_dumb {
 #define	SIXDRM_IOCTL_FD_TO_HANDLE	_IOWR('d', 0x2e, struct sixdrm_prime)
 #define	SIXDRM_IOCTL_CREATE_DUMB	_IOWR('d', 0xb2, struct sixdrm_create_dumb)
 #define	SIXDRM_IOCTL_MAP_DUMB		_IOWR('d', 0xb3, struct sixdrm_map_dumb)
+#define	SIXDRM_IOCTL_FB_INFO		_IOR('d', 0xf0, struct sixdrm_fb_info)
 #define	SIXDRM_IOCTL_DESTROY_DUMB	_IOWR('d', 0xb4, struct sixdrm_destroy_dumb)
 
 struct sixdrm_bo {
@@ -444,11 +458,70 @@ static struct cdevsw sixdrm_cdevsw = {
 	.d_mmap_single = sixdrm_mmap_single,
 };
 
+/*
+ * The firmware framebuffer, for a display bridge running as root.  It stays
+ * usable on any UEFI machine, whatever GPU sits behind it.
+ */
+static struct efi_fb *
+sixdrm_efifb(void)
+{
+
+	return ((struct efi_fb *)preload_search_info(preload_kmdp,
+	    MODINFO_METADATA | MODINFOMD_EFI_FB));
+}
+
+static int
+sixdrm_fb_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
+    int fflag __unused, struct thread *td __unused)
+{
+	struct sixdrm_fb_info *info;
+	struct efi_fb *fb;
+
+	if (cmd != SIXDRM_IOCTL_FB_INFO)
+		return (ENOTTY);
+	fb = sixdrm_efifb();
+	if (fb == NULL)
+		return (ENXIO);
+	info = (struct sixdrm_fb_info *)data;
+	info->size = fb->fb_size;
+	info->width = fb->fb_width;
+	info->height = fb->fb_height;
+	info->stride = fb->fb_stride;
+	info->mask_red = fb->fb_mask_red;
+	info->mask_green = fb->fb_mask_green;
+	info->mask_blue = fb->fb_mask_blue;
+	return (0);
+}
+
+static int
+sixdrm_fb_mmap(struct cdev *dev __unused, vm_ooffset_t offset,
+    vm_paddr_t *paddr, int nprot __unused, vm_memattr_t *memattr)
+{
+	struct efi_fb *fb;
+
+	fb = sixdrm_efifb();
+	if (fb == NULL || offset >= fb->fb_size)
+		return (EINVAL);
+	*paddr = fb->fb_addr + offset;
+	*memattr = VM_MEMATTR_WRITE_COMBINING;
+	return (0);
+}
+
+static struct cdevsw sixdrm_fb_cdevsw = {
+	.d_version =	D_VERSION,
+	.d_name =	"sixfb",
+	.d_ioctl =	sixdrm_fb_ioctl,
+	.d_mmap =	sixdrm_fb_mmap,
+};
+
 static void
 sixdrm_init(void *arg __unused)
 {
 
 	sixdrm_render = make_dev(&sixdrm_cdevsw, 128, UID_ROOT, GID_WHEEL, 0666,
 	    "dri/renderD128");
+	if (sixdrm_efifb() != NULL)
+		make_dev(&sixdrm_fb_cdevsw, 0, UID_ROOT, GID_WHEEL, 0600,
+		    "dri/sixfb");
 }
 SYSINIT(sixdrm, SI_SUB_DRIVERS, SI_ORDER_ANY, sixdrm_init, NULL);

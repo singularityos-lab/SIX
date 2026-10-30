@@ -1126,6 +1126,62 @@ linux_pwritev(struct thread *td, struct linux_pwritev_args *uap)
 	return (linux_enobufs2eagain(td, uap->fd, error));
 }
 
+static int
+linux_rwv2_uio(const void *vec, l_ulong vlen, int flags, struct uio **auiop)
+{
+
+	/* Ordering hints have no stronger contract to honour here. */
+	if ((flags & ~LINUX_RWF_HIPRI) != 0)
+		return (EOPNOTSUPP);
+#ifdef COMPAT_LINUX32
+	return (freebsd32_copyinuio(PTRIN(vec), vlen, auiop));
+#else
+	return (copyinuio(vec, vlen, auiop));
+#endif
+}
+
+int
+linux_preadv2(struct thread *td, struct linux_preadv2_args *uap)
+{
+	struct uio *auio;
+	int error;
+	off_t offset;
+
+	offset = pos_from_hilo(uap->pos_h, uap->pos_l);
+	if (offset < -1)
+		return (EINVAL);
+	error = linux_rwv2_uio(uap->vec, uap->vlen, uap->flags, &auio);
+	if (error != 0)
+		return (error);
+	if (offset == -1)
+		error = kern_readv(td, uap->fd, auio);
+	else
+		error = kern_preadv(td, uap->fd, auio, offset);
+	freeuio(auio);
+	return (error);
+}
+
+int
+linux_pwritev2(struct thread *td, struct linux_pwritev2_args *uap)
+{
+	struct uio *auio;
+	int error;
+	off_t offset;
+
+	offset = pos_from_hilo(uap->pos_h, uap->pos_l);
+	if (offset < -1)
+		return (EINVAL);
+	error = linux_rwv2_uio(uap->vec, uap->vlen, uap->flags, &auio);
+	if (error != 0)
+		return (error);
+	if (offset == -1)
+		error = kern_writev(td, uap->fd, auio);
+	else
+		error = kern_pwritev(td, uap->fd, auio, offset);
+	freeuio(auio);
+	return (linux_enobufs2eagain(td, uap->fd, error));
+}
+
 int
 linux_mount(struct thread *td, struct linux_mount_args *args)
 {

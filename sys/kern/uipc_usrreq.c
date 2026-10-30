@@ -64,6 +64,7 @@
 #include <sys/eventhandler.h>
 #include <sys/fcntl.h>
 #include <sys/file.h>
+#include <sys/fnv_hash.h>
 #include <sys/filedesc.h>
 #include <sys/jail.h>
 #include <sys/kernel.h>
@@ -115,6 +116,15 @@ static struct unp_head	unp_shead;	/* (l) List of stream sockets. */
 static struct unp_head	unp_dhead;	/* (l) List of datagram sockets. */
 static struct unp_head	unp_sphead;	/* (l) List of seqpacket sockets. */
 static struct mtx_pool	*unp_vp_mtxpool;
+
+/*
+ * Names whose first byte is NUL live in an abstract namespace, as on Linux:
+ * no vnode backs them and they vanish with the last bound socket.  Lookups
+ * are scoped to the prison of the binding credential.
+ */
+static LIST_HEAD(unp_abstract_head, unpcb) *unp_abstract_hash;
+static u_long		unp_abstract_mask;
+static struct mtx	unp_abstract_lock;
 
 struct unp_defer {
 	SLIST_ENTRY(unp_defer) ud_link;
@@ -563,6 +573,77 @@ common:
 	return (0);
 }
 
+static struct unp_abstract_head *
+unp_abstract_bucket(struct prison *pr, const struct sockaddr_un *soun)
+{
+	uint32_t hash;
+
+	hash = fnv_32_buf(&pr, sizeof(pr), FNV1_32_INIT);
+	hash = fnv_32_buf(soun->sun_path,
+	    soun->sun_len - offsetof(struct sockaddr_un, sun_path), hash);
+	return (&unp_abstract_hash[hash & unp_abstract_mask]);
+}
+
+static struct unpcb *
+unp_abstract_find(struct prison *pr, const struct sockaddr_un *soun)
+{
+	struct unpcb *unp;
+
+	mtx_assert(&unp_abstract_lock, MA_OWNED);
+	LIST_FOREACH(unp, unp_abstract_bucket(pr, soun), unp_abstract) {
+		if (unp->unp_abstract_pr == pr &&
+		    unp->unp_addr->sun_len == soun->sun_len &&
+		    bcmp(unp->unp_addr->sun_path, soun->sun_path,
+		    soun->sun_len - offsetof(struct sockaddr_un, sun_path)) == 0)
+			return (unp);
+	}
+	return (NULL);
+}
+
+static int
+unp_abstract_bind(struct unpcb *unp, struct sockaddr *nam, struct thread *td)
+{
+	struct sockaddr_un *soun;
+	struct prison *pr;
+	int error;
+
+	soun = (struct sockaddr_un *)sodupsockaddr(nam, M_WAITOK);
+	pr = td->td_ucred->cr_prison;
+	error = 0;
+	mtx_lock(&unp_abstract_lock);
+	if (unp_abstract_find(pr, soun) != NULL)
+		error = EADDRINUSE;
+	UNP_PCB_LOCK(unp);
+	if (error == 0) {
+		unp->unp_addr = soun;
+		unp->unp_abstract_pr = pr;
+		unp->unp_flags |= UNP_ABSTRACT;
+		LIST_INSERT_HEAD(unp_abstract_bucket(pr, soun), unp,
+		    unp_abstract);
+	}
+	unp->unp_flags &= ~UNP_BINDING;
+	UNP_PCB_UNLOCK(unp);
+	mtx_unlock(&unp_abstract_lock);
+	if (error != 0)
+		free(soun, M_SONAME);
+	return (error);
+}
+
+static void
+unp_abstract_unbind(struct unpcb *unp)
+{
+
+	mtx_lock(&unp_abstract_lock);
+	if ((unp->unp_flags & UNP_ABSTRACT) != 0) {
+		LIST_REMOVE(unp, unp_abstract);
+		UNP_PCB_LOCK(unp);
+		unp->unp_flags &= ~UNP_ABSTRACT;
+		unp->unp_abstract_pr = NULL;
+		UNP_PCB_UNLOCK(unp);
+	}
+	mtx_unlock(&unp_abstract_lock);
+}
+
 static int
 uipc_bindat(int fd, struct socket *so, struct sockaddr *nam, struct thread *td)
 {
@@ -599,7 +680,7 @@ uipc_bindat(int fd, struct socket *so, struct sockaddr *nam, struct thread *td)
 	 * implementation and avoids a great many possible failure modes.
 	 */
 	UNP_PCB_LOCK(unp);
-	if (unp->unp_vnode != NULL) {
+	if (unp->unp_vnode != NULL || (unp->unp_flags & UNP_ABSTRACT) != 0) {
 		UNP_PCB_UNLOCK(unp);
 		return (EINVAL);
 	}
@@ -610,6 +691,9 @@ uipc_bindat(int fd, struct socket *so, struct sockaddr *nam, struct thread *td)
 	unp->unp_flags |= UNP_BINDING;
 	mode = unp->unp_mode & ~td->td_proc->p_pd->pd_cmask;
 	UNP_PCB_UNLOCK(unp);
+
+	if (soun->sun_path[0] == '\0')
+		return (unp_abstract_bind(unp, nam, td));
 
 	buf = malloc(namelen + 1, M_TEMP, M_WAITOK);
 	bcopy(soun->sun_path, buf, namelen);
@@ -825,6 +909,7 @@ uipc_detach(struct socket *so)
 	UNP_LINK_WUNLOCK();
 
 	UNP_PCB_UNLOCK_ASSERT(unp);
+	unp_abstract_unbind(unp);
  restart:
 	if ((vp = unp->unp_vnode) != NULL) {
 		vplock = mtx_pool_find(unp_vp_mtxpool, vp);
@@ -935,7 +1020,8 @@ uipc_listen(struct socket *so, int backlog, struct thread *td)
 	UNP_PCB_LOCK(unp);
 	if (unp->unp_conn != NULL || (unp->unp_flags & UNP_CONNECTING) != 0)
 		error = EINVAL;
-	else if (unp->unp_vnode == NULL)
+	else if (unp->unp_vnode == NULL &&
+	    (unp->unp_flags & UNP_ABSTRACT) == 0)
 		error = EDESTADDRREQ;
 	if (error != 0) {
 		UNP_PCB_UNLOCK(unp);
@@ -2924,6 +3010,13 @@ unp_connectat(int fd, struct socket *so, struct sockaddr *nam,
 		sa = malloc(sizeof(struct sockaddr_un), M_SONAME, M_WAITOK);
 	else
 		sa = NULL;
+	if (soun->sun_path[0] == '\0') {
+		vp = NULL;
+		vplock = &unp_abstract_lock;
+		mtx_lock(vplock);
+		unp2 = unp_abstract_find(td->td_ucred->cr_prison, soun);
+		goto found;
+	}
 	NDINIT_ATRIGHTS(&nd, LOOKUP, FOLLOW | LOCKSHARED | LOCKLEAF,
 	    UIO_SYSSPACE, buf, fd, cap_rights_init_one(&rights, CAP_CONNECTAT));
 	error = namei(&nd);
@@ -2955,6 +3048,7 @@ unp_connectat(int fd, struct socket *so, struct sockaddr *nam,
 	vplock = mtx_pool_find(unp_vp_mtxpool, vp);
 	mtx_lock(vplock);
 	VOP_UNP_CONNECT(vp, &unp2);
+found:
 	if (unp2 == NULL) {
 		error = ECONNREFUSED;
 		goto bad2;
@@ -3652,6 +3746,8 @@ unp_init(void *arg __unused)
 	UNP_LINK_LOCK_INIT();
 	UNP_DEFERRED_LOCK_INIT();
 	unp_vp_mtxpool = mtx_pool_create("unp vp mtxpool", 32, MTX_DEF);
+	unp_abstract_hash = hashinit(64, M_PCB, &unp_abstract_mask);
+	mtx_init(&unp_abstract_lock, "unp abstract", NULL, MTX_DEF);
 }
 SYSINIT(unp_init, SI_SUB_PROTO_DOMAIN, SI_ORDER_SECOND, unp_init, NULL);
 

@@ -350,6 +350,26 @@ linux_mremap(struct thread *td, struct linux_mremap_args *args)
 #define LINUX_MS_INVALIDATE  0x0002
 #define LINUX_MS_SYNC        0x0004
 
+#define	LINUX_MLOCK_ONFAULT	0x01
+
+int
+linux_mlock2(struct thread *td, struct linux_mlock2_args *uap)
+{
+
+	/* Locking every page up front is stronger than lock on fault. */
+	if ((uap->flags & ~LINUX_MLOCK_ONFAULT) != 0)
+		return (EINVAL);
+	return (kern_mlock(td->td_proc, td->td_ucred,
+	    (uintptr_t)uap->start, uap->len));
+}
+
+int
+linux_membarrier(struct thread *td, struct linux_membarrier_args *uap)
+{
+
+	return (kern_membarrier(td, uap->cmd, uap->flags, 0));
+}
+
 int
 linux_msync(struct thread *td, struct linux_msync_args *args)
 {

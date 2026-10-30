@@ -240,4 +240,10 @@ int	linux_common_openflags(int);
  */
 #define	LINUX_CLOSE_RANGE_CLOEXEC	(1U << 2)
 
+#define	LINUX_RWF_HIPRI		0x00000001
+#define	LINUX_RWF_DSYNC		0x00000002
+#define	LINUX_RWF_SYNC		0x00000004
+#define	LINUX_RWF_NOWAIT	0x00000008
+#define	LINUX_RWF_APPEND	0x00000010
+
 #endif	/* !_LINUX_FILE_H_ */

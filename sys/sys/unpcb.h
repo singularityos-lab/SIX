@@ -95,6 +95,8 @@ struct unpcb {
 	ino_t	unp_ino;		/* (g) fake inode number */
 	mode_t  unp_mode;		/* (g) initial pre-bind() mode */
 	LIST_ENTRY(unpcb) unp_dead;	/* (g) link in dead list */
+	LIST_ENTRY(unpcb) unp_abstract;	/* (a) abstract name hash link */
+	struct	prison *unp_abstract_pr;	/* (a) abstract name scope */
 } __aligned(CACHE_LINE_SIZE);
 
 /*
@@ -118,6 +120,7 @@ struct unpcb {
 #define	UNP_CONNECTING			0x010	/* Currently connecting. */
 #define	UNP_BINDING			0x020	/* Currently binding. */
 #define	UNP_WAITING			0x040	/* Peer state is changing. */
+#define	UNP_ABSTRACT			0x080	/* Bound in the abstract namespace. */
 
 /*
  * Flags in unp_gcflag.

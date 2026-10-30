@@ -2561,6 +2561,7 @@ static int
 linux_ioctl_bpf(struct thread *td, struct linux_ioctl_args *args)
 {
 	struct ifreq ifr;
+	struct epoch_tracker et;
 	if_t ifp;
 	int error;
 
@@ -2572,11 +2573,11 @@ linux_ioctl_bpf(struct thread *td, struct linux_ioctl_args *args)
 		return (error);
 	ifr.ifr_name[IFNAMSIZ - 1] = '\0';
 	CURVNET_SET(TD_TO_VNET(td));
+	NET_EPOCH_ENTER(et);
 	ifp = ifname_linux_to_ifp(td, ifr.ifr_name);
-	if (ifp != NULL) {
+	if (ifp != NULL)
 		strlcpy(ifr.ifr_name, if_name(ifp), IFNAMSIZ);
-		if_rele(ifp);
-	}
+	NET_EPOCH_EXIT(et);
 	CURVNET_RESTORE();
 	if (ifp == NULL)
 		return (ENXIO);

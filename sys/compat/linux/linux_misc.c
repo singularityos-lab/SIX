@@ -2749,7 +2749,7 @@ linux_execveat(struct thread *td, struct linux_execveat_args *args)
 		fd = args->dfd;
 	} else if (first == '/' || args->dfd == LINUX_AT_FDCWD) {
 		error = linux_exec_copyin_args(&eargs, args->filename,
-		    args->argv, args->envp);
+		    __DECONST(void *, args->argv), __DECONST(void *, args->envp));
 		if (error == 0)
 			error = linux_common_execve(td, &eargs);
 		AUDIT_SYSCALL_EXIT(error == EJUSTRETURN ? 0 : error, td);
@@ -2763,7 +2763,7 @@ linux_execveat(struct thread *td, struct linux_execveat_args *args)
 			return (error);
 		fd = opened = td->td_retval[0];
 	}
-	error = linux_exec_copyin_args(&eargs, NULL, args->argv, args->envp);
+	error = linux_exec_copyin_args(&eargs, NULL, __DECONST(void *, args->argv), __DECONST(void *, args->envp));
 	if (error == 0) {
 		eargs.fd = fd;
 		error = linux_common_execve(td, &eargs);

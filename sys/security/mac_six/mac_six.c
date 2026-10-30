@@ -7,6 +7,7 @@
 #include <sys/param.h>
 #include <sys/condvar.h>
 #include <sys/conf.h>
+#include <sys/domain.h>
 #include <sys/errno.h>
 #include <sys/extattr.h>
 #include <sys/fcntl.h>
@@ -22,11 +23,13 @@
 #include <sys/mutex.h>
 #include <sys/mman.h>
 #include <sys/priv.h>
+#include <sys/protosw.h>
 #include <sys/proc.h>
 #include <sys/refcount.h>
 #include <sys/resourcevar.h>
 #include <sys/shm.h>
 #include <sys/socket.h>
+#include <sys/socketvar.h>
 #include <sys/six_abi.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -744,9 +747,10 @@ mac_six_socket_check_create(struct ucred *cred, int domain, int type,
     int protocol)
 {
 
-	(void)domain;
 	(void)type;
 	(void)protocol;
+	if (domain == PF_LOCAL)
+		return (0);
 	return (mac_six_cred_managed(cred) ? EACCES : 0);
 }
 
@@ -755,9 +759,9 @@ mac_six_socket_create(struct ucred *cred, struct socket *so,
     struct label *solabel)
 {
 
-	(void)so;
 	mac_six_resource_label_create(cred, solabel,
-	    SIX_RESOURCE_NETWORK);
+	    so->so_proto->pr_domain->dom_family == PF_LOCAL ?
+	    SIX_RESOURCE_IPC : SIX_RESOURCE_NETWORK);
 }
 
 static int
@@ -5016,6 +5020,8 @@ mac_six_ipc_network_selftest(void)
 	    MAC_SIX_RESOURCE_READ) != 0 ||
 	    mac_six_socket_check_create(owner, AF_INET, SOCK_STREAM,
 	    IPPROTO_TCP) != EACCES ||
+	    mac_six_socket_check_create(owner, AF_LOCAL, SOCK_STREAM,
+	    0) != 0 ||
 	    mac_six_socket_check_create(plain, AF_INET, SOCK_STREAM,
 	    IPPROTO_TCP) != 0))
 		error = EIO;

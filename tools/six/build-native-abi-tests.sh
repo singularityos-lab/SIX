@@ -379,11 +379,13 @@ build_machine()
 		if (name == "prctl_seccomp") name = "prctl"
 		if (name == "ioctl_offlist" || name == "ioctl_tcgets")
 			name = "ioctl"
+		if (name == "socket_inet" || name == "socket_unix")
+			name = "socket"
 		printf "\t.quad\tLINUX_SYS_linux_%s, %s, %s, %s, %s, %s\n", \
 		    name, $3, $4, $5, $7, $8
 		count++
 	}
-	END { if (count != 17) exit 1 }
+	END { if (count != 19) exit 1 }
 	' "$linux_manifest" > "$out/linux-matrix.inc"
 	"$cc" --target="$target" --sysroot="$toolsysroot" -B"$toolbin" \
 	    --ld-path="$linker" -I"$root/sys" -I"$kernel_obj" -I"$out" \

@@ -9511,7 +9511,9 @@ SYSCTL_PROC(_debug_six, OID_AUTO, linux_policy_status,
  *
  * Raw ioctl request numbers are used for the ioctl rows to avoid pulling the
  * Linuxulator ioctl header into this file: 0x5401 is LINUX_TCGETS (on the
- * allowlist) and 0x8912 is SIOCGIFCONF (network configuration, denied).
+ * allowlist), 0xc0406400 is DRM_IOCTL_VERSION, 0x40086200 is
+ * DMA_BUF_IOCTL_SYNC, 0x8912 is SIOCGIFCONF (network configuration, denied)
+ * and 0xae01 is KVM_CREATE_VM (denied).
  */
 struct six_linux_policy_case {
 	u_int		slc_code;
@@ -9536,26 +9538,37 @@ static const struct six_linux_policy_case six_linux_policy_cases[] = {
 	    "prctl-name" },
 	{ LINUX_SYS_linux_ioctl,		0, 0x5401 /* TCGETS */, 0,
 	    "ioctl-tcgets" },
+	{ LINUX_SYS_linux_ioctl,		0, 0xc0406400, 0,
+	    "ioctl-drm-version" },
+	{ LINUX_SYS_linux_ioctl,		0, 0x40086200, 0,
+	    "ioctl-dmabuf-sync" },
 
-	/* Deny-set: raw networking is owned by a native SIX service. */
-	{ LINUX_SYS_linux_socket,		0, 0, EPERM, "socket" },
-	{ LINUX_SYS_linux_connect,		0, 0, EPERM, "connect" },
-	{ LINUX_SYS_linux_accept,		0, 0, EPERM, "accept" },
-	{ LINUX_SYS_linux_sendto,		0, 0, EPERM, "sendto" },
-	{ LINUX_SYS_linux_recvfrom,		0, 0, EPERM, "recvfrom" },
-	{ LINUX_SYS_linux_sendmsg,		0, 0, EPERM, "sendmsg" },
-	{ LINUX_SYS_linux_recvmsg,		0, 0, EPERM, "recvmsg" },
-	{ LINUX_SYS_linux_shutdown,		0, 0, EPERM, "shutdown" },
-	{ LINUX_SYS_linux_bind,			0, 0, EPERM, "bind" },
-	{ LINUX_SYS_linux_listen,		0, 0, EPERM, "listen" },
-	{ LINUX_SYS_linux_getsockname,		0, 0, EPERM, "getsockname" },
-	{ LINUX_SYS_linux_getpeername,		0, 0, EPERM, "getpeername" },
-	{ LINUX_SYS_linux_socketpair,		0, 0, EPERM, "socketpair" },
-	{ LINUX_SYS_linux_setsockopt,		0, 0, EPERM, "setsockopt" },
-	{ LINUX_SYS_linux_getsockopt,		0, 0, EPERM, "getsockopt" },
-	{ LINUX_SYS_linux_accept4,		0, 0, EPERM, "accept4" },
-	{ LINUX_SYS_linux_recvmmsg,		0, 0, EPERM, "recvmmsg" },
-	{ LINUX_SYS_linux_sendmmsg,		0, 0, EPERM, "sendmmsg" },
+	/* Local sockets carry Wayland and D-Bus; the MAC policy gates them. */
+	{ LINUX_SYS_linux_socket,		1, 1, 0, "socket-unix" },
+	{ LINUX_SYS_linux_socketpair,		1, 1, 0, "socketpair-unix" },
+	{ LINUX_SYS_linux_connect,		0, 0, 0, "connect" },
+	{ LINUX_SYS_linux_accept,		0, 0, 0, "accept" },
+	{ LINUX_SYS_linux_sendto,		0, 0, 0, "sendto" },
+	{ LINUX_SYS_linux_recvfrom,		0, 0, 0, "recvfrom" },
+	{ LINUX_SYS_linux_sendmsg,		0, 0, 0, "sendmsg" },
+	{ LINUX_SYS_linux_recvmsg,		0, 0, 0, "recvmsg" },
+	{ LINUX_SYS_linux_shutdown,		0, 0, 0, "shutdown" },
+	{ LINUX_SYS_linux_bind,			0, 0, 0, "bind" },
+	{ LINUX_SYS_linux_listen,		0, 0, 0, "listen" },
+	{ LINUX_SYS_linux_getsockname,		0, 0, 0, "getsockname" },
+	{ LINUX_SYS_linux_getpeername,		0, 0, 0, "getpeername" },
+	{ LINUX_SYS_linux_setsockopt,		0, 0, 0, "setsockopt" },
+	{ LINUX_SYS_linux_getsockopt,		0, 0, 0, "getsockopt" },
+	{ LINUX_SYS_linux_accept4,		0, 0, 0, "accept4" },
+	{ LINUX_SYS_linux_recvmmsg,		0, 0, 0, "recvmmsg" },
+	{ LINUX_SYS_linux_sendmmsg,		0, 0, 0, "sendmmsg" },
+
+	/* Deny-set: network families are owned by a native SIX service. */
+	{ LINUX_SYS_linux_socket,		2, 1, EPERM, "socket-inet" },
+	{ LINUX_SYS_linux_socket,		10, 1, EPERM, "socket-inet6" },
+	{ LINUX_SYS_linux_socket,		16, 3, EPERM, "socket-netlink" },
+	{ LINUX_SYS_linux_socket,		17, 3, EPERM, "socket-packet" },
+	{ LINUX_SYS_linux_socketpair,		2, 1, EPERM, "socketpair-inet" },
 
 	/* Deny-set: namespaces and confinement escape. */
 	{ LINUX_SYS_linux_unshare,		0, 0, EPERM, "unshare" },
@@ -9594,6 +9607,8 @@ static const struct six_linux_policy_case six_linux_policy_cases[] = {
 	/* Deny-set: ioctl off the allowlist. */
 	{ LINUX_SYS_linux_ioctl,	0, 0x8912 /* SIOCGIFCONF */, EPERM,
 	    "ioctl-siocgifconf" },
+	{ LINUX_SYS_linux_ioctl,	0, 0xae01 /* KVM_CREATE_VM */, EPERM,
+	    "ioctl-kvm" },
 };
 
 static int

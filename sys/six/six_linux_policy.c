@@ -19,7 +19,13 @@
  *   - inspection:   ptrace, process_vm_readv, process_vm_writev
  *   - handoff:      userfaultfd, io_uring_setup
  *   - devices:      ioctl requests outside a small terminal/descriptor allowlist
- *   - networking:   raw socket operations, which must pass through a service
+ *   - networking:   sockets outside AF_UNIX, which must pass through a service
+ *
+ * Local sockets stay available because Wayland, D-Bus and every toolkit built
+ * on them need AF_UNIX.  Creation is the only point where the family is
+ * visible here; the socket itself is then labelled for the domain that made it
+ * and every later operation on it passes through the MAC policy, which refuses
+ * a socket the caller holds no grant for.
  *
  * Per the SIX charter a workload that genuinely needs Linux cgroups,
  * namespaces, seccomp or an unsupported ioctl must run in a signed guest, not
@@ -74,17 +80,31 @@
 	    LINUX_CLONE_NEWIPC | LINUX_CLONE_NEWUSER |			\
 	    LINUX_CLONE_NEWPID | LINUX_CLONE_NEWNET))
 
+#define	SIX_LINUX_IOCTL_TYPE(request)	(((request) >> 8) & 0xff)
+
 /*
  * ioctl(2) requests a confined Linux process may still issue.  The set is
  * intentionally minimal and fail-closed: ordinary terminal sizing/attribute
- * and per-descriptor control calls that unprivileged programs rely on.  Any
- * request outside this set -- device configuration, networking, KVM, /dev/mem
- * and friends -- is denied and must be performed inside a signed guest.
+ * and per-descriptor control calls that unprivileged programs rely on, plus
+ * the DRM and dma-buf request families a Wayland client and Mesa issue on a
+ * render node.  Those families reach a device only through a descriptor the
+ * MAC policy already admitted when the node was opened.  Any request outside
+ * this set -- device configuration, networking, KVM, /dev/mem and friends --
+ * is denied and must be performed inside a signed guest.
  */
 static bool
 six_linux_ioctl_allowed(uint64_t request)
 {
 
+	if ((request >> 32) == 0) {
+		switch (SIX_LINUX_IOCTL_TYPE(request)) {
+		case 'd':
+		case 'b':
+			return (true);
+		default:
+			break;
+		}
+	}
 	switch (request) {
 	case LINUX_TCGETS:
 	case LINUX_TCSETS:
@@ -115,25 +135,6 @@ six_linux_policy_arg_decision(u_int code, uint64_t arg0, uint64_t arg1)
 {
 
 	switch (code) {
-	/* Raw networking belongs to a native SIX service, not the personality. */
-	case LINUX_SYS_linux_socket:
-	case LINUX_SYS_linux_connect:
-	case LINUX_SYS_linux_accept:
-	case LINUX_SYS_linux_sendto:
-	case LINUX_SYS_linux_recvfrom:
-	case LINUX_SYS_linux_sendmsg:
-	case LINUX_SYS_linux_recvmsg:
-	case LINUX_SYS_linux_shutdown:
-	case LINUX_SYS_linux_bind:
-	case LINUX_SYS_linux_listen:
-	case LINUX_SYS_linux_getsockname:
-	case LINUX_SYS_linux_getpeername:
-	case LINUX_SYS_linux_socketpair:
-	case LINUX_SYS_linux_setsockopt:
-	case LINUX_SYS_linux_getsockopt:
-	case LINUX_SYS_linux_accept4:
-	case LINUX_SYS_linux_recvmmsg:
-	case LINUX_SYS_linux_sendmmsg:
 	/* Namespaces and confinement escape. */
 	case LINUX_SYS_linux_unshare:
 	case LINUX_SYS_linux_setns:
@@ -163,6 +164,12 @@ six_linux_policy_arg_decision(u_int code, uint64_t arg0, uint64_t arg1)
 	case LINUX_SYS_linux_userfaultfd:
 	case LINUX_SYS_linux_io_uring_setup:
 		return (EPERM);
+	case LINUX_SYS_linux_socket:
+	case LINUX_SYS_linux_socketpair:
+		/* Network families belong to a native SIX service. */
+		if (arg0 != LINUX_AF_UNIX)
+			return (EPERM);
+		return (0);
 	case LINUX_SYS_linux_clone:
 		/* Legacy clone: flags are the first register argument. */
 		if ((arg0 & SIX_LINUX_CLONE_NS_MASK) != 0)
@@ -261,24 +268,6 @@ six_linux32_policy_arg_decision(u_int code, uint32_t arg0, uint32_t arg1)
 
 	switch (code) {
 	case LINUX32_SYS_linux_socketcall:
-	case LINUX32_SYS_linux_socket:
-	case LINUX32_SYS_linux_socketpair:
-	case LINUX32_SYS_linux_bind:
-	case LINUX32_SYS_linux_connect:
-	case LINUX32_SYS_linux_listen:
-	case LINUX32_SYS_linux_accept4:
-	case LINUX32_SYS_linux_getsockopt:
-	case LINUX32_SYS_linux_setsockopt:
-	case LINUX32_SYS_linux_getsockname:
-	case LINUX32_SYS_linux_getpeername:
-	case LINUX32_SYS_linux_sendto:
-	case LINUX32_SYS_linux_sendmsg:
-	case LINUX32_SYS_linux_recvfrom:
-	case LINUX32_SYS_linux_recvmsg:
-	case LINUX32_SYS_linux_shutdown:
-	case LINUX32_SYS_linux_recvmmsg:
-	case LINUX32_SYS_linux_recvmmsg_time64:
-	case LINUX32_SYS_linux_sendmmsg:
 	case LINUX32_SYS_linux_unshare:
 	case LINUX32_SYS_linux_setns:
 	case LINUX32_SYS_linux_seccomp:
@@ -298,6 +287,12 @@ six_linux32_policy_arg_decision(u_int code, uint32_t arg0, uint32_t arg1)
 	case LINUX32_SYS_linux_userfaultfd:
 	case LINUX32_SYS_linux_io_uring_setup:
 		return (EPERM);
+	case LINUX32_SYS_linux_socket:
+		return (six_linux_policy_arg_decision(LINUX_SYS_linux_socket,
+		    arg0, arg1));
+	case LINUX32_SYS_linux_socketpair:
+		return (six_linux_policy_arg_decision(
+		    LINUX_SYS_linux_socketpair, arg0, arg1));
 	case LINUX32_SYS_linux_clone:
 		return (six_linux_policy_arg_decision(LINUX_SYS_linux_clone,
 		    arg0, arg1));
@@ -341,9 +336,7 @@ six_linux32_policy_test(void *arg __unused)
 {
 	static const u_int denied[] = {
 		21, 22, 26, 52, 61, 102, 128, 129, 217, 283, 310,
-		337, 345, 346, 347, 348, 350, 354, 357, 359, 360,
-		361, 362, 363, 364, 365, 366, 367, 368, 369, 370,
-		371, 372, 373, 374, 417, 425
+		346, 347, 348, 350, 354, 357, 374, 425
 	};
 	static const struct {
 		u_int code;
@@ -353,7 +346,10 @@ six_linux32_policy_test(void *arg __unused)
 		{ 3, 0, 0 }, { 4, 0, 0 }, { 20, 0, 0 },
 		{ 295, 0, 0 }, { 240, 0, 0 }, { 329, 0, 0 },
 		{ 120, LINUX_CLONE_VM | LINUX_CLONE_THREAD, 0 },
-		{ 172, LINUX_PR_SET_NAME, 0 }, { 54, 0, LINUX_TCGETS }
+		{ 172, LINUX_PR_SET_NAME, 0 }, { 54, 0, LINUX_TCGETS },
+		{ 359, LINUX_AF_UNIX, 1 }, { 360, LINUX_AF_UNIX, 1 },
+		{ 361, 0, 0 }, { 362, 0, 0 }, { 370, 0, 0 },
+		{ 372, 0, 0 }, { 337, 0, 0 }, { 345, 0, 0 }
 	};
 	uint32_t bit;
 	u_int ndeny;
@@ -379,9 +375,11 @@ six_linux32_policy_test(void *arg __unused)
 	}
 	if (six_linux32_policy_arg_decision(172, LINUX_PR_SET_SECCOMP,
 	    0) != EPERM || six_linux32_policy_arg_decision(54, 0,
-	    0x8912) != EPERM)
+	    0x8912) != EPERM || six_linux32_policy_arg_decision(359,
+	    LINUX_AF_INET, 1) != EPERM || six_linux32_policy_arg_decision(360,
+	    LINUX_AF_INET, 1) != EPERM)
 		goto fail;
-	ndeny += 2;
+	ndeny += 4;
 	printf("SIX_L2_LINUX32_POLICY_OK allowed=%zu denied=%u\n",
 	    nitems(allowed), ndeny);
 	return;

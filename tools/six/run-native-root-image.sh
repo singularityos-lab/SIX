@@ -1751,8 +1751,8 @@ require_linux_matrix()
 	matrix_marker='SIX_S3_COMPAT_LAUNCH_OK personality=3 ticket=consumed '
 	matrix_marker="${matrix_marker}principal=preserved domain=preserved credentials=locked"
 	for marker in "$matrix_marker" \
-	    'SIX_L2_LINUX_POLICY_OK allowed=9 denied=41' \
-	    'SIX_L2_LINUX32_POLICY_OK allowed=9 denied=47' \
+	    'SIX_L2_LINUX_POLICY_OK allowed=29 denied=29' \
+	    'SIX_L2_LINUX32_POLICY_OK allowed=17 denied=31' \
 	    'init died (signal 0, exit 0)' \
 	    'panic: Going nowhere without my init!'; do
 		test "$(grep -Fxc "$marker" "$matrix_log")" = 1

@@ -13,12 +13,14 @@
 #define	MAC_SIX_CONTEXT_COMPAT		0x00000008
 #define	MAC_SIX_CONTEXT_LAUNCH_SXI	0x00000010
 #define	MAC_SIX_CONTEXT_DEVELOPER	0x00000020
+#define	MAC_SIX_CONTEXT_SYSTEM		0x00000040
 #define	MAC_SIX_CONTEXT_FLAGS_ALL	(MAC_SIX_CONTEXT_MANAGED | \
 					 MAC_SIX_CONTEXT_NATIVE | \
 					 MAC_SIX_CONTEXT_LAUNCH_ROOT | \
 					 MAC_SIX_CONTEXT_COMPAT | \
 					 MAC_SIX_CONTEXT_LAUNCH_SXI | \
-					 MAC_SIX_CONTEXT_DEVELOPER)
+					 MAC_SIX_CONTEXT_DEVELOPER | \
+					 MAC_SIX_CONTEXT_SYSTEM)
 
 #define	MAC_SIX_PROCDESC_OBSERVE	0x00000001
 #define	MAC_SIX_PROCDESC_CONTROL	0x00000002
@@ -130,8 +132,9 @@ int	mac_six_subject_acquire(const struct ucred *,
 bool	mac_six_cred_managed(const struct ucred *);
 bool	mac_six_cred_developer(const struct ucred *);
 /* The caller publishes the private launch-root clone only in a stopped child. */
+bool	mac_six_cred_system(const struct ucred *);
 int	mac_six_developer_bind(struct ucred *, const struct ucred *,
-	    struct six_domain *, uint64_t, uint32_t, uid_t, gid_t);
+	    struct six_domain *, uint64_t, uint32_t, uid_t, gid_t, bool);
 int	mac_six_developer_domain(const struct ucred *, struct six_domain **);
 int	mac_six_developer_exec(const struct ucred *, uint32_t, bool);
 int	mac_six_process_check(const struct ucred *, const struct ucred *);

@@ -1202,17 +1202,22 @@ bool
 mac_six_cred_developer(const struct ucred *cred)
 {
 	struct mac_six_context *context;
+	uint32_t flags;
 
 	if (cred == NULL || (cred->cr_flags & (CRED_FLAG_SIX_SHADOW |
-	    CRED_FLAG_SIX_DEVELOPER)) != CRED_FLAG_SIX_DEVELOPER ||
-	    cred->cr_uid == 0 || cred->cr_ruid != cred->cr_uid ||
-	    cred->cr_svuid != cred->cr_uid || cred->cr_ngroups != 0 ||
-	    cred->cr_gid == 0 || cred->cr_rgid != cred->cr_gid ||
-	    cred->cr_svgid != cred->cr_gid)
+	    CRED_FLAG_SIX_DEVELOPER)) != CRED_FLAG_SIX_DEVELOPER)
 		return (false);
 	context = mac_six_context_get(cred);
-	return (context != NULL && context->msc_domain != NULL &&
-	    context->msc_confinement_flags == (MAC_SIX_CONTEXT_COMPAT |
+	if (context == NULL)
+		return (false);
+	flags = context->msc_confinement_flags;
+	if ((flags & MAC_SIX_CONTEXT_SYSTEM) == 0 && (cred->cr_uid == 0 ||
+	    cred->cr_ruid != cred->cr_uid || cred->cr_svuid != cred->cr_uid ||
+	    cred->cr_ngroups != 0 || cred->cr_gid == 0 ||
+	    cred->cr_rgid != cred->cr_gid || cred->cr_svgid != cred->cr_gid))
+		return (false);
+	return (context->msc_domain != NULL &&
+	    (flags & ~MAC_SIX_CONTEXT_SYSTEM) == (MAC_SIX_CONTEXT_COMPAT |
 	    MAC_SIX_CONTEXT_DEVELOPER) &&
 	    (context->msc_personality == SIX_PERSONALITY_BSD ||
 	    context->msc_personality == SIX_PERSONALITY_LINUX) &&
@@ -1223,6 +1228,17 @@ mac_six_cred_developer(const struct ucred *cred)
 	    six_domain_generation(context->msc_domain) &&
 	    context->msc_grant_set ==
 	    six_domain_grant_set(context->msc_domain));
+}
+
+bool
+mac_six_cred_system(const struct ucred *cred)
+{
+	struct mac_six_context *context;
+
+	if (!mac_six_cred_developer(cred))
+		return (false);
+	context = mac_six_context_get(cred);
+	return ((context->msc_confinement_flags & MAC_SIX_CONTEXT_SYSTEM) != 0);
 }
 
 bool
@@ -1240,6 +1256,8 @@ static bool
 mac_six_cred_locked(const struct ucred *cred)
 {
 
+	if (mac_six_cred_system(cred))
+		return (false);
 	return (mac_six_cred_managed(cred) || (cred != NULL &&
 	    (cred->cr_flags & CRED_FLAG_SIX_DEVELOPER) != 0));
 }
@@ -1802,7 +1820,7 @@ mac_six_cred_clear_private(struct ucred *cred)
 int
 mac_six_developer_bind(struct ucred *cred, const struct ucred *issuer,
     struct six_domain *domain, uint64_t principal_id, uint32_t personality,
-    uid_t uid, gid_t gid)
+    uid_t uid, gid_t gid, bool system_identity)
 {
 	struct mac_six_context *context, *old_context;
 	struct mac_six_subject_token token;
@@ -1814,7 +1832,8 @@ mac_six_developer_bind(struct ucred *cred, const struct ucred *issuer,
 	int error;
 
 	if (cred == NULL || cred == issuer || cred->cr_label == NULL ||
-	    domain == NULL || principal_id == 0 || uid == 0 || gid == 0 ||
+	    domain == NULL || principal_id == 0 ||
+	    (system_identity ? uid != 0 || gid != 0 : uid == 0 || gid == 0) ||
 	    (personality != SIX_PERSONALITY_BSD &&
 	    personality != SIX_PERSONALITY_LINUX) ||
 	    (cred->cr_flags & (CRED_FLAG_SIX_SHADOW |
@@ -1855,7 +1874,8 @@ mac_six_developer_bind(struct ucred *cred, const struct ucred *issuer,
 		goto out_guards;
 	error = mac_six_context_alloc(child_grants, principal_id,
 	    six_domain_id(domain), effect.sde_generation, effect.sde_policy_epoch,
-	    personality, MAC_SIX_CONTEXT_COMPAT | MAC_SIX_CONTEXT_DEVELOPER,
+	    personality, MAC_SIX_CONTEXT_COMPAT | MAC_SIX_CONTEXT_DEVELOPER |
+	    (system_identity ? MAC_SIX_CONTEXT_SYSTEM : 0),
 	    domain, &context);
 	if (error != 0)
 		goto out_guards;
@@ -5193,7 +5213,7 @@ mac_six_developer_selftest(void)
 	child = crdup(issuer);
 	stage = "unapproved-issuer";
 	if (mac_six_developer_bind(child, issuer, domain, 0x505,
-	    SIX_PERSONALITY_LINUX, 1002, 1002) != ENOTCAPABLE) {
+	    SIX_PERSONALITY_LINUX, 1002, 1002, false) != ENOTCAPABLE) {
 		error = EIO;
 		goto out;
 	}
@@ -5206,22 +5226,24 @@ mac_six_developer_selftest(void)
 	child = crdup(issuer);
 	stage = "invalid-descriptor";
 	if (mac_six_developer_bind(issuer, issuer, domain, 0x505,
-	    SIX_PERSONALITY_LINUX, 1002, 1002) != EINVAL ||
+	    SIX_PERSONALITY_LINUX, 1002, 1002, false) != EINVAL ||
 	    mac_six_developer_bind(child, issuer, domain, 0x505,
-	    SIX_PERSONALITY_LINUX, 0, 1002) != EINVAL ||
+	    SIX_PERSONALITY_LINUX, 1002, 1002, true) != EINVAL ||
 	    mac_six_developer_bind(child, issuer, domain, 0x505,
-	    SIX_PERSONALITY_LINUX, 1002, 0) != EINVAL ||
+	    SIX_PERSONALITY_LINUX, 0, 1002, false) != EINVAL ||
 	    mac_six_developer_bind(child, issuer, domain, 0x505,
-	    SIX_PERSONALITY_NATIVE, 1002, 1002) != EINVAL ||
+	    SIX_PERSONALITY_LINUX, 1002, 0, false) != EINVAL ||
+	    mac_six_developer_bind(child, issuer, domain, 0x505,
+	    SIX_PERSONALITY_NATIVE, 1002, 1002, false) != EINVAL ||
 	    mac_six_developer_bind(child, issuer, domain, 0x501,
-	    SIX_PERSONALITY_LINUX, 1002, 1002) != ENOTCAPABLE) {
+	    SIX_PERSONALITY_LINUX, 1002, 1002, false) != ENOTCAPABLE) {
 		error = EIO;
 		goto out;
 	}
 	crhold(child);
 	stage = "shared-credential";
 	error = mac_six_developer_bind(child, issuer, domain, 0x505,
-	    SIX_PERSONALITY_LINUX, 1002, 1002);
+	    SIX_PERSONALITY_LINUX, 1002, 1002, false);
 	crfree(child);
 	if (error != EBUSY) {
 		error = EIO;
@@ -5229,7 +5251,7 @@ mac_six_developer_selftest(void)
 	}
 	stage = "bind";
 	error = mac_six_developer_bind(child, issuer, domain, 0x505,
-	    SIX_PERSONALITY_LINUX, 1002, 1002);
+	    SIX_PERSONALITY_LINUX, 1002, 1002, false);
 	if (error != 0)
 		goto out;
 	stage = "identity-and-denials";
@@ -5264,7 +5286,7 @@ mac_six_developer_selftest(void)
 	stage = "copy";
 	if (!mac_six_cred_developer(copy) ||
 	    mac_six_developer_bind(copy, issuer, domain, 0x505,
-	    SIX_PERSONALITY_LINUX, 1002, 1002) != EINVAL) {
+	    SIX_PERSONALITY_LINUX, 1002, 1002, false) != EINVAL) {
 		error = EIO;
 		goto out;
 	}

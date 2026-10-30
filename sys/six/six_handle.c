@@ -8674,9 +8674,14 @@ six_developer_ticket_desc_check(struct six_handle_table *table,
 	int error;
 
 	if (desc->sdd_size != sizeof(*desc) ||
-	    desc->sdd_flags != SIX_DEVELOPER_UNCONFINED ||
-	    desc->sdd_expected_generation == 0 || desc->sdd_uid == 0 ||
-	    desc->sdd_uid == UINT32_MAX || desc->sdd_gid == 0 ||
+	    (desc->sdd_flags != SIX_DEVELOPER_UNCONFINED &&
+	    desc->sdd_flags != (SIX_DEVELOPER_UNCONFINED |
+	    SIX_DEVELOPER_SYSTEM)) ||
+	    desc->sdd_expected_generation == 0 ||
+	    ((desc->sdd_flags & SIX_DEVELOPER_SYSTEM) != 0 ?
+	    desc->sdd_uid != 0 || desc->sdd_gid != 0 :
+	    desc->sdd_uid == 0 || desc->sdd_gid == 0) ||
+	    desc->sdd_uid == UINT32_MAX ||
 	    desc->sdd_gid == UINT32_MAX || desc->sdd_reserved0 != 0 ||
 	    desc->sdd_reserved != 0 ||
 	    (desc->sdd_personality != SIX_PERSONALITY_BSD &&
@@ -8790,7 +8795,7 @@ sys_six_developer_ticket_create(struct thread *td,
 	object->so_developer_principal = principal;
 	object->so_developer_uid = desc.sdd_uid;
 	object->so_developer_gid = desc.sdd_gid;
-	object->so_ticket_confinement_flags = SIX_DEVELOPER_UNCONFINED;
+	object->so_ticket_confinement_flags = desc.sdd_flags;
 	memset(&info, 0, sizeof(info));
 	info.sdti_domain.sdt_owner = table->sht_domain_object->so_id;
 	info.sdti_domain.sdt_domain = config.sdc_id;
@@ -8855,9 +8860,11 @@ six_developer_ticket_mark(struct six_handle_table *table,
 	    six_domain_generation(launch->sld_domain) != 1 ||
 	    six_domain_policy_epoch(launch->sld_domain) !=
 	    ticket->so_ticket_policy_epoch ||
-	    ticket->so_ticket_confinement_flags != SIX_DEVELOPER_UNCONFINED ||
-	    ticket->so_developer_principal == 0 || ticket->so_developer_uid == 0 ||
-	    ticket->so_developer_gid == 0 ||
+	    (ticket->so_ticket_confinement_flags & SIX_DEVELOPER_UNCONFINED) == 0 ||
+	    ticket->so_developer_principal == 0 ||
+	    ((ticket->so_ticket_confinement_flags & SIX_DEVELOPER_SYSTEM) != 0 ?
+	    ticket->so_developer_uid != 0 || ticket->so_developer_gid != 0 :
+	    ticket->so_developer_uid == 0 || ticket->so_developer_gid == 0) ||
 	    (ticket->so_ticket_personality != SIX_PERSONALITY_BSD &&
 	    ticket->so_ticket_personality != SIX_PERSONALITY_LINUX))
 		error = ESTALE;
@@ -9124,7 +9131,8 @@ sys_six_developer_spawn(struct thread *td,
 	cred = crdup(td->td_ucred);
 	error = mac_six_developer_bind(cred, td->td_ucred, effect.sde_domain,
 	    ticket->so_developer_principal, ticket->so_ticket_personality,
-	    ticket->so_developer_uid, ticket->so_developer_gid);
+	    ticket->so_developer_uid, ticket->so_developer_gid,
+	    (ticket->so_ticket_confinement_flags & SIX_DEVELOPER_SYSTEM) != 0);
 	if (error == 0)
 		error = six_domain_charge_try_acquire(effect.sde_domain,
 		    SIX_DOMAIN_CHARGE_TASK, 1, effect.sde_generation, &charge);

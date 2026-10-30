@@ -332,6 +332,11 @@ build_machine()
 	    -DSIX_DEVELOPER_SINTY -DSIX_DEVELOPER_BOOT_LINUX \
 	    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
 	    "$developer_source"
+	build_native native-developer-sinty-system -DSIX_AUTHORITY_START \
+	    -DSIX_DEVELOPER_SINTY -DSIX_DEVELOPER_SYSTEM_IDENTITY \
+	    -DSIX_DEVELOPER_BOOT_LINUX \
+	    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
+	    "$developer_source"
 	build_native native-developer-linux-spawn -DSIX_AUTHORITY_START \
 	    -DSIX_DEVELOPER_LINUX -DSIX_DEVELOPER_BOOT_LINUX \
 	    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \

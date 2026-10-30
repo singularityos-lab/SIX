@@ -44,6 +44,12 @@ _start(void)
 #endif
 	struct six_developer_ticket_desc desc = {
 		.sdd_size = SIX_DEVELOPER_TICKET_DESC_SIZE,
+#ifdef SIX_DEVELOPER_SYSTEM_IDENTITY
+		.sdd_flags = SIX_DEVELOPER_UNCONFINED | SIX_DEVELOPER_SYSTEM,
+		.sdd_personality = DEVELOPER_PERSONALITY,
+		.sdd_uid = 0,
+		.sdd_gid = 0,
+#else
 		.sdd_flags = SIX_DEVELOPER_UNCONFINED,
 		.sdd_personality = DEVELOPER_PERSONALITY,
 		.sdd_uid = 1002,
@@ -51,6 +57,7 @@ _start(void)
 		.sdd_gid = 68,
 #else
 		.sdd_gid = 1002,
+#endif
 #endif
 		.sdd_limits = { 64, 1024ULL * 1024 * 1024, 4096, 256, 64 },
 	};

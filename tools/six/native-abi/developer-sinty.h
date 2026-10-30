@@ -10,10 +10,17 @@ static const char sinty_strings[] =
     "sh\0-c\0"
     "set -eu\n"
     "exec </dev/null >/dev/cuau1 2>&1\n"
+#ifdef SIX_DEVELOPER_SYSTEM_IDENTITY
+    "test \"$(/usr/bin/id -u)\" = 0\n"
+    "test \"$(/usr/bin/id -g)\" = 0\n"
+    "umask 022\n"
+    "session=/usr/local/share/six-sinty/system.sh\n"
+#else
     "test \"$(/usr/bin/id -u)\" = 1002\n"
     "test \"$(/usr/bin/id -g)\" = 68\n"
     "umask 077\n"
     "session=/usr/local/share/six-sinty/session.sh\n"
+#endif
     "test -f \"$session\" && test ! -L \"$session\"\n"
     "test \"$(/usr/bin/stat -f '%u %g %Lp' \"$session\")\" = '0 0 444'\n"
     "printf 'SIX_SINTY_SESSION_START sha256=%s\\n' "

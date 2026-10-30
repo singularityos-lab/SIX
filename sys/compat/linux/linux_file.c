@@ -230,7 +230,7 @@ linux_openat2(struct thread *td, struct linux_openat2_args *args)
 	error = copyin(args->how, &how, sizeof(how));
 	if (error != 0)
 		return (error);
-	if (how.flags > INT_MAX || how.mode > 07777 ||
+	if (how.flags > 0x7fffffff || how.mode > 07777 ||
 	    (how.mode != 0 && (how.flags & (LINUX_O_CREAT | 020000000)) == 0))
 		return (EINVAL);
 	/* Callers fall back to openat() on ENOSYS. */

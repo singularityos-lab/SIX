@@ -200,6 +200,45 @@ linsysfs_fill_uevent_pci(PFS_FILL_ARGS)
 	return (0);
 }
 
+static int
+linsysfs_fill_sixdrm(PFS_FILL_ARGS)
+{
+
+	sbuf_printf(sb, "%s", (const char *)pn->pn_data);
+	return (0);
+}
+
+static void
+linsysfs_sixdrm_nodes(struct pfs_node *chardev)
+{
+	static const struct {
+		const char *name;
+		const char *value;
+	} files[] = {
+		{ "uevent", "DRIVER=sixdrm\nPCI_SLOT_NAME=0000:00:1f.7\n" },
+		{ "vendor", "0x1b36\n" },
+		{ "device", "0x0100\n" },
+		{ "subsystem_vendor", "0x0000\n" },
+		{ "subsystem_device", "0x0000\n" },
+		{ "revision", "0x00\n" },
+	};
+	struct pfs_node *cur, *node, *device, *minors;
+	u_int i;
+
+	pfs_create_dir(chardev, &node, "226:128", NULL, NULL, NULL, 0);
+	pfs_create_dir(node, &device, "device", NULL, NULL, NULL, 0);
+	pfs_create_dir(device, &minors, "drm", NULL, NULL, NULL, 0);
+	pfs_create_dir(minors, NULL, "renderD128", NULL, NULL, NULL, 0);
+	pfs_create_link(device, &cur, "subsystem", &linsysfs_fill_sixdrm, NULL,
+	    NULL, NULL, 0);
+	cur->pn_data = __DECONST(void *, "../../../bus/pci");
+	for (i = 0; i < nitems(files); i++) {
+		pfs_create_file(device, &cur, files[i].name,
+		    &linsysfs_fill_sixdrm, NULL, NULL, NULL, PFS_RD);
+		cur->pn_data = __DECONST(void *, files[i].value);
+	}
+}
+
 /*
  * Filler function for drm uevent file
  */
@@ -539,14 +578,7 @@ linsysfs_init(PFS_INIT_ARGS)
 	 * linsysfs_run_bus, which may or may not be true.
 	 */
 	dev = devclass_get_device(devclass, 0);
-	{
-		struct pfs_node *node, *device, *minors;
-
-		pfs_create_dir(chardev, &node, "226:128", NULL, NULL, NULL, 0);
-		pfs_create_dir(node, &device, "device", NULL, NULL, NULL, 0);
-		pfs_create_dir(device, &minors, "drm", NULL, NULL, NULL, 0);
-		pfs_create_dir(minors, NULL, "renderD128", NULL, NULL, NULL, 0);
-	}
+	linsysfs_sixdrm_nodes(chardev);
 	linsysfs_run_bus(dev, pci, scsi, chardev, drm, "/pci0000:00", "0000");
 
 	/* /sys/devices/system */

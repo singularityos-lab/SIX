@@ -88,6 +88,7 @@ _start(void)
 	};
 	uint64_t role;
 #endif
+	uint64_t drain;
 
 	if (six_task_query(&root) != 0 || root.sti_generation != 1)
 		six_task_exit(161);
@@ -165,11 +166,20 @@ _start(void)
 	control.sco_domain = info.sdti_domain;
 	if (six_handle_close(&child) != 0 ||
 	    six_handle_close(&info.sdti_ticket) != 0 ||
-	    six_handle_close(&image) != 0 ||
-	    six_domain_control(&control, &domain) != 0 ||
-	    domain.sdi_used[SIX_DOMAIN_RESOURCE_TASK] != 0 ||
-	    domain.sdi_used[SIX_DOMAIN_RESOURCE_MEMORY] != 0)
+	    six_handle_close(&image) != 0)
 		six_task_exit(173);
+	/* Orphaned descendants are reaped asynchronously by the kernel. */
+	for (drain = 0; drain < 20000000; drain++) {
+		if (six_domain_control(&control, &domain) != 0)
+			six_task_exit(173);
+		if (domain.sdi_used[SIX_DOMAIN_RESOURCE_TASK] == 0 &&
+		    domain.sdi_used[SIX_DOMAIN_RESOURCE_MEMORY] == 0)
+			break;
+	}
+	if (domain.sdi_used[SIX_DOMAIN_RESOURCE_TASK] != 0)
+		six_task_exit(181);
+	if (domain.sdi_used[SIX_DOMAIN_RESOURCE_MEMORY] != 0)
+		six_task_exit(182);
 	(void)six_system_poweroff(&root.sti_power);
 	six_task_exit(174);
 }

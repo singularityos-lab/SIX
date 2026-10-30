@@ -670,7 +670,7 @@ linux_ns_overlay(struct thread *td, struct linux_ns *ns, const char *to,
 {
 	struct mntarg *ma;
 	char *copy, *cursor, *opt, *value, *lower, *upper, *layer;
-	char *layers[32];
+	char *layers[128];
 	int count, error, i;
 
 	if (data == NULL)

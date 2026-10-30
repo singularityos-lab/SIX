@@ -1280,9 +1280,10 @@ linux_mount(struct thread *td, struct linux_mount_args *args)
 	if (strcmp(fstypename, "proc") == 0)
 		strcpy(fstypename, "linprocfs");
 	if (linux_ns_active(td)) {
-		if (args->data != NULL && strcmp(fstypename, "tmpfs") == 0) {
-			data = malloc(MNAMELEN, M_TEMP, M_WAITOK);
-			if (copyinstr(args->data, data, MNAMELEN - 1, NULL) != 0)
+		if (args->data != NULL && (strcmp(fstypename, "tmpfs") == 0 ||
+		    strcmp(fstypename, "overlay") == 0)) {
+			data = malloc(PAGE_SIZE, M_TEMP, M_WAITOK);
+			if (copyinstr(args->data, data, PAGE_SIZE - 1, NULL) != 0)
 				data[0] = '\0';
 		}
 		error = linux_ns_mount(td, fstypename, mntfromname, mntonname,

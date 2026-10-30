@@ -1764,8 +1764,9 @@ linux_prctl(struct thread *td, struct linux_prctl_args *args)
 		default:
 			return (EINVAL);
 		}
-		return (kern_procctl(td, P_PID, p->p_pid, PROC_TRACE_CTL,
-		    &trace_state));
+		error = kern_procctl(td, P_PID, p->p_pid, PROC_TRACE_CTL,
+		    &trace_state);
+		return (error == EBUSY ? 0 : error);
 	case LINUX_PR_GET_KEEPCAPS:
 		/*
 		 * Indicate that we always clear the effective and

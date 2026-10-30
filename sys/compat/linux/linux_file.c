@@ -1017,6 +1017,47 @@ linux_renameat2(struct thread *td, struct linux_renameat2_args *args)
 		atflags |= AT_RENAME_NOREPLACE;
 	}
 
+#ifdef SIX
+	if (args->flags == LINUX_RENAME_EXCHANGE) {
+		char *oldp, *newp, *tmp;
+		int error;
+
+		oldp = malloc(MAXPATHLEN, M_LINUX, M_WAITOK);
+		newp = malloc(MAXPATHLEN, M_LINUX, M_WAITOK);
+		tmp = malloc(MAXPATHLEN + 32, M_LINUX, M_WAITOK);
+		olddfd = args->olddfd == LINUX_AT_FDCWD ? AT_FDCWD :
+		    args->olddfd;
+		newdfd = args->newdfd == LINUX_AT_FDCWD ? AT_FDCWD :
+		    args->newdfd;
+		error = copyinstr(args->oldname, oldp, MAXPATHLEN, NULL);
+		if (error == 0)
+			error = copyinstr(args->newname, newp, MAXPATHLEN, NULL);
+		if (error == 0) {
+			/*
+			 * The exchange is three renames, not one atomic step:
+			 * another thread can see the gap between them.
+			 */
+			snprintf(tmp, MAXPATHLEN + 32, "%s.sixexch.%d.%d", oldp,
+			    td->td_proc->p_pid, td->td_tid);
+			error = kern_renameat(td, olddfd, oldp, olddfd, tmp,
+			    UIO_SYSSPACE, 0);
+			if (error == 0) {
+				error = kern_renameat(td, newdfd, newp, olddfd,
+				    oldp, UIO_SYSSPACE, 0);
+				if (error != 0)
+					(void)kern_renameat(td, olddfd, tmp,
+					    olddfd, oldp, UIO_SYSSPACE, 0);
+			}
+			if (error == 0)
+				error = kern_renameat(td, olddfd, tmp, newdfd,
+				    newp, UIO_SYSSPACE, 0);
+		}
+		free(oldp, M_LINUX);
+		free(newp, M_LINUX);
+		free(tmp, M_LINUX);
+		return (error);
+	}
+#endif
 	if (args->flags != 0) {
 		/*
 		 * This spams the console on Ubuntu Focal.

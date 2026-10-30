@@ -28,10 +28,12 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/capsicum.h>
 #include <sys/dirent.h>
 #include <sys/fcntl.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
+#include <sys/mount.h>
 #include <sys/inotify.h>
 #include <sys/lock.h>
 #include <sys/mman.h>
@@ -438,6 +440,107 @@ struct l_dirent64 {
     roundup(offsetof(struct l_dirent64, d_name) + (namlen) + 1,		\
     sizeof(uint64_t))
 
+#ifdef SIX
+/*
+ * A union mount returns its upper directory followed by its lower one and
+ * leaves whiteouts and duplicates to libc, which Linux binaries do not do
+ * here.  Read the whole merged directory, filter it, and use the entry index
+ * as the seek offset.
+ */
+static bool
+linux_dir_is_union(struct thread *td, int fd)
+{
+	struct file *fp;
+	struct vnode *vp;
+	bool yes;
+
+	yes = false;
+	if (fget(td, fd, &cap_read_rights, &fp) != 0)
+		return (false);
+	vp = fp->f_vnode;
+	if (fp->f_type == DTYPE_VNODE && vp != NULL && vp->v_mount != NULL &&
+	    strcmp(vp->v_mount->mnt_vfc->vfc_name, "unionfs") == 0)
+		yes = true;
+	fdrop(fp, td);
+	return (yes);
+}
+
+static int
+linux_union_getdirents(struct thread *td, int fd, caddr_t buf, int buflen,
+    off_t *basep, int *lenp)
+{
+	struct dirent *dp, *other;
+	caddr_t all, pos, out;
+	off_t base, index, cur;
+	size_t cap, total;
+	int error, n;
+	bool dup;
+
+	error = kern_lseek(td, fd, 0, SEEK_CUR);
+	if (error != 0)
+		return (error);
+	index = td->td_uretoff.tdu_off;
+	cap = 256 * 1024;
+	all = malloc(cap, M_LINUX, M_WAITOK);
+	total = 0;
+	error = kern_lseek(td, fd, 0, SEEK_SET);
+	while (error == 0) {
+		if (cap - total < MAXBSIZE) {
+			if (cap >= 16 * 1024 * 1024) {
+				error = ENOMEM;
+				break;
+			}
+			cap *= 2;
+			all = realloc(all, cap, M_LINUX, M_WAITOK);
+		}
+		error = kern_getdirentries(td, fd, all + total, MAXBSIZE, &base,
+		    NULL, UIO_SYSSPACE);
+		if (error != 0 || td->td_retval[0] == 0)
+			break;
+		total += td->td_retval[0];
+	}
+	if (error != 0)
+		goto out;
+	cur = 0;
+	out = buf;
+	for (pos = all; pos < all + total; pos += dp->d_reclen) {
+		dp = (struct dirent *)pos;
+		if (dp->d_reclen == 0)
+			break;
+		if (dp->d_fileno == 0 || dp->d_type == DT_WHT)
+			continue;
+		dup = false;
+		for (other = (struct dirent *)all; (caddr_t)other < pos;
+		    other = (struct dirent *)((caddr_t)other + other->d_reclen)) {
+			if (other->d_namlen == dp->d_namlen &&
+			    memcmp(other->d_name, dp->d_name, dp->d_namlen) == 0) {
+				dup = true;
+				break;
+			}
+		}
+		if (dup)
+			continue;
+		cur++;
+		if (cur <= index)
+			continue;
+		n = dp->d_reclen;
+		if ((out - buf) + n > buflen) {
+			cur--;
+			break;
+		}
+		memcpy(out, dp, n);
+		((struct dirent *)out)->d_off = cur;
+		out += n;
+	}
+	*lenp = out - buf;
+	*basep = index;
+	error = kern_lseek(td, fd, cur, SEEK_SET);
+out:
+	free(all, M_LINUX);
+	return (error);
+}
+#endif
+
 /*
  * Do kern_getdirentries() and then skip over any invalid entries.
  * (Repeat, if there are no valid entries.)
@@ -451,6 +554,11 @@ linux_getdirentries(struct thread *td, int fd, caddr_t *bufp, int buflen,
 	caddr_t buf;
 	int error, len;
 
+#ifdef SIX
+	if (linux_dir_is_union(td, fd))
+		return (linux_union_getdirents(td, fd, *bufp, buflen, basep,
+		    lenp));
+#endif
 	/* Loop around until a valid entry is found or at EOF. */
 	for (;;) {
 		error = kern_getdirentries(td, fd, *bufp, buflen,

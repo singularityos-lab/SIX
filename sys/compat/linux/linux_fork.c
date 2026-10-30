@@ -171,12 +171,11 @@ linux_clone_proc(struct thread *td, struct l_clone_args *args)
 	if (error)
 		return (error);
 
-	(void)linux_ns_unshare_proc(p2, args->flags);
-
 	td2 = FIRST_THREAD_IN_PROC(p2);
 
 	/* create the emuldata */
 	linux_proc_init(td, td2, false);
+	(void)linux_ns_unshare_proc(p2, args->flags);
 
 	em = em_find(td2);
 	KASSERT(em != NULL, ("clone_proc: emuldata not found.\n"));

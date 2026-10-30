@@ -2115,6 +2115,9 @@ linprocfs_do_idmap(PFS_FILL_ARGS, bool gid)
 		linux_ns_map_show(p, sb, gid);
 		return (0);
 	}
+	if (p != td->td_proc &&
+	    p->p_ucred->cr_ruid != td->td_ucred->cr_ruid)
+		return (EPERM);
 	sbuf_trim(sb);
 	sbuf_finish(sb);
 	return (linux_ns_map_write(td, p, sbuf_data(sb), gid));
@@ -2552,11 +2555,11 @@ linprocfs_init(PFS_INIT_ARGS)
 	pfs_create_file(dir, NULL, "oom_score_adj", &linprocfs_do_oom_score_adj,
 	    procfs_attr_rw, &procfs_candebug, NULL, PFS_RDWR);
 	pfs_create_file(dir, NULL, "uid_map", &linprocfs_do_uid_map,
-	    procfs_attr_rw, &procfs_candebug, NULL, PFS_RDWR);
+	    procfs_attr_rw, NULL, NULL, PFS_RDWR);
 	pfs_create_file(dir, NULL, "gid_map", &linprocfs_do_gid_map,
-	    procfs_attr_rw, &procfs_candebug, NULL, PFS_RDWR);
+	    procfs_attr_rw, NULL, NULL, PFS_RDWR);
 	pfs_create_file(dir, NULL, "setgroups", &linprocfs_do_setgroups,
-	    procfs_attr_rw, &procfs_candebug, NULL, PFS_RDWR);
+	    procfs_attr_rw, NULL, NULL, PFS_RDWR);
 
 	/* /proc/<pid>/ns/... */
 	pfs_create_dir(dir, &nsdir, "ns", NULL, NULL, NULL, 0);

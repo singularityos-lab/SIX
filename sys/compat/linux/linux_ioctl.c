@@ -58,6 +58,7 @@
 #include <net/if_types.h>
 
 #include <dev/evdev/input.h>
+#include <net/bpf.h>
 #include <dev/usb/usb_ioctl.h>
 
 #ifdef COMPAT_LINUX32
@@ -104,6 +105,7 @@ DEFINE_LINUX_IOCTL_SET(sound, SOUND);
 DEFINE_LINUX_IOCTL_SET(termio, TERMIO);
 DEFINE_LINUX_IOCTL_SET(private, PRIVATE);
 DEFINE_LINUX_IOCTL_SET(drm, DRM);
+DEFINE_LINUX_IOCTL_SET(bpf, BPF);
 DEFINE_LINUX_IOCTL_SET(sg, SG);
 DEFINE_LINUX_IOCTL_SET(v4l, VIDEO);
 DEFINE_LINUX_IOCTL_SET(v4l2, VIDEO2);
@@ -2550,6 +2552,35 @@ linux_ioctl_private(struct thread *td, struct linux_ioctl_args *args)
 	if (type == DTYPE_SOCKET)
 		return (linux_ioctl_socket(td, args));
 	return (ENOIOCTL);
+}
+
+/*
+ * BPF ioctl handler.  The interface is named the Linux way.
+ */
+static int
+linux_ioctl_bpf(struct thread *td, struct linux_ioctl_args *args)
+{
+	struct ifreq ifr;
+	if_t ifp;
+	int error;
+
+	args->cmd = SETDIR(args->cmd);
+	if (args->cmd != BIOCSETIF)
+		return (sys_ioctl(td, (struct ioctl_args *)args));
+	error = copyin((void *)args->arg, &ifr, sizeof(ifr));
+	if (error != 0)
+		return (error);
+	ifr.ifr_name[IFNAMSIZ - 1] = '\0';
+	CURVNET_SET(TD_TO_VNET(td));
+	ifp = ifname_linux_to_ifp(td, ifr.ifr_name);
+	if (ifp != NULL) {
+		strlcpy(ifr.ifr_name, if_name(ifp), IFNAMSIZ);
+		if_rele(ifp);
+	}
+	CURVNET_RESTORE();
+	if (ifp == NULL)
+		return (ENXIO);
+	return (kern_ioctl(td, args->fd, BIOCSETIF, (caddr_t)&ifr));
 }
 
 /*

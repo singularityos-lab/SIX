@@ -599,6 +599,12 @@
 #define	LINUX_IOCTL_DRM_MAX	0x64ff
 
 /*
+ * BPF: a Linux process has no AF_PACKET here, so it can open /dev/bpf instead.
+ */
+#define	LINUX_IOCTL_BPF_MIN	0x4200
+#define	LINUX_IOCTL_BPF_MAX	0x42ff
+
+/*
  * video
  */
 #define LINUX_VIDIOCGCAP		0x7601

@@ -226,6 +226,10 @@ linsysfs_sixdrm_nodes(struct pfs_node *chardev)
 	u_int i;
 
 	pfs_create_dir(chardev, &node, "226:128", NULL, NULL, NULL, 0);
+	pfs_create_file(node, &cur, "uevent", &linsysfs_fill_sixdrm, NULL, NULL,
+	    NULL, PFS_RD);
+	cur->pn_data = __DECONST(void *,
+	    "MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n");
 	pfs_create_dir(node, &device, "device", NULL, NULL, NULL, 0);
 	pfs_create_dir(device, &minors, "drm", NULL, NULL, NULL, 0);
 	pfs_create_dir(minors, NULL, "renderD128", NULL, NULL, NULL, 0);

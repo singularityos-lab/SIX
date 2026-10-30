@@ -47,6 +47,7 @@
 #define	CRED_FLAG_GROUPSET	0x00000002	/* Groups have been set. */
 #define	CRED_FLAG_SIX_SHADOW	0x00000004	/* Deny legacy privilege. */
 #define	CRED_FLAG_SIX_DEVELOPER	0x00000008	/* Opted-in compatibility. */
+#define	CRED_FLAG_SIX_SYSTEM	0x00000020	/* Development system services. */
 
 /*
  * Number of groups inlined in 'struct ucred'.  It must stay reasonably low as

@@ -1890,6 +1890,8 @@ mac_six_developer_bind(struct ucred *cred, const struct ucred *issuer,
 	MAC_SIX_SLOT_SET(cred->cr_label, context);
 	cred->cr_flags &= ~CRED_FLAG_SIX_SHADOW;
 	cred->cr_flags |= CRED_FLAG_SIX_DEVELOPER;
+	if (system_identity)
+		cred->cr_flags |= CRED_FLAG_SIX_SYSTEM;
 	mac_six_context_drop(old_context);
 out_guards:
 	mac_six_effect_guard_exit(&child_guard);

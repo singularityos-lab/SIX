@@ -140,6 +140,9 @@ _start(void)
 	    SIX_STATUS_INVALID_ARGUMENT)
 		six_task_exit(165);
 	desc.sdd_uid = 1002;
+#ifdef SIX_DEVELOPER_SYSTEM_IDENTITY
+	desc.sdd_gid = 1002;
+#endif
 	desc.sdd_personality = SIX_PERSONALITY_NATIVE;
 	if (six_developer_ticket_create(&image, &desc, &info) !=
 	    SIX_STATUS_INVALID_ARGUMENT)
@@ -150,6 +153,11 @@ _start(void)
 	    SIX_STATUS_STALE_HANDLE)
 		six_task_exit(167);
 	desc.sdd_expected_generation--;
+#ifdef SIX_DEVELOPER_SYSTEM_IDENTITY
+	desc.sdd_flags = SIX_DEVELOPER_UNCONFINED | SIX_DEVELOPER_SYSTEM;
+	desc.sdd_uid = 0;
+	desc.sdd_gid = 0;
+#endif
 	if (six_developer_ticket_create(&image, &desc, &info) != 0 ||
 	    six_handle_query(&info.sdti_ticket, &query) != 0 ||
 	    query.shi_type != SIX_OBJECT_DEVELOPER_TICKET ||

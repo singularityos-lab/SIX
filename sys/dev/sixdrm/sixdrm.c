@@ -338,6 +338,7 @@ sixdrm_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 		((struct sixdrm_auth *)data)->magic = 1;
 		break;
 	case SIXDRM_IOCTL_AUTH_MAGIC:
+		error = EACCES;
 		break;
 	case SIXDRM_IOCTL_GET_CAP:
 		cap = (struct sixdrm_cap *)data;

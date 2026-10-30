@@ -38,7 +38,9 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/capsicum.h>
 #include <sys/fcntl.h>
+#include <sys/file.h>
 #include <sys/filedesc.h>
 #include <sys/kernel.h>
 #include <sys/limits.h>
@@ -109,6 +111,64 @@ struct linux_ns {
 	char		ln_oldroot[MNAMELEN];
 };
 
+#define	LINUX_LANDLOCK_ABI		3
+#define	LINUX_LANDLOCK_VERSION_FLAG	1
+#define	LINUX_LANDLOCK_RULE_PATH	1
+#define	LL_EXECUTE	(1ULL << 0)
+#define	LL_WRITE_FILE	(1ULL << 1)
+#define	LL_READ_FILE	(1ULL << 2)
+#define	LL_READ_DIR	(1ULL << 3)
+#define	LL_REMOVE_DIR	(1ULL << 4)
+#define	LL_REMOVE_FILE	(1ULL << 5)
+#define	LL_MAKE_CHAR	(1ULL << 6)
+#define	LL_MAKE_DIR	(1ULL << 7)
+#define	LL_MAKE_REG	(1ULL << 8)
+#define	LL_MAKE_SOCK	(1ULL << 9)
+#define	LL_MAKE_FIFO	(1ULL << 10)
+#define	LL_MAKE_BLOCK	(1ULL << 11)
+#define	LL_MAKE_SYM	(1ULL << 12)
+#define	LL_REFER	(1ULL << 13)
+#define	LL_TRUNCATE	(1ULL << 14)
+#define	LL_ALL		((1ULL << 15) - 1)
+#define	LINUX_O_PATH_FLAG	0x200000
+
+struct linux_landlock_rule {
+	uint64_t	llr_access;
+	char		*llr_path;
+	SLIST_ENTRY(linux_landlock_rule) llr_link;
+};
+
+struct linux_landlock_ruleset {
+	uint64_t	lls_handled;
+	struct mtx	lls_lock;
+	SLIST_HEAD(, linux_landlock_rule) lls_rules;
+};
+
+struct linux_landlock {
+	u_int		ll_refs;
+	struct linux_landlock *ll_parent;
+	uint64_t	ll_handled;
+	SLIST_HEAD(, linux_landlock_rule) ll_rules;
+};
+
+static void
+linux_landlock_drop(struct linux_landlock *ll)
+{
+	struct linux_landlock *parent;
+	struct linux_landlock_rule *rule;
+
+	while (ll != NULL && refcount_release(&ll->ll_refs)) {
+		parent = ll->ll_parent;
+		while ((rule = SLIST_FIRST(&ll->ll_rules)) != NULL) {
+			SLIST_REMOVE_HEAD(&ll->ll_rules, llr_link);
+			free(rule->llr_path, M_LINUX_NS);
+			free(rule, M_LINUX_NS);
+		}
+		free(ll, M_LINUX_NS);
+		ll = parent;
+	}
+}
+
 static void
 linux_ns_reap(void *arg, int pending __unused)
 {
@@ -178,6 +238,10 @@ linux_ns_inherit(struct linux_pemuldata *parent, struct linux_pemuldata *child)
 		refcount_acquire(&parent->pem_ns->ln_refs);
 		child->pem_ns = parent->pem_ns;
 	}
+	if (parent != NULL && parent->pem_landlock != NULL) {
+		refcount_acquire(&parent->pem_landlock->ll_refs);
+		child->pem_landlock = parent->pem_landlock;
+	}
 }
 
 void
@@ -186,6 +250,8 @@ linux_ns_release(struct linux_pemuldata *pem)
 
 	linux_ns_drop(pem->pem_ns);
 	pem->pem_ns = NULL;
+	linux_landlock_drop(pem->pem_landlock);
+	pem->pem_landlock = NULL;
 }
 
 int
@@ -599,6 +665,64 @@ out:
 }
 
 static int
+linux_ns_overlay(struct thread *td, struct linux_ns *ns, const char *to,
+    const char *data, uint64_t fsflags)
+{
+	struct mntarg *ma;
+	char *copy, *cursor, *opt, *value, *lower, *upper, *layer;
+	char *layers[32];
+	int count, error, i;
+
+	if (data == NULL)
+		return (EINVAL);
+	copy = strdup(data, M_TEMP);
+	lower = upper = NULL;
+	cursor = copy;
+	while ((opt = strsep(&cursor, ",")) != NULL) {
+		value = opt;
+		(void)strsep(&value, "=");
+		if (value == NULL)
+			continue;
+		if (strcmp(opt, "lowerdir") == 0)
+			lower = value;
+		else if (strcmp(opt, "upperdir") == 0)
+			upper = value;
+	}
+	if (lower == NULL) {
+		free(copy, M_TEMP);
+		return (EINVAL);
+	}
+	count = 0;
+	while ((layer = strsep(&lower, ":")) != NULL) {
+		if (layer[0] == '\0')
+			continue;
+		if (count == nitems(layers)) {
+			free(copy, M_TEMP);
+			return (EINVAL);
+		}
+		layers[count++] = layer;
+	}
+	if (count == 0) {
+		free(copy, M_TEMP);
+		return (EINVAL);
+	}
+	error = linux_ns_mount_one(td, ns, "nullfs", layers[count - 1], to,
+	    NULL, MNT_RDONLY);
+	for (i = count - 2; error == 0 && i >= 0; i--) {
+		ma = mount_arg(NULL, "copymode", "transparent", -1);
+		error = linux_ns_mount_one(td, ns, "unionfs", layers[i], to, ma,
+		    MNT_RDONLY);
+	}
+	if (error == 0 && upper != NULL) {
+		ma = mount_arg(NULL, "copymode", "transparent", -1);
+		error = linux_ns_mount_one(td, ns, "unionfs", upper, to, ma,
+		    fsflags);
+	}
+	free(copy, M_TEMP);
+	return (error);
+}
+
+static int
 linux_ns_remount_bind(const char *path, uint64_t fsflags)
 {
 	struct vnode *vp;
@@ -661,6 +785,8 @@ linux_ns_mount(struct thread *td, const char *fstype, const char *from,
 	if ((rwflag & LINUX_MS_BIND) != 0)
 		return (linux_ns_bind(td, ns, from, to,
 		    (rwflag & LINUX_MS_REC) != 0, fsflags));
+	if (strcmp(fstype, "overlay") == 0)
+		return (linux_ns_overlay(td, ns, to, data, fsflags));
 	if (strcmp(fstype, "devpts") == 0) {
 		struct vnode *ptsvp;
 		char *pts;
@@ -823,6 +949,501 @@ out:
 	free(new_root, M_TEMP);
 	free(put_old, M_TEMP);
 	return (error);
+}
+
+static const struct fileops linux_landlock_fileops;
+
+#if defined(__amd64__) && !defined(COMPAT_LINUX32)
+static int
+linux_landlock_path(struct thread *td, int dfd, const char *upath, bool follow,
+    char **out, bool *exists, enum vtype *type)
+{
+	struct nameidata nd;
+	struct vnode *vp;
+	char *kpath, *cut, *full, *fbuf, *leaf;
+	int error;
+
+	kpath = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+	error = copyinstr(upath, kpath, MAXPATHLEN, NULL);
+	if (error != 0)
+		goto out;
+	*exists = true;
+	*type = VNON;
+	NDINIT_AT(&nd, LOOKUP, (follow ? FOLLOW : NOFOLLOW) | WANTPARENT,
+	    UIO_SYSSPACE, kpath, dfd);
+	error = namei(&nd);
+	if (error == 0) {
+		vp = nd.ni_vp;
+		*type = vp->v_type;
+		if (vp->v_type == VDIR || nd.ni_dvp == NULL ||
+		    nd.ni_dvp == vp) {
+			error = vn_fullpath_global(vp, &full, &fbuf);
+			if (error == 0) {
+				*out = strdup(full, M_TEMP);
+				free(fbuf, M_TEMP);
+			}
+		} else {
+			error = vn_fullpath_global(nd.ni_dvp, &full, &fbuf);
+			if (error == 0) {
+				*out = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+				snprintf(*out, MAXPATHLEN, "%s/%.*s",
+				    strcmp(full, "/") == 0 ? "" : full,
+				    (int)nd.ni_cnd.cn_namelen,
+				    nd.ni_cnd.cn_nameptr);
+				free(fbuf, M_TEMP);
+			}
+		}
+		NDFREE_PNBUF(&nd);
+		if (nd.ni_dvp != NULL)
+			vrele(nd.ni_dvp);
+		vrele(vp);
+		goto out;
+	}
+	if (error != ENOENT)
+		goto out;
+	*exists = false;
+	cut = strrchr(kpath, '/');
+	if (cut == kpath)
+		cut[1] = '\0';
+	else if (cut != NULL)
+		*cut = '\0';
+	NDINIT_AT(&nd, LOOKUP, FOLLOW, UIO_SYSSPACE, cut != NULL ? kpath : ".",
+	    dfd);
+	error = namei(&nd);
+	if (error != 0)
+		goto out;
+	NDFREE_PNBUF(&nd);
+	error = vn_fullpath_global(nd.ni_vp, &full, &fbuf);
+	vrele(nd.ni_vp);
+	if (error == 0) {
+		*out = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+		copyinstr(upath, kpath, MAXPATHLEN, NULL);
+		leaf = strrchr(kpath, '/');
+		leaf = leaf != NULL ? leaf + 1 : kpath;
+		snprintf(*out, MAXPATHLEN, "%s/%s",
+		    strcmp(full, "/") == 0 ? "" : full, leaf);
+		free(fbuf, M_TEMP);
+	}
+out:
+	free(kpath, M_TEMP);
+	return (error);
+}
+
+static bool
+linux_landlock_covers(const char *rule, const char *path)
+{
+	size_t len;
+
+	if (strcmp(rule, "/") == 0)
+		return (true);
+	len = strlen(rule);
+	return (strncmp(rule, path, len) == 0 &&
+	    (path[len] == '\0' || path[len] == '/'));
+}
+
+static int
+linux_landlock_allowed(struct linux_landlock *ll, const char *path,
+    uint64_t access)
+{
+	struct linux_landlock_rule *rule;
+	uint64_t granted, wanted;
+
+	for (; ll != NULL; ll = ll->ll_parent) {
+		wanted = access & ll->ll_handled;
+		if (wanted == 0)
+			continue;
+		granted = 0;
+		SLIST_FOREACH(rule, &ll->ll_rules, llr_link)
+			if (linux_landlock_covers(rule->llr_path, path))
+				granted |= rule->llr_access;
+		if ((wanted & ~granted) != 0)
+			return (EACCES);
+	}
+	return (0);
+}
+
+static int
+linux_landlock_one(struct thread *td, struct linux_landlock *ll, int dfd,
+    const char *upath, bool follow, uint64_t ifexists, uint64_t ifnew,
+    bool dirread)
+{
+	enum vtype type;
+	uint64_t access;
+	char *path;
+	bool exists;
+	int error;
+
+	path = NULL;
+	error = linux_landlock_path(td, dfd, upath, follow, &path, &exists,
+	    &type);
+	if (error != 0)
+		return (0);
+	access = exists ? ifexists : ifnew;
+	if (dirread && exists && type == VDIR)
+		access = (access & ~LL_READ_FILE) | LL_READ_DIR;
+	if (exists && type == VDIR)
+		access &= ~LL_EXECUTE;
+	error = linux_landlock_allowed(ll, path, access);
+	free(path, M_TEMP);
+	return (error);
+}
+
+static uint64_t
+linux_landlock_open_access(u_long flags)
+{
+	uint64_t access;
+
+	access = 0;
+	switch (flags & LINUX_O_ACCMODE) {
+	case LINUX_O_RDONLY:
+		access = LL_READ_FILE;
+		break;
+	case LINUX_O_WRONLY:
+		access = LL_WRITE_FILE;
+		break;
+	default:
+		access = LL_READ_FILE | LL_WRITE_FILE;
+		break;
+	}
+	return (access);
+}
+
+static int
+linux_landlock_open(struct thread *td, struct linux_landlock *ll, int dfd,
+    const char *upath, u_long flags)
+{
+
+	if ((flags & LINUX_O_PATH_FLAG) != 0)
+		return (0);
+	return (linux_landlock_one(td, ll, dfd, upath,
+	    (flags & LINUX_O_NOFOLLOW) == 0, linux_landlock_open_access(flags),
+	    (flags & LINUX_O_CREAT) != 0 ? LL_MAKE_REG : 0, true));
+}
+
+static uint64_t
+linux_landlock_mknod_access(u_long mode)
+{
+
+	switch (mode & S_IFMT) {
+	case S_IFCHR:
+		return (LL_MAKE_CHAR);
+	case S_IFBLK:
+		return (LL_MAKE_BLOCK);
+	case S_IFIFO:
+		return (LL_MAKE_FIFO);
+	case S_IFSOCK:
+		return (LL_MAKE_SOCK);
+	default:
+		return (LL_MAKE_REG);
+	}
+}
+
+int
+linux_landlock_check(struct thread *td)
+{
+	struct linux_pemuldata *pem;
+	struct linux_landlock *ll;
+	struct syscall_args *sa;
+	uint64_t *a;
+	int error;
+
+	pem = pem_find(td->td_proc);
+	if (pem == NULL || pem->pem_landlock == NULL)
+		return (0);
+	ll = pem->pem_landlock;
+	sa = &td->td_sa;
+	a = (uint64_t *)sa->args;
+#define	P(i)	((const char *)(uintptr_t)a[i])
+#define	D(i)	((int)a[i] == -100 ? AT_FDCWD : (int)a[i])
+	error = 0;
+	switch (sa->code) {
+	case LINUX_SYS_linux_open:
+		error = linux_landlock_open(td, ll, AT_FDCWD, P(0), a[1]);
+		break;
+	case LINUX_SYS_linux_openat:
+		error = linux_landlock_open(td, ll, D(0), P(1), a[2]);
+		break;
+	case LINUX_SYS_linux_creat:
+		error = linux_landlock_open(td, ll, AT_FDCWD, P(0),
+		    LINUX_O_WRONLY | LINUX_O_CREAT);
+		break;
+	case LINUX_SYS_linux_truncate:
+		error = linux_landlock_one(td, ll, AT_FDCWD, P(0), true,
+		    LL_WRITE_FILE, 0, false);
+		break;
+	case LINUX_SYS_linux_execve:
+		error = linux_landlock_one(td, ll, AT_FDCWD, P(0), true,
+		    LL_EXECUTE, 0, false);
+		break;
+	case LINUX_SYS_linux_execveat:
+		error = linux_landlock_one(td, ll, D(0), P(1), true,
+		    LL_EXECUTE, 0, false);
+		break;
+	case LINUX_SYS_linux_mkdir:
+		error = linux_landlock_one(td, ll, AT_FDCWD, P(0), false, 0,
+		    LL_MAKE_DIR, false);
+		break;
+	case LINUX_SYS_linux_mkdirat:
+		error = linux_landlock_one(td, ll, D(0), P(1), false, 0,
+		    LL_MAKE_DIR, false);
+		break;
+	case LINUX_SYS_linux_rmdir:
+		error = linux_landlock_one(td, ll, AT_FDCWD, P(0), false,
+		    LL_REMOVE_DIR, 0, false);
+		break;
+	case LINUX_SYS_linux_unlink:
+		error = linux_landlock_one(td, ll, AT_FDCWD, P(0), false,
+		    LL_REMOVE_FILE, 0, false);
+		break;
+	case LINUX_SYS_linux_unlinkat:
+		error = linux_landlock_one(td, ll, D(0), P(1), false,
+		    (a[2] & 0x200) != 0 ? LL_REMOVE_DIR : LL_REMOVE_FILE, 0,
+		    false);
+		break;
+	case LINUX_SYS_linux_symlink:
+		error = linux_landlock_one(td, ll, AT_FDCWD, P(1), false, 0,
+		    LL_MAKE_SYM, false);
+		break;
+	case LINUX_SYS_linux_symlinkat:
+		error = linux_landlock_one(td, ll, (int)a[1] == -100 ?
+		    AT_FDCWD : (int)a[1], P(2), false, 0, LL_MAKE_SYM, false);
+		break;
+	case LINUX_SYS_linux_mknod:
+		error = linux_landlock_one(td, ll, AT_FDCWD, P(0), false, 0,
+		    linux_landlock_mknod_access(a[1]), false);
+		break;
+	case LINUX_SYS_linux_mknodat:
+		error = linux_landlock_one(td, ll, D(0), P(1), false, 0,
+		    linux_landlock_mknod_access(a[2]), false);
+		break;
+	case LINUX_SYS_linux_link:
+		error = linux_landlock_one(td, ll, AT_FDCWD, P(1), false, 0,
+		    LL_MAKE_REG, false);
+		break;
+	case LINUX_SYS_linux_linkat:
+		error = linux_landlock_one(td, ll, (int)a[2] == -100 ?
+		    AT_FDCWD : (int)a[2], P(3), false, 0, LL_MAKE_REG, false);
+		break;
+	case LINUX_SYS_linux_rename:
+		error = linux_landlock_one(td, ll, AT_FDCWD, P(0), false,
+		    LL_REMOVE_FILE, 0, false);
+		if (error == 0)
+			error = linux_landlock_one(td, ll, AT_FDCWD, P(1),
+			    false, LL_REMOVE_FILE | LL_MAKE_REG, LL_MAKE_REG,
+			    false);
+		break;
+	case LINUX_SYS_linux_renameat:
+	case LINUX_SYS_linux_renameat2:
+		error = linux_landlock_one(td, ll, D(0), P(1), false,
+		    LL_REMOVE_FILE, 0, false);
+		if (error == 0)
+			error = linux_landlock_one(td, ll, (int)a[2] == -100 ?
+			    AT_FDCWD : (int)a[2], P(3), false,
+			    LL_REMOVE_FILE | LL_MAKE_REG, LL_MAKE_REG, false);
+		break;
+	default:
+		break;
+	}
+#undef	P
+#undef	D
+	return (error);
+}
+#else
+int
+linux_landlock_check(struct thread *td __unused)
+{
+
+	return (0);
+}
+#endif
+
+static int
+linux_landlock_fo_close(struct file *fp, struct thread *td __unused)
+{
+	struct linux_landlock_ruleset *set;
+	struct linux_landlock_rule *rule;
+
+	set = fp->f_data;
+	if (set != NULL) {
+		while ((rule = SLIST_FIRST(&set->lls_rules)) != NULL) {
+			SLIST_REMOVE_HEAD(&set->lls_rules, llr_link);
+			free(rule->llr_path, M_LINUX_NS);
+			free(rule, M_LINUX_NS);
+		}
+		mtx_destroy(&set->lls_lock);
+		free(set, M_LINUX_NS);
+		fp->f_data = NULL;
+	}
+	return (0);
+}
+
+static const struct fileops linux_landlock_fileops = {
+	.fo_read = invfo_rdwr,
+	.fo_write = invfo_rdwr,
+	.fo_truncate = invfo_truncate,
+	.fo_ioctl = invfo_ioctl,
+	.fo_poll = invfo_poll,
+	.fo_kqfilter = invfo_kqfilter,
+	.fo_stat = invfo_stat,
+	.fo_close = linux_landlock_fo_close,
+	.fo_chmod = invfo_chmod,
+	.fo_chown = invfo_chown,
+	.fo_sendfile = invfo_sendfile,
+	.fo_cmp = file_kcmp_generic,
+	.fo_flags = DFLAG_PASSABLE
+};
+
+int
+linux_landlock_create_ruleset(struct thread *td,
+    struct linux_landlock_create_ruleset_args *args __unused)
+{
+	struct linux_landlock_ruleset *set;
+	struct file *fp;
+	uint64_t handled;
+	u_long size, flags;
+	int error, fd;
+
+	size = td->td_sa.args[1];
+	flags = td->td_sa.args[2];
+	if (flags == LINUX_LANDLOCK_VERSION_FLAG) {
+		if (td->td_sa.args[0] != 0 || size != 0)
+			return (EINVAL);
+		td->td_retval[0] = LINUX_LANDLOCK_ABI;
+		return (0);
+	}
+	if (flags != 0 || size < sizeof(handled))
+		return (EINVAL);
+	error = copyin((void *)(uintptr_t)td->td_sa.args[0], &handled,
+	    sizeof(handled));
+	if (error != 0)
+		return (error);
+	if (handled == 0 || (handled & ~LL_ALL) != 0)
+		return (EINVAL);
+	set = malloc(sizeof(*set), M_LINUX_NS, M_WAITOK | M_ZERO);
+	set->lls_handled = handled;
+	mtx_init(&set->lls_lock, "landlock", NULL, MTX_DEF);
+	SLIST_INIT(&set->lls_rules);
+	error = falloc(td, &fp, &fd, O_CLOEXEC);
+	if (error != 0) {
+		mtx_destroy(&set->lls_lock);
+		free(set, M_LINUX_NS);
+		return (error);
+	}
+	finit(fp, FREAD, DTYPE_NONE, set, &linux_landlock_fileops);
+	fdrop(fp, td);
+	td->td_retval[0] = fd;
+	return (0);
+}
+
+int
+linux_landlock_add_rule(struct thread *td,
+    struct linux_landlock_add_rule_args *args __unused)
+{
+	struct linux_landlock_ruleset *set;
+	struct linux_landlock_rule *rule;
+	struct file *fp, *pfp;
+	struct {
+		uint64_t	access;
+		int32_t		fd;
+	} __packed attr;
+	char *full, *fbuf;
+	int error;
+
+	if (td->td_sa.args[3] != 0 ||
+	    td->td_sa.args[1] != LINUX_LANDLOCK_RULE_PATH)
+		return (EINVAL);
+	error = copyin((void *)(uintptr_t)td->td_sa.args[2], &attr,
+	    sizeof(attr));
+	if (error != 0)
+		return (error);
+	error = fget(td, td->td_sa.args[0], &cap_no_rights, &fp);
+	if (error != 0)
+		return (error);
+	if (fp->f_ops != &linux_landlock_fileops) {
+		error = EBADF;
+		goto out;
+	}
+	set = fp->f_data;
+	if ((attr.access & ~set->lls_handled) != 0 || attr.access == 0) {
+		error = EINVAL;
+		goto out;
+	}
+	error = fget(td, attr.fd, &cap_no_rights, &pfp);
+	if (error != 0)
+		goto out;
+	if (pfp->f_vnode == NULL) {
+		fdrop(pfp, td);
+		error = EINVAL;
+		goto out;
+	}
+	error = vn_fullpath_global(pfp->f_vnode, &full, &fbuf);
+	fdrop(pfp, td);
+	if (error != 0) {
+		error = 0;
+		goto out;
+	}
+	rule = malloc(sizeof(*rule), M_LINUX_NS, M_WAITOK);
+	rule->llr_access = attr.access;
+	rule->llr_path = strdup(full, M_LINUX_NS);
+	free(fbuf, M_TEMP);
+	mtx_lock(&set->lls_lock);
+	SLIST_INSERT_HEAD(&set->lls_rules, rule, llr_link);
+	mtx_unlock(&set->lls_lock);
+out:
+	fdrop(fp, td);
+	return (error);
+}
+
+int
+linux_landlock_restrict_self(struct thread *td,
+    struct linux_landlock_restrict_self_args *args __unused)
+{
+	struct linux_pemuldata *pem;
+	struct linux_landlock_ruleset *set;
+	struct linux_landlock_rule *rule, *copy;
+	struct linux_landlock *ll;
+	struct file *fp;
+	int error;
+
+	if (td->td_sa.args[1] != 0)
+		return (EINVAL);
+	if ((td->td_proc->p_flag2 & P2_NO_NEW_PRIVS) == 0 &&
+	    priv_check(td, PRIV_SEEOTHERUIDS) != 0)
+		return (EPERM);
+	error = fget(td, td->td_sa.args[0], &cap_no_rights, &fp);
+	if (error != 0)
+		return (error);
+	if (fp->f_ops != &linux_landlock_fileops) {
+		fdrop(fp, td);
+		return (EBADF);
+	}
+	set = fp->f_data;
+	ll = malloc(sizeof(*ll), M_LINUX_NS, M_WAITOK | M_ZERO);
+	refcount_init(&ll->ll_refs, 1);
+	ll->ll_handled = set->lls_handled;
+	SLIST_INIT(&ll->ll_rules);
+	mtx_lock(&set->lls_lock);
+	SLIST_FOREACH(rule, &set->lls_rules, llr_link) {
+		copy = malloc(sizeof(*copy), M_LINUX_NS, M_NOWAIT);
+		if (copy == NULL)
+			break;
+		copy->llr_access = rule->llr_access;
+		copy->llr_path = strdup_flags(rule->llr_path, M_LINUX_NS,
+		    M_NOWAIT);
+		if (copy->llr_path == NULL) {
+			free(copy, M_LINUX_NS);
+			break;
+		}
+		SLIST_INSERT_HEAD(&ll->ll_rules, copy, llr_link);
+	}
+	mtx_unlock(&set->lls_lock);
+	fdrop(fp, td);
+	pem = pem_find(td->td_proc);
+	sx_xlock(&pem->pem_sx);
+	ll->ll_parent = pem->pem_landlock;
+	pem->pem_landlock = ll;
+	sx_xunlock(&pem->pem_sx);
+	return (0);
 }
 
 #if defined(__amd64__) && !defined(COMPAT_LINUX32)

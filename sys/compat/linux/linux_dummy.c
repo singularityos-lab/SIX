@@ -128,9 +128,6 @@ DUMMY(process_madvise);
 /* Linux 5.12: */
 DUMMY(mount_setattr);
 /* Linux 5.13: */
-DUMMY(landlock_create_ruleset);
-DUMMY(landlock_add_rule);
-DUMMY(landlock_restrict_self);
 /* Linux 5.14: */
 DUMMY(memfd_secret);
 DUMMY(quotactl_fd);

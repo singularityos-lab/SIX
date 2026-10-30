@@ -71,6 +71,7 @@ struct linux_pemuldata {
 	uint32_t	so_timestampns;	/* requested timespec */
 	struct linux_seccomp_filter *pem_seccomp; /* installed filter chain */
 	struct linux_ns *pem_ns;	/* namespace emulation state */
+	struct linux_landlock *pem_landlock; /* filesystem restrictions */
 };
 
 #define	LINUX_PEM_XLOCK(p)	sx_xlock(&(p)->pem_sx)
@@ -80,6 +81,7 @@ struct linux_pemuldata {
 
 struct linux_pemuldata	*pem_find(struct proc *);
 int	linux_seccomp_check(struct thread *);
+int	linux_landlock_check(struct thread *);
 void	linux_seccomp_inherit(struct linux_pemuldata *, struct linux_pemuldata *);
 void	linux_seccomp_release(struct linux_pemuldata *);
 struct sbuf;

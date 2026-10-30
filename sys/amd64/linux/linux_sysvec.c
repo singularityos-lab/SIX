@@ -181,6 +181,8 @@ linux_fetch_syscall_args(struct thread *td)
 	error = linux_seccomp_check(td);
 	if (error == 0)
 		linux_ns_syscall_enter(td);
+	if (error == 0)
+		error = linux_landlock_check(td);
 	return (error);
 }
 

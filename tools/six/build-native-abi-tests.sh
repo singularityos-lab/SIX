@@ -328,6 +328,10 @@ build_machine()
 	    -DSIX_DEVELOPER_STEAM -DSIX_DEVELOPER_BOOT_LINUX \
 	    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
 	    "$developer_source"
+	build_native native-developer-sinty -DSIX_AUTHORITY_START \
+	    -DSIX_DEVELOPER_SINTY -DSIX_DEVELOPER_BOOT_LINUX \
+	    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
+	    "$developer_source"
 	build_native native-developer-linux-spawn -DSIX_AUTHORITY_START \
 	    -DSIX_DEVELOPER_LINUX -DSIX_DEVELOPER_BOOT_LINUX \
 	    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
@@ -598,7 +602,7 @@ build_machine()
 	for sdk_binary in native-authority native-resources native-context-fault \
 	    native-developer-spawn native-developer-linux-spawn \
 	    native-developer-boot-linux native-developer-dynamic-linux \
-	    native-developer-steam \
+	    native-developer-steam native-developer-sinty \
 	    developer-boot-target native-sxi-entry native-sxi-entry-1 \
 	    native-sxi-entry-2 native-sxi-update; do
 		if "$readelf" -l "$out/$sdk_binary" | grep -q ' INTERP '; then
@@ -674,6 +678,8 @@ build_machine()
 		    "$(sha256sum "$out/native-developer-boot-linux" | awk '{ print $1 }')"
 		printf 'native_developer_steam_sha256=%s\n' \
 		    "$(sha256sum "$out/native-developer-steam" | awk '{ print $1 }')"
+		printf 'native_developer_sinty_sha256=%s\n' \
+		    "$(sha256sum "$out/native-developer-sinty" | awk '{ print $1 }')"
 		printf 'native_developer_dynamic_linux_sha256=%s\n' \
 		    "$(sha256sum "$out/native-developer-dynamic-linux" | awk '{ print $1 }')"
 		printf 'developer_boot_target_sha256=%s\n' \

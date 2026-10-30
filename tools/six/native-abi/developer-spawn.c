@@ -4,8 +4,12 @@
 
 #include <six/six.h>
 
-#ifdef SIX_DEVELOPER_STEAM
+#if defined(SIX_DEVELOPER_SINTY)
+#include "developer-sinty.h"
+#define DEVELOPER_SCRIPT sinty_strings
+#elif defined(SIX_DEVELOPER_STEAM)
 #include "developer-steam.h"
+#define DEVELOPER_SCRIPT steam_strings
 #endif
 
 #ifdef SIX_DEVELOPER_LINUX
@@ -17,7 +21,7 @@
 #endif
 #else
 #define DEVELOPER_PERSONALITY SIX_PERSONALITY_BSD
-#ifdef SIX_DEVELOPER_STEAM
+#ifdef DEVELOPER_SCRIPT
 #define DEVELOPER_ARGC 3
 #else
 #define DEVELOPER_ARGC 1
@@ -29,7 +33,7 @@ static struct six_task_info root;
 __attribute__((noreturn)) void
 _start(void)
 {
-#ifndef SIX_DEVELOPER_STEAM
+#ifndef DEVELOPER_SCRIPT
 #ifdef SIX_DEVELOPER_DYNAMIC
 	static const char strings[] = "true\0LC_ALL=C\0";
 #elif defined(SIX_DEVELOPER_LINUX)
@@ -57,9 +61,9 @@ _start(void)
 #ifdef SIX_DEVELOPER_DYNAMIC
 		.sds_envc = 1,
 #endif
-#ifdef SIX_DEVELOPER_STEAM
-		.sds_strings = (uint64_t)(uintptr_t)steam_strings,
-		.sds_strings_size = sizeof(steam_strings) - 1,
+#ifdef DEVELOPER_SCRIPT
+		.sds_strings = (uint64_t)(uintptr_t)DEVELOPER_SCRIPT,
+		.sds_strings_size = sizeof(DEVELOPER_SCRIPT) - 1,
 #else
 		.sds_strings = (uint64_t)(uintptr_t)strings,
 		.sds_strings_size = sizeof(strings) - 1,

@@ -75,6 +75,8 @@ linux_fork(struct thread *td, struct linux_fork_args *args)
 	if ((error = fork1(td, &fr)) != 0)
 		return (error);
 
+	(void)linux_ns_unshare_proc(p2, args->flags);
+
 	td2 = FIRST_THREAD_IN_PROC(p2);
 
 	linux_proc_init(td, td2, false);

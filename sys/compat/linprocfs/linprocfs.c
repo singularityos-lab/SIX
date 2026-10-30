@@ -569,6 +569,11 @@ linprocfs_doprocmountinfo(PFS_FILL_ARGS)
 	size_t count, lep_len;
 	struct vnode *vp;
 	struct pwd *pwd;
+	struct statfs *other;
+	const char *pfrom, *pto, *ptype;
+	size_t all, best, plen;
+	uint32_t parent;
+	bool chrooted;
 	int error;
 
 	/*
@@ -577,6 +582,7 @@ linprocfs_doprocmountinfo(PFS_FILL_ARGS)
 	flep = NULL;
 	pwd = pwd_hold(td);
 	vp = pwd->pwd_adir;
+	chrooted = pwd->pwd_rdir == vp && vp != rootvnode;
 	error = vn_fullpath_global(vp, &dlep, &flep);
 	pwd_drop(pwd);
 	if (error != 0)
@@ -589,6 +595,7 @@ linprocfs_doprocmountinfo(PFS_FILL_ARGS)
 	if (error != 0)
 		goto out;
 
+	all = count;
 	for (sp = buf; count > 0; sp++, count--) {
 		error = _mtab_helper(pn, sp, &mntfrom, &mntto, &fstype);
 		if (error != 0) {
@@ -596,17 +603,36 @@ linprocfs_doprocmountinfo(PFS_FILL_ARGS)
 			continue;
 		}
 
-		if (strncmp(mntto, dlep, lep_len) == 0 && mntto[lep_len] == '/')
+		if (strcmp(mntto, dlep) == 0)
+			mntto = "/";
+		else if (strncmp(mntto, dlep, lep_len) == 0 &&
+		    mntto[lep_len] == '/')
 			mntto += lep_len;
-#if 0
-		/*
-		 * If the prefix is a chroot, and this mountpoint is not under
-		 * the prefix, we should skip it.  Leave it for now for
-		 * consistency with procmtab above.
-		 */
-		else
+		else if (chrooted)
 			continue;
-#endif
+
+		parent = 0;
+		best = 0;
+		for (other = buf; other < buf + all; other++) {
+			if (other == sp || _mtab_helper(pn, other, &pfrom, &pto,
+			    &ptype) != 0)
+				continue;
+			if (strcmp(pto, dlep) == 0)
+				pto = "/";
+			else if (strncmp(pto, dlep, lep_len) == 0 &&
+			    pto[lep_len] == '/')
+				pto += lep_len;
+			else if (chrooted)
+				continue;
+			plen = strlen(pto);
+			if (plen < strlen(mntto) && plen >= best &&
+			    strncmp(mntto, pto, plen) == 0 &&
+			    (plen == 1 || mntto[plen] == '/')) {
+				best = plen;
+				parent = other->f_fsid.val[0] ^
+				    other->f_fsid.val[1];
+			}
+		}
 
 		/*
 		 * (1) mount id
@@ -620,8 +646,8 @@ linprocfs_doprocmountinfo(PFS_FILL_ARGS)
 		 *
 		 * (5) mountto path
 		 */
-		sbuf_printf(sb, "%u 0 0:0 / %s ",
-		    sp->f_fsid.val[0] ^ sp->f_fsid.val[1], mntto);
+		sbuf_printf(sb, "%u %u 0:0 / %s ",
+		    sp->f_fsid.val[0] ^ sp->f_fsid.val[1], parent, mntto);
 		/* (6) mount options */
 		_sbuf_mntoptions_helper(sb, sp->f_flags);
 		/*
@@ -2079,6 +2105,60 @@ linprocfs_do_oom_score_adj(PFS_FILL_ARGS)
 	return (0);
 }
 
+static int
+linprocfs_do_idmap(PFS_FILL_ARGS, bool gid)
+{
+
+	if (uio == NULL)
+		return (EOPNOTSUPP);
+	if (uio->uio_rw == UIO_READ) {
+		linux_ns_map_show(p, sb, gid);
+		return (0);
+	}
+	sbuf_trim(sb);
+	sbuf_finish(sb);
+	return (linux_ns_map_write(td, p, sbuf_data(sb), gid));
+}
+
+static int
+linprocfs_do_uid_map(PFS_FILL_ARGS)
+{
+
+	return (linprocfs_do_idmap(PFS_FILL_ARGNAMES, false));
+}
+
+static int
+linprocfs_do_gid_map(PFS_FILL_ARGS)
+{
+
+	return (linprocfs_do_idmap(PFS_FILL_ARGNAMES, true));
+}
+
+static int
+linprocfs_do_setgroups(PFS_FILL_ARGS)
+{
+
+	if (uio != NULL && uio->uio_rw == UIO_READ)
+		sbuf_printf(sb, "allow\n");
+	return (0);
+}
+
+static int
+linprocfs_dooverflowid(PFS_FILL_ARGS)
+{
+
+	sbuf_printf(sb, "65534\n");
+	return (0);
+}
+
+static int
+linprocfs_domax_user_ns(PFS_FILL_ARGS)
+{
+
+	sbuf_printf(sb, "65536\n");
+	return (0);
+}
+
 /*
  * Filler function for proc/sys/vm/max_map_count
  *
@@ -2462,6 +2542,12 @@ linprocfs_init(PFS_INIT_ARGS)
 	    NULL, NULL, PFS_RD);
 	pfs_create_file(dir, NULL, "oom_score_adj", &linprocfs_do_oom_score_adj,
 	    procfs_attr_rw, &procfs_candebug, NULL, PFS_RDWR);
+	pfs_create_file(dir, NULL, "uid_map", &linprocfs_do_uid_map,
+	    procfs_attr_rw, &procfs_candebug, NULL, PFS_RDWR);
+	pfs_create_file(dir, NULL, "gid_map", &linprocfs_do_gid_map,
+	    procfs_attr_rw, &procfs_candebug, NULL, PFS_RDWR);
+	pfs_create_file(dir, NULL, "setgroups", &linprocfs_do_setgroups,
+	    procfs_attr_rw, &procfs_candebug, NULL, PFS_RDWR);
 
 	/* /proc/<pid>/task/... */
 	pfs_create_dir(dir, &dir, "task", linprocfs_dotaskattr, NULL, NULL, 0);
@@ -2478,9 +2564,18 @@ linprocfs_init(PFS_INIT_ARGS)
 	/* /proc/sys/... */
 	pfs_create_dir(root, &sys, "sys", NULL, NULL, NULL, 0);
 
+	/* /proc/sys/user/... */
+	pfs_create_dir(sys, &dir, "user", NULL, NULL, NULL, 0);
+	pfs_create_file(dir, NULL, "max_user_namespaces",
+	    &linprocfs_domax_user_ns, NULL, NULL, NULL, PFS_RD);
+
 	/* /proc/sys/kernel/... */
 	pfs_create_dir(sys, &dir, "kernel", NULL, NULL, NULL, 0);
 	pfs_create_file(dir, NULL, "osrelease", &linprocfs_doosrelease, NULL,
+	    NULL, NULL, PFS_RD);
+	pfs_create_file(dir, NULL, "overflowuid", &linprocfs_dooverflowid, NULL,
+	    NULL, NULL, PFS_RD);
+	pfs_create_file(dir, NULL, "overflowgid", &linprocfs_dooverflowid, NULL,
 	    NULL, NULL, PFS_RD);
 	pfs_create_file(dir, NULL, "ostype", &linprocfs_doostype, NULL, NULL,
 	    NULL, PFS_RD);

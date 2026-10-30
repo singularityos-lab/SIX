@@ -55,6 +55,7 @@
 #endif
 
 #include <compat/linux/linux.h>
+#include <compat/linux/linux_emul.h>
 #include <compat/linux/linux_file.h>
 #include <compat/linux/linux_util.h>
 
@@ -147,8 +148,8 @@ newstat_copyout(struct stat *buf, void *ubuf)
 	tbuf.st_ino = buf->st_ino;
 	tbuf.st_mode = buf->st_mode;
 	tbuf.st_nlink = buf->st_nlink;
-	tbuf.st_uid = buf->st_uid;
-	tbuf.st_gid = buf->st_gid;
+	tbuf.st_uid = linux_ns_uid(buf->st_uid);
+	tbuf.st_gid = linux_ns_gid(buf->st_gid);
 	tbuf.st_rdev = linux_new_encode_dev(buf->st_rdev);
 	tbuf.st_size = buf->st_size;
 	tbuf.st_atim.tv_sec = buf->st_atim.tv_sec;
@@ -222,8 +223,8 @@ old_stat_copyout(struct stat *buf, void *ubuf)
 	lbuf.st_ino = buf->st_ino;
 	lbuf.st_mode = buf->st_mode;
 	lbuf.st_nlink = buf->st_nlink;
-	lbuf.st_uid = buf->st_uid;
-	lbuf.st_gid = buf->st_gid;
+	lbuf.st_uid = linux_ns_uid(buf->st_uid);
+	lbuf.st_gid = linux_ns_gid(buf->st_gid);
 	lbuf.st_rdev = linux_old_encode_dev(buf->st_rdev);
 	lbuf.st_size = MIN(buf->st_size, INT32_MAX);
 	lbuf.st_atim.tv_sec = buf->st_atim.tv_sec;
@@ -524,8 +525,8 @@ stat64_copyout(struct stat *buf, void *ubuf)
 	lbuf.st_ino = buf->st_ino;
 	lbuf.st_mode = buf->st_mode;
 	lbuf.st_nlink = buf->st_nlink;
-	lbuf.st_uid = buf->st_uid;
-	lbuf.st_gid = buf->st_gid;
+	lbuf.st_uid = linux_ns_uid(buf->st_uid);
+	lbuf.st_gid = linux_ns_gid(buf->st_gid);
 	lbuf.st_rdev = linux_new_encode_dev(buf->st_rdev);
 	lbuf.st_size = buf->st_size;
 	lbuf.st_atim.tv_sec = buf->st_atim.tv_sec;
@@ -678,8 +679,8 @@ statx_copyout(struct stat *buf, void *ubuf)
 	tbuf.stx_blksize = buf->st_blksize;
 	tbuf.stx_attributes = 0;
 	tbuf.stx_nlink = buf->st_nlink;
-	tbuf.stx_uid = buf->st_uid;
-	tbuf.stx_gid = buf->st_gid;
+	tbuf.stx_uid = linux_ns_uid(buf->st_uid);
+	tbuf.stx_gid = linux_ns_gid(buf->st_gid);
 	tbuf.stx_mode = buf->st_mode;
 	tbuf.stx_ino = buf->st_ino;
 	tbuf.stx_size = buf->st_size;

@@ -70,6 +70,7 @@ struct linux_pemuldata {
 	uint32_t	so_timestamp;	/* requested timeval */
 	uint32_t	so_timestampns;	/* requested timespec */
 	struct linux_seccomp_filter *pem_seccomp; /* installed filter chain */
+	struct linux_ns *pem_ns;	/* namespace emulation state */
 };
 
 #define	LINUX_PEM_XLOCK(p)	sx_xlock(&(p)->pem_sx)
@@ -81,5 +82,19 @@ struct linux_pemuldata	*pem_find(struct proc *);
 int	linux_seccomp_check(struct thread *);
 void	linux_seccomp_inherit(struct linux_pemuldata *, struct linux_pemuldata *);
 void	linux_seccomp_release(struct linux_pemuldata *);
+struct sbuf;
+void	linux_ns_inherit(struct linux_pemuldata *, struct linux_pemuldata *);
+void	linux_ns_release(struct linux_pemuldata *);
+int	linux_ns_unshare_proc(struct proc *, int);
+bool	linux_ns_active(struct thread *);
+int	linux_ns_mount(struct thread *, const char *, const char *, const char *,
+	    const char *, uint32_t);
+int	linux_ns_umount(struct thread *, const char *, int);
+uint32_t linux_ns_uid(uint32_t);
+uint32_t linux_ns_gid(uint32_t);
+void	linux_ns_map_show(struct proc *, struct sbuf *, bool);
+int	linux_ns_map_write(struct thread *, struct proc *, char *, bool);
+void	linux_ns_syscall_enter(struct thread *);
+int	linux_ns_syscall_exit(struct thread *, int);
 
 #endif	/* !_LINUX_EMUL_H_ */

@@ -59,7 +59,6 @@ UNIMPLEMENTED(vserver);
 DUMMY(setfsuid);
 DUMMY(setfsgid);
 DUMMY(vhangup);
-DUMMY(pivot_root);
 DUMMY(adjtimex);
 DUMMY(swapoff);
 DUMMY(init_module);
@@ -76,7 +75,6 @@ DUMMY(request_key);
 DUMMY(keyctl);
 /* Linux 2.6.16: */
 DUMMY(migrate_pages);
-DUMMY(unshare);
 /* Linux 2.6.17: */
 DUMMY(tee);
 DUMMY(vmsplice);
@@ -91,7 +89,6 @@ DUMMY(fanotify_mark);
 /* Linux 2.6.39: */
 DUMMY(clock_adjtime);
 /* Linux 3.0: */
-DUMMY(setns);
 /* Linux 3.2: */
 DUMMY(process_vm_readv);
 DUMMY(process_vm_writev);

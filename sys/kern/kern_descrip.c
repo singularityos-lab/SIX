@@ -4290,8 +4290,8 @@ pwd_drop(struct pwd *pwd)
 * The caller is responsible for invoking priv_check() and
 * mac_vnode_check_chroot() to authorize this operation.
 */
-int
-pwd_chroot(struct thread *td, struct vnode *vp)
+static int
+pwd_chroot_impl(struct thread *td, struct vnode *vp, bool allow_open_dirs)
 {
 	struct pwddesc *pdp;
 	struct filedesc *fdp;
@@ -4304,9 +4304,9 @@ pwd_chroot(struct thread *td, struct vnode *vp)
 	FILEDESC_SLOCK(fdp);
 	PWDDESC_XLOCK(pdp);
 	oldpwd = PWDDESC_XLOCKED_LOAD_PWD(pdp);
-	if (chroot_allow_open_directories == 0 ||
+	if (!allow_open_dirs && (chroot_allow_open_directories == 0 ||
 	    (chroot_allow_open_directories == 1 &&
-	    oldpwd->pwd_rdir != rootvnode)) {
+	    oldpwd->pwd_rdir != rootvnode))) {
 		error = chroot_refuse_vdir_fds(fdp);
 		FILEDESC_SUNLOCK(fdp);
 		if (error != 0) {
@@ -4331,6 +4331,20 @@ pwd_chroot(struct thread *td, struct vnode *vp)
 	PWDDESC_XUNLOCK(pdp);
 	pwd_drop(oldpwd);
 	return (0);
+}
+
+int
+pwd_chroot(struct thread *td, struct vnode *vp)
+{
+
+	return (pwd_chroot_impl(td, vp, false));
+}
+
+int
+pwd_chroot_ns(struct thread *td, struct vnode *vp)
+{
+
+	return (pwd_chroot_impl(td, vp, true));
 }
 
 void

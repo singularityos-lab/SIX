@@ -151,6 +151,7 @@ linux_fetch_syscall_args(struct thread *td)
 	struct proc *p;
 	struct trapframe *frame;
 	struct syscall_args *sa;
+	int error;
 
 	p = td->td_proc;
 	frame = td->td_frame;
@@ -177,7 +178,10 @@ linux_fetch_syscall_args(struct thread *td)
 	frame->tf_rcx = frame->tf_rip;
 
 	td->td_retval[0] = 0;
-	return (linux_seccomp_check(td));
+	error = linux_seccomp_check(td);
+	if (error == 0)
+		linux_ns_syscall_enter(td);
+	return (error);
 }
 
 #ifdef SIX
@@ -206,6 +210,7 @@ linux_set_syscall_retval(struct thread *td, int error)
 	struct trapframe *frame;
 
 	frame = td->td_frame;
+	error = linux_ns_syscall_exit(td, error);
 
 	switch (error) {
 	case 0:

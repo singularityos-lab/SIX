@@ -20,6 +20,7 @@ SRCS=	linux${SFX}_dummy_machdep.c \
 	linux_ipc.c \
 	linux${SFX}_machdep.c \
 	linux_misc.c \
+	linux_ns.c \
 	linux_pidfd.c \
 	linux_rseq.c \
 	linux_signal.c \

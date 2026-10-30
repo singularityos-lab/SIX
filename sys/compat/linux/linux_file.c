@@ -58,6 +58,7 @@
 #endif
 #include <compat/linux/linux_misc.h>
 #include <compat/linux/linux_util.h>
+#include <compat/linux/linux_emul.h>
 #include <compat/linux/linux_file.h>
 
 static int	linux_common_open(struct thread *, int, const char *, int, int,
@@ -1255,9 +1256,10 @@ linux_mount(struct thread *td, struct linux_mount_args *args)
 	mntonname = malloc(MNAMELEN, M_TEMP, M_WAITOK);
 	mntfromname = malloc(MNAMELEN, M_TEMP, M_WAITOK);
 	data = NULL;
-	if ((args->rwflag & (LINUX_MS_BIND | LINUX_MS_REMOUNT)) ==
-	    LINUX_MS_BIND) {
+	if ((args->rwflag & LINUX_MS_BIND) != 0) {
 		strcpy(fstypename, "nullfs");
+	} else if (args->filesystemtype == NULL && linux_ns_active(td)) {
+		fstypename[0] = '\0';
 	} else {
 		error = copyinstr(args->filesystemtype, fstypename,
 		    MNAMELEN - 1, NULL);
@@ -1275,10 +1277,20 @@ linux_mount(struct thread *td, struct linux_mount_args *args)
 	if (error != 0)
 		goto out;
 
+	if (strcmp(fstypename, "proc") == 0)
+		strcpy(fstypename, "linprocfs");
+	if (linux_ns_active(td)) {
+		if (args->data != NULL && strcmp(fstypename, "tmpfs") == 0) {
+			data = malloc(MNAMELEN, M_TEMP, M_WAITOK);
+			if (copyinstr(args->data, data, MNAMELEN - 1, NULL) != 0)
+				data[0] = '\0';
+		}
+		error = linux_ns_mount(td, fstypename, mntfromname, mntonname,
+		    data, args->rwflag);
+		goto out;
+	}
 	if (strcmp(fstypename, "ext2") == 0) {
 		strcpy(fstypename, "ext2fs");
-	} else if (strcmp(fstypename, "proc") == 0) {
-		strcpy(fstypename, "linprocfs");
 	} else if (strcmp(fstypename, "vfat") == 0) {
 		strcpy(fstypename, "msdosfs");
 	} else if (strcmp(fstypename, "fuse") == 0 ||
@@ -1349,6 +1361,8 @@ linux_umount(struct thread *td, struct linux_umount_args *args)
 {
 	uint64_t flags;
 
+	if (linux_ns_active(td))
+		return (linux_ns_umount(td, args->path, args->flags));
 	flags = 0;
 	if ((args->flags & LINUX_MNT_FORCE) != 0) {
 		args->flags &= ~LINUX_MNT_FORCE;

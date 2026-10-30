@@ -400,7 +400,8 @@ run_world_make()
 	if [ "$veriexec" -eq 1 ]; then
 		"$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
 		    -j"$jobs" "$@" TARGET="$target" TARGET_ARCH="$target_arch" \
-		    -DWITH_REPRODUCIBLE_BUILD -DWITH_BEARSSL \
+		    -DWITH_REPRODUCIBLE_BUILD -DWITH_DISK_IMAGE_TOOLS_BOOTSTRAP \
+		    -DWITH_BEARSSL \
 		    -DWITH_LOADER_VERIEXEC \
 		    -DWITH_LOADER_VERIEXEC_PASS_MANIFEST \
 		    -DWITH_LOADER_EFI_SECUREBOOT \
@@ -412,7 +413,7 @@ run_world_make()
 	else
 		"$root/tools/build/make.py" --bootstrap-toolchain --no-clean \
 		    -j"$jobs" "$@" TARGET="$target" TARGET_ARCH="$target_arch" \
-		    -DWITH_REPRODUCIBLE_BUILD
+		    -DWITH_REPRODUCIBLE_BUILD -DWITH_DISK_IMAGE_TOOLS_BOOTSTRAP
 	fi
 }
 

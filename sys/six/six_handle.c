@@ -8489,13 +8489,6 @@ six_developer_image_policy_check(struct thread *td, struct vnode *vp,
 	int error, flags;
 
 	ASSERT_VOP_LOCKED(vp, "developer image admission");
-#ifdef SIX_DEVELOPMENT_NATIVE
-	printf("SIX_DEVELOPER_POLICY_STATE type=%u readonly=%u noexec=%u "
-	    "writers=%d state=%u\n", vp->v_type,
-	    (vp->v_mount->mnt_flag & MNT_RDONLY) != 0,
-	    (vp->v_mount->mnt_flag & MNT_NOEXEC) != 0,
-	    vp->v_writecount, mac_veriexec_in_state(state) & state);
-#endif
 	if (vp->v_type != VREG || (vp->v_mount->mnt_flag & MNT_RDONLY) == 0 ||
 	    (vp->v_mount->mnt_flag & MNT_NOEXEC) != 0 ||
 	    (text_active ? vp->v_writecount >= 0 : vp->v_writecount != 0) ||
@@ -8515,9 +8508,6 @@ six_developer_image_policy_check(struct thread *td, struct vnode *vp,
 	    attr->va_fileid, attr->va_gen, &flags, 0);
 	if (error != 0)
 		return (error);
-#ifdef SIX_DEVELOPMENT_NATIVE
-	printf("SIX_DEVELOPER_POLICY_FLAGS flags=%x\n", flags);
-#endif
 	if ((flags & VERIEXEC_SIX_DEVELOPER_IMAGE) == 0 ||
 	    (flags & (VERIEXEC_SIX_LAUNCH_ROOT | VERIEXEC_SIX_COMPAT_IMAGE |
 	    VERIEXEC_SIX_LAUNCH_SXI | VERIEXEC_SIX_SXI_MANIFEST |

@@ -38,6 +38,13 @@ s=$!
 i=0
 while [ ! -e $L/run/singularity/greeter-ready ] && [ "$i" -lt 400 ]; do /bin/sleep 1; i=$((i + 1)); done
 (while :; do $L/usr/bin/python3 -I /usr/local/share/six-sinty/agent.py > /dev/null 2>&1; /bin/sleep 1; done) &
+(while :; do
+	if [ -S $L/run/user/1000/pipewire-0 ]; then
+		$L/usr/bin/python3 -I /usr/local/share/six-sinty/asuser.py /tmp/six-audio.log /usr/libexec/six-audio-session > /dev/null 2>&1
+		while [ -S $L/run/user/1000/pipewire-0 ]; do /bin/sleep 5; done
+	fi
+	/bin/sleep 5
+done) &
 printf 'SIX_GREETER_UP %s\n' "$i"
 /bin/sleep ${SIX_WAIT:-480}
 [ -e /usr/local/share/six-sinty/sweep.py ] && $L/usr/bin/python3 -I /usr/local/share/six-sinty/sweep.py 2>&1 | /usr/bin/cut -c1-500

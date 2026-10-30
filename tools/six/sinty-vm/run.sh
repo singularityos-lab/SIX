@@ -68,7 +68,7 @@ cp "$N/${SIX_LAUNCHER:-native-developer-sinty}" "$T/usr/local/libexec/six-native
 cp "$W/bin/sh" "$T/usr/local/libexec/six-developer-target"
 chmod 0555 "$T/usr/local/libexec/six-native-root" \
     "$T/usr/local/libexec/six-developer-target"
-cp "$H/session.sh" "$H/system.sh" "$H/probe.py" "$H/agent.py" "$T/usr/local/share/six-sinty/"
+cp "$H/session.sh" "$H/system.sh" "$H/probe.py" "$H/agent.py" "$H/asuser.py" "$T/usr/local/share/six-sinty/"
 if [ -n "${SIX_APPSWEEP:-}" ]; then cp "$H/sweep.py" "$T/usr/local/share/six-sinty/sweep.py"; fi
 sed -i "s/\${SIX_WAIT:-480}/${SIX_WAIT:-480}/" "$T/usr/local/share/six-sinty/system.sh"
 cp "$H/miniwl" "$L/usr/bin/six-miniwl"
@@ -78,6 +78,8 @@ cp "$H/display/sinty-nmd" "$L/usr/bin/sinty-nmd"
 chmod 0555 "$L/usr/bin/sinty-nmd"
 cp "$H/display/sxid" "$L/usr/libexec/sxid"
 cp "$H/display/sinit" "$L/usr/lib/sinit/sinit"
+cp "$H/display/six-audio" "$H/six-audio-session" "$L/usr/libexec/"
+chmod 0555 "$L/usr/libexec/six-audio" "$L/usr/libexec/six-audio-session"
 chmod 0555 "$L/usr/libexec/sxid"
 cp "$H/six-sxi-admit" "$T/usr/local/libexec/six-sxi-admit"
 chmod 0555 "$T/usr/local/libexec/six-sxi-admit"

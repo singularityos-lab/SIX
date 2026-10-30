@@ -10,6 +10,7 @@ TPMSOCK="$SIX_SWTPM_RUNTIME_ROOT/six-swtpm/$(printf %s "$ST" | sha256sum | cut -
 [ -f "$R/vm.qcow2" ] || qemu-img create -q -f qcow2 -F raw -b "$R/disk.img" "$R/vm.qcow2"
 "$E" stop "$ST" 2>/dev/null
 "$E" start "$ST"
+if [ -z "${SIX_VM_AUDIO:-}" ] && [ -S /tmp/pipewire-0 ]; then SIX_VM_AUDIO=pipewire,id=a0; fi
 qemu-system-x86_64 -machine q35 -accel kvm -cpu max -smp "${SIX_VM_CPUS:-4}" -m "${SIX_VM_MEM:-6144}" \
   -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd \
   -drive if=pflash,format=raw,file="$R/vm.vars.fd" \
@@ -20,6 +21,7 @@ qemu-system-x86_64 -machine q35 -accel kvm -cpu max -smp "${SIX_VM_CPUS:-4}" -m 
   -qmp unix:/work/six/tmp/q-vm.sock,server,nowait \
   -device qemu-xhci -device usb-tablet \
   -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:2222 -device virtio-net-pci,netdev=n0 \
+  -audiodev "${SIX_VM_AUDIO:-none,id=a0}" -device intel-hda -device hda-duplex,audiodev=a0 \
   ${SIX_VM_NOREBOOT:+-no-reboot} -display "${SIX_VM_DISPLAY:-gtk}"
 rc=$?
 "$E" stop "$ST" 2>/dev/null

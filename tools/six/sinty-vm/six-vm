@@ -6,6 +6,7 @@ exec env -u LD_LIBRARY_PATH bwrap --unshare-user --uid 0 --gid 0 --unshare-pid \
   --ro-bind /etc/resolv.conf /etc/resolv.conf \
   --bind "$A" /work --chdir /work/six \
   --bind-try /run/singularity /run/singularity \
+  --bind-try "${XDG_RUNTIME_DIR:-/run/user/1001}/pipewire-0" /tmp/pipewire-0 \
   --setenv HOME /root --setenv PATH /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
   --setenv TMPDIR /tmp --setenv LANG C.UTF-8 --setenv XDG_RUNTIME_DIR /tmp \
   --setenv WAYLAND_DISPLAY "${WAYLAND_DISPLAY:-/run/singularity/wayland-0}" --setenv GDK_BACKEND wayland \

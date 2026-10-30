@@ -27,3 +27,4 @@ static const char sinty_strings[] =
     "\"$(/sbin/sha256 -q \"$session\")\"\n"
     "exec /bin/sh \"$session\"\n"
     "\0";
+#define DEVELOPER_LIMITS { 65536, 1ULL << 44, 1ULL << 20, 65536, 4096 }

@@ -291,3 +291,4 @@ static const char steam_strings[] =
     "case \"$status\" in 0|143) ;; *) exit \"$status\";; esac\n"
     "xvfb=\n"
     "\0";
+#define DEVELOPER_LIMITS { 65536, 1ULL << 44, 1ULL << 20, 65536, 4096 }

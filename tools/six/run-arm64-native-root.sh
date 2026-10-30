@@ -85,6 +85,13 @@ for manifest in "$kernel_dir/six-kernel-build.manifest" \
 done
 grep -Fx "kernconf=$kernconf" "$kernel_dir/six-kernel-build.manifest" \
     >/dev/null
+case "$kernconf:$mode" in
+SIX-DEV:*|SIX:launch-root) ;;
+*)
+	echo "kernel $kernconf cannot run the $mode gate" >&2
+	exit 2
+	;;
+esac
 
 if [ -e "$run_dir" ]; then
 	echo "arm64 native root run already exists: $run_dir" >&2
@@ -278,16 +285,27 @@ else
 	generation=2
 	s0_markers='SIX_S0_BOOTSTRAP_CONTEXT_OK SIX_S0_REPLACE_GUARD_OK SIX_S0_POWEROFF_GUARD_OK'
 fi
-for marker in $s0_markers SIX_S1_PROCESS_CONTROL_OK SIX_S1_PROCESS_NEGATIVE_OK \
-    SIX_S2_DOMAIN_KERNEL_OK SIX_S3_COMPAT_TICKET_OK SIX_S3_COMPAT_NEGATIVE_OK \
-    SIX_S4_RESOURCE_OK SIX_S5_IPC_OK SIX_S6_NETWORK_OK SIX_S7_DEVICE_OK \
-    SIX_S7_DMA_OK SIX_S7_ASSIGN_OK SIX_S7_DETACH_OK SIX_S8_PORTAL_OK \
-    SIX_MTS_PAGER_KERNEL_OK SIX_MTS_PAGER_METADATA_OK SIX_MAC_NEGATIVE_OK; do
-	grep -E "(^|[^A-Z0-9_])$marker( |$)" "$positive_log" >/dev/null || {
-		echo "missing arm64 runtime marker: $marker" >&2
+if [ "$kernconf" = SIX ]; then
+	if grep -Eq 'SIX_(S[0-8]|MTS|MAC|DEVELOPER|TPM_PCR|TPM_EVLOG)_[A-Z0-9_]*' \
+	    "$positive_log"; then
+		echo "the production arm64 kernel printed a development marker" >&2
 		exit 1
-	}
-done
+	fi
+else
+	for marker in $s0_markers SIX_S1_PROCESS_CONTROL_OK \
+	    SIX_S1_PROCESS_NEGATIVE_OK SIX_S2_DOMAIN_KERNEL_OK \
+	    SIX_S3_COMPAT_TICKET_OK SIX_S3_COMPAT_NEGATIVE_OK \
+	    SIX_S4_RESOURCE_OK SIX_S5_IPC_OK SIX_S6_NETWORK_OK \
+	    SIX_S7_DEVICE_OK SIX_S7_DMA_OK SIX_S7_ASSIGN_OK SIX_S7_DETACH_OK \
+	    SIX_S8_PORTAL_OK SIX_MTS_PAGER_KERNEL_OK \
+	    SIX_MTS_PAGER_METADATA_OK SIX_MAC_NEGATIVE_OK; do
+		grep -E "(^|[^A-Z0-9_])$marker( |$)" "$positive_log" \
+		    >/dev/null || {
+			echo "missing arm64 runtime marker: $marker" >&2
+			exit 1
+		}
+	done
+fi
 test "$(grep -Ec "^SIX_NATIVE_ROOT_OK generation=$generation authority=handles identity=preserved power=capability personality=six_sysent$" \
     "$positive_log")" = 1
 grep -Fx 'All buffers synced.' "$positive_log" >/dev/null

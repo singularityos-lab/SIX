@@ -2727,6 +2727,53 @@ linux_execve(struct thread *td, struct linux_execve_args *args)
 	return (error);
 }
 
+int
+linux_execveat(struct thread *td, struct linux_execveat_args *args)
+{
+	struct image_args eargs;
+	char first;
+	int error, fd, opened;
+
+	LINUX_CTR(execveat);
+
+	if ((args->flags & ~(LINUX_AT_EMPTY_PATH |
+	    LINUX_AT_SYMLINK_NOFOLLOW)) != 0)
+		return (EINVAL);
+	error = copyin(args->filename, &first, 1);
+	if (error != 0)
+		return (error);
+	opened = -1;
+	if (first == '\0') {
+		if ((args->flags & LINUX_AT_EMPTY_PATH) == 0)
+			return (ENOENT);
+		fd = args->dfd;
+	} else if (first == '/' || args->dfd == LINUX_AT_FDCWD) {
+		error = linux_exec_copyin_args(&eargs, args->filename,
+		    args->argv, args->envp);
+		if (error == 0)
+			error = linux_common_execve(td, &eargs);
+		AUDIT_SYSCALL_EXIT(error == EJUSTRETURN ? 0 : error, td);
+		return (error);
+	} else {
+		error = kern_openat(td, args->dfd, args->filename,
+		    UIO_USERSPACE, O_EXEC | O_CLOEXEC |
+		    ((args->flags & LINUX_AT_SYMLINK_NOFOLLOW) != 0 ?
+		    O_NOFOLLOW : 0), 0);
+		if (error != 0)
+			return (error);
+		fd = opened = td->td_retval[0];
+	}
+	error = linux_exec_copyin_args(&eargs, NULL, args->argv, args->envp);
+	if (error == 0) {
+		eargs.fd = fd;
+		error = linux_common_execve(td, &eargs);
+	}
+	if (error != EJUSTRETURN && opened != -1)
+		kern_close(td, opened);
+	AUDIT_SYSCALL_EXIT(error == EJUSTRETURN ? 0 : error, td);
+	return (error);
+}
+
 static void
 linux_up_rtprio_if(struct thread *td1, struct rtprio *rtp)
 {

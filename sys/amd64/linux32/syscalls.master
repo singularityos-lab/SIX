@@ -2561,10 +2561,19 @@
 	}
 ; Linux 5.6:
 437    AUE_NULL		STD {
-		int linux_openat2(void);
+		int linux_openat2(
+		    l_int dfd,
+		    const char *filename,
+		    void *how,
+		    l_size_t usize
+		);
 	}
 438    AUE_NULL		STD {
-		int linux_pidfd_getfd(void);
+		int linux_pidfd_getfd(
+		    l_int pidfd,
+		    l_int fd,
+		    l_uint flags
+		);
 	}
 ; Linux 5.8:
 439    AUE_NULL		STD {

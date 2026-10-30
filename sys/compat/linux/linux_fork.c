@@ -463,6 +463,18 @@ linux_clone3(struct thread *td, struct linux_clone3_args *args)
 		error = linux_clone_thread(td, ca);
 	else
 		error = linux_clone_proc(td, ca);
+	if (error == 0 && (ca->flags & LINUX_CLONE_PIDFD) != 0) {
+		struct linux_pidfd_open_args oa = { .pid = td->td_retval[0] };
+		register_t child = td->td_retval[0];
+		l_int pidfd;
+
+		error = linux_pidfd_open(td, &oa);
+		if (error == 0) {
+			pidfd = td->td_retval[0];
+			error = copyout(&pidfd, PTRIN(uca->pidfd), sizeof(pidfd));
+			td->td_retval[0] = child;
+		}
+	}
 	free(ca, M_LINUX);
 out:
 	free(uca, M_LINUX);

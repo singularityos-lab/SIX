@@ -155,15 +155,15 @@ linux_common_openflags(int l_flags)
 }
 
 static int
-linux_common_open(struct thread *td, int dirfd, const char *path, int l_flags,
-    int mode, enum uio_seg seg)
+linux_common_open_extra(struct thread *td, int dirfd, const char *path,
+    int l_flags, int extra, int mode, enum uio_seg seg)
 {
 	struct proc *p = td->td_proc;
 	struct file *fp;
 	int fd;
 	int bsd_flags, error;
 
-	bsd_flags = linux_common_openflags(l_flags);
+	bsd_flags = linux_common_openflags(l_flags) | extra;
 	error = kern_openat(td, dirfd, path, seg, bsd_flags, mode);
 	if (error != 0) {
 		if (error == EMLINK)
@@ -203,6 +203,45 @@ linux_common_open(struct thread *td, int dirfd, const char *path, int l_flags,
 
 done:
 	return (error);
+}
+
+static int
+linux_common_open(struct thread *td, int dirfd, const char *path, int l_flags,
+    int mode, enum uio_seg seg)
+{
+
+	return (linux_common_open_extra(td, dirfd, path, l_flags, 0, mode, seg));
+}
+
+int
+linux_openat2(struct thread *td, struct linux_openat2_args *args)
+{
+	struct {
+		uint64_t flags;
+		uint64_t mode;
+		uint64_t resolve;
+	} how;
+	int dfd, error, extra;
+
+	if (args->usize < sizeof(how))
+		return (EINVAL);
+	if (args->usize > sizeof(how))
+		return (E2BIG);
+	error = copyin(args->how, &how, sizeof(how));
+	if (error != 0)
+		return (error);
+	if (how.flags > INT_MAX || how.mode > 07777 ||
+	    (how.mode != 0 && (how.flags & (LINUX_O_CREAT | 020000000)) == 0))
+		return (EINVAL);
+	/* Callers fall back to openat() on ENOSYS. */
+	extra = 0;
+	if (how.resolve == LINUX_RESOLVE_BENEATH)
+		extra = O_RESOLVE_BENEATH;
+	else if (how.resolve != 0)
+		return (ENOSYS);
+	dfd = (args->dfd == LINUX_AT_FDCWD) ? AT_FDCWD : args->dfd;
+	return (linux_common_open_extra(td, dfd, args->filename, how.flags,
+	    extra, how.mode, UIO_USERSPACE));
 }
 
 int

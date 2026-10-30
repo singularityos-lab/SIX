@@ -308,6 +308,33 @@ linux_pidfd_get(struct thread *td, int fd, struct file **fpp)
 }
 
 int
+linux_pidfd_getfd(struct thread *td, struct linux_pidfd_getfd_args *args)
+{
+	struct file *fp;
+	struct proc *p;
+	pid_t pid;
+	int error, fd;
+
+	if (args->flags != 0)
+		return (EINVAL);
+	error = linux_pidfd_to_pid(td, args->pidfd, &pid);
+	if (error != 0)
+		return (error);
+	error = pget(pid, PGET_CANDEBUG | PGET_NOTWEXIT | PGET_HOLD, &p);
+	if (error != 0)
+		return (error);
+	error = fget_remote(td, p, args->fd, &fp);
+	PRELE(p);
+	if (error != 0)
+		return (error == ENOENT ? EBADF : error);
+	error = finstall(td, fp, &fd, O_CLOEXEC, NULL);
+	fdrop(fp, td);
+	if (error == 0)
+		td->td_retval[0] = fd;
+	return (error);
+}
+
+int
 linux_pidfd_to_pid(struct thread *td, int fd, pid_t *pid)
 {
 	struct linux_pidfd *lp;

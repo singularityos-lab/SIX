@@ -102,7 +102,6 @@ DUMMY(sched_getattr);
 /* Linux 3.18: */
 DUMMY(bpf);
 /* Linux 3.19: */
-DUMMY(execveat);
 /* Linux 4.2: */
 DUMMY(userfaultfd);
 /* Linux 4.3: */
@@ -127,8 +126,6 @@ DUMMY(fsmount);
 DUMMY(fspick);
 /* Linux 5.3: */
 /* Linux 5.6: */
-DUMMY(openat2);
-DUMMY(pidfd_getfd);
 /* Linux 5.10: */
 DUMMY(process_madvise);
 /* Linux 5.12: */

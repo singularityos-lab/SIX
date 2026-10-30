@@ -700,6 +700,9 @@ exit1(struct thread *td, int rval, int signo)
 			pp = p->p_pptr;
 			PROC_UNLOCK(pp);
 			proc_reparent(p, p->p_reaper, true);
+#ifdef SIX
+			six_orphan_mark(p);
+#endif
 			p->p_sigparent = SIGCHLD;
 			PROC_LOCK(p->p_pptr);
 

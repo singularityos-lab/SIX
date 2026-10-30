@@ -956,7 +956,7 @@ static const struct fileops linux_landlock_fileops;
 #if defined(__amd64__) && !defined(COMPAT_LINUX32)
 static int
 linux_landlock_path(struct thread *td, int dfd, const char *upath, bool follow,
-    char **out, bool *exists, enum vtype *type)
+    char **out, bool *exists, int *type)
 {
 	struct nameidata nd;
 	struct vnode *vp;
@@ -1017,7 +1017,7 @@ linux_landlock_path(struct thread *td, int dfd, const char *upath, bool follow,
 	vrele(nd.ni_vp);
 	if (error == 0) {
 		*out = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
-		copyinstr(upath, kpath, MAXPATHLEN, NULL);
+		(void)!copyinstr(upath, kpath, MAXPATHLEN, NULL);
 		leaf = strrchr(kpath, '/');
 		leaf = leaf != NULL ? leaf + 1 : kpath;
 		snprintf(*out, MAXPATHLEN, "%s/%s",
@@ -1067,7 +1067,7 @@ linux_landlock_one(struct thread *td, struct linux_landlock *ll, int dfd,
     const char *upath, bool follow, uint64_t ifexists, uint64_t ifnew,
     bool dirread)
 {
-	enum vtype type;
+	int type;
 	uint64_t access;
 	char *path;
 	bool exists;
@@ -1277,6 +1277,15 @@ linux_landlock_fo_close(struct file *fp, struct thread *td __unused)
 	return (0);
 }
 
+static int
+linux_landlock_fo_stat(struct file *fp __unused, struct stat *sb,
+    struct ucred *cred __unused)
+{
+
+	bzero(sb, sizeof(*sb));
+	return (0);
+}
+
 static const struct fileops linux_landlock_fileops = {
 	.fo_read = invfo_rdwr,
 	.fo_write = invfo_rdwr,
@@ -1284,7 +1293,7 @@ static const struct fileops linux_landlock_fileops = {
 	.fo_ioctl = invfo_ioctl,
 	.fo_poll = invfo_poll,
 	.fo_kqfilter = invfo_kqfilter,
-	.fo_stat = invfo_stat,
+	.fo_stat = linux_landlock_fo_stat,
 	.fo_close = linux_landlock_fo_close,
 	.fo_chmod = invfo_chmod,
 	.fo_chown = invfo_chown,

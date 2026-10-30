@@ -526,6 +526,18 @@ __elfN(get_brandinfo)(struct image_params *imgp, const char *interp,
 		    bi->header_supported(imgp, NULL, NULL)))
 			return (bi);
 	}
+
+	/* An unbranded static image keeps the Linux personality of its caller. */
+	if (interp == NULL && SV_CURPROC_ABI() == SV_ABI_LINUX) {
+		for (i = 0; i < MAX_BRANDS; i++) {
+			bi = elf_brand_list[i];
+			if (bi != NULL && hdr->e_machine == bi->machine &&
+			    bi->sysvec == curproc->p_sysent &&
+			    (bi->header_supported == NULL ||
+			    bi->header_supported(imgp, NULL, NULL)))
+				return (bi);
+		}
+	}
 	return (NULL);
 }
 

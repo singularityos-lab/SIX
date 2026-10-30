@@ -216,6 +216,77 @@ linux_common_open(struct thread *td, int dirfd, const char *path, int l_flags,
 	return (linux_common_open_extra(td, dirfd, path, l_flags, 0, mode, seg));
 }
 
+static int
+linux_openat2_nosymlinks(struct thread *td, int dfd, const char *upath,
+    int flags, int extra, int mode)
+{
+	char *path, *cursor, *comp, *next;
+	int cur, error, fd;
+
+	path = malloc(MAXPATHLEN, M_LINUX, M_WAITOK);
+	error = copyinstr(upath, path, MAXPATHLEN, NULL);
+	if (error != 0)
+		goto out;
+	cursor = path;
+	cur = dfd;
+	if (cursor[0] == '/') {
+		if (extra != 0) {
+			error = EXDEV;
+			goto out;
+		}
+		error = kern_openat(td, AT_FDCWD, "/", UIO_SYSSPACE,
+		    O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+		if (error != 0)
+			goto out;
+		cur = td->td_retval[0];
+	}
+	for (;;) {
+		while (*cursor == '/')
+			cursor++;
+		comp = cursor;
+		next = strchr(comp, '/');
+		if (next != NULL) {
+			*next = '\0';
+			cursor = next + 1;
+			while (*cursor == '/')
+				cursor++;
+		} else
+			cursor = NULL;
+		if (cursor != NULL && *cursor == '\0')
+			cursor = NULL;
+		if (extra != 0 && strcmp(comp, "..") == 0) {
+			error = EXDEV;
+			break;
+		}
+		if (cursor == NULL) {
+			error = linux_common_open_extra(td, cur,
+			    comp[0] != '\0' ? comp : ".",
+			    flags | LINUX_O_NOFOLLOW, extra, mode, UIO_SYSSPACE);
+			if (error == 0)
+				fd = td->td_retval[0];
+			break;
+		}
+		error = kern_openat(td, cur, comp, UIO_SYSSPACE,
+		    O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | extra, 0);
+		if (error != 0) {
+			if (error == EMLINK || error == ENOTDIR)
+				error = ELOOP;
+			break;
+		}
+		fd = td->td_retval[0];
+		if (cur != dfd)
+			(void)kern_close(td, cur);
+		cur = fd;
+	}
+	if (cur != dfd)
+		(void)kern_close(td, cur);
+	if (error == 0)
+		td->td_retval[0] = fd;
+out:
+	free(path, M_LINUX);
+	return (error);
+}
+
 int
 linux_openat2(struct thread *td, struct linux_openat2_args *args)
 {
@@ -238,11 +309,14 @@ linux_openat2(struct thread *td, struct linux_openat2_args *args)
 		return (EINVAL);
 	/* Callers fall back to openat() on ENOSYS. */
 	extra = 0;
-	if (how.resolve == LINUX_RESOLVE_BENEATH)
+	if ((how.resolve & (LINUX_RESOLVE_BENEATH | 0x10)) != 0)
 		extra = O_RESOLVE_BENEATH;
-	else if (how.resolve != 0)
+	if ((how.resolve & ~(uint64_t)(LINUX_RESOLVE_BENEATH | 0x10 | 0x02 | 0x04)) != 0)
 		return (ENOSYS);
 	dfd = (args->dfd == LINUX_AT_FDCWD) ? AT_FDCWD : args->dfd;
+	if ((how.resolve & 0x04) != 0)
+		return (linux_openat2_nosymlinks(td, dfd, args->filename,
+		    how.flags, extra, how.mode));
 	return (linux_common_open_extra(td, dfd, args->filename, how.flags,
 	    extra, how.mode, UIO_USERSPACE));
 }

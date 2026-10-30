@@ -1163,6 +1163,15 @@ linux_landlock_check(struct thread *td)
 	case LINUX_SYS_linux_openat:
 		error = linux_landlock_open(td, ll, D(0), P(1), a[2]);
 		break;
+	case LINUX_SYS_linux_openat2: {
+		uint64_t howflags;
+
+		if (copyin((void *)(uintptr_t)a[2], &howflags,
+		    sizeof(howflags)) == 0)
+			error = linux_landlock_open(td, ll, D(0), P(1),
+			    howflags);
+		break;
+	}
 	case LINUX_SYS_linux_creat:
 		error = linux_landlock_open(td, ll, AT_FDCWD, P(0),
 		    LINUX_O_WRONLY | LINUX_O_CREAT);

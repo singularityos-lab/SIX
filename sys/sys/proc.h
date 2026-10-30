@@ -911,7 +911,7 @@ struct proc {
 						   list */
 #define	P_TREE_REAPER		0x00000004	/* Reaper of subtree */
 #define	P_TREE_GRPEXITED	0x00000008	/* exit1() done with job ctl */
-#define	P_TREE_SIX_ORPHAN	0x00000010	/* Reaped for the native init */
+#define	P_TREE_SIX_INIT_CHILD	0x00000010	/* Spawned by init itself */
 
 /*
  * These were process status values (p_stat), now they are only used in

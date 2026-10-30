@@ -943,6 +943,41 @@ create_nexthop_from_attrs(struct nl_parsed_route *attrs,
 	return (nh);
 }
 
+/*
+ * Linux clients describe a default route with a zero prefix length and no
+ * RTA_DST, so supply the all-zero destination they imply.
+ */
+static int
+default_route_dst(struct nl_parsed_route *attrs, struct nl_pstate *npt)
+{
+	struct sockaddr *sa;
+	size_t len;
+
+	if (attrs->rta_dst != NULL || attrs->rtm_dst_len != 0)
+		return (0);
+	switch (attrs->rtm_family) {
+#ifdef INET
+	case AF_INET:
+		len = sizeof(struct sockaddr_in);
+		break;
+#endif
+#ifdef INET6
+	case AF_INET6:
+		len = sizeof(struct sockaddr_in6);
+		break;
+#endif
+	default:
+		return (0);
+	}
+	sa = npt_alloc_sockaddr(npt, len);
+	if (sa == NULL)
+		return (ENOBUFS);
+	sa->sa_len = len;
+	sa->sa_family = attrs->rtm_family;
+	attrs->rta_dst = sa;
+	return (0);
+}
+
 static int
 rtnl_handle_newroute(struct nlmsghdr *hdr, struct nlpcb *nlp,
     struct nl_pstate *npt)
@@ -1012,41 +1047,6 @@ path_match_func(const struct rtentry *rt, const struct nhop_object *nh, void *_d
 		return (0);
 
 	return (1);
-}
-
-/*
- * Linux clients describe a default route with a zero prefix length and no
- * RTA_DST, so supply the all-zero destination they imply.
- */
-static int
-default_route_dst(struct nl_parsed_route *attrs, struct nl_pstate *npt)
-{
-	struct sockaddr *sa;
-	size_t len;
-
-	if (attrs->rta_dst != NULL || attrs->rtm_dst_len != 0)
-		return (0);
-	switch (attrs->rtm_family) {
-#ifdef INET
-	case AF_INET:
-		len = sizeof(struct sockaddr_in);
-		break;
-#endif
-#ifdef INET6
-	case AF_INET6:
-		len = sizeof(struct sockaddr_in6);
-		break;
-#endif
-	default:
-		return (0);
-	}
-	sa = npt_alloc_sockaddr(npt, len);
-	if (sa == NULL)
-		return (ENOBUFS);
-	sa->sa_len = len;
-	sa->sa_family = attrs->rtm_family;
-	attrs->rta_dst = sa;
-	return (0);
 }
 
 static int

@@ -267,6 +267,17 @@ linux_ns_gid(uint32_t outer)
 	return (linux_ns_to_inner(ns->ln_gid, ns->ln_ngid, outer));
 }
 
+uint32_t
+linux_ns_id(struct proc *p)
+{
+	struct linux_ns *ns;
+
+	ns = linux_ns_of(p);
+	if (ns == NULL)
+		return (4026531835u);
+	return (4026531835u + (uint32_t)(((uintptr_t)ns >> 4) & 0xfffffff));
+}
+
 void
 linux_ns_map_show(struct proc *p, struct sbuf *sb, bool gid)
 {

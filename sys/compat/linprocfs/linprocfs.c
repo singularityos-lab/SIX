@@ -2144,6 +2144,14 @@ linprocfs_do_setgroups(PFS_FILL_ARGS)
 }
 
 static int
+linprocfs_donslink(PFS_FILL_ARGS)
+{
+
+	sbuf_printf(sb, "%s:[%u]", pn->pn_name, linux_ns_id(p));
+	return (0);
+}
+
+static int
 linprocfs_dooverflowid(PFS_FILL_ARGS)
 {
 
@@ -2460,6 +2468,7 @@ linprocfs_domqueue_queues_max(PFS_FILL_ARGS)
 static int
 linprocfs_init(PFS_INIT_ARGS)
 {
+	struct pfs_node *nsdir;
 	struct pfs_node *dir, *fs, *root, *sys;
 
 	root = pi->pi_root;
@@ -2548,6 +2557,23 @@ linprocfs_init(PFS_INIT_ARGS)
 	    procfs_attr_rw, &procfs_candebug, NULL, PFS_RDWR);
 	pfs_create_file(dir, NULL, "setgroups", &linprocfs_do_setgroups,
 	    procfs_attr_rw, &procfs_candebug, NULL, PFS_RDWR);
+
+	/* /proc/<pid>/ns/... */
+	pfs_create_dir(dir, &nsdir, "ns", NULL, NULL, NULL, 0);
+	pfs_create_link(nsdir, NULL, "cgroup", &linprocfs_donslink, NULL, NULL,
+	    NULL, 0);
+	pfs_create_link(nsdir, NULL, "ipc", &linprocfs_donslink, NULL, NULL,
+	    NULL, 0);
+	pfs_create_link(nsdir, NULL, "mnt", &linprocfs_donslink, NULL, NULL,
+	    NULL, 0);
+	pfs_create_link(nsdir, NULL, "net", &linprocfs_donslink, NULL, NULL,
+	    NULL, 0);
+	pfs_create_link(nsdir, NULL, "pid", &linprocfs_donslink, NULL, NULL,
+	    NULL, 0);
+	pfs_create_link(nsdir, NULL, "user", &linprocfs_donslink, NULL, NULL,
+	    NULL, 0);
+	pfs_create_link(nsdir, NULL, "uts", &linprocfs_donslink, NULL, NULL,
+	    NULL, 0);
 
 	/* /proc/<pid>/task/... */
 	pfs_create_dir(dir, &dir, "task", linprocfs_dotaskattr, NULL, NULL, 0);

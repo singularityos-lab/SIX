@@ -90,6 +90,7 @@ bool	linux_ns_active(struct thread *);
 int	linux_ns_mount(struct thread *, const char *, const char *, const char *,
 	    const char *, uint32_t);
 int	linux_ns_umount(struct thread *, const char *, int);
+uint32_t linux_ns_id(struct proc *);
 uint32_t linux_ns_uid(uint32_t);
 uint32_t linux_ns_gid(uint32_t);
 void	linux_ns_map_show(struct proc *, struct sbuf *, bool);

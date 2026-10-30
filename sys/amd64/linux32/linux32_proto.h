@@ -1738,7 +1738,11 @@ struct linux_process_mrelease_args {
 	syscallarg_t dummy;
 };
 struct linux_futex_waitv_args {
-	syscallarg_t dummy;
+	char waiters_l_[PADL_(void *)]; void * waiters; char waiters_r_[PADR_(void *)];
+	char nr_futexes_l_[PADL_(l_uint)]; l_uint nr_futexes; char nr_futexes_r_[PADR_(l_uint)];
+	char flags_l_[PADL_(l_uint)]; l_uint flags; char flags_r_[PADR_(l_uint)];
+	char timeout_l_[PADL_(struct l_timespec64 *)]; struct l_timespec64 * timeout; char timeout_r_[PADR_(struct l_timespec64 *)];
+	char clockid_l_[PADL_(l_int)]; l_int clockid; char clockid_r_[PADR_(l_int)];
 };
 struct linux_set_mempolicy_home_node_args {
 	syscallarg_t dummy;

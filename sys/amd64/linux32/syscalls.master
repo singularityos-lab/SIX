@@ -2627,7 +2627,13 @@
 	}
 ; Linux 5.16:
 449	AUE_NULL		STD {
-		int linux_futex_waitv(void);
+		int linux_futex_waitv(
+		    void *waiters,
+		    l_uint nr_futexes,
+		    l_uint flags,
+		    struct l_timespec64 *timeout,
+		    l_int clockid
+		);
 	}
 ; Linux 5.17:
 450	AUE_NULL		STD {

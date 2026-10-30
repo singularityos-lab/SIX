@@ -570,6 +570,74 @@ umtxq_count_pi(struct umtx_key *key, struct umtx_q **first)
 	return (0);
 }
 
+static int umtx_abs_timeout_getsbt(struct umtx_abs_timeout *, sbintime_t *,
+    int *);
+
+static void
+umtxq_wake_one(struct umtx_q *uq)
+{
+	struct umtx_waitv *uw;
+
+	uw = uq->uq_waitv;
+	if (uw == NULL) {
+		wakeup_one(uq);
+		return;
+	}
+	mtx_lock(&uw->uw_lock);
+	if (uw->uw_woken == -1)
+		uw->uw_woken = uq->uq_waitv_index;
+	wakeup(uw);
+	mtx_unlock(&uw->uw_lock);
+}
+
+void
+umtxq_waitv_init(struct umtx_waitv *uw)
+{
+
+	bzero(uw, sizeof(*uw));
+	mtx_init(&uw->uw_lock, "umtxv", NULL, MTX_DEF);
+	uw->uw_woken = -1;
+}
+
+void
+umtxq_waitv_destroy(struct umtx_waitv *uw)
+{
+
+	mtx_destroy(&uw->uw_lock);
+}
+
+int
+umtxq_waitv_sleep(struct umtx_waitv *uw, const char *wmesg,
+    struct umtx_abs_timeout *timo)
+{
+	sbintime_t sbt = 0;
+	int error = 0, flags = 0;
+
+	mtx_lock(&uw->uw_lock);
+	while (uw->uw_woken == -1) {
+		if (timo != NULL) {
+			if (timo->is_abs_real)
+				curthread->td_rtcgen =
+				    atomic_load_acq_int(&rtc_generation);
+			error = umtx_abs_timeout_getsbt(timo, &sbt, &flags);
+			if (error != 0)
+				break;
+		}
+		error = msleep_sbt(uw, &uw->uw_lock, PCATCH, wmesg, sbt, 0,
+		    flags);
+		if (error == EINTR || error == ERESTART)
+			break;
+		if (error == EWOULDBLOCK && (flags & C_ABSOLUTE) != 0) {
+			error = ETIMEDOUT;
+			break;
+		}
+		error = 0;
+	}
+	mtx_unlock(&uw->uw_lock);
+	curthread->td_rtcgen = 0;
+	return (error);
+}
+
 /*
  * Wake up threads waiting on an userland object by a bit mask.
  */
@@ -589,7 +657,7 @@ umtxq_signal_mask(struct umtx_key *key, int n_wake, u_int bitset)
 		if ((uq->uq_bitset & bitset) == 0)
 			continue;
 		umtxq_remove_queue(uq, UMTX_SHARED_QUEUE);
-		wakeup_one(uq);
+		umtxq_wake_one(uq);
 		if (++ret >= n_wake)
 			break;
 	}
@@ -657,7 +725,7 @@ umtxq_requeue(struct umtx_key *key, int n_wake, struct umtx_key *key2,
 	TAILQ_FOREACH_SAFE(uq, &uh->head, uq_link, uq_temp) {
 		if (++ret <= n_wake) {
 			umtxq_remove(uq);
-			wakeup_one(uq);
+			umtxq_wake_one(uq);
 		} else {
 			umtxq_remove(uq);
 			uq->uq_key = *key2;

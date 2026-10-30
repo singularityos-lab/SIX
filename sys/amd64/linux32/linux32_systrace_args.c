@@ -3327,7 +3327,13 @@ systrace_args(int sysnum, void *params, uint64_t *uarg, int *n_args)
 	}
 	/* linux_futex_waitv */
 	case 449: {
-		*n_args = 0;
+		struct linux_futex_waitv_args *p = params;
+		uarg[a++] = (intptr_t)p->waiters; /* void * */
+		iarg[a++] = p->nr_futexes; /* l_uint */
+		iarg[a++] = p->flags; /* l_uint */
+		uarg[a++] = (intptr_t)p->timeout; /* struct l_timespec64 * */
+		iarg[a++] = p->clockid; /* l_int */
+		*n_args = 5;
 		break;
 	}
 	/* linux_set_mempolicy_home_node */
@@ -8762,6 +8768,25 @@ systrace_entry_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 		break;
 	/* linux_futex_waitv */
 	case 449:
+		switch (ndx) {
+		case 0:
+			p = "userland void *";
+			break;
+		case 1:
+			p = "l_uint";
+			break;
+		case 2:
+			p = "l_uint";
+			break;
+		case 3:
+			p = "userland struct l_timespec64 *";
+			break;
+		case 4:
+			p = "l_int";
+			break;
+		default:
+			break;
+		};
 		break;
 	/* linux_set_mempolicy_home_node */
 	case 450:
@@ -10612,6 +10637,9 @@ systrace_return_setargdesc(int sysnum, int ndx, char *desc, size_t descsz)
 	case 448:
 	/* linux_futex_waitv */
 	case 449:
+		if (ndx == 0 || ndx == 1)
+			p = "int";
+		break;
 	/* linux_set_mempolicy_home_node */
 	case 450:
 	/* linux_cachestat */

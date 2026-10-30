@@ -148,6 +148,16 @@ struct umtx_q {
 
 	/* The queue we on */
 	struct umtxq_queue	*uq_cur_queue;
+
+	/* Shared wait state when waiting on several keys. */
+	struct umtx_waitv	*uq_waitv;
+	int			uq_waitv_index;
+};
+
+/* State shared by the queue entries of a multiple futex wait. */
+struct umtx_waitv {
+	struct mtx		uw_lock;
+	int			uw_woken;
 };
 
 TAILQ_HEAD(umtxq_head, umtx_q);
@@ -214,6 +224,10 @@ void umtxq_insert_queue(struct umtx_q *, int);
 void umtxq_remove_queue(struct umtx_q *, int);
 int umtxq_requeue(struct umtx_key *, int, struct umtx_key *, int);
 int umtxq_signal_mask(struct umtx_key *, int, u_int);
+void umtxq_waitv_init(struct umtx_waitv *);
+void umtxq_waitv_destroy(struct umtx_waitv *);
+int umtxq_waitv_sleep(struct umtx_waitv *, const char *,
+    struct umtx_abs_timeout *);
 int umtxq_sleep(struct umtx_q *, const char *,
     struct umtx_abs_timeout *);
 int umtxq_sleep_pi(struct umtx_q *, struct umtx_pi *, uint32_t,

@@ -4094,6 +4094,15 @@ vn_fullpath_any(struct vnode *vp, struct vnode *rdir, char *buf, char **retbuf,
 
 	vref(vp);
 	addend = 0;
+	if (vp->v_type != VDIR && (vp->v_vflag & VV_ROOT) != 0 &&
+	    vp->v_mount != NULL && vp->v_mount->mnt_vnodecovered != NULL) {
+		struct vnode *covered;
+
+		covered = vp->v_mount->mnt_vnodecovered;
+		vref(covered);
+		vrele(vp);
+		vp = covered;
+	}
 	if (vp->v_type != VDIR) {
 		*buflen -= 1;
 		buf[*buflen] = '\0';

@@ -539,6 +539,14 @@ linsysfs_init(PFS_INIT_ARGS)
 	 * linsysfs_run_bus, which may or may not be true.
 	 */
 	dev = devclass_get_device(devclass, 0);
+	{
+		struct pfs_node *node, *device, *minors;
+
+		pfs_create_dir(chardev, &node, "226:128", NULL, NULL, NULL, 0);
+		pfs_create_dir(node, &device, "device", NULL, NULL, NULL, 0);
+		pfs_create_dir(device, &minors, "drm", NULL, NULL, NULL, 0);
+		pfs_create_dir(minors, NULL, "renderD128", NULL, NULL, NULL, 0);
+	}
 	linsysfs_run_bus(dev, pci, scsi, chardev, drm, "/pci0000:00", "0000");
 
 	/* /sys/devices/system */

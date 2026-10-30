@@ -1210,6 +1210,9 @@ uipc_sosend_stream_or_seqpacket(struct socket *so, struct sockaddr *addr,
 	nonblock = (so->so_state & SS_NBIO) ||
 	    (flags & (MSG_DONTWAIT | MSG_NBIO));
 	eor = flags & MSG_EOR;
+	/* On Linux every send on a sequenced socket ends a record. */
+	if (so->so_type == SOCK_SEQPACKET && SV_CURPROC_ABI() == SV_ABI_LINUX)
+		eor = MSG_EOR;
 
 	mc = MCHAIN_INITIALIZER(&mc);
 	cmc = MCHAIN_INITIALIZER(&cmc);

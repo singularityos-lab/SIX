@@ -773,6 +773,11 @@ vm_fault_trap(vm_map_t map, vm_offset_t vaddr, vm_prot_t fault_type,
 		ktrfaultend(result);
 #endif
 	if (result != KERN_SUCCESS && signo != NULL) {
+		if (map != kernel_map && (result == KERN_FAILURE ||
+		    result == KERN_INVALID_ADDRESS))
+			printf("SIX_FAULT rv=%d va=%#lx type=%#x flags=%#x "
+			    "free=%u\n", result, (u_long)vaddr, fault_type,
+			    fault_flags, vm_free_count());
 		switch (result) {
 		case KERN_FAILURE:
 		case KERN_INVALID_ADDRESS:

@@ -11,6 +11,7 @@ SRCS+=	g_label_msdosfs.c
 SRCS+=	g_label_ntfs.c
 SRCS+=	g_label_ufs.c
 SRCS+=	g_label_swaplinux.c
+SRCS+=	g_label_f2fs.c
 SRCS+=	opt_geom.h
 SRCS+=	vnode_if.h
 

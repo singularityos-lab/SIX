@@ -105,6 +105,7 @@ const struct g_label_desc *g_labels[] = {
 	&g_label_disk_ident,
 	&g_label_flashmap,
 	&g_label_swaplinux,
+	&g_label_f2fs,
 #endif
 	&g_label_generic,
 	NULL

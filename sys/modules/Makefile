@@ -354,6 +354,12 @@ SUBDIR=	\
 	rtsx \
 	${_rtw88} \
 	${_rtw89} \
+	${_athk_common} \
+	${_ath10k} \
+	${_ath11k} \
+	${_ath12k} \
+	${_mt76} \
+	${_brcm80211} \
 	rtwn \
 	rtwn_pci \
 	${_rtwn_usb} \
@@ -554,6 +560,12 @@ SUBDIR+=	linux_common
     ${MACHINE_CPUARCH} == "i386" || ${MACHINE_CPUARCH} == "riscv"
 _iwlwifi=	iwlwifi
 _rtw88=		rtw88
+_athk_common=	athk_common
+_ath10k=	ath10k
+_ath11k=	ath11k
+_ath12k=	ath12k
+_mt76=		mt76
+_brcm80211=	brcm80211
 # rtw89 currently cannot be compiled without ACPI (seems also broken in Linux).
 .if ${KERN_OPTS:MDEV_ACPI}
 _rtw89=		rtw89

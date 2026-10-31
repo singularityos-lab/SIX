@@ -186,9 +186,24 @@ f2fs_vfs_mount(struct mount *mp)
 	if (mp->mnt_flag & MNT_UPDATE) {
 		struct f2fs_mount *fm = VFSTOF2FS(mp);
 
-		if (!vfs_flagopt(mp->mnt_optnew, "ro", NULL, 0) && !fm->fm_rw)
-			return (EOPNOTSUPP);
-		return (0);
+		if (vfs_flagopt(mp->mnt_optnew, "ro", NULL, 0) || fm->fm_rw)
+			return (0);
+		g_topology_lock();
+		error = g_access(fm->fm_cp, 0, 1, 0);
+		g_topology_unlock();
+		if (error != 0)
+			return (error);
+		sx_xlock(&fm->fm_lock);
+		error = f2fs_wr_mount(&fm->fm_sb, f2fs_devwrite, f2fs_devflush);
+		if (error == 0)
+			fm->fm_rw = 1;
+		sx_xunlock(&fm->fm_lock);
+		if (error != 0) {
+			g_topology_lock();
+			g_access(fm->fm_cp, 0, -1, 0);
+			g_topology_unlock();
+		}
+		return (error);
 	}
 	rw = !(mp->mnt_flag & MNT_RDONLY) &&
 	    !vfs_flagopt(mp->mnt_optnew, "ro", NULL, 0);
@@ -231,6 +246,7 @@ f2fs_vfs_unmount(struct mount *mp, int mntflags)
 	if ((error = vflush(mp, 0, flags, curthread)) != 0)
 		return (error);
 	sx_xlock(&fm->fm_lock);
+	error = 0;
 	if (fm->fm_rw) {
 		error = f2fs_checkpoint(&fm->fm_sb);
 		if (error == 0)

@@ -70,6 +70,7 @@ struct unionfs_mount {
 struct unionfs_node_status {
 	LIST_ENTRY(unionfs_node_status) uns_list;	/* Status list */
 	pid_t		uns_pid;		/* current process id */
+	int		uns_users;	/* opens and closes using it */
 	int		uns_node_flag;		/* uns flag */
 	int		uns_lower_opencnt;	/* open count of lower */
 	int		uns_upper_opencnt;	/* open count of upper */

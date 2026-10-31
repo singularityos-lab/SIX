@@ -708,6 +708,12 @@ unionfs_open(struct vop_open_args *ap)
 	uvp = unp->un_uppervp;
 	lvp = unp->un_lowervp;
 	unionfs_get_node_status(unp, td, &unsp);
+	/*
+	 * The vnode lock is given up while the open is forwarded, and a thread
+	 * of this process finishing its own open or close must not free the
+	 * status this one goes back to.
+	 */
+	unsp->uns_users++;
 
 	if (unsp->uns_lower_opencnt > 0 || unsp->uns_upper_opencnt > 0) {
 		/* vnode is already opend. */
@@ -758,8 +764,10 @@ unionfs_open(struct vop_open_args *ap)
 		unp = unionfs_unlock_lvp(vp, lvp, lkflags);
 		if (unp == NULL && error == 0)
 			error = ENOENT;
-	} else if (unionfs_forward_vop_finish(vp, targetvp, lkflags))
+	} else if (unionfs_forward_vop_finish(vp, targetvp, lkflags)) {
+		unp = NULL;
 		error = error ? error : ENOENT;
+	}
 
 	if (error != 0)
 		goto unionfs_open_abort;
@@ -798,8 +806,11 @@ unionfs_open(struct vop_open_args *ap)
 
 unionfs_open_abort:
 
-	if (error != 0 && unp != NULL)
-		unionfs_tryrem_node_status(unp, unsp);
+	if (unp != NULL) {
+		unsp->uns_users--;
+		if (error != 0)
+			unionfs_tryrem_node_status(unp, unsp);
+	}
 
 unionfs_open_cleanup:
 	unionfs_downgrade_lock(vp, lkstatus);
@@ -847,6 +858,8 @@ unionfs_close(struct vop_close_args *ap)
 	lvp = unp->un_lowervp;
 	uvp = unp->un_uppervp;
 	unsp = (td != NULL) ? unionfs_find_node_status(unp, td) : NULL;
+	if (unsp != NULL)
+		unsp->uns_users++;
 
 	if (unsp == NULL ||
 	    (unsp->uns_lower_opencnt <= 0 && unsp->uns_upper_opencnt <= 0)) {
@@ -869,10 +882,6 @@ unionfs_close(struct vop_close_args *ap)
 	 * Fall back to the vnode that exists.
 	 */
 	if (ovp == NULLVP) {
-		printf("unionfs_close: pid %d no vnode for status (%d,%d)\n",
-		    td != NULL ? td->td_proc->p_pid : -1,
-		    unsp != NULL ? unsp->uns_upper_opencnt : -1,
-		    unsp != NULL ? unsp->uns_lower_opencnt : -1);
 		ovp = uvp != NULLVP ? uvp : lvp;
 		if (ovp == NULLVP)
 			goto unionfs_close_abort;
@@ -895,8 +904,10 @@ unionfs_close(struct vop_close_args *ap)
 		unp = unionfs_unlock_lvp(vp, lvp, lkflags);
 		if (unp == NULL && error == 0)
 			error = ENOENT;
-	} else if (unionfs_forward_vop_finish(vp, ovp, lkflags))
+	} else if (unionfs_forward_vop_finish(vp, ovp, lkflags)) {
+		unp = NULL;
 		error = error ? error : ENOENT;
+	}
 
 	if (error != 0)
 		goto unionfs_close_abort;
@@ -928,8 +939,10 @@ unionfs_close(struct vop_close_args *ap)
 		unsp->uns_lower_opencnt--;
 
 unionfs_close_abort:
-	if (unp != NULL && unsp != NULL)
+	if (unp != NULL && unsp != NULL) {
+		unsp->uns_users--;
 		unionfs_tryrem_node_status(unp, unsp);
+	}
 
 unionfs_close_cleanup:
 	unionfs_downgrade_lock(vp, lkstatus);

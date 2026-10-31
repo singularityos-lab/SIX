@@ -653,7 +653,8 @@ unionfs_tryrem_node_status(struct unionfs_node *unp,
 	KASSERT(NULL != unsp, ("%s: NULL status", __func__));
 	ASSERT_VOP_ELOCKED(UNIONFSTOV(unp), __func__);
 
-	if (0 < unsp->uns_lower_opencnt || 0 < unsp->uns_upper_opencnt)
+	if (0 < unsp->uns_lower_opencnt || 0 < unsp->uns_upper_opencnt ||
+	    0 < unsp->uns_users)
 		return;
 
 	LIST_REMOVE(unsp, uns_list);

@@ -591,7 +591,14 @@ wtap_transmit(struct ieee80211com *ic, struct mbuf *m)
 	    (struct ieee80211_node *) m->m_pkthdr.rcvif;
 	struct ieee80211vap *vap = ni->ni_vap;
 	struct wtap_vap *avp = WTAP_VAP(vap);
+	struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
 
+	if (IEEE80211_IS_PROTECTED(wh) &&
+	    ieee80211_crypto_encap(ni, m) == NULL) {
+		ieee80211_free_node(ni);
+		m_freem(m);
+		return (ENOBUFS);
+	}
 	if(ni == NULL){
 		printf("m->m_pkthdr.rcvif is NULL we can't radiotap_tx\n");
 	}else{

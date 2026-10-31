@@ -863,6 +863,21 @@ unionfs_close(struct vop_close_args *ap)
 	else
 		ovp = lvp;
 
+	/*
+	 * The status of this process can name the upper vnode of a node that
+	 * has none, when it was recorded for an earlier layout of the node.
+	 * Fall back to the vnode that exists.
+	 */
+	if (ovp == NULLVP) {
+		printf("unionfs_close: pid %d no vnode for status (%d,%d)\n",
+		    td != NULL ? td->td_proc->p_pid : -1,
+		    unsp != NULL ? unsp->uns_upper_opencnt : -1,
+		    unsp != NULL ? unsp->uns_lower_opencnt : -1);
+		ovp = uvp != NULLVP ? uvp : lvp;
+		if (ovp == NULLVP)
+			goto unionfs_close_abort;
+	}
+
 	if (ovp == lvp && uvp != NULLVP) {
 		lock_lvp = true;
 		unp = NULL;

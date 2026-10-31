@@ -364,6 +364,7 @@ struct l_statx {
  */
 #define	IFP_IS_ETH(ifp)		(if_gettype(ifp) == IFT_ETHER)
 #define	IFP_IS_LOOP(ifp)	(if_gettype(ifp) == IFT_LOOP)
+#define	IFP_IS_WLAN(ifp)	(strncmp(if_name(__DECONST(struct ifnet *, ifp)), "wlan", 4) == 0)
 
 struct ifnet;
 

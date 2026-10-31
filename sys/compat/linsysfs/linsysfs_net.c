@@ -253,6 +253,9 @@ linsysfs_net_addif(if_t ifp, void *arg)
 		    NULL, NULL, NULL, PFS_RD);
 		pfs_create_file(nic, NULL, "type", &linsysfs_if_type, NULL,
 		    NULL, NULL, PFS_RD);
+		if (IFP_IS_WLAN(ifp))
+			pfs_create_dir(nic, NULL, "wireless", NULL, NULL, NULL,
+			    0);
 	}
 	/*
 	 * There is a small window between registering the if_arrival

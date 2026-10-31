@@ -305,7 +305,7 @@ ifname_bsd_to_linux_ifp_cb(if_t ifp, void *arg)
 
 	if (ifp == cbs->ifp)
 		return (snprintf(cbs->lxname, cbs->len, "eth%d", cbs->ethno));
-	if (IFP_IS_ETH(ifp))
+	if (IFP_IS_ETH(ifp) && !IFP_IS_WLAN(ifp))
 		cbs->ethno++;
 	return (0);
 }
@@ -366,11 +366,12 @@ ifname_linux_to_ifp_cb(if_t ifp, void *arg)
 	 */
 	if (strncmp(if_name(ifp), cbs->lxname, LINUX_IFNAMSIZ) == 0)
 		goto out;
-	if (cbs->is_eth && IFP_IS_ETH(ifp) && cbs->unit == cbs->ethno)
+	if (cbs->is_eth && IFP_IS_ETH(ifp) && !IFP_IS_WLAN(ifp) &&
+	    cbs->unit == cbs->ethno)
 		goto out;
 	if (cbs->is_lo && IFP_IS_LOOP(ifp))
 		goto out;
-	if (IFP_IS_ETH(ifp))
+	if (IFP_IS_ETH(ifp) && !IFP_IS_WLAN(ifp))
 		cbs->ethno++;
 	return (0);
 
@@ -883,5 +884,5 @@ bool
 linux_use_real_ifname(const struct ifnet *ifp)
 {
 
-	return (use_real_ifnames);
+	return (use_real_ifnames || IFP_IS_WLAN(ifp));
 }

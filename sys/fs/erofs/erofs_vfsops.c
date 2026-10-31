@@ -98,7 +98,6 @@ erofs_mountfs(struct vnode *devvp, struct mount *mp)
 	mp->mnt_data = em;
 	mp->mnt_stat.f_fsid.val[0] = dev2udev(dev);
 	mp->mnt_stat.f_fsid.val[1] = mp->mnt_vfc->vfc_typenum;
-	mp->mnt_maxsymlinklen = MAXPATHLEN;
 	MNT_ILOCK(mp);
 	mp->mnt_flag |= MNT_LOCAL | MNT_RDONLY;
 	mp->mnt_kern_flag |= MNTK_LOOKUP_SHARED | MNTK_EXTENDED_SHARED;

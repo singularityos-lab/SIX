@@ -7,7 +7,6 @@ include		GENERIC
 
 ident		SIX-DEV
 
-options		KASAN
 options		SIX
 device		sixdrm
 device		hms

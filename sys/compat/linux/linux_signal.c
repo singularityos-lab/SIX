@@ -756,6 +756,15 @@ siginfo_to_lsiginfo(const siginfo_t *si, l_siginfo_t *lsi, l_int sig)
 			lsi->lsi_addr = PTROUT(si->si_addr);
 			break;
 
+		case LINUX_SIGSYS:
+			if (si->si_code == LINUX_SYS_SECCOMP) {
+				lsi->lsi_errno = si->si_errno;
+				lsi->lsi_call_addr = PTROUT(si->si_addr);
+				lsi->lsi_syscall = si->si_trapno;
+				lsi->lsi_arch = LINUX_SECCOMP_ARCH;
+				break;
+			}
+			/* FALLTHROUGH */
 		default:
 			lsi->lsi_pid = si->si_pid;
 			lsi->lsi_uid = si->si_uid;

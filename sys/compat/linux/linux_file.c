@@ -1327,6 +1327,8 @@ linux_pread(struct thread *td, struct linux_pread_args *uap)
 	if (error == 0) {
 		/* This seems to violate POSIX but Linux does it. */
 		error = fgetvp(td, uap->fd, &cap_pread_rights, &vp);
+		if (error == EINVAL)
+			return (0);
 		if (error != 0)
 			return (error);
 		if (vp->v_type == VDIR)

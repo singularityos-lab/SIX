@@ -182,11 +182,14 @@ linprocfs_domeminfo(PFS_FILL_ARGS)
 	sbuf_printf(sb,
 	    "MemTotal: %9lu kB\n"
 	    "MemFree:  %9lu kB\n"
+	    "MemAvailable: %9lu kB\n"
 	    "Buffers:  %9lu kB\n"
 	    "Cached:   %9lu kB\n"
 	    "SwapTotal:%9llu kB\n"
 	    "SwapFree: %9llu kB\n",
-	    B2K(memtotal), B2K(memfree), B2K(buffers),
+	    B2K(memtotal), B2K(memfree),
+	    B2K(memfree + (unsigned long)vm_inactive_count() * PAGE_SIZE +
+	    (unsigned long)vm_laundry_count() * PAGE_SIZE), B2K(buffers),
 	    B2K(cached), B2K(swaptotal), B2K(swapfree));
 
 	return (0);

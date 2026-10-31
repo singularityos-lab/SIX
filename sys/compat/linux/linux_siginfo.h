@@ -149,6 +149,13 @@
  * SIGSYS si_codes
  */
 #define	LINUX_SYS_SECCOMP	1	/* seccomp triggered */
+#if defined(__aarch64__)
+#define	LINUX_SECCOMP_ARCH	0xc00000b7U
+#elif defined(COMPAT_LINUX32)
+#define	LINUX_SECCOMP_ARCH	0x40000003U
+#else
+#define	LINUX_SECCOMP_ARCH	0xc000003eU
+#endif
 #define	LINUX_SYS_USER_DISPATCH	2	/* syscall user dispatch triggered */
 
 /*
@@ -196,6 +203,12 @@ union __sifields {
 	} _sigfault;
 
 	struct {
+		l_uintptr_t	_call_addr;	/* Calling instruction. */
+		l_int		_syscall;	/* Trapped syscall number. */
+		l_uint		_arch;		/* AUDIT_ARCH_* of the syscall. */
+	} _sigsys;
+
+	struct {
 		l_long		_band;	/* POLL_IN,POLL_OUT,POLL_MSG */
 		l_int		_fd;
 	} _sigpoll;
@@ -227,6 +240,9 @@ _Static_assert(sizeof(l_siginfo_t) == LINUX_SI_MAX_SIZE, "l_siginfo_t size");
 #define	lsi_int		_sifields._rt._sigval.sival_int
 #define	lsi_ptr		_sifields._rt._sigval.sival_ptr
 #define	lsi_addr	_sifields._sigfault._addr
+#define	lsi_call_addr	_sifields._sigsys._call_addr
+#define	lsi_syscall	_sifields._sigsys._syscall
+#define	lsi_arch	_sifields._sigsys._arch
 #define	lsi_band	_sifields._sigpoll._band
 #define	lsi_fd		_sifields._sigpoll._fd
 

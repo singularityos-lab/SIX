@@ -2647,14 +2647,6 @@ struct linux_seccomp_filter {
 #define	LINUX_SECCOMP_MAX_INSNS	4096
 #define	LINUX_SECCOMP_MEMWORDS	16
 
-#if defined(__aarch64__)
-#define	LINUX_SECCOMP_ARCH	0xc00000b7U
-#elif defined(COMPAT_LINUX32)
-#define	LINUX_SECCOMP_ARCH	0x40000003U
-#else
-#define	LINUX_SECCOMP_ARCH	0xc000003eU
-#endif
-
 static bool
 linux_seccomp_valid(const struct bpf_insn *insns, u_int len)
 {
@@ -2877,9 +2869,11 @@ linux_seccomp_check(struct thread *td)
 		ksiginfo_init_trap(&ksi);
 		ksi.ksi_signo = SIGSYS;
 		ksi.ksi_code = LINUX_SYS_SECCOMP;
+		ksi.ksi_errno = result & LINUX_SECCOMP_RET_DATA;
 		ksi.ksi_addr = (void *)(uintptr_t)data.ip;
+		ksi.ksi_trapno = sa->code;
 		trapsignal(td, &ksi);
-		return (ENOSYS);
+		return (EJUSTRETURN);
 	case LINUX_SECCOMP_RET_TRACE:
 	case LINUX_SECCOMP_RET_USER_NOTIF:
 		return (ENOSYS);

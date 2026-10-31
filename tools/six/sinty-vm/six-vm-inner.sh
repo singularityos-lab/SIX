@@ -22,6 +22,7 @@ qemu-system-x86_64 -machine q35 -accel kvm -cpu max -smp "${SIX_VM_CPUS:-4}" -m 
   -chardev socket,id=chrtpm,path="$TPMSOCK" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis,tpmdev=tpm0 \
   -serial file:"$R/serial.log" -serial file:"$R/session.log" -monitor none \
   -qmp unix:/work/six/tmp/q-vm.sock,server,nowait \
+  -vnc 127.0.0.1:77 \
   -device qemu-xhci -device usb-tablet \
   -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:2222 -device virtio-net-pci,netdev=n0 \
   -audiodev "${SIX_VM_AUDIO:-none,id=a0}" -device intel-hda -device hda-duplex,audiodev=a0 \

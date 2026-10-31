@@ -65,6 +65,8 @@
 #include <sys/namei.h>
 #include <sys/priv.h>
 #include <sys/proc.h>
+#include <sys/mman.h>
+#include <sys/sysent.h>
 #include <sys/rwlock.h>
 #include <sys/sdt.h>
 #include <sys/stat.h>
@@ -1218,6 +1220,55 @@ finit_open(struct file *fp, struct vnode *vp, int flags)
 }
 
 /*
+ * Linux gives a new open file description, with the requested access mode,
+ * to an open of /proc/self/fd/N.  Software relies on that to derive a
+ * read-only descriptor from a writable memfd.  Returns -1 when the plain
+ * dup semantics of dupfdopen() apply.
+ */
+static int
+openat_linux_reopen(struct thread *td, struct file *fp, int dfd, int flags)
+{
+	struct file *src;
+	struct vnode *vp;
+	int error;
+
+	if (SV_CURPROC_ABI() != SV_ABI_LINUX || (flags & O_TRUNC) != 0)
+		return (-1);
+	if (fget(td, dfd, &cap_no_rights, &src) != 0)
+		return (-1);
+	if ((src->f_flag & (FREAD | FWRITE)) == (flags & (FREAD | FWRITE)) ||
+	    ((flags & (FREAD | FWRITE)) | src->f_flag) != src->f_flag) {
+		fdrop(src, td);
+		return (-1);
+	}
+	switch (src->f_type) {
+	case DTYPE_SHM:
+		finit(fp, flags & FMASK, DTYPE_SHM, shm_hold(src->f_data),
+		    &shm_ops);
+		error = 0;
+		break;
+	case DTYPE_VNODE:
+		vp = src->f_vnode;
+		vref(vp);
+		vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
+		error = vn_open_vnode(vp, flags, td->td_ucred, td, fp);
+		if (error != 0) {
+			vput(vp);
+			break;
+		}
+		fp->f_vnode = vp;
+		finit_open(fp, vp, flags);
+		VOP_UNLOCK(vp);
+		break;
+	default:
+		error = -1;
+		break;
+	}
+	fdrop(src, td);
+	return (error);
+}
+
+/*
  * If fpp != NULL, opened file is not installed into the file
  * descriptor table, instead it is returned in *fpp.  This is
  * incompatible with fdopen(), in which case we return EINVAL.
@@ -1287,6 +1338,18 @@ openatfp(struct thread *td, int dirfd, const char *path,
 		    (error == ENODEV || error == ENXIO) &&
 		    td->td_dupfd >= 0) {
 			MPASS(fpp == NULL);
+			if (error == ENODEV) {
+				int rerror;
+
+				rerror = openat_linux_reopen(td, fp,
+				    td->td_dupfd, flags);
+				if (rerror >= 0) {
+					error = rerror;
+					if (error == 0)
+						goto success;
+					goto bad;
+				}
+			}
 			error = dupfdopen(td, fdp, td->td_dupfd, flags, error,
 			    &indx);
 			if (error == 0)

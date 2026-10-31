@@ -567,7 +567,6 @@ vm_fault_populate(struct faultstate *fs)
 		return (FAULT_CONTINUE);
 	}
 	if (rv != VM_PAGER_OK) {
-		printf("SIX_FAULT pager rv=%d\n", rv);
 		return (FAULT_FAILURE); /* AKA SIGSEGV */
 	}
 
@@ -776,11 +775,6 @@ vm_fault_trap(vm_map_t map, vm_offset_t vaddr, vm_prot_t fault_type,
 		ktrfaultend(result);
 #endif
 	if (result != KERN_SUCCESS && signo != NULL) {
-		if (map != kernel_map && (result == KERN_FAILURE ||
-		    result == KERN_INVALID_ADDRESS))
-			printf("SIX_FAULT rv=%d va=%#lx type=%#x flags=%#x "
-			    "free=%u\n", result, (u_long)vaddr, fault_type,
-			    fault_flags, vm_free_count());
 		switch (result) {
 		case KERN_FAILURE:
 		case KERN_INVALID_ADDRESS:
@@ -1395,7 +1389,6 @@ vm_fault_allocate(struct faultstate *fs, struct pctrie_iter *pages)
 	if (dset == NULL)
 		dset = curthread->td_domain.dr_policy;
 	if (!vm_pager_can_alloc_page(fs->object, fs->pindex)) {
-		six_mts_report_denial("can_alloc", fs->object, fs->pindex);
 		vm_fault_unlock_and_deallocate(fs);
 		return (FAULT_FAILURE);
 	}
@@ -1409,7 +1402,6 @@ vm_fault_allocate(struct faultstate *fs, struct pctrie_iter *pages)
 	}
 	if (fs->m == NULL) {
 		if (error == EDQUOT) {
-			six_mts_report_denial("insert", fs->object, fs->pindex);
 			vm_fault_unlock_and_deallocate(fs);
 			return (FAULT_FAILURE);
 		}

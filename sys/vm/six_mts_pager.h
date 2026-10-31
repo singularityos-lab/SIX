@@ -108,7 +108,6 @@ void	six_mts_page_inserted(vm_object_t object, vm_page_t m);
 void	six_mts_page_removed(vm_object_t object, vm_page_t m);
 void	six_mts_freespace(vm_object_t object, vm_pindex_t start, vm_size_t size);
 boolean_t six_mts_can_alloc_page(vm_object_t object, vm_pindex_t pindex);
-void	six_mts_report_denial(const char *where, vm_object_t object, vm_pindex_t pindex);
 boolean_t six_mts_page_reserve(vm_object_t object, vm_pindex_t pindex);
 void	six_mts_page_abort(vm_object_t object, vm_pindex_t pindex);
 bool	six_mts_object_compatible(vm_object_t, vm_object_t);

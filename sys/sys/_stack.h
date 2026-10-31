@@ -29,7 +29,7 @@
 #ifndef _SYS__STACK_H_
 #define	_SYS__STACK_H_
 
-#define	STACK_MAX	64
+#define	STACK_MAX	18
 
 struct stack {
 	int		depth;

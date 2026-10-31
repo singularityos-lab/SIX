@@ -199,6 +199,10 @@ mac_veriexec_vfs_mounted(void *arg __unused, struct mount *mp,
 	struct vattr va;
 	int error;
 
+	/* The FUSE server cannot answer until the mount has returned. */
+	if (strcmp(mp->mnt_vfc->vfc_name, "fusefs") == 0)
+		return;
+
 	error = VOP_GETATTR(fsrootvp, &va, td->td_ucred);
 	if (error)
 		return;

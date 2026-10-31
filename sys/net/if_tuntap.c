@@ -52,6 +52,7 @@
 #include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/systm.h>
+#include <sys/sysent.h>
 #include <sys/jail.h>
 #include <sys/mbuf.h>
 #include <sys/module.h>
@@ -581,6 +582,12 @@ tunclone(void *arg, struct ucred *cred, char *name, int namelen,
 
 	tunflags = 0;
 	CURVNET_SET(CRED_TO_VNET(cred));
+	if (strcmp(name, "net/tun") == 0) {
+		if (SV_CURPROC_ABI() != SV_ABI_LINUX)
+			goto out;
+		name = __DECONST(char *, "tun");
+		namelen = 4;
+	}
 	if (tuntap_name2info(name, &u, &tunflags) != 0)
 		goto out;	/* Not recognized */
 

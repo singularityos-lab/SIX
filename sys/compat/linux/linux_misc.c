@@ -1809,12 +1809,15 @@ linux_prctl(struct thread *td, struct linux_prctl_args *args)
 			return (error);
 
 		PROC_LOCK(p);
-		strlcpy(p->p_comm, comm, sizeof(p->p_comm));
+		if (td == FIRST_THREAD_IN_PROC(p))
+			strlcpy(p->p_comm, comm, sizeof(p->p_comm));
+		strlcpy(td->td_name, comm, sizeof(td->td_name));
 		PROC_UNLOCK(p);
 		break;
 	case LINUX_PR_GET_NAME:
 		PROC_LOCK(p);
-		strlcpy(comm, p->p_comm, sizeof(comm));
+		strlcpy(comm, td->td_name[0] != '\0' ? td->td_name : p->p_comm,
+		    sizeof(comm));
 		PROC_UNLOCK(p);
 		error = copyout(comm, (void *)(register_t)args->arg2,
 		    strlen(comm) + 1);

@@ -1131,6 +1131,19 @@ linprocfs_doprocstatm(PFS_FILL_ARGS)
 }
 
 /*
+ * Filler function for proc/pid/comm
+ */
+static int
+linprocfs_doproccomm(PFS_FILL_ARGS)
+{
+
+	PROC_LOCK(p);
+	sbuf_printf(sb, "%s\n", p->p_comm);
+	PROC_UNLOCK(p);
+	return (0);
+}
+
+/*
  * Filler function for proc/pid/status
  */
 static int
@@ -2602,6 +2615,8 @@ linprocfs_init(PFS_INIT_ARGS)
 	    NULL, PFS_RD);
 	pfs_create_file(dir, NULL, "statm", &linprocfs_doprocstatm, NULL, NULL,
 	    NULL, PFS_RD);
+	pfs_create_file(dir, NULL, "comm", &linprocfs_doproccomm,
+	    NULL, NULL, NULL, PFS_RD);
 	pfs_create_file(dir, NULL, "status", &linprocfs_doprocstatus, NULL,
 	    NULL, NULL, PFS_RD);
 	pfs_create_link(dir, NULL, "fd", &linprocfs_dofdescfs, NULL, NULL, NULL,

@@ -1548,6 +1548,9 @@ kvm_vcpu_run(struct thread *td, struct kvm_vcpu *kv)
 		kern_sigprocmask(td, SIG_SETMASK, &old, NULL, 0);
 	if (error == EINTR)
 		kv->run->exit_reason = KVM_EXIT_INTR;
+	else if (error == 0 && kv->run->exit_reason == KVM_EXIT_INTR)
+		printf("kvm: stale exit reason, exit code %d pending %d\n",
+		    vm_exitinfo(kv->vcpu)->exitcode, kv->pending);
 	return (error);
 }
 

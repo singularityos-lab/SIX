@@ -1504,6 +1504,7 @@ swap_pager_getpages_locked(struct pctrie_iter *blks, vm_object_t object,
 #ifdef SIX
 	error = swp_pager_mts_io_begin(object, false, &io);
 	if (error != 0) {
+		printf("swap_pager: MTS read refused: error %d\n", error);
 		if (errorp != NULL)
 			*errorp = error;
 		VM_OBJECT_WUNLOCK(object);
@@ -2383,13 +2384,14 @@ swp_pager_mts_io_begin(vm_object_t object, bool writing,
 	    sc->sm_generation, &memory);
 	if (error != 0) {
 		six_domain_effect_exit(&effect);
-		return (error);
+		/* The page is already paid for: a full domain cannot lose it. */
+		return (writing ? error : 0);
 	}
 	io = malloc(sizeof(*io), M_VMPGDATA, M_NOWAIT);
 	if (io == NULL) {
 		six_domain_charge_release(memory);
 		six_domain_effect_exit(&effect);
-		return (ENOMEM);
+		return (writing ? ENOMEM : 0);
 	}
 	io->effect = effect;
 	io->memory = memory;

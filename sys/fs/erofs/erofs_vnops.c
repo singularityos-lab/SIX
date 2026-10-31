@@ -21,8 +21,6 @@
 #include <sys/unistd.h>
 #include <sys/vnode.h>
 
-#include <fs/fifofs/fifo.h>
-
 #include <vm/vm.h>
 #include <vm/vm_object.h>
 #include <vm/vnode_pager.h>

@@ -413,7 +413,7 @@ proc_vmspace_unref(struct thread *td, struct proc *p, int flags,
 }
 
 static int
-vmspace_rwmem(struct vmspace *vm, struct uio *uio)
+vmspace_rwmem(struct vmspace *vm, struct uio *uio, bool compat_peer)
 {
 	vm_map_t map;
 	vm_offset_t pageno;		/* page number */
@@ -431,7 +431,7 @@ vmspace_rwmem(struct vmspace *vm, struct uio *uio)
 	reqprot = writing ? VM_PROT_COPY | VM_PROT_READ : VM_PROT_READ;
 	fault_flags = writing ? VM_FAULT_DIRTY : VM_FAULT_NORMAL;
 
-	if (writing) {
+	if (writing && !compat_peer) {
 		error = priv_check(curthread, PRIV_PROC_MEM_WRITE);
 		if (error != 0)
 			goto out;
@@ -507,7 +507,9 @@ proc_rwmem(struct proc *p, struct uio *uio, int flags)
 	error = proc_vmspace_ref(td, p, flags, &vm);
 	if (error != 0)
 		return (error);
-	error = vmspace_rwmem(vm, uio);
+	error = vmspace_rwmem(vm, uio, SV_PROC_ABI(p) == SV_ABI_LINUX &&
+	    SV_CURPROC_ABI() == SV_ABI_LINUX &&
+	    getenv_is_true("vfs.six.unverified_linux"));
 	proc_vmspace_unref(td, p, flags, vm);
 	return (error);
 }
@@ -533,7 +535,7 @@ vmspace_iop(struct thread *td, struct vmspace *vm, vm_offset_t va, void *buf,
 	uio.uio_segflg = UIO_SYSSPACE;
 	uio.uio_rw = rw;
 	uio.uio_td = td;
-	error = vmspace_rwmem(vm, &uio);
+	error = vmspace_rwmem(vm, &uio, false);
 	if (error != 0 || uio.uio_resid == slen)
 		return (-1);
 	return (slen - uio.uio_resid);

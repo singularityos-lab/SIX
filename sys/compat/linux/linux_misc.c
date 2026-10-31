@@ -1303,6 +1303,17 @@ linux_sched_setscheduler(struct thread *td,
 	if (error)
 		return (error);
 
+	if (policy == SCHED_OTHER && td->td_ucred->cr_uid != 0) {
+		if (sched_param.sched_priority != 0)
+			return (EINVAL);
+		tdt = linux_tdfind(td, args->pid, -1);
+		if (tdt == NULL)
+			return (ESRCH);
+		error = p_cansched(td, tdt->td_proc);
+		PROC_UNLOCK(tdt->td_proc);
+		return (error);
+	}
+
 	if (linux_map_sched_prio) {
 		switch (policy) {
 		case SCHED_OTHER:

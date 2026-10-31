@@ -83,4 +83,6 @@ CFLAGS+=	-DCONFIG_ATH11K_DEBUG
 CFLAGS+=	-DKBUILD_MODNAME='"ath11k"'
 CFLAGS+=	-DLINUXKPI_VERSION=70000
 
+CWARNFLAGS+=	-Wno-error=incompatible-pointer-types
+
 .include <bsd.kmod.mk>

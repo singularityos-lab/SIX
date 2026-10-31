@@ -38,6 +38,7 @@
 
 #include <vm/vm.h>
 #include <vm/vm_extern.h>
+#include <vm/vm_page.h>
 #include <vm/vm_object.h>
 #include <vm/vnode_pager.h>
 
@@ -1015,7 +1016,7 @@ f2fs_write(struct vop_write_args *ap)
 		sx_xunlock(&fm->fm_lock);
 		if (ap->a_ioflag & IO_SYNC)
 			error = bwrite(bp);
-		else if (vm_page_count_severe() || buf_dirty_count_severe() ||
+		else if (buf_dirty_count_severe() ||
 		    (ap->a_ioflag & IO_ASYNC))
 			bawrite(bp);
 		else

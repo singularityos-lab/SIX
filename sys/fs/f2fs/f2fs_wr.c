@@ -356,7 +356,7 @@ blk_alloc(struct f2fs_sb *sb, int log, uint32_t *blk, uint32_t nid, uint8_t ver,
 	struct f2fs_seginfo *s;
 	uint8_t *e;
 	uint32_t segno;
-	int error, i;
+	int error;
 
 	for (;;) {
 		while (c->off < sb->bps &&
@@ -1631,13 +1631,6 @@ sit_load(struct f2fs_sb *sb, const uint8_t *cp)
 out:
 	F2FS_FREE(b);
 	return (error);
-}
-
-static void
-unpack_compact(struct f2fs_sb *sb, const uint8_t *cp)
-{
-	(void)sb;
-	(void)cp;
 }
 
 static int

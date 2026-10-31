@@ -12,6 +12,7 @@
 #include <sys/fcntl.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
+#include <sys/rwlock.h>
 #include <sys/malloc.h>
 #include <sys/module.h>
 #include <sys/mount.h>

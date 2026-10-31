@@ -249,6 +249,8 @@ lockmgr_note_exclusive_acquire(struct lock *lk, int contested,
     uint64_t waittime, const char *file, int line, int flags)
 {
 
+	six_lk_log(lk, "XA");
+
 	LOCKSTAT_PROFILE_OBTAIN_RWLOCK_SUCCESS(lockmgr__acquire, lk, contested,
 	    waittime, file, line, LOCKSTAT_WRITER);
 	LOCK_LOG_LOCK("XLOCK", &lk->lock_object, 0, lk->lk_recurse, file, line);
@@ -261,6 +263,8 @@ lockmgr_note_exclusive_acquire(struct lock *lk, int contested,
 static void
 lockmgr_note_exclusive_release(struct lock *lk, const char *file, int line)
 {
+
+	six_lk_log(lk, "XR");
 
 	if (!lockmgr_disowned(lk)) {
 		WITNESS_UNLOCK(&lk->lock_object, LOP_EXCLUSIVE, file, line);
@@ -1394,6 +1398,7 @@ __lockmgr_args(struct lock *lk, u_int flags, struct lock_object *ilk,
 			panic("%s: downgrade a recursed lockmgr %s @ %s:%d\n",
 			    __func__, iwmesg, file, line);
 		}
+		six_lk_log(lk, "DG");
 		TD_SLOCKS_INC(curthread);
 
 		/*

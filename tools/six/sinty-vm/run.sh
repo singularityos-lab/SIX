@@ -43,6 +43,7 @@ for module in linprocfs linsysfs fdescfs tmpfs nullfs; do
 	printf '%s_load="YES"\n' "$module" >> "$B/loader.conf.local"
 done
 printf '%s\n' 'vfs.six.development_sxi_admit="1"' >> "$B/loader.conf.local"
+printf '%s\n' 'vfs.six.unverified_linux="1"' >> "$B/loader.conf.local"
 printf '%s\n' 'hw.usb.usbhid.enable="1"' 'hw.syscons.disable="1"' >> "$B/loader.conf.local"
 cp "$ND/loader.ve.strict" "$B/loader.ve.strict"
 rm -f "$B/manifest" "$B/manifest.sig" "$B/manifest.certs" "$B"/six.manifest*

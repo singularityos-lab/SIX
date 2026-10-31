@@ -45,6 +45,8 @@
 #include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/sbuf.h>
+#include <sys/stat.h>
+#include <sys/sysent.h>
 #include <sys/syslog.h>
 #include <sys/vnode.h>
 
@@ -247,6 +249,30 @@ mac_veriexec_fingerprint_check_vnode(struct vnode *vp,
 }
 
 /**
+ * @brief Decide whether an unlisted image may run as confined compat code.
+ *
+ * A Linux application carries code nobody signed.  An unprivileged Linux
+ * process may start such an image when the boot configuration allows it.  The
+ * image must not change credentials, and it must turn out to be a Linux
+ * image: six_handle_exec_check() refuses anything else once the image
+ * activator has picked its ABI.
+ *
+ * @return true if execution may proceed without a fingerprint.
+ */
+static bool
+mac_veriexec_unverified_compat(struct thread *td, struct image_params *imgp)
+{
+
+	if (td->td_ucred->cr_uid == 0 || td->td_ucred->cr_ruid == 0 ||
+	    SV_CURPROC_ABI() != SV_ABI_LINUX ||
+	    (imgp->attr->va_mode & (S_ISUID | S_ISGID)) != 0 ||
+	    !getenv_is_true("vfs.six.unverified_linux"))
+		return (false);
+	imgp->unverified_compat = true;
+	return (true);
+}
+
+/**
  * @brief Check a file signature and validate it.
  *
  * @param imgp		parameters for the image to check
@@ -316,6 +342,8 @@ mac_veriexec_fingerprint_check_image(struct image_params *imgp,
 		break;
 
 	case FINGERPRINT_NOENTRY: /* no entry in the list, complain */
+		if (mac_veriexec_unverified_compat(td, imgp))
+			break;
 		identify_error(imgp, td, "no fingerprint");
 		if (prison0.pr_securelevel > 1 ||
 		    mac_veriexec_in_state(VERIEXEC_STATE_ENFORCE))
@@ -323,6 +351,8 @@ mac_veriexec_fingerprint_check_image(struct image_params *imgp,
 		break;
 
 	case FINGERPRINT_NODEV: /* no signatures for the device, complain */
+		if (mac_veriexec_unverified_compat(td, imgp))
+			break;
 		identify_error(imgp, td, "no signatures for device");
 		if (prison0.pr_securelevel > 1 ||
 		    mac_veriexec_in_state(VERIEXEC_STATE_ENFORCE))

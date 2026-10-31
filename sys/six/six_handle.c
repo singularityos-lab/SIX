@@ -3601,6 +3601,9 @@ six_handle_exec_check(struct image_params *imgp, const struct sysentvec *sv)
 	uint32_t personality;
 	int error;
 
+	if (imgp->unverified_compat && sv != NULL &&
+	    (sv->sv_flags & SV_ABI_MASK) != SV_ABI_LINUX)
+		return (EAUTH);
 	if (imgp->args->exec_data_free == six_developer_exec_free) {
 		start = imgp->args->exec_data;
 		if (start == NULL || !start->sds_activated ||

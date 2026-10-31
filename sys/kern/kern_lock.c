@@ -196,10 +196,32 @@ lockmgr_exit(u_int flags, struct lock_object *ilk)
 	}
 }
 
+#include <sys/stack.h>
+struct lock *six_lk_watch[8];
+int six_lk_watchn;
+static void
+six_lk_log(struct lock *lk, const char *op)
+{
+	struct stack st;
+	int i;
+
+	for (i = 0; i < six_lk_watchn; i++) {
+		if (six_lk_watch[i] == lk) {
+			printf("SIX_LK %s lk=%p tid=%d %s\n", op, lk,
+			    curthread->td_tid, curthread->td_proc->p_comm);
+			stack_save(&st);
+			stack_print_short(&st);
+			return;
+		}
+	}
+}
+
 static void
 lockmgr_note_shared_acquire(struct lock *lk, int contested,
     uint64_t waittime, const char *file, int line, int flags)
 {
+
+	six_lk_log(lk, "SA");
 
 	LOCKSTAT_PROFILE_OBTAIN_RWLOCK_SUCCESS(lockmgr__acquire, lk, contested,
 	    waittime, file, line, LOCKSTAT_READER);
@@ -213,6 +235,8 @@ lockmgr_note_shared_acquire(struct lock *lk, int contested,
 static void
 lockmgr_note_shared_release(struct lock *lk, const char *file, int line)
 {
+
+	six_lk_log(lk, "SR");
 
 	WITNESS_UNLOCK(&lk->lock_object, 0, file, line);
 	LOCK_LOG_LOCK("SUNLOCK", &lk->lock_object, 0, 0, file, line);

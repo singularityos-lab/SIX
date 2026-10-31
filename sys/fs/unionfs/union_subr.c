@@ -509,16 +509,6 @@ unionfs_noderem(struct vnode *vp)
 	 * root vnode will already be locked as it is the covered vnode.
 	 */
 	if (uvp != NULLVP && lvp != NULLVP && (vp->v_vflag & VV_ROOT) == 0) {
-		if (VOP_LOCK(lvp, LK_EXCLUSIVE | LK_NOWAIT) == 0) {
-			VOP_UNLOCK(lvp);
-		} else {
-			printf("SIX_UN path=%s td=%d slocks=%d\n", unp->un_path, curthread->td_tid, curthread->td_lk_slocks);
-			vn_printf(lvp, "SIX_UN lvp ");
-			vn_printf(uvp, "SIX_UN uvp ");
-			printf("SIX_UN lk=%p\n", lvp->v_vnlock);
-			pause("sixun", hz * 5);
-			vn_printf(lvp, "SIX_UN later ");
-		}
 		vn_lock_pair(uvp, true, LK_EXCLUSIVE, lvp, false, LK_EXCLUSIVE);
 		unlock_lvp = true;
 	}

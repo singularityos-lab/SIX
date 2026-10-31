@@ -2389,8 +2389,10 @@ unionfs_advlock(struct vop_advlock_args *ap)
 	struct unionfs_node_status *unsp;
 	struct vnode   *vp;
 	struct vnode   *uvp;
+	struct vnode   *lvp;
 	struct thread  *td;
 	int error;
+	int lkflags;
 
 	UNIONFS_INTERNAL_DEBUG("unionfs_advlock: enter\n");
 
@@ -2405,6 +2407,15 @@ unionfs_advlock(struct vop_advlock_args *ap)
 	uvp = unp->un_uppervp;
 
 	if (uvp == NULLVP) {
+		/*
+		 * Locks only ever live on the upper vnode, so a file without
+		 * one holds none.  close(2) issues F_UNLCK for every file of a
+		 * process that ever took a lock; that must not copy it up.
+		 */
+		if (ap->a_op == F_UNLCK) {
+			error = 0;
+			goto unionfs_advlock_abort;
+		}
 		error = unionfs_copyfile(ap->a_vp, 1, td->td_ucred, td);
 		if (error != 0)
 			goto unionfs_advlock_abort;
@@ -2418,8 +2429,22 @@ unionfs_advlock(struct vop_advlock_args *ap)
 			if (error)
 				goto unionfs_advlock_abort;
 			unsp->uns_upper_opencnt++;
-			VOP_CLOSE(unp->un_lowervp, unsp->uns_lower_openmode,
-			    td->td_ucred, td);
+			/*
+			 * The lower vnode may be a unionfs vnode too, and
+			 * unionfs_close() expects it locked.
+			 */
+			lvp = unionfs_lock_lvp(vp, &lkflags);
+			if (lvp == NULLVP) {
+				error = ENOENT;
+				goto unionfs_advlock_abort;
+			}
+			VOP_CLOSE(lvp, unsp->uns_lower_openmode, td->td_ucred,
+			    td);
+			unp = unionfs_unlock_lvp(vp, lvp, lkflags);
+			if (unp == NULL) {
+				error = ENOENT;
+				goto unionfs_advlock_abort;
+			}
 			unsp->uns_lower_opencnt--;
 		} else
 			unionfs_tryrem_node_status(unp, unsp);

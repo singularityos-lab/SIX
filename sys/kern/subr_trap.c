@@ -165,13 +165,6 @@ userret(struct thread *td, struct trapframe *frame)
 	KASSERT(td->td_sx_slocks == 0,
 	    ("userret: Returning with %d sx locks held in shared mode",
 	    td->td_sx_slocks));
-	if (__predict_false(td->td_lk_slocks != 0)) {
-		printf("SIX_SL pid=%d comm=%s sc=%d args=%#lx %#lx n=%d\n",
-		    p->p_pid, p->p_comm, td->td_sa.code,
-		    (u_long)td->td_sa.args[0], (u_long)td->td_sa.args[1],
-		    td->td_lk_slocks);
-		td->td_lk_slocks = 0;
-	}
 	KASSERT(td->td_lk_slocks == 0,
 	    ("userret: Returning with %d lockmanager locks held in shared mode",
 	    td->td_lk_slocks));

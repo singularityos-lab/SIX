@@ -22,6 +22,7 @@ def kernel_anchor(path):
     address, size = matches.pop()
     if size < 104:
         raise ValueError("kernel root anchor layout differs")
+    size = 104
     with open(path, "rb") as kernel:
         header = kernel.read(64)
         if len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01":

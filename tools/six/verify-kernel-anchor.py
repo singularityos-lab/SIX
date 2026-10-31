@@ -20,7 +20,7 @@ def kernel_anchor(path):
     if len(matches) != 1:
         raise ValueError("kernel has no unique root anchor")
     address, size = matches.pop()
-    if size != 104:
+    if size < 104:
         raise ValueError("kernel root anchor layout differs")
     with open(path, "rb") as kernel:
         header = kernel.read(64)

@@ -1087,6 +1087,8 @@ vm_fault_cow(struct faultstate *fs)
 
 	KASSERT(vm_fault_might_be_cow(fs),
 	    ("source and target COW objects are identical"));
+	VM_MAP_RANGE_CHANGED(fs->map, trunc_page(fs->vaddr),
+	    trunc_page(fs->vaddr) + PAGE_SIZE);
 
 	/*
 	 * This allows pages to be virtually copied from a backing_object

@@ -40,6 +40,7 @@
 #include <dev/pci/pcivar.h>
 #include <dev/pci/pcireg.h>
 
+#include <compat/linux/linux_compute.h>
 #include <compat/linux/linux_util.h>
 #include <fs/pseudofs/pseudofs.h>
 
@@ -535,6 +536,37 @@ linsysfs_listcpus(struct pfs_node *dir)
  * Constructor
  */
 static int
+linsysfs_compute_attr(PFS_FILL_ARGS)
+{
+	enum linux_compute_attr attr;
+
+	attr = (enum linux_compute_attr)(uintptr_t)pn->pn_data;
+	if (uio != NULL && uio->uio_rw == UIO_WRITE)
+		return (linux_compute_store(attr, sbuf_data(sb)));
+	linux_compute_show(sb, attr);
+	return (0);
+}
+
+static int
+linsysfs_compute_counter(PFS_FILL_ARGS)
+{
+
+	sbuf_printf(sb, "%ju\n", (uintmax_t)linux_compute_counter(
+	    (enum linux_compute_counter)(uintptr_t)pn->pn_data));
+	return (0);
+}
+
+static void
+linsysfs_compute_file(struct pfs_node *dir, const char *name, pfs_fill_t fill,
+    int which, int flags)
+{
+	struct pfs_node *node;
+
+	pfs_create_file(dir, &node, name, fill, NULL, NULL, NULL, flags);
+	node->pn_data = (void *)(uintptr_t)which;
+}
+
+static int
 linsysfs_init(PFS_INIT_ARGS)
 {
 	struct pfs_node *root;
@@ -602,6 +634,31 @@ linsysfs_init(PFS_INIT_ARGS)
 
 	/* /sys/kernel */
 	pfs_create_dir(root, &kernel, "kernel", NULL, NULL, NULL, 0);
+	pfs_create_dir(kernel, &cpu, "sinty_compute", NULL, NULL, NULL, 0);
+	linsysfs_compute_file(cpu, "enabled", &linsysfs_compute_attr,
+	    SC_ATTR_ENABLED, PFS_RDWR);
+	linsysfs_compute_file(cpu, "mode", &linsysfs_compute_attr,
+	    SC_ATTR_MODE, PFS_RDWR);
+	linsysfs_compute_file(cpu, "reset", &linsysfs_compute_attr,
+	    SC_ATTR_RESET, PFS_WR);
+	linsysfs_compute_file(cpu, "contexts", &linsysfs_compute_attr,
+	    SC_ATTR_CONTEXTS, PFS_RD);
+	linsysfs_compute_file(cpu, "ranges", &linsysfs_compute_attr,
+	    SC_ATTR_RANGES, PFS_RD);
+	linsysfs_compute_file(cpu, "hits", &linsysfs_compute_counter,
+	    SC_COUNTER_HITS, PFS_RD);
+	linsysfs_compute_file(cpu, "misses", &linsysfs_compute_counter,
+	    SC_COUNTER_MISSES, PFS_RD);
+	linsysfs_compute_file(cpu, "verified", &linsysfs_compute_counter,
+	    SC_COUNTER_VERIFIED, PFS_RD);
+	linsysfs_compute_file(cpu, "mismatches", &linsysfs_compute_counter,
+	    SC_COUNTER_MISMATCHES, PFS_RD);
+	linsysfs_compute_file(cpu, "saved_ns", &linsysfs_compute_counter,
+	    SC_COUNTER_SAVED_NS, PFS_RD);
+	linsysfs_compute_file(cpu, "spent_ns", &linsysfs_compute_counter,
+	    SC_COUNTER_SPENT_NS, PFS_RD);
+	linsysfs_compute_file(cpu, "invalidations", &linsysfs_compute_counter,
+	    SC_COUNTER_INVALIDATIONS, PFS_RD);
 	/* /sys/kernel/debug, mountpoint for lindebugfs. */
 	pfs_create_dir(kernel, NULL, "debug", NULL, NULL, NULL, 0);
 

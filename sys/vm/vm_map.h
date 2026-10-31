@@ -235,7 +235,14 @@ struct vm_map {
 	/* Keep vmspace layout independent of optional SIX headers. */
 	struct six_domain *six_domain;	/* (c) native memory owner */
 	uint64_t six_domain_generation;	/* (c) owner generation */
+	void *sc_contexts;		/* range tracking contexts */
 };
+
+extern void (*vm_map_range_changed)(vm_map_t, vm_offset_t, vm_offset_t);
+#define	VM_MAP_RANGE_CHANGED(map, start, end) do {			\
+	if ((map)->sc_contexts != NULL && vm_map_range_changed != NULL)	\
+		vm_map_range_changed((map), (start), (end));		\
+} while (0)
 
 /*
  * vm_map flags values

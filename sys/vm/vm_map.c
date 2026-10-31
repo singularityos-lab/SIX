@@ -141,6 +141,8 @@ static TAILQ_HEAD(six_vmspace_head, vmspace) six_vmspaces =
 static struct mtx six_vmspaces_lock;
 #endif
 static int vmspace_zinit(void *mem, int size, int flags);
+void (*vm_map_range_changed)(vm_map_t, vm_offset_t, vm_offset_t);
+
 static void _vm_map_init(vm_map_t map, pmap_t pmap, vm_offset_t min,
     vm_offset_t max);
 static void vm_map_entry_deallocate(vm_map_entry_t entry, boolean_t system_map);
@@ -4650,6 +4652,8 @@ vm_map_madvise(
 			return (0);
 		modify_map = false;
 		vm_map_lock_read(map);
+		if (behav != MADV_WILLNEED)
+			VM_MAP_RANGE_CHANGED(map, start, end);
 		break;
 	default:
 		return (EINVAL);
@@ -5788,6 +5792,7 @@ vm_map_delete(vm_map_t map, vm_offset_t start, vm_offset_t end)
 
 	if (start == end)
 		return (KERN_SUCCESS);
+	VM_MAP_RANGE_CHANGED(map, start, end);
 
 	/*
 	 * Find the start of the region, and clip it.

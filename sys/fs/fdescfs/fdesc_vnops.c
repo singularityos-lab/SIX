@@ -191,7 +191,9 @@ loop:
 	fd->fd_fd = fd_fd;
 	fd->fd_ix = ix;
 	fd->fd_pid = pid;
-	if (ftype == Fdesc || ftype == Ffollow) {
+	if (ftype == Fpid)
+		vp->v_type = VDIR;
+	if (ftype == Fdesc) {
 		if ((fmp->flags & FMNT_RDLNKF) != 0)
 			vp->v_type = VLNK;
 		else if ((fmp->flags & FMNT_LINRDLNKF) != 0)
@@ -221,7 +223,8 @@ loop:
 	}
 
 	LIST_FOREACH(fd2, fc, fd_hash) {
-		if (fd2->fd_ix == ix && fd2->fd_vnode->v_mount == mp) {
+		if (fd2->fd_ix == ix && fd2->fd_pid == pid &&
+		    fd2->fd_type == ftype && fd2->fd_vnode->v_mount == mp) {
 			/* Get reference to vnode in case it's being free'd */
 			vp2 = fd2->fd_vnode;
 			vgs = vget_prep(vp2);

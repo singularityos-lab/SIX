@@ -63,6 +63,8 @@ done
 mkdir -p "$L/proc" "$L/sys" "$L/dev/fd" "$L/dev/shm" "$L/run" "$L/var"
 rm -rf "$L/etc/NetworkManager/system-connections"
 cp -R --no-dereference --preserve=mode "$H/overlay/." "$L/"
+cp /work/hotfix/schemas-extra/*.gschema.xml "$L/usr/share/glib-2.0/schemas/"
+glib-compile-schemas "$L/usr/share/glib-2.0/schemas"
 printf '%s\n' 'six:x:1002:68:SIX developer:/tmp/sinty/home:/usr/bin/bash' >> "$L/etc/passwd"
 printf '%s\n' 'dialer:x:68:' >> "$L/etc/group"
 cp "$N/${SIX_LAUNCHER:-native-developer-sinty}" "$T/usr/local/libexec/six-native-root"

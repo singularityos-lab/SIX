@@ -1827,6 +1827,8 @@ unionfs_check_rmdir(struct vnode *vp, struct ucred *cred, struct thread *td)
 		cn.cn_lkflags = LK_EXCLUSIVE;
 		cn.cn_cred = cred;
 
+		/* nullfs leaves the result untouched when its lookup fails. */
+		tvp = NULLVP;
 		error = VOP_LOOKUP(uvp, &tvp, &cn);
 		if (tvp != NULLVP)
 			vput(tvp);

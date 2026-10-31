@@ -8,7 +8,6 @@ include		GENERIC
 ident		SIX-DEV
 
 options		KASAN
-options		KSTACK_PAGES=16
 options		SIX
 device		sixdrm
 device		hms

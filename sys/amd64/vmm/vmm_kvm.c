@@ -74,6 +74,7 @@
 #define	KVM_API_VERSION		12
 #define	KVM_MAX_SLOTS		64
 #define	KVM_MAX_GSI	1024
+#define	KVM_RUN_REINIT	(-1000)
 #define	KVM_MAX_VCPUS		64
 #define	KVM_RUN_PAGES		3
 #define	KVM_IO_PAGE		1
@@ -1440,7 +1441,7 @@ kvm_exit(struct thread *td, struct kvm_vcpu *kv, struct vm_exit *vme, int *errp)
 	case VM_EXITCODE_SUSPENDED:
 		run->exit_reason = KVM_EXIT_SHUTDOWN;
 		kv->pending = KVM_PEND_NONE;
-		*errp = -1;
+		*errp = KVM_RUN_REINIT;
 		return (false);
 	case VM_EXITCODE_BOGUS:
 	case VM_EXITCODE_REQIDLE:
@@ -1513,7 +1514,7 @@ kvm_run_loop(struct thread *td, struct kvm_vcpu *kv)
 		vme = vm_exitinfo(kv->vcpu);
 		if (kvm_exit(td, kv, vme, &st))
 			continue;
-		if (st == -1) {
+		if (st == KVM_RUN_REINIT) {
 			reinit = true;
 			st = 0;
 		}
@@ -1548,9 +1549,6 @@ kvm_vcpu_run(struct thread *td, struct kvm_vcpu *kv)
 		kern_sigprocmask(td, SIG_SETMASK, &old, NULL, 0);
 	if (error == EINTR)
 		kv->run->exit_reason = KVM_EXIT_INTR;
-	else if (error == 0 && kv->run->exit_reason == KVM_EXIT_INTR)
-		printf("kvm: stale exit reason, exit code %d pending %d\n",
-		    vm_exitinfo(kv->vcpu)->exitcode, kv->pending);
 	return (error);
 }
 

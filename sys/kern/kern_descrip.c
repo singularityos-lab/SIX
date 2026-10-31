@@ -2417,7 +2417,7 @@ pdinit(struct pwddesc *pdp, bool keeplock)
  * 3. after the lock is observed as not taken, any fdhold/pdhold calls are
  *   guaranteed to see NULL, making it safe to finish clearing
  */
-static struct filedesc *
+struct filedesc *
 fdhold(struct proc *p)
 {
 	struct filedesc *fdp;
@@ -2441,7 +2441,7 @@ pdhold(struct proc *p)
 	return (pdp);
 }
 
-static void
+void
 fddrop(struct filedesc *fdp)
 {
 

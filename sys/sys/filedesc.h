@@ -271,6 +271,8 @@ void	fdsetugidsafety(struct thread *td);
 int	fdcopy(struct filedesc *fdp, struct proc *p1, struct filedesc **newfdp);
 int	fdunshare(struct thread *td);
 void	fdescfree(struct thread *td);
+struct filedesc *fdhold(struct proc *p);
+void	fddrop(struct filedesc *fdp);
 int	fdlastfile(struct filedesc *fdp);
 int	fdlastfile_single(struct filedesc *fdp);
 struct	filedesc *fdinit(void);

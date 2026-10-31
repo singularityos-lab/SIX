@@ -512,7 +512,7 @@ unionfs_noderem(struct vnode *vp)
 		if (VOP_LOCK(lvp, LK_EXCLUSIVE | LK_NOWAIT) == 0) {
 			VOP_UNLOCK(lvp);
 		} else {
-			printf("SIX_UN path=%s td=%d\n", unp->un_path, curthread->td_tid);
+			printf("SIX_UN path=%s td=%d slocks=%d\n", unp->un_path, curthread->td_tid, curthread->td_lk_slocks);
 			vn_printf(lvp, "SIX_UN lvp ");
 			vn_printf(uvp, "SIX_UN uvp ");
 		}

@@ -946,6 +946,10 @@ thread_exit(void)
 	struct thread *td2;
 	struct proc *p;
 
+	if (__predict_false(curthread->td_lk_slocks != 0))
+		printf("SIX_SL exit tid=%d comm=%s n=%d\n", curthread->td_tid,
+		    curthread->td_proc->p_comm, curthread->td_lk_slocks);
+
 	td = curthread;
 	p = td->td_proc;
 

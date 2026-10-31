@@ -10,6 +10,7 @@
 #include <sys/dirent.h>
 #include <sys/fcntl.h>
 #include <sys/kernel.h>
+#include <sys/limits.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mount.h>

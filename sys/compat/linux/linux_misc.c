@@ -41,6 +41,7 @@
 #include <sys/poll.h>
 #include <sys/priv.h>
 #include <sys/proc.h>
+#include <sys/ptrace.h>
 #include <sys/procctl.h>
 #include <sys/refcount.h>
 #include <sys/sx.h>
@@ -1284,6 +1285,8 @@ linux_sched_setscheduler(struct thread *td,
 
 	switch (args->policy) {
 	case LINUX_SCHED_OTHER:
+	case LINUX_SCHED_BATCH:
+	case LINUX_SCHED_IDLE:
 		policy = SCHED_OTHER;
 		break;
 	case LINUX_SCHED_FIFO:
@@ -1335,6 +1338,221 @@ linux_sched_setscheduler(struct thread *td,
 	PROC_UNLOCK(tdt->td_proc);
 	return (error);
 }
+
+struct l_sched_attr {
+	uint32_t	size;
+	uint32_t	sched_policy;
+	uint64_t	sched_flags;
+	int32_t		sched_nice;
+	uint32_t	sched_priority;
+	uint64_t	sched_runtime;
+	uint64_t	sched_deadline;
+	uint64_t	sched_period;
+};
+
+int
+linux_sched_setattr(struct thread *td, struct linux_sched_setattr_args *args)
+{
+	struct l_sched_attr attr;
+	struct sched_param sp;
+	struct thread *tdt;
+	uint32_t size;
+	int error, policy;
+
+	if (args->flags != 0)
+		return (EINVAL);
+	error = copyin(args->attr, &size, sizeof(size));
+	if (error != 0)
+		return (error);
+	if (size == 0)
+		size = 48;
+	if (size < 48)
+		return (E2BIG);
+	bzero(&attr, sizeof(attr));
+	error = copyin(args->attr, &attr, MIN(size, sizeof(attr)));
+	if (error != 0)
+		return (error);
+	policy = attr.sched_policy;
+	if (policy == LINUX_SCHED_OTHER || policy == LINUX_SCHED_BATCH ||
+	    policy == LINUX_SCHED_IDLE) {
+		if (attr.sched_nice < -20 || attr.sched_nice > 19)
+			return (EINVAL);
+		error = kern_setpriority(td, PRIO_PROCESS, args->pid,
+		    attr.sched_nice);
+		if (error != 0 && error != EACCES)
+			return (error);
+		return (0);
+	}
+	switch (policy) {
+	case LINUX_SCHED_FIFO:
+		policy = SCHED_FIFO;
+		break;
+	case LINUX_SCHED_RR:
+		policy = SCHED_RR;
+		break;
+	default:
+		return (EINVAL);
+	}
+	if (attr.sched_priority < 1 ||
+	    attr.sched_priority >= LINUX_MAX_RT_PRIO)
+		return (EINVAL);
+	sp.sched_priority = attr.sched_priority;
+	if (linux_map_sched_prio)
+		sp.sched_priority = (attr.sched_priority - 1) *
+		    (RTP_PRIO_MAX - RTP_PRIO_MIN + 1) / (LINUX_MAX_RT_PRIO - 1);
+	tdt = linux_tdfind(td, args->pid, -1);
+	if (tdt == NULL)
+		return (ESRCH);
+	error = kern_sched_setscheduler(td, tdt, policy, &sp);
+	PROC_UNLOCK(tdt->td_proc);
+	return (error);
+}
+
+int
+linux_sched_getattr(struct thread *td, struct linux_sched_getattr_args *args)
+{
+	struct l_sched_attr attr;
+	struct thread *tdt;
+	struct sched_param sp;
+	int error, policy;
+
+	if (args->flags != 0 || args->size < 48)
+		return (EINVAL);
+	tdt = linux_tdfind(td, args->pid, -1);
+	if (tdt == NULL)
+		return (ESRCH);
+	error = kern_sched_getscheduler(td, tdt, &policy);
+	if (error == 0)
+		error = kern_sched_getparam(td, tdt, &sp);
+	PROC_UNLOCK(tdt->td_proc);
+	if (error != 0)
+		return (error);
+	bzero(&attr, sizeof(attr));
+	attr.size = sizeof(attr);
+	switch (policy) {
+	case SCHED_FIFO:
+		attr.sched_policy = LINUX_SCHED_FIFO;
+		break;
+	case SCHED_RR:
+		attr.sched_policy = LINUX_SCHED_RR;
+		break;
+	default:
+		attr.sched_policy = LINUX_SCHED_OTHER;
+		break;
+	}
+	if (policy != SCHED_OTHER)
+		attr.sched_priority = sp.sched_priority;
+	return (copyout(&attr, args->attr, MIN(args->size, sizeof(attr))));
+}
+
+#if defined(__amd64__) && !defined(COMPAT_LINUX32)
+static int
+linux_process_vm(struct thread *td, l_pid_t pid, const struct iovec *ulocal,
+    l_ulong lcnt, const struct iovec *uremote, l_ulong rcnt, l_ulong flags,
+    enum uio_rw rw)
+{
+	struct iovec *liov, *riov, iov;
+	struct uio uio;
+	struct thread *tdt;
+	struct proc *p;
+	size_t chunk, lo, ro, total;
+	u_long l, r;
+	int error;
+
+	if (flags != 0)
+		return (EINVAL);
+	if (lcnt > UIO_MAXIOV || rcnt > UIO_MAXIOV)
+		return (EINVAL);
+	if (lcnt == 0 || rcnt == 0) {
+		td->td_retval[0] = 0;
+		return (0);
+	}
+	liov = malloc(lcnt * sizeof(*liov), M_TEMP, M_WAITOK);
+	riov = malloc(rcnt * sizeof(*riov), M_TEMP, M_WAITOK);
+	error = copyin(ulocal, liov, lcnt * sizeof(*liov));
+	if (error == 0)
+		error = copyin(uremote, riov, rcnt * sizeof(*riov));
+	if (error != 0)
+		goto out;
+	tdt = linux_tdfind(td, pid, -1);
+	if (tdt == NULL) {
+		error = ESRCH;
+		goto out;
+	}
+	p = tdt->td_proc;
+	error = p_candebug(td, p);
+	if (error != 0 || (p->p_flag & P_WEXIT) != 0) {
+		PROC_UNLOCK(p);
+		error = error != 0 ? error : ESRCH;
+		goto out;
+	}
+	_PHOLD(p);
+	PROC_UNLOCK(p);
+	total = 0;
+	l = r = 0;
+	lo = ro = 0;
+	while (l < lcnt && r < rcnt) {
+		if (liov[l].iov_len == lo) {
+			l++;
+			lo = 0;
+			continue;
+		}
+		if (riov[r].iov_len == ro) {
+			r++;
+			ro = 0;
+			continue;
+		}
+		chunk = MIN(liov[l].iov_len - lo, riov[r].iov_len - ro);
+		iov.iov_base = (char *)liov[l].iov_base + lo;
+		iov.iov_len = chunk;
+		uio.uio_iov = &iov;
+		uio.uio_iovcnt = 1;
+		uio.uio_offset = (off_t)(uintptr_t)riov[r].iov_base + ro;
+		uio.uio_resid = chunk;
+		uio.uio_segflg = UIO_USERSPACE;
+		uio.uio_rw = rw;
+		uio.uio_td = td;
+		error = proc_rwmem(p, &uio, 0);
+		total += chunk - uio.uio_resid;
+		if (error != 0 || uio.uio_resid != 0)
+			break;
+		lo += chunk;
+		ro += chunk;
+	}
+	PRELE(p);
+	if (total != 0) {
+		td->td_retval[0] = total;
+		error = 0;
+	} else if (error == 0 && (l < lcnt || r < rcnt) &&
+	    uio.uio_resid != 0) {
+		error = EFAULT;
+	} else if (error == 0) {
+		td->td_retval[0] = 0;
+	}
+out:
+	free(liov, M_TEMP);
+	free(riov, M_TEMP);
+	return (error);
+}
+
+int
+linux_process_vm_readv(struct thread *td,
+    struct linux_process_vm_readv_args *args)
+{
+
+	return (linux_process_vm(td, args->pid, args->lvec, args->liovcnt,
+	    args->rvec, args->riovcnt, args->flags, UIO_READ));
+}
+
+int
+linux_process_vm_writev(struct thread *td,
+    struct linux_process_vm_writev_args *args)
+{
+
+	return (linux_process_vm(td, args->pid, args->lvec, args->liovcnt,
+	    args->rvec, args->riovcnt, args->flags, UIO_WRITE));
+}
+#endif
 
 int
 linux_sched_getscheduler(struct thread *td,
@@ -1821,6 +2039,8 @@ linux_prctl(struct thread *td, struct linux_prctl_args *args)
 		PROC_UNLOCK(p);
 		error = copyout(comm, (void *)(register_t)args->arg2,
 		    strlen(comm) + 1);
+		break;
+	case LINUX_PR_SET_VMA:
 		break;
 	case LINUX_PR_GET_SECCOMP:
 		td->td_retval[0] =

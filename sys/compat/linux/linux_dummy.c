@@ -90,12 +90,12 @@ DUMMY(fanotify_mark);
 DUMMY(clock_adjtime);
 /* Linux 3.0: */
 /* Linux 3.2: */
+#if !defined(__amd64__) || defined(COMPAT_LINUX32)
 DUMMY(process_vm_readv);
 DUMMY(process_vm_writev);
+#endif
 /* Linux 3.8: */
 DUMMY(finit_module);
-DUMMY(sched_setattr);
-DUMMY(sched_getattr);
 /* Linux 3.18: */
 DUMMY(bpf);
 /* Linux 3.19: */

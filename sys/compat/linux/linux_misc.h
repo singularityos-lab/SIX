@@ -55,6 +55,7 @@
 #define	LINUX_PR_SET_NAME	15	/* Set process name. */
 #define	LINUX_PR_GET_NAME	16	/* Get process name. */
 #define	LINUX_PR_GET_SECCOMP	21
+#define	LINUX_PR_SET_VMA	0x53564d41
 #define	LINUX_PR_SET_SECCOMP	22
 #define	LINUX_PR_CAPBSET_READ	23
 #define LINUX_PR_SET_CHILD_SUBREAPER 36
@@ -108,6 +109,8 @@
 #define	LINUX_SCHED_OTHER	0
 #define	LINUX_SCHED_FIFO	1
 #define	LINUX_SCHED_RR		2
+#define	LINUX_SCHED_BATCH	3
+#define	LINUX_SCHED_IDLE	5
 
 #define	LINUX_MAX_RT_PRIO	100
 

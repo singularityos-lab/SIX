@@ -16,6 +16,7 @@
 #include <sys/fcntl.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
+#include <sys/imgact.h>
 #include <sys/kernel.h>
 #include <sys/kthread.h>
 #include <sys/lock.h>
@@ -30,6 +31,8 @@
 #include <sys/sx.h>
 #include <sys/sysctl.h>
 #include <sys/sysent.h>
+#include <sys/stat.h>
+#include <sys/syscallsubr.h>
 #include <sys/sysproto.h>
 #include <sys/ucred.h>
 #include <sys/unistd.h>
@@ -38,11 +41,13 @@
 #include <vm/vm.h>
 #include <vm/vm_param.h>
 #include <vm/pmap.h>
+#include <vm/vm_extern.h>
 #include <vm/vm_map.h>
 #include <vm/vm_object.h>
 #include <vm/vm_page.h>
 #include <vm/vm_pageout.h>
 #include <vm/vm_pager.h>
+#include <vm/vm_radix.h>
 #include <vm/swap_pager.h>
 
 #include <machine/../linux/linux.h>
@@ -195,6 +200,7 @@ SYSCTL_ULONG(_vm_mts, OID_AUTO, passes, CTLFLAG_RD, &mts_passes, 0,
     "Completed demotion passes");
 
 static fo_close_t mts_tier_close;
+static fo_stat_t mts_stat;
 static fo_close_t mts_domain_close;
 
 static const struct fileops mts_tier_ops = {
@@ -204,7 +210,7 @@ static const struct fileops mts_tier_ops = {
 	.fo_ioctl = invfo_ioctl,
 	.fo_poll = invfo_poll,
 	.fo_kqfilter = invfo_kqfilter,
-	.fo_stat = invfo_stat,
+	.fo_stat = mts_stat,
 	.fo_close = mts_tier_close,
 	.fo_chmod = invfo_chmod,
 	.fo_chown = invfo_chown,
@@ -219,13 +225,23 @@ static const struct fileops mts_domain_ops = {
 	.fo_ioctl = invfo_ioctl,
 	.fo_poll = invfo_poll,
 	.fo_kqfilter = invfo_kqfilter,
-	.fo_stat = invfo_stat,
+	.fo_stat = mts_stat,
 	.fo_close = mts_domain_close,
 	.fo_chmod = invfo_chmod,
 	.fo_chown = invfo_chown,
 	.fo_sendfile = invfo_sendfile,
 	.fo_flags = DFLAG_PASSABLE,
 };
+
+static int
+mts_stat(struct file *fp __unused, struct stat *sb,
+    struct ucred *cred __unused)
+{
+
+	bzero(sb, sizeof(*sb));
+	sb->st_mode = S_IFREG | S_IRUSR | S_IWUSR;
+	return (0);
+}
 
 /*
  * Swap I/O reaches the file through the tier's own thread, because the file
@@ -831,7 +847,7 @@ mts_scan_object(vm_object_t object, u_int *budget)
 		return;
 	}
 	pindex = 0;
-	while (*budget > 0 && (m = vm_page_find_least(object, pindex)) != NULL) {
+	while (*budget > 0 && (m = vm_radix_lookup_ge(&object->rtree, pindex)) != NULL) {
 		pindex = m->pindex + 1;
 		mts_page_step(m, budget);
 		if ((object->flags & OBJ_DEAD) != 0)

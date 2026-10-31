@@ -129,6 +129,8 @@ linux_to_bsd_sigaction(l_sigaction_t *lsa, struct sigaction *bsa)
 		bsa->sa_flags |= SA_NODEFER;
 	}
 
+	/* SA_UNSUPPORTED and SA_EXPOSE_TAGBITS only probe for kernel support. */
+	flags &= ~0xc00UL;
 	if (flags != 0)
 		linux_msg(curthread, "unsupported sigaction flag %#lx", flags);
 }

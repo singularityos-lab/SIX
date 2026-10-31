@@ -2867,6 +2867,26 @@ unionfs_setlabel(struct vop_setlabel_args *ap)
 }
 
 static int
+unionfs_inotify_add_watch(struct vop_inotify_add_watch_args *ap)
+{
+	struct vnode *vp;
+	struct thread *td;
+	int error;
+
+	vp = ap->a_vp;
+	td = ap->a_td;
+	if (vp->v_type != VDIR)
+		return (vop_stdinotify_add_watch(ap));
+	/* Scanning the directory goes through unionfs_readdir(), which needs an open. */
+	error = VOP_OPEN(vp, FREAD, td->td_ucred, td, NULL);
+	if (error != 0)
+		return (error);
+	error = vop_stdinotify_add_watch(ap);
+	(void)VOP_CLOSE(vp, FREAD, td->td_ucred, td);
+	return (error);
+}
+
+static int
 unionfs_vptofh(struct vop_vptofh_args *ap)
 {
 	return (EOPNOTSUPP);
@@ -3119,6 +3139,7 @@ struct vop_vector unionfs_vnodeops = {
 	.vop_getattr =		unionfs_getattr,
 	.vop_getextattr =	unionfs_getextattr,
 	.vop_getwritemount =	unionfs_getwritemount,
+	.vop_inotify_add_watch = unionfs_inotify_add_watch,
 	.vop_getlowvnode =	unionfs_getlowvnode,
 	.vop_inactive =		unionfs_inactive,
 	.vop_need_inactive =	vop_stdneed_inactive,

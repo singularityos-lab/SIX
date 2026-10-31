@@ -337,6 +337,34 @@ fdesc_lookup(struct vop_lookup_args *ap)
 		goto bad;
 
 	/*
+	 * Linux treats these entries as magic links.  A path continuing through
+	 * one walks the open directory, and following one to a file or directory
+	 * opens that vnode afresh rather than sharing the descriptor's offset.
+	 * The vnode's own access checks then apply.
+	 */
+	if ((VFSTOFDESC(dvp->v_mount)->flags & FMNT_LINRDLNKF) != 0 &&
+	    fp->f_type == DTYPE_VNODE && fp->f_vnode != NULL &&
+	    fp->f_vnode->v_mount != dvp->v_mount &&
+	    (((cnp->cn_flags & ISLASTCN) == 0 && fp->f_vnode->v_type == VDIR) ||
+	    ((cnp->cn_flags & ISLASTCN) != 0 && (cnp->cn_flags & FOLLOW) != 0 &&
+	    cnp->cn_nameiop == LOOKUP && (fp->f_vnode->v_type == VDIR ||
+	    fp->f_vnode->v_type == VREG)))) {
+		fvp = fp->f_vnode;
+		vref(fvp);
+		VOP_UNLOCK(dvp);
+		fdrop(fp, td);
+		vn_lock(fvp, cnp->cn_lkflags | LK_RETRY);
+		vn_lock(dvp, LK_RETRY | LK_EXCLUSIVE);
+		if (VN_IS_DOOMED(fvp) || VN_IS_DOOMED(dvp)) {
+			vput(fvp);
+			error = ENOENT;
+			goto bad;
+		}
+		*vpp = fvp;
+		return (0);
+	}
+
+	/*
 	 * Make sure we do not deadlock looking up the dvp itself.
 	 *
 	 * Unlock our root node (dvp) when doing this, since we might

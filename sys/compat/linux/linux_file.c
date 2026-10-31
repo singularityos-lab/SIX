@@ -171,6 +171,8 @@ linux_common_open_extra(struct thread *td, int dirfd, const char *path,
 	if (error != 0) {
 		if (error == EMLINK)
 			error = ELOOP;
+		if (error == EBUSY)
+			printf("SIXEB lopen flags=%#x bsd=%#x\n", l_flags, bsd_flags);
 		goto done;
 	}
 	if (p->p_flag & P_CONTROLT)

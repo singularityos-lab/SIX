@@ -865,13 +865,49 @@ linux_ns_mount(struct thread *td, const char *fstype, const char *from,
 	return (error);
 }
 
+/*
+ * Unmount the mounts this namespace owns at or under a global path, newest
+ * first so stacked and nested mounts come off in order.  ENOENT means the
+ * namespace owns none of them.
+ */
+static int
+linux_ns_unmount_tree(struct linux_ns *ns, const char *global)
+{
+	struct mount *mp, *found;
+	size_t len;
+	u_int count;
+
+	len = strlen(global);
+	for (count = 0; count < 1024; count++) {
+		found = NULL;
+		mtx_lock(&mountlist_mtx);
+		TAILQ_FOREACH_REVERSE(mp, &mountlist, mntlist, mnt_list) {
+			if (strncmp(mp->mnt_stat.f_mntonname, global, len) == 0 &&
+			    (mp->mnt_stat.f_mntonname[len] == '\0' ||
+			    mp->mnt_stat.f_mntonname[len] == '/') &&
+			    linux_ns_owns(ns, mp)) {
+				vfs_ref(mp);
+				found = mp;
+				break;
+			}
+		}
+		mtx_unlock(&mountlist_mtx);
+		if (found == NULL)
+			break;
+		if (dounmount(found, MNT_FORCE, curthread) != 0)
+			break;
+	}
+	return (count == 0 ? ENOENT : 0);
+}
+
 int
 linux_ns_umount(struct thread *td, const char *path, int flags __unused)
 {
+	struct linux_ns *ns;
 	struct vnode *vp;
 	struct pwd *pwd;
 	struct ucred *saved;
-	char *copy;
+	char *copy, *global, *gbuf;
 	bool isroot;
 	int error;
 
@@ -888,12 +924,21 @@ linux_ns_umount(struct thread *td, const char *path, int flags __unused)
 	pwd = pwd_hold(td);
 	isroot = vp == pwd->pwd_rdir || vp == pwd->pwd_adir;
 	pwd_drop(pwd);
-	vrele(vp);
-	if (isroot)
+	if (isroot) {
+		vrele(vp);
 		return (0);
+	}
+	error = vn_fullpath_global(vp, &global, &gbuf);
+	vrele(vp);
+	if (error != 0)
+		return (error);
+	ns = linux_ns_of(td->td_proc);
 	saved = linux_ns_cred_enter(td);
-	error = kern_unmount(td, path, 0);
+	error = linux_ns_unmount_tree(ns, global);
+	if (error == ENOENT)
+		error = kern_unmount(td, path, 0);
 	linux_ns_cred_exit(td, saved);
+	free(gbuf, M_TEMP);
 	return (error == EFAULT ? error : 0);
 }
 

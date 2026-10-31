@@ -75,6 +75,7 @@
 
 #include <compat/linux/linux_common.h>
 #include <compat/linux/linux_ioctl.h>
+#include <fs/f2fs/f2fs_ioctl.h>
 #include <compat/linux/linux_mib.h>
 #include <compat/linux/linux_socket.h>
 #include <compat/linux/linux_time.h>
@@ -3678,6 +3679,129 @@ linux_ioctl_nvme(struct thread *td, struct linux_ioctl_args *args)
  * main ioctl syscall function
  */
 
+/*
+ * fscrypt v2 requests.  Layouts follow include/uapi/linux/fscrypt.h: a key
+ * specifier is 40 bytes with the identifier at offset 8.
+ */
+#define	LFSCRYPT_SPEC_ID	8
+#define	LFSCRYPT_SPEC_TYPE_ID	2
+#define	LFSCRYPT_ADD_ARG	80
+#define	LFSCRYPT_STATUS_OFF	64
+#define	LFSCRYPT_POLICY_V2	24
+
+static int
+linux_fscrypt_policy(struct thread *td, struct file *fp, void *uaddr, int set)
+{
+	struct f2fs_policy p;
+	uint8_t raw[LFSCRYPT_POLICY_V2];
+	int error;
+
+	memset(raw, 0, sizeof(raw));
+	if (set) {
+		if ((error = copyin(uaddr, raw, sizeof(raw))) != 0)
+			return (error);
+		if (raw[0] != 2)
+			return (EINVAL);
+		p.contents = raw[1];
+		p.filenames = raw[2];
+		p.flags = raw[3];
+		memcpy(p.id, raw + 8, sizeof(p.id));
+		return (fo_ioctl(fp, F2FSIO_SET_POLICY, &p, td->td_ucred, td));
+	}
+	error = fo_ioctl(fp, F2FSIO_GET_POLICY, &p, td->td_ucred, td);
+	if (error != 0)
+		return (error);
+	raw[0] = 2;
+	raw[1] = p.contents;
+	raw[2] = p.filenames;
+	raw[3] = p.flags;
+	memcpy(raw + 8, p.id, sizeof(p.id));
+	return (copyout(raw, uaddr, sizeof(raw)));
+}
+
+static int
+linux_ioctl_fscrypt(struct thread *td, struct linux_ioctl_args *args)
+{
+	struct f2fs_add_key ak;
+	struct f2fs_key_id ki;
+	struct file *fp;
+	uint8_t *uarg = (uint8_t *)(uintptr_t)args->arg;
+	uint8_t hdr[LFSCRYPT_ADD_ARG];
+	uint64_t psize;
+	uint32_t v;
+	int error;
+
+	error = fget(td, args->fd, &cap_ioctl_rights, &fp);
+	if (error != 0)
+		return (error);
+	switch (args->cmd & 0xffff) {
+	case LINUX_FS_IOC_SET_ENCRYPTION_POLICY:
+		error = linux_fscrypt_policy(td, fp, uarg, 1);
+		break;
+	case LINUX_FS_IOC_GET_ENCRYPTION_POLICY:
+		error = EINVAL;
+		break;
+	case LINUX_FS_IOC_GET_ENCRYPTION_POLICY_EX:
+		error = copyin(uarg, &psize, sizeof(psize));
+		if (error != 0)
+			break;
+		if (psize < LFSCRYPT_POLICY_V2) {
+			error = EOVERFLOW;
+			break;
+		}
+		error = linux_fscrypt_policy(td, fp, uarg + sizeof(psize), 0);
+		if (error != 0)
+			break;
+		psize = LFSCRYPT_POLICY_V2;
+		error = copyout(&psize, uarg, sizeof(psize));
+		break;
+	case LINUX_FS_IOC_ADD_ENCRYPTION_KEY:
+		error = copyin(uarg, hdr, sizeof(hdr));
+		if (error != 0)
+			break;
+		memcpy(&v, hdr, sizeof(v));
+		if (v != LFSCRYPT_SPEC_TYPE_ID) {
+			error = EOPNOTSUPP;
+			break;
+		}
+		memcpy(&ak.len, hdr + 40, sizeof(ak.len));
+		if (ak.len == 0 || ak.len > sizeof(ak.raw)) {
+			error = EINVAL;
+			break;
+		}
+		error = copyin(uarg + sizeof(hdr), ak.raw, ak.len);
+		if (error == 0)
+			error = fo_ioctl(fp, F2FSIO_ADD_KEY, &ak, td->td_ucred, td);
+		explicit_bzero(ak.raw, sizeof(ak.raw));
+		if (error == 0)
+			error = copyout(ak.id, uarg + LFSCRYPT_SPEC_ID,
+			    sizeof(ak.id));
+		break;
+	case LINUX_FS_IOC_REMOVE_ENCRYPTION_KEY:
+	case LINUX_FS_IOC_REMOVE_ENCRYPTION_KEY_ALL:
+		error = copyin(uarg + LFSCRYPT_SPEC_ID, ki.id, sizeof(ki.id));
+		if (error == 0)
+			error = fo_ioctl(fp, F2FSIO_REMOVE_KEY, &ki, td->td_ucred,
+			    td);
+		break;
+	case LINUX_FS_IOC_GET_ENCRYPTION_KEY_STATUS:
+		error = copyin(uarg + LFSCRYPT_SPEC_ID, ki.id, sizeof(ki.id));
+		if (error == 0)
+			error = fo_ioctl(fp, F2FSIO_KEY_STATUS, &ki, td->td_ucred,
+			    td);
+		if (error == 0) {
+			v = ki.status ? 2 : 1;
+			error = copyout(&v, uarg + LFSCRYPT_STATUS_OFF, sizeof(v));
+		}
+		break;
+	default:
+		error = EINVAL;
+		break;
+	}
+	fdrop(fp, td);
+	return (error);
+}
+
 static int
 linux_ioctl_fallback(struct thread *td, struct linux_ioctl_args *args)
 {
@@ -3726,6 +3850,15 @@ linux_ioctl_fallback(struct thread *td, struct linux_ioctl_args *args)
 	fdrop(fp, td);
 
 	switch (args->cmd & 0xffff) {
+	case LINUX_FS_IOC_SET_ENCRYPTION_POLICY:
+	case LINUX_FS_IOC_GET_ENCRYPTION_POLICY:
+	case LINUX_FS_IOC_GET_ENCRYPTION_POLICY_EX:
+	case LINUX_FS_IOC_ADD_ENCRYPTION_KEY:
+	case LINUX_FS_IOC_REMOVE_ENCRYPTION_KEY:
+	case LINUX_FS_IOC_REMOVE_ENCRYPTION_KEY_ALL:
+	case LINUX_FS_IOC_GET_ENCRYPTION_KEY_STATUS:
+		return (linux_ioctl_fscrypt(td, args));
+
 	case LINUX_BTRFS_IOC_CLONE:
 	case LINUX_F2FS_IOC_GET_FEATURES:
 	case LINUX_FS_IOC_FIEMAP:

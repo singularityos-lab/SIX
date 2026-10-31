@@ -299,6 +299,10 @@ mts_tier_worker(void *arg)
 			error = EIO;
 		bp->b_resid = error != 0 ? bp->b_bcount : 0;
 		if (error != 0) {
+			printf("mts: tier %s failed, off %jd len %ld resid %zd: "
+			    "error %d\n", bp->b_iocmd == BIO_READ ? "read" :
+			    "write", (intmax_t)dbtob(bp->b_blkno), bp->b_bcount,
+			    resid, error);
 			bp->b_ioflags |= BIO_ERROR;
 			bp->b_error = error;
 		}

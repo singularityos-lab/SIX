@@ -188,9 +188,16 @@ ufs_lookup(
 	error = ufs_lookup_ino(ap->a_dvp, ap->a_vpp, ap->a_cnp, NULL);
 	if (error == 0 && *ap->a_vpp != NULL && ap->a_cnp->cn_namelen == 5 &&
 	    memcmp(ap->a_cnp->cn_nameptr, "types", 5) == 0 &&
-	    six_lk_watchn < 8) {
-		six_lk_watch[six_lk_watchn++] = (*ap->a_vpp)->v_vnlock;
-		printf("SIX_LK watch %p\n", (*ap->a_vpp)->v_vnlock);
+	    six_lk_watchn < 256) {
+		int i;
+		for (i = 0; i < six_lk_watchn; i++)
+			if (six_lk_watch[i] == (*ap->a_vpp)->v_vnlock)
+				break;
+		if (i == six_lk_watchn) {
+			six_lk_watch[six_lk_watchn++] =
+			    (*ap->a_vpp)->v_vnlock;
+			printf("SIX_LK watch %p\n", (*ap->a_vpp)->v_vnlock);
+		}
 	}
 	return (error);
 }

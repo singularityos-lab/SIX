@@ -197,7 +197,7 @@ lockmgr_exit(u_int flags, struct lock_object *ilk)
 }
 
 #include <sys/stack.h>
-struct lock *six_lk_watch[8];
+struct lock *six_lk_watch[256];
 int six_lk_watchn;
 static void
 six_lk_log(struct lock *lk, const char *op)

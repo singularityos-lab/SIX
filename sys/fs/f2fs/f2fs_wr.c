@@ -537,6 +537,7 @@ ip_refresh(struct f2fs_inode *ip)
 	p32(r + 80, ip->flags);
 	p32(r + 84, ip->pino);
 	r[347] = ip->dir_level;
+	memset(r + F2FS_I_EXT, 0, F2FS_I_EXT_SIZE);
 }
 
 int
@@ -1980,6 +1981,22 @@ free_count(struct f2fs_sb *sb)
 }
 
 static int
+ext_drop(struct f2fs_sb *sb, uint32_t ino)
+{
+	struct f2fs_inode *ip;
+	struct f2fs_nbuf *n;
+	int error;
+
+	ip = sb->ip_find != NULL ? sb->ip_find(sb->ctx, ino) : NULL;
+	if (ip != NULL)
+		return (f2fs_inode_flush(sb, ip));
+	if ((error = nbuf_get(sb, ino, LOG_COLD_NODE, &n)) != 0)
+		return (error);
+	memset(n->data + F2FS_I_EXT, 0, F2FS_I_EXT_SIZE);
+	return (0);
+}
+
+static int
 gc_move_data(struct f2fs_sb *sb, uint32_t oldblk, const uint8_t *e, int log)
 {
 	struct f2fs_nbuf *n = NULL;
@@ -2024,8 +2041,8 @@ gc_move_data(struct f2fs_sb *sb, uint32_t oldblk, const uint8_t *e, int log)
 	p32(slot, blk);
 	blk_invalidate(sb, oldblk);
 	if (oip != NULL)
-		error = f2fs_inode_flush(sb, oip);
-	return (error);
+		return (f2fs_inode_flush(sb, oip));
+	return (ext_drop(sb, ni));
 }
 
 static int

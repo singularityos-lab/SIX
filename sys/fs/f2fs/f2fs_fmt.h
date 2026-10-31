@@ -10,6 +10,8 @@
 #include <sys/types.h>
 
 #define	F2FS_MAGIC		0xf2f52010u
+#define	F2FS_I_EXT		348
+#define	F2FS_I_EXT_SIZE		12
 #define	F2FS_BLKSIZE		4096
 #define	F2FS_BLKBITS		12
 #define	F2FS_NAT_PER_BLK	455

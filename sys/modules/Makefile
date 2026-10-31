@@ -82,6 +82,7 @@ SUBDIR=	\
 	${_ccp} \
 	cd9660 \
 	cd9660_iconv \
+	erofs \
 	${_cfi} \
 	${_chromebook_platform} \
 	${_ciss} \

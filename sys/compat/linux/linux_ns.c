@@ -723,17 +723,24 @@ linux_ns_overlay(struct thread *td, struct linux_ns *ns, const char *to,
 }
 
 static int
-linux_ns_remount_bind(const char *path, uint64_t fsflags)
+linux_ns_remount_bind(struct linux_ns *ns, const char *path, uint64_t fsflags)
 {
-	struct vnode *vp;
+	struct vnode *vp, *rootvp;
 	struct mount *mp;
+	bool isroot;
 	int error;
 
 	error = linux_ns_vnode(path, &vp);
 	if (error != 0)
 		return (error);
 	mp = vp->v_mount;
-	if ((vp->v_vflag & VV_ROOT) != 0 || vp->v_type != VDIR) {
+	isroot = false;
+	if (mp != NULL && linux_ns_owns(ns, mp) &&
+	    VFS_ROOT(mp, LK_SHARED, &rootvp) == 0) {
+		isroot = rootvp == vp;
+		vput(rootvp);
+	}
+	if (isroot) {
 		MNT_ILOCK(mp);
 		mp->mnt_flag &= ~(MNT_RDONLY | MNT_NOEXEC);
 		mp->mnt_flag |= fsflags | MNT_NOSUID;
@@ -771,7 +778,7 @@ linux_ns_mount(struct thread *td, const char *fstype, const char *from,
 		fsflags |= MNT_NOEXEC;
 	if ((rwflag & LINUX_MS_REMOUNT) != 0) {
 		if ((rwflag & LINUX_MS_BIND) != 0 || fstype[0] == '\0')
-			return (linux_ns_remount_bind(to, fsflags));
+			return (linux_ns_remount_bind(ns, to, fsflags));
 		saved = linux_ns_cred_enter(td);
 		ma = mount_arg(NULL, "fstype", fstype, -1);
 		ma = mount_arg(ma, "fspath", to, -1);

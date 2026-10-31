@@ -8527,6 +8527,9 @@ six_developer_vnode_exec_check(struct thread *td, struct vnode *vp)
 
 	if (!mac_six_cred_developer(td->td_ucred))
 		return (0);
+	if (td->td_ucred->cr_uid != 0 && SV_CURPROC_ABI() == SV_ABI_LINUX &&
+	    getenv_is_true("vfs.six.unverified_linux"))
+		return (0);
 	error = six_developer_image_policy_check(td, vp, &attr,
 	    vp->v_writecount < 0);
 	return (error == 0 ? 0 : EACCES);

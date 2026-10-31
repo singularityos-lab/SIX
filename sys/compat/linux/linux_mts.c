@@ -259,7 +259,7 @@ mts_tier_strategy(struct buf *bp, struct swdevt *sp)
 		bp->b_bufobj = NULL;
 	}
 	mtx_lock(&tier->queue_mtx);
-	TAILQ_INSERT_TAIL(&tier->queue, bp, b_freelist);
+	TAILQ_INSERT_TAIL(&tier->queue, bp, b_cluster.cluster_entry);
 	wakeup(tier);
 	mtx_unlock(&tier->queue_mtx);
 }
@@ -289,7 +289,7 @@ mts_tier_worker(void *arg)
 			}
 			msleep(tier, &tier->queue_mtx, PVM, "mtsio", 0);
 		}
-		TAILQ_REMOVE(&tier->queue, bp, b_freelist);
+		TAILQ_REMOVE(&tier->queue, bp, b_cluster.cluster_entry);
 		mtx_unlock(&tier->queue_mtx);
 		error = vn_rdwr(bp->b_iocmd == BIO_READ ? UIO_READ : UIO_WRITE,
 		    tier->vp, bp->b_data, bp->b_bcount, dbtob(bp->b_blkno),

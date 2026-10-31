@@ -190,8 +190,8 @@ lcg_alloc(struct lcg *parent, const char *name, size_t namelen, uid_t uid,
 	cg->mode = mode;
 	vfs_timestamp(&cg->birth);
 	for (i = 0; i < LCG_NFILES; i++) {
-		cg->owners[i].uid = 0;
-		cg->owners[i].gid = 0;
+		cg->owners[i].uid = uid;
+		cg->owners[i].gid = gid;
 	}
 	cg->parent = parent;
 	if (parent != NULL)

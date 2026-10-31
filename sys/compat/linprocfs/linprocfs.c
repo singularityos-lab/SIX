@@ -86,6 +86,17 @@
 #include <net/route.h>
 #include <net/route/nhop.h>
 #include <net/route/route_ctl.h>
+#include <net/vnet.h>
+
+#include <sys/hash.h>
+#include <sys/socketvar.h>
+#include <netinet/in.h>
+#include <netinet/in_pcb.h>
+#include <netinet/ip_var.h>
+#include <netinet/tcp_fsm.h>
+#include <netinet/tcp_var.h>
+#include <netinet/udp.h>
+#include <netinet/udp_var.h>
 
 #include <vm/vm.h>
 #include <vm/vm_extern.h>
@@ -1932,6 +1943,131 @@ linprocfs_domodules(PFS_FILL_ARGS)
 	return (0);
 }
 
+#ifdef INET
+static int
+linprocfs_tcp_state(struct inpcb *inp)
+{
+	static const int states[] = {
+		[TCPS_CLOSED] = 7, [TCPS_LISTEN] = 10, [TCPS_SYN_SENT] = 2,
+		[TCPS_SYN_RECEIVED] = 3, [TCPS_ESTABLISHED] = 1,
+		[TCPS_CLOSE_WAIT] = 8, [TCPS_FIN_WAIT_1] = 4,
+		[TCPS_CLOSING] = 11, [TCPS_LAST_ACK] = 9,
+		[TCPS_FIN_WAIT_2] = 5, [TCPS_TIME_WAIT] = 6,
+	};
+	struct tcpcb *tp;
+
+	tp = intotcpcb(inp);
+	if (tp == NULL || tp->t_state < 0 || tp->t_state >= nitems(states))
+		return (7);
+	return (states[tp->t_state]);
+}
+
+/*
+ * The sockets of /proc/net/{tcp,udp}{,6}.  The inode is the one the text of a
+ * /proc/<pid>/fd link carries, which is how tools find the owner of a socket.
+ */
+static int
+linprocfs_netsockets(struct thread *td, struct sbuf *sb, struct inpcbinfo *info,
+    bool tcp, bool v6)
+{
+	struct inpcb_iterator inpi = INP_ALL_ITERATOR(info,
+	    INPLOOKUP_RLOCKPCB);
+	struct inpcb *inp;
+	struct socket *so;
+	uint32_t inode, *addr;
+	u_int line;
+	int i;
+
+	if (v6)
+		sbuf_printf(sb, "  sl  local_address                         "
+		    "remote_address                        st tx_queue rx_queue "
+		    "tr tm->when retrnsmt   uid  timeout inode\n");
+	else
+		sbuf_printf(sb, "  sl  local_address rem_address   st tx_queue "
+		    "rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+	line = 0;
+	while ((inp = inp_next(&inpi)) != NULL) {
+		if (cr_canseeinpcb(td->td_ucred, inp) != 0)
+			continue;
+		if (((inp->inp_vflag & INP_IPV6) != 0) != v6)
+			continue;
+		so = inp->inp_socket;
+		inode = so != NULL ? hash32_buf(&so, sizeof(so), HASHINIT) : 0;
+		sbuf_printf(sb, "%4u: ", line++);
+#ifdef INET6
+		if (v6) {
+			addr = (uint32_t *)&inp->in6p_laddr;
+			for (i = 0; i < 4; i++)
+				sbuf_printf(sb, "%08X", addr[i]);
+			sbuf_printf(sb, ":%04X ", ntohs(inp->inp_lport));
+			addr = (uint32_t *)&inp->in6p_faddr;
+			for (i = 0; i < 4; i++)
+				sbuf_printf(sb, "%08X", addr[i]);
+			sbuf_printf(sb, ":%04X ", ntohs(inp->inp_fport));
+		} else
+#endif
+		{
+			(void)addr;
+			(void)i;
+			sbuf_printf(sb, "%08X:%04X %08X:%04X ",
+			    inp->inp_laddr.s_addr, ntohs(inp->inp_lport),
+			    inp->inp_faddr.s_addr, ntohs(inp->inp_fport));
+		}
+		sbuf_printf(sb, "%02X %08X:%08X 00:00000000 00000000 %5u "
+		    "       0 %u 1 0000000000000000\n",
+		    tcp ? linprocfs_tcp_state(inp) : 7,
+		    so != NULL ? sbused(&so->so_snd) : 0,
+		    so != NULL ? sbused(&so->so_rcv) : 0,
+		    inp->inp_cred->cr_uid, inode);
+	}
+	return (0);
+}
+
+static int
+linprocfs_donettcp(PFS_FILL_ARGS)
+{
+	int error;
+
+	CURVNET_SET(TD_TO_VNET(curthread));
+	error = linprocfs_netsockets(curthread, sb, &V_tcbinfo, true, false);
+	CURVNET_RESTORE();
+	return (error);
+}
+
+static int
+linprocfs_donettcp6(PFS_FILL_ARGS)
+{
+	int error;
+
+	CURVNET_SET(TD_TO_VNET(curthread));
+	error = linprocfs_netsockets(curthread, sb, &V_tcbinfo, true, true);
+	CURVNET_RESTORE();
+	return (error);
+}
+
+static int
+linprocfs_donetudp(PFS_FILL_ARGS)
+{
+	int error;
+
+	CURVNET_SET(TD_TO_VNET(curthread));
+	error = linprocfs_netsockets(curthread, sb, &V_udbinfo, false, false);
+	CURVNET_RESTORE();
+	return (error);
+}
+
+static int
+linprocfs_donetudp6(PFS_FILL_ARGS)
+{
+	int error;
+
+	CURVNET_SET(TD_TO_VNET(curthread));
+	error = linprocfs_netsockets(curthread, sb, &V_udbinfo, false, true);
+	CURVNET_RESTORE();
+	return (error);
+}
+#endif
+
 /*
  * Filler function for proc/pid/fd
  */
@@ -1946,7 +2082,11 @@ linprocfs_dofdescfs(PFS_FILL_ARGS)
 		sbuf_printf(sb, "/dev/fd");
 #endif
 	else
+#ifdef SIX
+		sbuf_printf(sb, "../.sixpid/%d", p->p_pid);
+#else
 		sbuf_printf(sb, "unknown");
+#endif
 	return (0);
 }
 
@@ -2590,6 +2730,14 @@ linprocfs_init(PFS_INIT_ARGS)
 	    PFS_RD);
 	pfs_create_file(dir, NULL, "route", &linprocfs_donetroute, NULL, NULL,
 	    NULL, PFS_RD);
+	pfs_create_file(dir, NULL, "tcp", &linprocfs_donettcp, NULL, NULL,
+	    NULL, PFS_RD);
+	pfs_create_file(dir, NULL, "tcp6", &linprocfs_donettcp6, NULL, NULL,
+	    NULL, PFS_RD);
+	pfs_create_file(dir, NULL, "udp", &linprocfs_donetudp, NULL, NULL,
+	    NULL, PFS_RD);
+	pfs_create_file(dir, NULL, "udp6", &linprocfs_donetudp6, NULL, NULL,
+	    NULL, PFS_RD);
 
 	/* /proc/<pid>/... */
 	pfs_create_dir(root, &dir, "pid", NULL, NULL, NULL, PFS_PROCDEP);
@@ -2667,6 +2815,7 @@ linprocfs_init(PFS_INIT_ARGS)
 
 #ifdef SIX
 	pfs_create_dir(root, NULL, ".sixfd", NULL, NULL, NULL, 0);
+	pfs_create_dir(root, NULL, ".sixpid", NULL, NULL, NULL, 0);
 #endif
 
 	/* /proc/sys/... */

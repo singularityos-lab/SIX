@@ -40,6 +40,7 @@
 #define FMNT_LINRDLNKF	0x02
 #define	FMNT_NODUP	0x04
 #define FMNT_RDLNKF	0x08
+#define FMNT_SIXPID	0x10
 
 struct fdescmount {
 	struct vnode	*f_root;	/* Root node */
@@ -51,7 +52,9 @@ struct fdescmount {
 
 typedef enum {
 	Froot,
-	Fdesc
+	Fdesc,
+	Fpid,
+	Ffollow
 } fdntype;
 
 struct fdescnode {
@@ -60,6 +63,7 @@ struct fdescnode {
 	fdntype		fd_type;	/* Type of this node */
 	unsigned	fd_fd;		/* Fd to be dup'ed */
 	int		fd_ix;		/* filesystem index */
+	pid_t		fd_pid;		/* process of a FMNT_SIXPID node */
 };
 
 extern struct mtx fdesc_hashmtx;
@@ -68,6 +72,6 @@ extern struct mtx fdesc_hashmtx;
 
 extern vfs_init_t fdesc_init;
 extern vfs_uninit_t fdesc_uninit;
-extern int fdesc_allocvp(fdntype, unsigned, int, struct mount *,
+extern int fdesc_allocvp(fdntype, unsigned, int, pid_t, struct mount *,
     struct vnode **);
 #endif /* !_FS_FDESC_H_ */

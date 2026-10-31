@@ -36,6 +36,7 @@ printf 'SIX_SYS boots=%s\n' "$(/bin/cat $D/boots 2>/dev/null)"
 /sbin/mount -t tmpfs -o mode=1777,nosuid tmpfs $L/tmp 2>&1 | /usr/bin/sed 's/^/SIX_SYS tmp /'
 /sbin/mount -t cgroup2 cgroup2 $L/sys/fs/cgroup 2>&1 | /usr/bin/sed 's/^/SIX_SYS cgroup /'
 /sbin/mount -t fdescfs -o linrdlnk null $L/proc/.sixfd 2>&1 | /usr/bin/sed 's/^/SIX_SYS fd2 /'
+/sbin/mount -t fdescfs -o linrdlnk,sixpid null $L/proc/.sixpid 2>&1 | /usr/bin/sed 's/^/SIX_SYS fd3 /'
 /sbin/mount -t fdescfs -o linrdlnk null $L/dev/fd 2>&1 | /usr/bin/sed 's/^/SIX_SYS fd /'
 /bin/mkdir -p $L/var/lib/singularity $L/var/lib/greetd $L/var/log
 echo 1234 | $L/usr/bin/sintykey verify-pin --uid 1000 >/dev/null 2>&1 || { echo 1234 | $L/usr/bin/sintykey provision --uid 1000 --home /home/sinty 2>&1 | /usr/bin/cut -c1-100 | /usr/bin/sed "s/^/SIX_SYS sintykey /"; }

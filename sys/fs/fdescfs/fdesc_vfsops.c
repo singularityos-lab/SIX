@@ -96,11 +96,13 @@ fdesc_mount(struct mount *mp)
 	fmp->flags = 0;
 	if (vfs_getopt(mp->mnt_optnew, "linrdlnk", NULL, NULL) == 0)
 		fmp->flags |= FMNT_LINRDLNKF;
+	if (vfs_getopt(mp->mnt_optnew, "sixpid", NULL, NULL) == 0)
+		fmp->flags |= FMNT_SIXPID;
 	if (vfs_getopt(mp->mnt_optnew, "rdlnk", NULL, NULL) == 0)
 		fmp->flags |= FMNT_RDLNKF;
 	if (vfs_getopt(mp->mnt_optnew, "nodup", NULL, NULL) == 0)
 		fmp->flags |= FMNT_NODUP;
-	error = fdesc_allocvp(Froot, -1, FD_ROOT, mp, &rvp);
+	error = fdesc_allocvp(Froot, -1, FD_ROOT, 0, mp, &rvp);
 	if (error) {
 		free(fmp, M_FDESCMNT);
 		mp->mnt_data = NULL;

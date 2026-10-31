@@ -171,6 +171,17 @@ linux_common_open_extra(struct thread *td, int dirfd, const char *path,
 	if (error != 0) {
 		if (error == EMLINK)
 			error = ELOOP;
+		if (error == EBUSY || error == ENOTDIR) {
+			struct file *dfp;
+			printf("SIXEB lopen pid=%d err=%d dirfd=%d seg=%d flags=%#x bsd=%#x\n", p->p_pid, error, dirfd, seg, l_flags, bsd_flags);
+			if (seg == UIO_USERSPACE) {
+				char pb[80]; if (copyinstr(path, pb, sizeof(pb), NULL) == 0) printf("SIXEB path=%s\n", pb);
+			}
+			if (dirfd >= 0 && fget(td, dirfd, &cap_no_rights, &dfp) == 0) {
+				printf("SIXEB dirfd ftype=%d vtype=%d fs=%s\n", dfp->f_type, dfp->f_vnode ? dfp->f_vnode->v_type : -1, dfp->f_vnode && dfp->f_vnode->v_mount ? dfp->f_vnode->v_mount->mnt_vfc->vfc_name : "-");
+				fdrop(dfp, td);
+			}
+		}
 		goto done;
 	}
 	if (p->p_flag & P_CONTROLT)

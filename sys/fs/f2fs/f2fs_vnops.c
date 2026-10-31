@@ -807,6 +807,27 @@ f2fs_getattr(struct vop_getattr_args *ap)
 	return (0);
 }
 
+/* An inode must never reach a checkpoint inline with a size that cannot be. */
+static int
+inline_fit(struct f2fs_mount *fm, struct f2fs_inode *ip, uint64_t size)
+{
+	int error;
+
+	if (!(ip->inl & F2FS_INL_DATA) || size <= (ip->addrs - 1) * 4)
+		return (0);
+	sx_xlock(&fm->fm_lock);
+	error = 0;
+	if (ip->inl & F2FS_INL_DATA) {
+		error = f2fs_reserve(&fm->fm_sb);
+		if (error == 0)
+			error = f2fs_inline_convert(&fm->fm_sb, ip);
+		if (error == 0)
+			error = f2fs_inode_flush(&fm->fm_sb, ip);
+	}
+	sx_xunlock(&fm->fm_lock);
+	return (error);
+}
+
 static int
 set_size(struct vnode *vp, uint64_t size, struct ucred *cred)
 {
@@ -825,6 +846,8 @@ set_size(struct vnode *vp, uint64_t size, struct ucred *cred)
 		if ((error = bwrite(bp)) != 0)
 			return (error);
 	}
+	if ((error = inline_fit(fm, ip, size)) != 0)
+		return (error);
 	error = vtruncbuf(vp, size, F2FS_BLKSIZE);
 	if (error != 0)
 		return (error);
@@ -985,6 +1008,9 @@ f2fs_write(struct vop_write_args *ap)
 	if (fm->fm_sb.valid_blocks + (uio->uio_resid >> F2FS_BLKBITS) + 32768 >
 	    fm->fm_sb.user_blocks)
 		return (ENOSPC);
+	error = inline_fit(fm, ip, uio->uio_offset + uio->uio_resid);
+	if (error != 0)
+		return (error);
 	osize = ip->size;
 	while (uio->uio_resid > 0) {
 		daddr_t lbn = uio->uio_offset >> F2FS_BLKBITS;

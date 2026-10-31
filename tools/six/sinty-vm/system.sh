@@ -32,6 +32,7 @@ printf 'SIX_SYS boots=%s\n' "$(/bin/cat $D/boots 2>/dev/null)"
 /bin/cat $D/boots 2>/dev/null > /tmp/sinty/b; echo x >> /tmp/sinty/b; /usr/bin/wc -l < /tmp/sinty/b > $D/boots
 /sbin/mount -t devfs devfs $L/dev 2>&1 | /usr/bin/sed 's/^/SIX_SYS devfs /'
 /sbin/mount -t tmpfs -o mode=1777 tmpfs $L/dev/shm 2>&1 | /usr/bin/sed 's/^/SIX_SYS shm /'
+/bin/mkdir -p $L/tmp
 /sbin/mount -t tmpfs -o mode=1777,nosuid tmpfs $L/tmp 2>&1 | /usr/bin/sed 's/^/SIX_SYS tmp /'
 /sbin/mount -t fdescfs -o linrdlnk null $L/proc/.sixfd 2>&1 | /usr/bin/sed 's/^/SIX_SYS fd2 /'
 /sbin/mount -t fdescfs -o linrdlnk null $L/dev/fd 2>&1 | /usr/bin/sed 's/^/SIX_SYS fd /'

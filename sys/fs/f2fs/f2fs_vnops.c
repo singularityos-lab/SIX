@@ -72,10 +72,10 @@ crypto_done_cb(struct cryptop *crp)
 {
 	if (crp->crp_etype == EAGAIN) {
 		crp->crp_etype = 0;
-		crp->crp_flags &= ~CRYPTO_F_DONE;
 		return (crypto_dispatch(crp));
 	}
-	wakeup(crp);
+	atomic_store_rel_int(crp->crp_opaque, 1);
+	wakeup(crp->crp_opaque);
 	return (0);
 }
 
@@ -84,6 +84,7 @@ crypt_run(crypto_session_t sid, const uint8_t *iv, uint32_t ivlen, const void *i
     void *out, size_t len, int enc)
 {
 	struct cryptop *crp;
+	volatile u_int done = 0;
 	int error;
 
 	if (in != out)
@@ -95,11 +96,13 @@ crypt_run(crypto_session_t sid, const uint8_t *iv, uint32_t ivlen, const void *i
 	crp->crp_payload_length = len;
 	memcpy(crp->crp_iv, iv, ivlen);
 	crp->crp_callback = crypto_done_cb;
+	crp->crp_opaque = __DEVOLATILE(u_int *, &done);
 	crypto_use_buf(crp, out, len);
 	error = crypto_dispatch(crp);
 	if (error == 0) {
-		while (!(crp->crp_flags & CRYPTO_F_DONE))
-			tsleep(crp, PRIBIO, "f2fscr", hz / 100 + 1);
+		while (atomic_load_acq_int(&done) == 0)
+			tsleep(__DEVOLATILE(u_int *, &done), PRIBIO, "f2fscr",
+			    hz / 100 + 1);
 		error = crp->crp_etype;
 	}
 	crypto_freereq(crp);

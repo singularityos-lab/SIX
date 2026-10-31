@@ -820,6 +820,14 @@ struct thread;
 
 typedef int linux_ioctl_function_t(struct thread *, struct linux_ioctl_args *);
 
+#define	LINUX_IOCTL_TUN_MIN	0x54C8
+#define	LINUX_IOCTL_TUN_MAX	0x54E8
+#define	LINUX_TUNSETIFF		0x54CA
+#define	LINUX_TUNSETPERSIST	0x54CB
+#define	LINUX_TUNGETIFF		0x54D2
+#define	LINUX_TUN_IFF_TUN	0x0001
+#define	LINUX_TUN_IFF_NO_PI	0x1000
+
 struct linux_ioctl_handler {
 	linux_ioctl_function_t *func;
 	int	low, high;

@@ -42,6 +42,7 @@
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mman.h>
+#include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/sbuf.h>
 #include <sys/sockio.h>
@@ -51,6 +52,7 @@
 #include <sys/sysproto.h>
 #include <sys/sx.h>
 #include <sys/tty.h>
+#include <sys/vnode.h>
 
 #include <net/if.h>
 #include <net/if_var.h>
@@ -96,6 +98,7 @@ static struct linux_ioctl_handler shortname ## _handler = {	\
 DATA_SET(linux_ioctl_handler_set, shortname ## _handler)
 
 DEFINE_LINUX_IOCTL_SET(cdrom, CDROM);
+DEFINE_LINUX_IOCTL_SET(tun, TUN);
 DEFINE_LINUX_IOCTL_SET(vfat, VFAT);
 DEFINE_LINUX_IOCTL_SET(console, CONSOLE);
 DEFINE_LINUX_IOCTL_SET(hdio, HDIO);
@@ -3763,6 +3766,72 @@ linux_ioctl(struct thread *td, struct linux_ioctl_args *args)
 		}
 	}
 	return (linux_ioctl_fallback(td, args));
+}
+
+int	tun_cdev_ifp(struct cdev *, struct ifnet **);
+
+static int
+linux_ioctl_tun(struct thread *td, struct linux_ioctl_args *args)
+{
+	struct {
+		char	name[IFNAMSIZ];
+		short	flags;
+	} ifr;
+	struct file *fp;
+	struct ifnet *ifp;
+	struct vnode *vp;
+	char name[IFNAMSIZ];
+	int cmd, error;
+
+	cmd = args->cmd & 0xffff;
+	error = fget(td, args->fd, &cap_no_rights, &fp);
+	if (error != 0)
+		return (error);
+	vp = fp->f_vnode;
+	if (fp->f_type != DTYPE_VNODE || vp == NULL || vp->v_type != VCHR ||
+	    vp->v_rdev == NULL ||
+	    tun_cdev_ifp(vp->v_rdev, &ifp) != 0) {
+		fdrop(fp, td);
+		return (ENOIOCTL);
+	}
+	switch (cmd) {
+	case LINUX_TUNSETIFF:
+		error = copyin((void *)args->arg, &ifr, sizeof(ifr));
+		if (error != 0)
+			break;
+		if ((ifr.flags & LINUX_TUN_IFF_TUN) == 0 ||
+		    (ifr.flags & LINUX_TUN_IFF_NO_PI) == 0) {
+			error = EINVAL;
+			break;
+		}
+		ifr.name[IFNAMSIZ - 1] = '\0';
+		if (ifr.name[0] != '\0' && strchr(ifr.name, '%') == NULL &&
+		    strcmp(ifr.name, if_name(ifp)) != 0) {
+			error = priv_check(td, PRIV_NET_SETIFNAME);
+			if (error != 0)
+				break;
+			strlcpy(name, ifr.name, sizeof(name));
+			error = if_rename(ifp, name);
+			if (error != 0)
+				break;
+		}
+		strlcpy(ifr.name, if_name(ifp), sizeof(ifr.name));
+		error = copyout(&ifr, (void *)args->arg, sizeof(ifr));
+		break;
+	case LINUX_TUNGETIFF:
+		bzero(&ifr, sizeof(ifr));
+		strlcpy(ifr.name, if_name(ifp), sizeof(ifr.name));
+		ifr.flags = LINUX_TUN_IFF_TUN | LINUX_TUN_IFF_NO_PI;
+		error = copyout(&ifr, (void *)args->arg, sizeof(ifr));
+		break;
+	case LINUX_TUNSETPERSIST:
+		break;
+	default:
+		error = ENOIOCTL;
+		break;
+	}
+	fdrop(fp, td);
+	return (error);
 }
 
 int

@@ -1597,6 +1597,22 @@ tunoutput(struct ifnet *ifp, struct mbuf *m0, const struct sockaddr *dst,
 	return (0);
 }
 
+int	tun_cdev_ifp(struct cdev *, struct ifnet **);
+
+int
+tun_cdev_ifp(struct cdev *dev, struct ifnet **ifpp)
+{
+	struct tuntap_softc *tp;
+
+	if (dev->si_devsw != &tuntap_drivers[0].cdevsw)
+		return (EINVAL);
+	tp = dev->si_drv1;
+	if (tp == NULL)
+		return (ENXIO);
+	*ifpp = TUN2IFP(tp);
+	return (0);
+}
+
 /*
  * the cdevsw interface is now pretty minimal.
  */
@@ -1982,7 +1998,9 @@ tunwrite_l3(struct tuntap_softc *tp, struct mbuf *m)
 		m_adj(m, sizeof(family));
 	} else {
 		TUN_UNLOCK(tp);
-		family = AF_INET;
+		if (m->m_len < 1 && (m = m_pullup(m, 1)) == NULL)
+			return (ENOBUFS);
+		family = (*mtod(m, uint8_t *) >> 4) == 6 ? AF_INET6 : AF_INET;
 	}
 
 	BPF_MTAP2(ifp, &family, sizeof(family), m);

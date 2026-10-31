@@ -12,6 +12,7 @@ device		sixdrm
 device		hms
 device		pty
 options		UNIONFS
+options		FUSEFS
 options		SIX_MTS
 options		MAC_SIX
 options		MAC_VERIEXEC

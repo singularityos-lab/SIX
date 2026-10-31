@@ -143,7 +143,8 @@ unionfs_get_hashhead(struct vnode *dvp, struct vnode *lookup)
  * from dvp, with dvp's interlock held.
  */
 static struct vnode *
-unionfs_get_cached_vnode_locked(struct vnode *lookup, struct vnode *dvp)
+unionfs_get_cached_vnode_locked(struct vnode *lookup, struct vnode *dvp,
+    const char *path, size_t pathlen)
 {
 	struct unionfs_node *unp;
 	struct unionfs_node_hashhead *hd;
@@ -155,6 +156,11 @@ unionfs_get_cached_vnode_locked(struct vnode *lookup, struct vnode *dvp)
 		if (unp->un_uppervp == lookup ||
 		    unp->un_lowervp == lookup) {
 			vp = UNIONFSTOV(unp);
+			/* Hard links in one directory are separate nodes. */
+			if (lookup->v_type != VDIR &&
+			    (unp->un_pathlen != pathlen ||
+			    memcmp(unp->un_path, path, pathlen) != 0))
+				continue;
 			VI_LOCK_FLAGS(vp, MTX_DUPOK);
 			vp->v_iflag &= ~VI_OWEINACT;
 			if (VN_IS_DOOMED(vp) ||
@@ -178,16 +184,16 @@ unionfs_get_cached_vnode_locked(struct vnode *lookup, struct vnode *dvp)
  */
 static struct vnode *
 unionfs_get_cached_vnode(struct vnode *uvp, struct vnode *lvp,
-    struct vnode *dvp)
+    struct vnode *dvp, const char *path, size_t pathlen)
 {
 	struct vnode *vp;
 
 	vp = NULLVP;
 	VI_LOCK(dvp);
 	if (uvp != NULLVP)
-		vp = unionfs_get_cached_vnode_locked(uvp, dvp);
+		vp = unionfs_get_cached_vnode_locked(uvp, dvp, path, pathlen);
 	else if (lvp != NULLVP)
-		vp = unionfs_get_cached_vnode_locked(lvp, dvp);
+		vp = unionfs_get_cached_vnode_locked(lvp, dvp, path, pathlen);
 	VI_UNLOCK(dvp);
 
 	return (vp);
@@ -207,14 +213,12 @@ unionfs_ins_cached_vnode(struct unionfs_node *uncp,
 	VI_LOCK(dvp);
 	if (uncp->un_uppervp != NULLVP) {
 		ASSERT_VOP_ELOCKED(uncp->un_uppervp, __func__);
-		KASSERT(uncp->un_uppervp->v_type == VDIR,
-		    ("%s: v_type != VDIR", __func__));
-		vp = unionfs_get_cached_vnode_locked(uncp->un_uppervp, dvp);
+		vp = unionfs_get_cached_vnode_locked(uncp->un_uppervp, dvp,
+		    uncp->un_path, uncp->un_pathlen);
 	} else if (uncp->un_lowervp != NULLVP) {
 		ASSERT_VOP_ELOCKED(uncp->un_lowervp, __func__);
-		KASSERT(uncp->un_lowervp->v_type == VDIR,
-		    ("%s: v_type != VDIR", __func__));
-		vp = unionfs_get_cached_vnode_locked(uncp->un_lowervp, dvp);
+		vp = unionfs_get_cached_vnode_locked(uncp->un_lowervp, dvp,
+		    uncp->un_path, uncp->un_pathlen);
 	}
 	if (vp == NULLVP) {
 		hd = unionfs_get_hashhead(dvp, (uncp->un_uppervp != NULLVP ?
@@ -307,6 +311,7 @@ unionfs_nodeget(struct mount *mp, struct vnode *uppervp,
 	u_long		hashmask;
 	int		error;
 	int		lkflags;
+	bool		cached;
 	__enum_uint8(vtype)	vt;
 
 	error = 0;
@@ -324,9 +329,16 @@ unionfs_nodeget(struct mount *mp, struct vnode *uppervp,
 	if (cnp && !(cnp->cn_flags & ISLASTCN))
 		path = NULL;
 
+	/*
+	 * Files are cached too, by name: a file mount covers one vnode, and a
+	 * later lookup has to land on that same vnode to cross it.
+	 */
+	cached = dvp != NULLVP && (vt == VDIR || path != NULL);
+
 	/* check the cache */
-	if (dvp != NULLVP && vt == VDIR) {
-		vp = unionfs_get_cached_vnode(uppervp, lowervp, dvp);
+	if (cached) {
+		vp = unionfs_get_cached_vnode(uppervp, lowervp, dvp, path,
+		    path != NULL ? cnp->cn_namelen : 0);
 		if (vp != NULLVP) {
 			*vpp = vp;
 			if (lkflags != 0)
@@ -433,7 +445,7 @@ unionfs_nodeget(struct mount *mp, struct vnode *uppervp,
 
 	vn_set_state(vp, VSTATE_CONSTRUCTED);
 
-	if (dvp != NULLVP && vt == VDIR)
+	if (cached)
 		*vpp = unionfs_ins_cached_vnode(unp, dvp);
 	if (*vpp != NULLVP) {
 		unionfs_nodeget_cleanup(vp, unp);
@@ -795,7 +807,7 @@ unionfs_node_update(struct unionfs_node *unp, struct vnode *uvp,
 	/*
 	 * Re-cache the unionfs vnode against the upper vnode
 	 */
-	if (dvp != NULLVP && vp->v_type == VDIR) {
+	if (dvp != NULLVP) {
 		VI_LOCK(dvp);
 		if (unp->un_hash.le_prev != NULL) {
 			LIST_REMOVE(unp, un_hash);

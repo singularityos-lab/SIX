@@ -1004,7 +1004,7 @@ device_attach(struct libusb20_device *usb)
 	if (cuse_alloc_unit_number_by_id(&d->unit,
 	    CUSE_ID_WEBCAMD(0)) != 0)
 		d->unit = 0;
-	d->cuse = cuse_dev_create(&v4l_methods, d, NULL, 0, 44, 0660,
+	d->cuse = cuse_dev_create(&v4l_methods, d, NULL, 0, 28, 0660,
 	    "video%d", d->unit);
 	if (d->cuse == NULL)
 		goto fail;

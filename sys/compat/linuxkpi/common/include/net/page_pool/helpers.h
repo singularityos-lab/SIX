@@ -93,7 +93,4 @@ page_pool_ethtool_stats_get_strings(uint8_t *x)
 	return (x);
 }
 
-#define	pp_page_to_nmdesc(page)						\
-	(&(struct { struct page_pool *pp; }){ .pp = NULL })
-
 #endif	/* _LINUXKPI_NET_PAGE_POOL_HELPERS_H */

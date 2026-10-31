@@ -1507,8 +1507,10 @@ vm_fault_getpages(struct faultstate *fs, int *behindp, int *aheadp)
 	if (rv == VM_PAGER_OK)
 		return (FAULT_HARD);
 	if (rv == VM_PAGER_ERROR)
-		printf("vm_fault: pager read error, pid %d (%s)\n",
-		    curproc->p_pid, curproc->p_comm);
+		printf("vm_fault: pager read error, pid %d (%s) addr %#jx "
+		    "object type %d pindex %ju\n", curproc->p_pid,
+		    curproc->p_comm, (uintmax_t)fs->vaddr, fs->object->type,
+		    (uintmax_t)fs->pindex);
 	/*
 	 * If an I/O error occurred or the requested page was
 	 * outside the range of the pager, clean up and return

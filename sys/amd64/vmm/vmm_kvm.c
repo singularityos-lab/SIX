@@ -1302,6 +1302,8 @@ kvm_handle_spinup(struct kvm_vcpu *kv, int target, uint64_t rip)
 	tv = kv->kvm->vcpus[target];
 	if (tv == NULL)
 		return;
+	if (tv->started)
+		return;
 	vector = rip >> PAGE_SHIFT;
 	if (vcpu_set_state(tv->vcpu, VCPU_FROZEN, true) != 0)
 		return;

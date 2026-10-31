@@ -1131,6 +1131,29 @@ vlapic_icrlo_write_handler(struct vlapic *vlapic, bool *retu)
 			break;
 		}
 
+		/*
+		 * A Linux KVM guest parks its secondary vCPUs inactive until
+		 * the startup IPI, so the destination is not limited to the
+		 * active set.
+		 */
+		if ((vm_kvm_flags(vlapic->vm) & VM_KVM_USER_RTC) != 0) {
+			if (shorthand == APIC_DEST_DESTFLD && phys) {
+				i = vm_apicid2vcpuid(vlapic->vm, dest);
+				CPU_ZERO(&dmask);
+				if (i < vm_get_maxcpus(vlapic->vm))
+					CPU_SET(i, &dmask);
+			} else if (shorthand == APIC_DEST_ALLESELF ||
+			    shorthand == APIC_DEST_ALLISELF) {
+				CPU_ZERO(&dmask);
+				for (i = 0; i < vm_get_maxcpus(vlapic->vm);
+				    i++) {
+					if (vm_vcpu(vlapic->vm, i) != NULL)
+						CPU_SET(i, &dmask);
+				}
+				if (shorthand == APIC_DEST_ALLESELF)
+					CPU_CLR(vlapic->vcpuid, &dmask);
+			}
+		}
 		CPU_COPY(&dmask, &ipimask);
 		break;
 	default:

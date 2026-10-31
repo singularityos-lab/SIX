@@ -84,7 +84,8 @@ blit(void)
 		x2 = fb.width;
 	if (y2 > (int)fb.height)
 		y2 = fb.height;
-	swap = fb.mask_r == 0xff;
+	swap = (fb.mask_r == 0xff) != (buf_fmt == WL_SHM_FORMAT_XBGR8888 ||
+	    buf_fmt == WL_SHM_FORMAT_ABGR8888);
 	for (y = y1; y < y2; y++) {
 		int sy = y_invert ? (int)buf_h - 1 - y : y;
 		uint32_t *src = (uint32_t *)(bufmem + (size_t)sy * buf_stride) + x1;

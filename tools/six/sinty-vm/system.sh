@@ -10,6 +10,7 @@ $L/usr/bin/id 2>&1 | /usr/bin/sed 's/^/SIX_SYS /'
 if ! /bin/df /tmp/sinty/data 2>/dev/null | /usr/bin/grep -q vtbd1; then
 	/bin/mkdir -p /tmp/sinty/data
 	/sbin/fsck_ffs -y /dev/vtbd1 2>&1 | /usr/bin/tail -n 1 | /usr/bin/cut -c1-80 | /usr/bin/sed "s/^/SIX_SYS fsck /"
+	/sbin/fsck_ffs -y /dev/vtbd1 2>&1 | /usr/bin/tail -n 1 | /usr/bin/cut -c1-80 | /usr/bin/sed "s/^/SIX_SYS fsck /"
 	/sbin/growfs -y /dev/vtbd1 2>&1 | /usr/bin/tail -n 1 | /usr/bin/cut -c1-80 | /usr/bin/sed 's/^/SIX_SYS growfs /'
 	if ! /sbin/mount -t ufs /dev/vtbd1 /tmp/sinty/data 2>/dev/null; then
 		/sbin/fsck_ffs -y /dev/vtbd1 2>&1 | /usr/bin/tail -n 2 | /usr/bin/cut -c1-100 | /usr/bin/sed 's/^/SIX_SYS fsck /'

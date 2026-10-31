@@ -1611,8 +1611,13 @@ swap_pager_getpages_locked(struct pctrie_iter *blks, vm_object_t object,
 	 * If we had an unrecoverable read error pages will not be valid.
 	 */
 	for (i = 0; i < count; i++) {
-		if (ma[i] != bogus_page && ma[i]->valid != VM_PAGE_BITS_ALL)
+		if (ma[i] != bogus_page && ma[i]->valid != VM_PAGE_BITS_ALL) {
+			printf("swap_pager: page %ju invalid after read: "
+			    "valid %#x of %d object flags %#x\n",
+			    (uintmax_t)ma[i]->pindex, ma[i]->valid, count,
+			    object->flags);
 			return (VM_PAGER_ERROR);
+		}
 	}
 
 	return (VM_PAGER_OK);

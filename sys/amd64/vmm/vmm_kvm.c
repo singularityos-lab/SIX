@@ -1299,6 +1299,28 @@ kvm_complete(struct kvm_vcpu *kv)
 	}
 }
 
+/*
+ * INIT parks a running vcpu: its thread leaves the guest through the debug
+ * exit and waits for the startup IPI in the run loop.
+ */
+static void
+kvm_handle_init(struct kvm_vcpu *kv, int target)
+{
+	struct kvm_vcpu *tv;
+
+	if (target < 0 || target >= KVM_MAX_VCPUS)
+		return;
+	tv = kv->kvm->vcpus[target];
+	if (tv == NULL || tv == kv)
+		return;
+	mtx_lock(&tv->lock);
+	if (tv->started) {
+		tv->started = false;
+		(void)vm_suspend_cpu(kv->kvm->vm, tv->vcpu);
+	}
+	mtx_unlock(&tv->lock);
+}
+
 static void
 kvm_handle_spinup(struct kvm_vcpu *kv, int target, uint64_t rip)
 {
@@ -1316,6 +1338,8 @@ kvm_handle_spinup(struct kvm_vcpu *kv, int target, uint64_t rip)
 	vector = rip >> PAGE_SHIFT;
 	if (vcpu_set_state(tv->vcpu, VCPU_FROZEN, true) != 0)
 		return;
+	(void)vm_resume_cpu(kv->kvm->vm, tv->vcpu);
+	tv->pending = KVM_PEND_NONE;
 	kvm_vcpu_reset_state(tv->vcpu);
 	(void)vm_set_register(tv->vcpu, VM_REG_GUEST_RIP, 0);
 	(void)vm_get_seg_desc(tv->vcpu, VM_REG_GUEST_CS, &d);
@@ -1432,12 +1456,17 @@ kvm_exit(struct thread *td, struct kvm_vcpu *kv, struct vm_exit *vme, int *errp)
 		    vme->u.spinup_ap.rip);
 		return (true);
 	case VM_EXITCODE_IPI:
-		if (vme->u.ipi.mode == APIC_DELMODE_STARTUP) {
-			CPU_FOREACH_ISSET(i, vm_exitinfo_cpuset(kv->vcpu))
+		CPU_FOREACH_ISSET(i, vm_exitinfo_cpuset(kv->vcpu)) {
+			if (vme->u.ipi.mode == APIC_DELMODE_INIT)
+				kvm_handle_init(kv, i);
+			else if (vme->u.ipi.mode == APIC_DELMODE_STARTUP)
 				kvm_handle_spinup(kv, i,
 				    (uint64_t)vme->u.ipi.vector << PAGE_SHIFT);
 		}
 		return (true);
+	case VM_EXITCODE_DEBUG:
+		*errp = ERESTART;
+		return (false);
 	case VM_EXITCODE_SUSPENDED:
 		run->exit_reason = KVM_EXIT_SHUTDOWN;
 		kv->pending = KVM_PEND_NONE;

@@ -322,6 +322,20 @@ fdesc_pid_lookup(struct vop_lookup_args *ap)
 	int error;
 
 	*ap->a_vpp = NULL;
+	if ((cnp->cn_flags & ISDOTDOT) != 0) {
+		if (VTOFDESC(dvp)->fd_type != Fpid)
+			return (ENOENT);
+		VOP_UNLOCK(dvp);
+		error = VFS_ROOT(dvp->v_mount, LK_EXCLUSIVE, &fvp);
+		vn_lock(dvp, LK_RETRY | LK_EXCLUSIVE);
+		if (error == 0 && VN_IS_DOOMED(dvp)) {
+			vput(fvp);
+			error = ENOENT;
+		}
+		if (error == 0)
+			*ap->a_vpp = fvp;
+		return (error);
+	}
 	n = 0;
 	if (*pname == '0' && nlen != 1)
 		return (ENOENT);
@@ -493,6 +507,7 @@ fdesc_lookup(struct vop_lookup_args *ap)
 	arg.ftype = Fdesc;
 	arg.fd_fd = fd;
 	arg.ix = FD_DESC + fd;
+	arg.pid = 0;
 	arg.fp = fp;
 	arg.td = td;
 	arg.fdropped = false;

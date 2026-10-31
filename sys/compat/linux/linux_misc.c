@@ -3777,4 +3777,44 @@ linux_kcmp(struct thread *td, struct linux_kcmp_args *args)
 	    args->idx));
 }
 
+/*
+ * There is no separate filesystem identity here.  The effective identity decides
+ * filesystem access, so moving it gives setuid helpers such as fusermount the
+ * access checks they ask for.  A refused change is not an error on Linux either:
+ * the caller reads the previous value and compares.
+ */
+int
+linux_setfsuid(struct thread *td, struct linux_setfsuid_args *args)
+{
+	struct setresuid_args bsd;
+	uid_t old;
+
+	old = td->td_ucred->cr_uid;
+	if (args->uid != (l_uid_t)-1 && args->uid != old) {
+		bsd.ruid = -1;
+		bsd.euid = args->uid;
+		bsd.suid = -1;
+		(void)sys_setresuid(td, &bsd);
+	}
+	td->td_retval[0] = old;
+	return (0);
+}
+
+int
+linux_setfsgid(struct thread *td, struct linux_setfsgid_args *args)
+{
+	struct setresgid_args bsd;
+	gid_t old;
+
+	old = td->td_ucred->cr_gid;
+	if (args->gid != (l_gid_t)-1 && args->gid != old) {
+		bsd.rgid = -1;
+		bsd.egid = args->gid;
+		bsd.sgid = -1;
+		(void)sys_setresgid(td, &bsd);
+	}
+	td->td_retval[0] = old;
+	return (0);
+}
+
 MODULE_DEPEND(linux, mqueuefs, 1, 1, 1);

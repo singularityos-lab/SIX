@@ -1601,6 +1601,8 @@ linux_umount(struct thread *td, struct linux_umount_args *args)
 		args->flags &= ~LINUX_MNT_FORCE;
 		flags |= MNT_FORCE;
 	}
+	/* No lazy detach here: a busy mount stays mounted and reports EBUSY. */
+	args->flags &= ~LINUX_MNT_DETACH;
 	if (args->flags != 0) {
 		linux_msg(td, "unsupported umount2 flags %#x", args->flags);
 		return (EINVAL);

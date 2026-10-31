@@ -75,6 +75,7 @@
  * umount2 flags
  */
 #define	LINUX_MNT_FORCE		0x0001
+#define	LINUX_MNT_DETACH	0x0002
 
 /*
  * common open/fcntl flags

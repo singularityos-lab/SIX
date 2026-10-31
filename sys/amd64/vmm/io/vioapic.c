@@ -111,7 +111,6 @@ vioapic_send_intr(struct vioapic *vioapic, int pin)
 
 	low = vioapic->rtbl[pin].reg;
 	high = vioapic->rtbl[pin].reg >> 32;
-	{ static int dbg; if (pin == 2 && dbg++ < 4) printf("kvmdbg ioapic pin2 low %#x high %#x\n", low, high); }
 
 	if ((low & IOART_INTMASK) == IOART_INTMSET) {
 		VIOAPIC_CTR1(vioapic, "ioapic pin%d: masked", pin);

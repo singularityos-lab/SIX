@@ -154,7 +154,6 @@ vatpit_callout_handler(void *a)
 	callout = &c->callout;
 
 	VM_CTR1(vatpit->vm, "atpit t%d fired", arg->channel_num);
-	{ static int dbg; if (dbg++ < 4) printf("kvmdbg pit fired %d\n", arg->channel_num); }
 
 	VATPIT_LOCK(vatpit);
 
@@ -186,7 +185,6 @@ pit_timer_start_cntr0(struct vatpit *vatpit)
 	sbintime_t precision;
 
 	c = &vatpit->channel[0];
-	{ static int dbg; if (dbg++ < 4) printf("kvmdbg pit start init %u mode %#x\n", c->initial, c->mode); }
 	if (c->initial != 0) {
 		delta.sec = 0;
 		delta.frac = vatpit->freq_bt.frac * c->initial;

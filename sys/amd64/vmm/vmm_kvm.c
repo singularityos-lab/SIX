@@ -73,6 +73,7 @@
 
 #define	KVM_API_VERSION		12
 #define	KVM_MAX_SLOTS		64
+#define	KVM_MAX_GSI	1024
 #define	KVM_MAX_VCPUS		64
 #define	KVM_RUN_PAGES		3
 #define	KVM_IO_PAGE		1
@@ -327,6 +328,7 @@ struct kvm_vm {
 	bool		seg_used[VM_MAX_MEMSEGS];
 	struct kvm_u_route *routes;
 	uint32_t	nroutes;
+	volatile uint8_t irq_level[KVM_MAX_GSI];
 	TAILQ_HEAD(, kvm_ioev) ioevs;
 	TAILQ_HEAD(, kvm_irqfd) irqfds;
 	struct kvm_vcpu	*vcpus[KVM_MAX_VCPUS];
@@ -876,6 +878,12 @@ kvm_irq_line(struct kvm_vm *kvm, uint32_t gsi, int level)
 	uint32_t i, pin;
 	bool found;
 
+	if (gsi >= KVM_MAX_GSI)
+		return;
+	/* The ABI sets a level; the vmm models count assertions. */
+	level = level != 0;
+	if (atomic_cmpset_8(&kvm->irq_level[gsi], !level, level) == 0)
+		return;
 	sx_slock(&kvm->lock);
 	found = false;
 	for (i = 0; i < kvm->nroutes; i++) {
@@ -1841,7 +1849,7 @@ kvm_extension(struct kvm_vm *kvm, u_long cap)
 	case 128:	/* MAX_VCPU_ID */
 		return (KVM_MAX_VCPUS);
 	case 25:	/* IRQ_ROUTING */
-		return (1024);
+		return (KVM_MAX_GSI);
 	case 10:	/* NR_MEMSLOTS */
 		return (KVM_MAX_SLOTS);
 	case 31:	/* MCE */

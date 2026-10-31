@@ -24,6 +24,13 @@
 #include <libusb20.h>
 #include <libusb20_desc.h>
 
+typedef uint8_t __u8;
+typedef int8_t __s8;
+typedef uint16_t __u16;
+typedef int16_t __s16;
+typedef uint32_t __u32;
+typedef int32_t __s32;
+
 #include <videodev2.h>
 
 #define	UVC_MAX_FORMATS	8
@@ -730,8 +737,8 @@ enum_interval(const struct uvc_dev *d, struct v4l2_frmivalenum *e)
 			if (e->index >= fr->nrates)
 				return (CUSE_ERR_INVALID);
 			e->type = V4L2_FRMIVAL_TYPE_DISCRETE;
-			e->discrete.numerator = fr->rate[e->index];
-			e->discrete.denominator = 10000000;
+			e->x.discrete.numerator = fr->rate[e->index];
+			e->x.discrete.denominator = 10000000;
 			return (0);
 		}
 	}
@@ -777,8 +784,8 @@ v4l_ioctl_locked(struct uvc_dev *d, void *tok, int fflags, unsigned long cmd,
 		if (f->fourcc != e->pixel_format || e->index >= f->nframes)
 			return (CUSE_ERR_INVALID);
 		e->type = V4L2_FRMSIZE_TYPE_DISCRETE;
-		e->discrete.width = f->frame[e->index].width;
-		e->discrete.height = f->frame[e->index].height;
+		e->x.discrete.width = f->frame[e->index].width;
+		e->x.discrete.height = f->frame[e->index].height;
 		return (0);
 	}
 	case VIDIOC_ENUM_FRAMEINTERVALS:

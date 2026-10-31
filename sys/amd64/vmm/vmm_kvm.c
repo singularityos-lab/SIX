@@ -9,8 +9,8 @@
  * the guest share pages.  The local APIC, I/O APIC, PIC, PIT and HPET are the
  * vmm device models; everything else exits to userspace.
  *
- * Known limits: KVM_IRQFD and read-only slots are not advertised, dirty logging
- * reports every page as dirty, and device state cannot be saved or restored
+ * Known limits: read-only slots and irqfd resampling are not supported, dirty
+ * logging reports every page as dirty, and device state cannot be saved or restored
  * (the KVM_GET and KVM_SET calls for the interrupt controllers accept a reset
  * but do not transfer live state).
  */
@@ -37,6 +37,7 @@
 #include <sys/stat.h>
 #include <sys/sx.h>
 #include <sys/syscallsubr.h>
+#include <sys/taskqueue.h>
 #include <sys/sysent.h>
 #include <sys/vnode.h>
 
@@ -263,6 +264,22 @@ struct kvm_ioev {
 	struct eventfd	*efd;
 };
 
+struct kvm_irqfd {
+	TAILQ_ENTRY(kvm_irqfd) link;
+	struct kvm_vm	*kvm;
+	uint32_t	gsi;
+	struct eventfd	*efd;
+	struct task	task;
+};
+
+struct kvm_u_irqfd {
+	uint32_t	fd;
+	uint32_t	gsi;
+	uint32_t	flags;
+	uint32_t	resamplefd;
+	uint8_t		pad[16];
+};
+
 enum kvm_pending {
 	KVM_PEND_NONE,
 	KVM_PEND_IN,
@@ -311,6 +328,7 @@ struct kvm_vm {
 	struct kvm_u_route *routes;
 	uint32_t	nroutes;
 	TAILQ_HEAD(, kvm_ioev) ioevs;
+	TAILQ_HEAD(, kvm_irqfd) irqfds;
 	struct kvm_vcpu	*vcpus[KVM_MAX_VCPUS];
 };
 
@@ -404,13 +422,28 @@ kvm_vcpu_free(struct kvm_vcpu *kv)
 }
 
 static void
+kvm_irqfd_free(struct kvm_irqfd *fd)
+{
+
+	eventfd_set_notify(fd->efd, NULL, NULL);
+	taskqueue_drain(taskqueue_thread, &fd->task);
+	eventfd_put(fd->efd);
+	free(fd, M_KVM);
+}
+
+static void
 kvm_vm_unref(struct kvm_vm *kvm)
 {
+	struct kvm_irqfd *fd;
 	struct kvm_ioev *ev;
 	int i;
 
 	if (!refcount_release(&kvm->refs))
 		return;
+	while ((fd = TAILQ_FIRST(&kvm->irqfds)) != NULL) {
+		TAILQ_REMOVE(&kvm->irqfds, fd, link);
+		kvm_irqfd_free(fd);
+	}
 	vm_disable_vcpu_creation(kvm->vm);
 	vm_lock_vcpus(kvm->vm);
 	(void)vcpu_set_state_all(kvm->vm, VCPU_FROZEN);
@@ -504,6 +537,7 @@ kvm_create_vm(struct thread *td)
 	sx_init(&kvm->lock, "kvmvm");
 	mtx_init(&kvm->ev_lock, "kvmev", NULL, MTX_DEF);
 	TAILQ_INIT(&kvm->ioevs);
+	TAILQ_INIT(&kvm->irqfds);
 	vm_set_kvm_flags(vm, VM_KVM_USER_RTC | VM_KVM_USER_HLT);
 	error = kvm_install(td, &kvm_vm_ops, kvm);
 	if (error != 0)
@@ -955,6 +989,73 @@ kvm_ioeventfd(struct thread *td, struct kvm_vm *kvm,
 	mtx_lock(&kvm->ev_lock);
 	TAILQ_INSERT_TAIL(&kvm->ioevs, ev, link);
 	mtx_unlock(&kvm->ev_lock);
+	return (0);
+}
+
+static void
+kvm_irqfd_task(void *arg, int pending)
+{
+	struct kvm_irqfd *fd;
+
+	fd = arg;
+	if (eventfd_consume(fd->efd) == 0)
+		return;
+	kvm_irq_line(fd->kvm, fd->gsi, 1);
+	kvm_irq_line(fd->kvm, fd->gsi, 0);
+}
+
+static void
+kvm_irqfd_notify(void *arg)
+{
+	struct kvm_irqfd *fd;
+
+	fd = arg;
+	taskqueue_enqueue(taskqueue_thread, &fd->task);
+}
+
+static int
+kvm_irqfd(struct thread *td, struct kvm_vm *kvm, const struct kvm_u_irqfd *u)
+{
+	struct kvm_irqfd *fd, *n;
+	struct eventfd *efd;
+	struct file *fp;
+	cap_rights_t rights;
+	int error;
+
+	if ((u->flags & ~1u) != 0)
+		return (EINVAL);
+	error = fget(td, u->fd, cap_rights_init_one(&rights, CAP_READ), &fp);
+	if (error != 0)
+		return (error);
+	efd = eventfd_get(fp);
+	fdrop(fp, td);
+	if (efd == NULL)
+		return (EINVAL);
+	if ((u->flags & 1) != 0) {
+		error = ENOENT;
+		mtx_lock(&kvm->ev_lock);
+		TAILQ_FOREACH_SAFE(fd, &kvm->irqfds, link, n) {
+			if (fd->efd == efd && fd->gsi == u->gsi) {
+				TAILQ_REMOVE(&kvm->irqfds, fd, link);
+				mtx_unlock(&kvm->ev_lock);
+				kvm_irqfd_free(fd);
+				eventfd_put(efd);
+				return (0);
+			}
+		}
+		mtx_unlock(&kvm->ev_lock);
+		eventfd_put(efd);
+		return (error);
+	}
+	fd = malloc(sizeof(*fd), M_KVM, M_WAITOK | M_ZERO);
+	fd->kvm = kvm;
+	fd->gsi = u->gsi;
+	fd->efd = efd;
+	TASK_INIT(&fd->task, 0, kvm_irqfd_task, fd);
+	mtx_lock(&kvm->ev_lock);
+	TAILQ_INSERT_TAIL(&kvm->irqfds, fd, link);
+	mtx_unlock(&kvm->ev_lock);
+	eventfd_set_notify(efd, kvm_irqfd_notify, fd);
 	return (0);
 }
 
@@ -1705,6 +1806,7 @@ kvm_extension(struct kvm_vm *kvm, u_long cap)
 	case 25:	/* IRQ_ROUTING */
 	case 26:	/* IRQ_INJECT_STATUS */
 	case 30:	/* JOIN_MEMORY_REGIONS_WORKS */
+	case 32:	/* IRQFD */
 	case 33:	/* PIT2 */
 	case 35:	/* PIT_STATE2 */
 	case 36:	/* IOEVENTFD */
@@ -1805,6 +1907,7 @@ kvm_vm_ioctl(struct thread *td, struct kvm_vm *kvm, u_int cmd, void *uaddr,
 	struct kvm_u_irq irq;
 	struct kvm_u_msi msi;
 	struct kvm_u_ioeventfd iev;
+	struct kvm_u_irqfd ifd;
 	struct {
 		uint64_t clock;
 		uint32_t flags;
@@ -1860,6 +1963,9 @@ kvm_vm_ioctl(struct thread *td, struct kvm_vm *kvm, u_int cmd, void *uaddr,
 		return (0);
 	case 0x6a:
 		return (kvm_set_routing(kvm, uaddr));
+	case 0x76:
+		error = copyin(uaddr, &ifd, sizeof(ifd));
+		return (error != 0 ? error : kvm_irqfd(td, kvm, &ifd));
 	case 0x79:
 		error = copyin(uaddr, &iev, sizeof(iev));
 		return (error != 0 ? error : kvm_ioeventfd(td, kvm, &iev));

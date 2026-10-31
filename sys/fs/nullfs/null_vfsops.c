@@ -168,10 +168,13 @@ nullfs_mount(struct mount *mp)
 	 * don't allow mounting directories to files or vice versa.
 	 */
 	if ((lowerrootvp->v_type != VDIR && lowerrootvp->v_type != VREG &&
-	    !(lowerrootvp->v_type == VCHR &&
+	    !((lowerrootvp->v_type == VCHR || lowerrootvp->v_type == VSOCK ||
+	    lowerrootvp->v_type == VFIFO) &&
 	    mp->mnt_vnodecovered->v_type == VREG)) ||
-	    (lowerrootvp->v_type != VCHR &&
-	    lowerrootvp->v_type != mp->mnt_vnodecovered->v_type)) {
+	    (lowerrootvp->v_type == VDIR &&
+	    mp->mnt_vnodecovered->v_type != VDIR) ||
+	    (lowerrootvp->v_type == VREG &&
+	    mp->mnt_vnodecovered->v_type != VREG)) {
 		NULLFSDEBUG("nullfs_mount: target must be same type as fspath");
 		vput(lowerrootvp);
 		return (EINVAL);

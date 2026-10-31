@@ -1868,6 +1868,8 @@ fcntl_common(struct thread *td, struct linux_fcntl_args *args)
 		return (kern_fcntl(td, args->fd, F_ADD_SEALS,
 		    linux_to_bsd_bits(args->arg, seal_bitmap, 0)));
 
+	case LINUX_F_SETPIPE_SZ:
+		/* The pipe sizes itself; Linux also reports the size it settled on. */
 	case LINUX_F_GETPIPE_SZ:
 		error = fget(td, args->fd,
 		    &cap_fcntl_rights, &fp);

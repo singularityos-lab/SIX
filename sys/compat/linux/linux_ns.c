@@ -101,6 +101,7 @@ struct linux_ns_mount {
 
 struct linux_ns {
 	u_int		ln_refs;
+	struct linux_ns	*ln_parent;
 	struct mtx	ln_lock;
 	bool		ln_user;
 	u_int		ln_nuid;
@@ -170,10 +171,12 @@ linux_landlock_drop(struct linux_landlock *ll)
 	}
 }
 
+static void linux_ns_drop(struct linux_ns *ns);
+
 static void
 linux_ns_reap(void *arg, int pending __unused)
 {
-	struct linux_ns *ns;
+	struct linux_ns *ns, *parent;
 	struct linux_ns_mount *m;
 	struct mount *mp;
 
@@ -191,8 +194,10 @@ linux_ns_reap(void *arg, int pending __unused)
 			(void)dounmount(mp, MNT_FORCE, curthread);
 		free(m, M_LINUX_NS);
 	}
+	parent = ns->ln_parent;
 	mtx_destroy(&ns->ln_lock);
 	free(ns, M_LINUX_NS);
+	linux_ns_drop(parent);
 }
 
 static void
@@ -214,6 +219,8 @@ linux_ns_alloc(struct linux_ns *parent, int flags)
 	SLIST_INIT(&ns->ln_mounts);
 	TASK_INIT(&ns->ln_task, 0, linux_ns_reap, ns);
 	if (parent != NULL) {
+		refcount_acquire(&parent->ln_refs);
+		ns->ln_parent = parent;
 		ns->ln_user = parent->ln_user;
 		ns->ln_nuid = parent->ln_nuid;
 		ns->ln_ngid = parent->ln_ngid;
@@ -451,13 +458,15 @@ linux_ns_owns(struct linux_ns *ns, struct mount *mp)
 	bool found;
 
 	found = false;
-	mtx_lock(&ns->ln_lock);
-	SLIST_FOREACH(m, &ns->ln_mounts, lnm_link)
-		if (m->lnm_mp == mp && m->lnm_gen == mp->mnt_gen) {
-			found = true;
-			break;
-		}
-	mtx_unlock(&ns->ln_lock);
+	for (; ns != NULL && !found; ns = ns->ln_parent) {
+		mtx_lock(&ns->ln_lock);
+		SLIST_FOREACH(m, &ns->ln_mounts, lnm_link)
+			if (m->lnm_mp == mp && m->lnm_gen == mp->mnt_gen) {
+				found = true;
+				break;
+			}
+		mtx_unlock(&ns->ln_lock);
+	}
 	return (found);
 }
 

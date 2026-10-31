@@ -2162,8 +2162,6 @@ dounmount(struct mount *mp, uint64_t flags, struct thread *td)
 	int mnt_gen_r;
 	unsigned int retries;
 
-	if (strcmp(mp->mnt_vfc->vfc_name,"unionfs")==0 || strncmp(mp->mnt_stat.f_mntonname,"/home",5)==0) printf("SIXUM %d %s %s %s fl=%jx\n", curproc->p_pid, curproc->p_comm, mp->mnt_vfc->vfc_name, mp->mnt_stat.f_mntonname, (uintmax_t)flags);
-
 	KASSERT((flags & MNT_DEFERRED) == 0 ||
 	    (flags & (MNT_RECURSE | MNT_FORCE)) == (MNT_RECURSE | MNT_FORCE),
 	    ("MNT_DEFERRED requires MNT_RECURSE | MNT_FORCE"));

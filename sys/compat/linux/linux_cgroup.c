@@ -37,6 +37,7 @@
 #include <sys/capsicum.h>
 #include <sys/dirent.h>
 #include <sys/file.h>
+#include <sys/inotify.h>
 #include <sys/imgact.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
@@ -972,6 +973,23 @@ lcg_read(struct vop_read_args *ap)
 	return (error);
 }
 
+static void
+lcg_events_changed(struct mount *mp, struct lcg *cg)
+{
+	struct vnode *vp;
+	u_int i;
+
+	for (i = 0; i < LCG_NFILES; i++) {
+		if (lcg_files[i].kind != LCGK_EVENTS)
+			continue;
+		if (lcg_getvp(mp, cg, i, LK_EXCLUSIVE, &vp) == 0) {
+			INOTIFY(vp, IN_MODIFY);
+			vput(vp);
+		}
+		return;
+	}
+}
+
 static int
 lcg_write(struct vop_write_args *ap)
 {
@@ -996,6 +1014,8 @@ lcg_write(struct vop_write_args *ap)
 		error = vn->cg->dead ? ENOENT :
 		    lcg_store(vn->cg, vn->idx, buf, strlen(buf), curthread);
 		sx_xunlock(&lcg_lock);
+		if (error == 0 && lcg_files[vn->idx].kind == LCGK_FREEZE)
+			lcg_events_changed(ap->a_vp->v_mount, vn->cg);
 	}
 	free(buf, M_LINUX_CG);
 	return (error);

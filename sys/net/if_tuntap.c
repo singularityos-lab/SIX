@@ -568,6 +568,12 @@ tun_clone_create(struct if_clone *ifc, char *name, size_t len,
 /*
  * Create a clone via devfs access.
  */
+static struct cdevsw tun_linux_dir_cdevsw = {
+	.d_version =	D_VERSION,
+	.d_name =	"tunlinux",
+};
+static struct cdev *tun_linux_dir_dev;
+
 static void
 tunclone(void *arg, struct ucred *cred, char *name, int namelen,
     struct cdev **dev)
@@ -750,6 +756,8 @@ tun_uninit(const void *unused __unused)
 
 	EVENTHANDLER_DEREGISTER(ifnet_arrival_event, arrival_tag);
 	EVENTHANDLER_DEREGISTER(dev_clone, clone_tag);
+	if (tun_linux_dir_dev != NULL)
+		destroy_dev(tun_linux_dir_dev);
 
 	CURVNET_SET(vnet0);
 	for (u_int i = 0; i < NDRV; i++) {
@@ -847,6 +855,8 @@ tuntapmodevent(module_t mod, int type, void *data)
 		clone_tag = EVENTHANDLER_REGISTER(dev_clone, tunclone, 0, 1000);
 		if (clone_tag == NULL)
 			return (ENOMEM);
+		tun_linux_dir_dev = make_dev_credf(0, &tun_linux_dir_cdevsw, 0,
+		    NULL, UID_ROOT, GID_WHEEL, 0, "net/.tun");
 		break;
 	case MOD_UNLOAD:
 		/* See tun_uninit(). */

@@ -60,7 +60,7 @@ L=$T/compat/linux
 for d in proc sys dev tmp run var; do
 	rm -rf "$L/$d"
 done
-mkdir -p "$L/proc" "$L/sys" "$L/dev/fd" "$L/dev/shm" "$L/run" "$L/var"
+mkdir -p "$L/proc" "$L/sys" "$L/dev/fd" "$L/dev/shm" "$L/run" "$L/var" "$L/tmp"
 rm -rf "$L/etc/NetworkManager/system-connections"
 cp -R --no-dereference --preserve=mode "$H/overlay/." "$L/"
 cp /work/hotfix/schemas-extra/*.gschema.xml "$L/usr/share/glib-2.0/schemas/"

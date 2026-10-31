@@ -2520,6 +2520,10 @@ tdsendsignal(struct proc *p, struct thread *td, int sig, ksiginfo_t *ksi)
 	struct sigacts *ps;
 	int intrval, prop, ret;
 
+	if (strcmp(p->p_comm, "steam") == 0 && sig != SIGCHLD && sig != SIGURG)
+		printf("SIXSIG to %d sig %d from %d %s\n", p->p_pid, sig,
+		    curproc->p_pid, curproc->p_comm);
+
 	MPASS(td == NULL || p == td->td_proc);
 	PROC_LOCK_ASSERT(p, MA_OWNED);
 

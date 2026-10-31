@@ -1069,6 +1069,13 @@ linux_landlock_path(struct thread *td, int dfd, const char *upath, bool follow,
 	if (error == 0) {
 		vp = nd.ni_vp;
 		*type = vp->v_type;
+		/*
+		 * Reopening through fdescfs duplicates a descriptor the process
+		 * already holds and cannot widen its access.  VNON reports it.
+		 */
+		if (vp->v_type != VDIR && vp->v_mount != NULL &&
+		    strcmp(vp->v_mount->mnt_stat.f_fstypename, "fdescfs") == 0)
+			*type = VNON;
 		if (vp->v_type == VDIR || nd.ni_dvp == NULL ||
 		    nd.ni_dvp == vp) {
 			error = vn_fullpath_global(vp, &full, &fbuf);
@@ -1172,6 +1179,10 @@ linux_landlock_one(struct thread *td, struct linux_landlock *ll, int dfd,
 	    &type);
 	if (error != 0)
 		return (0);
+	if (exists && type == VNON) {
+		free(path, M_TEMP);
+		return (0);
+	}
 	access = exists ? ifexists : ifnew;
 	if (dirread && exists && type == VDIR)
 		access = (access & ~LL_READ_FILE) | LL_READ_DIR;

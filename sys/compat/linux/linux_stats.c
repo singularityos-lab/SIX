@@ -91,7 +91,7 @@ linux_kern_statat(struct thread *td, int flag, int fd, const char *path,
     enum uio_seg pathseg, struct stat *sbp)
 {
 	struct nameidata nd;
-	int error;
+	int error, target;
 
 	if ((flag & ~(AT_SYMLINK_NOFOLLOW | AT_RESOLVE_BENEATH |
 	    AT_EMPTY_PATH)) != 0)
@@ -110,8 +110,19 @@ linux_kern_statat(struct thread *td, int flag, int fd, const char *path,
 	error = VOP_STAT(nd.ni_vp, sbp, td->td_ucred, NOCRED);
 	if (error == 0)
 		translate_vnhook_major_minor(nd.ni_vp, sbp);
+	/*
+	 * Following an fdescfs entry describes the open file on Linux, not the
+	 * link the mount reports.
+	 */
+	target = -1;
+	if (error == 0 && (flag & AT_SYMLINK_NOFOLLOW) == 0 &&
+	    S_ISLNK(sbp->st_mode) && strcmp(nd.ni_vp->v_mount->mnt_stat.f_fstypename,
+	    "fdescfs") == 0)
+		target = strtol(nd.ni_cnd.cn_nameptr, NULL, 10);
 	NDFREE_PNBUF(&nd);
 	vput(nd.ni_vp);
+	if (target >= 0)
+		error = linux_kern_fstat(td, target, sbp);
 #ifdef KTRACE
 	if (KTRPOINT(td, KTR_STRUCT))
 		ktrstat_error(sbp, error);

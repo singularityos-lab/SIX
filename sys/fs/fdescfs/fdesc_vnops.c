@@ -42,6 +42,7 @@
 #include <sys/conf.h>
 #include <sys/dirent.h>
 #include <sys/filedesc.h>
+#include <sys/hash.h>
 #include <sys/kernel.h>	/* boottime */
 #include <sys/lock.h>
 #include <sys/mutex.h>
@@ -632,6 +633,7 @@ fdesc_readlink(struct vop_readlink_args *va)
 	struct uio *uio;
 	struct file *fp;
 	char *freepath, *fullpath;
+	char typedname[32];
 	size_t pathlen;
 	int lockflags, fd_fd;
 	int error;
@@ -672,6 +674,13 @@ fdesc_readlink(struct vop_readlink_args *va)
 			pwd_drop(pwd);
 			free(altfree, M_TEMP);
 		}
+		break;
+	case DTYPE_PIPE:
+	case DTYPE_SOCKET:
+		snprintf(typedname, sizeof(typedname), "%s:[%u]",
+		    fp->f_type == DTYPE_PIPE ? "pipe" : "socket",
+		    hash32_buf(&fp->f_data, sizeof(fp->f_data), HASHINIT));
+		fullpath = typedname;
 		break;
 	default:
 		fullpath = "anon_inode:[unknown]";

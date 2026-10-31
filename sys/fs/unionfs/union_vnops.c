@@ -49,6 +49,7 @@
 #include <sys/sysctl.h>
 #include <sys/vnode.h>
 #include <sys/kdb.h>
+#include <sys/extattr.h>
 #include <sys/fcntl.h>
 #include <sys/stat.h>
 #include <sys/dirent.h>
@@ -89,6 +90,21 @@ unionfs_lookup_isroot(struct componentname *cnp, struct vnode *dvp)
 	if (ndp == NULL)
 		return (false);
 	return (vfs_lookup_isroot(ndp, dvp));
+}
+
+/*
+ * Rootless overlay layers mark a whiteout with an empty file carrying
+ * user.overlay.whiteout and an opaque directory with user.overlay.opaque.
+ * A read-only union is such a layer; vp is locked.
+ */
+static bool
+unionfs_overlay_marker(struct vnode *vp, const char *name, struct ucred *cred,
+    struct thread *td)
+{
+	size_t size;
+
+	return (VOP_GETEXTATTR(vp, EXTATTR_NAMESPACE_USER, name, NULL, &size,
+	    cred, td) == 0);
 }
 
 static int
@@ -296,8 +312,20 @@ unionfs_lookup(struct vop_cachedlookup_args *ap)
 
 				error = uerror;
 				goto unionfs_lookup_return;
-			} else if (uvp != NULLVP)
-				VOP_UNLOCK(uvp);
+			} else if (uvp != NULLVP) {
+				if ((dvp->v_mount->mnt_flag & MNT_RDONLY) != 0 &&
+				    uvp->v_type == VREG &&
+				    VOP_GETATTR(uvp, &va, cnp->cn_cred) == 0 &&
+				    va.va_size == 0 &&
+				    unionfs_overlay_marker(uvp,
+				    "overlay.whiteout", cnp->cn_cred, td)) {
+					vput(uvp);
+					uvp = NULLVP;
+					uerror = ENOENT;
+					iswhiteout = true;
+				} else
+					VOP_UNLOCK(uvp);
+			}
 		}
 
 		/* check whiteout */
@@ -306,6 +334,10 @@ unionfs_lookup(struct vop_cachedlookup_args *ap)
 			iswhiteout = true;
 		else if (VOP_GETATTR(udvp, &va, cnp->cn_cred) == 0 &&
 		    (va.va_flags & OPAQUE))
+			iswhiteout = true;
+		else if ((dvp->v_mount->mnt_flag & MNT_RDONLY) != 0 &&
+		    unionfs_overlay_marker(udvp, "overlay.opaque",
+		    cnp->cn_cred, td))
 			iswhiteout = true;
 
 		if (iswhiteout && lvp != NULLVP) {
@@ -1902,6 +1934,10 @@ unionfs_readdir(struct vop_readdir_args *ap)
 		if ((error = VOP_GETATTR(uvp, &va, ap->a_cred)) != 0)
 			goto unionfs_readdir_exit;
 		if (va.va_flags & OPAQUE)
+			lvp = NULLVP;
+		else if ((vp->v_mount->mnt_flag & MNT_RDONLY) != 0 &&
+		    unionfs_overlay_marker(uvp, "overlay.opaque", ap->a_cred,
+		    curthread))
 			lvp = NULLVP;
 	}
 

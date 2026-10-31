@@ -289,7 +289,7 @@ restart:
 			ndp->ni_cnd.cn_flags &= ~FOLLOW;
 		if ((vn_open_flags & VN_OPEN_INVFS) == 0)
 			bwillwrite();
-		if ((error = namei(ndp), (error == EBUSY ? printf("SIXEB namei %s\n", ndp->ni_cnd.cn_pnbuf ? ndp->ni_cnd.cn_pnbuf : "") : 0), error) != 0)
+		if ((error = namei(ndp)) != 0)
 			return (error);
 		if (ndp->ni_vp == NULL) {
 			if ((fmode & O_NAMEDATTR) != 0 &&
@@ -371,7 +371,7 @@ restart:
 		    ndp->ni_cnd.cn_flags);
 		if ((fmode & FWRITE) == 0)
 			ndp->ni_cnd.cn_flags |= LOCKSHARED;
-		if ((error = namei(ndp), (error == EBUSY ? printf("SIXEB namei %s\n", ndp->ni_cnd.cn_pnbuf ? ndp->ni_cnd.cn_pnbuf : "") : 0), error) != 0)
+		if ((error = namei(ndp)) != 0)
 			return (error);
 		vp = ndp->ni_vp;
 		if ((fmode & O_NAMEDATTR) != 0) {
@@ -380,7 +380,7 @@ restart:
 				goto bad;
 		}
 	}
-	error = vn_open_vnode(vp, fmode, cred, curthread, fp); if (error == EBUSY) printf("SIXEB vnopen type=%d mnt=%s\n", vp->v_type, vp->v_mount ? vp->v_mount->mnt_vfc->vfc_name : "-");
+	error = vn_open_vnode(vp, fmode, cred, curthread, fp);
 	if (first_open) {
 		VI_LOCK(vp);
 		vp->v_iflag &= ~VI_FOPENING;

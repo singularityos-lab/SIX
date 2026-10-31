@@ -171,8 +171,6 @@ linux_common_open_extra(struct thread *td, int dirfd, const char *path,
 	if (error != 0) {
 		if (error == EMLINK)
 			error = ELOOP;
-		if (error == EBUSY)
-			printf("SIXEB lopen flags=%#x bsd=%#x\n", l_flags, bsd_flags);
 		goto done;
 	}
 	if (p->p_flag & P_CONTROLT)
@@ -603,6 +601,13 @@ linux_union_getdirents(struct thread *td, int fd, caddr_t buf, int buflen,
 		if ((out - buf) + n > buflen) {
 			cur--;
 			break;
+		}
+		if (dp->d_type == DT_REG) {
+			struct stat sb;
+
+			if (kern_statat(td, AT_SYMLINK_NOFOLLOW, fd, dp->d_name,
+			    UIO_SYSSPACE, &sb) == ENOENT)
+				continue;
 		}
 		memcpy(out, dp, n);
 		((struct dirent *)out)->d_off = cur;

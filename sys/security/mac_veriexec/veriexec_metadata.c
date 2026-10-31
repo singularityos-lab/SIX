@@ -477,8 +477,15 @@ mac_veriexec_metadata_get_executable_flags(struct ucred *cred, struct proc *p,
 	if (proc_vn == NULL)
 		return EINVAL;
 
-	/* Get vnode attributes */
+	/*
+	 * Callers such as p_candebug() hold the process lock and must not
+	 * sleep; a contended text vnode reports EBUSY and is treated as denied.
+	 */
+	error = vn_lock(proc_vn, LK_SHARED | LK_NOWAIT);
+	if (error)
+		return (EBUSY);
 	error = VOP_GETATTR(proc_vn, &vap, cred);
+	VOP_UNLOCK(proc_vn);
 	if (error)
 		return error;
 

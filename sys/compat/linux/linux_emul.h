@@ -90,6 +90,8 @@ void	linux_cgroup_release(struct linux_pemuldata *);
 struct lcg;
 int	linux_cgroup_fd_hold(struct thread *, int, struct lcg **);
 void	linux_cgroup_fd_drop(struct lcg *);
+bool	linux_cgroup_proc_under(struct proc *, struct lcg *);
+uint64_t	linux_cgroup_id(struct lcg *);
 void	linux_cgroup_enter(struct proc *, struct lcg *);
 struct sbuf;
 void	linux_cgroup_proc_path(struct proc *, struct sbuf *);

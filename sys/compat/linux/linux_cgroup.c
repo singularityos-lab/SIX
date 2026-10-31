@@ -439,6 +439,35 @@ linux_cgroup_fd_drop(struct lcg *cg)
 	sx_xunlock(&lcg_lock);
 }
 
+/* Whether the process is in cg or below it. */
+bool
+linux_cgroup_proc_under(struct proc *p, struct lcg *cg)
+{
+	struct linux_pemuldata *pem;
+	const struct lcg *cur;
+	bool under;
+
+	if (cg->parent == NULL)
+		return (true);
+	sx_slock(&lcg_lock);
+	PROC_LOCK(p);
+	pem = SV_PROC_ABI(p) == SV_ABI_LINUX ? pem_find(p) : NULL;
+	cur = pem != NULL ? pem->pem_cgroup : NULL;
+	PROC_UNLOCK(p);
+	under = false;
+	for (; cur != NULL && !under; cur = cur->parent)
+		under = cur == cg;
+	sx_sunlock(&lcg_lock);
+	return (under);
+}
+
+uint64_t
+linux_cgroup_id(struct lcg *cg)
+{
+
+	return (cg->id);
+}
+
 /* Moves a new, still stopped process.  Consumes the reference on cg. */
 void
 linux_cgroup_enter(struct proc *p, struct lcg *cg)

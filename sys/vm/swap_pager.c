@@ -3729,6 +3729,48 @@ swaponsomething(struct vnode *vp, void *id, u_long nblks,
 }
 
 /*
+ * Swap backed by a provider that does its own I/O.  id names the device in
+ * swapoff_provider() and is what the strategy finds in sw_id.
+ */
+int
+swapon_provider(void *id, struct vnode *vp, u_long nblks,
+    sw_strategy_t *strategy, sw_close_t *close)
+{
+	struct swdevt *sp;
+	int error;
+
+	sx_xlock(&swdev_syscall_lock);
+	error = swblk_zone == NULL ? ENOMEM : 0;
+	mtx_lock(&sw_dev_mtx);
+	TAILQ_FOREACH(sp, &swtailq, sw_list)
+		if (sp->sw_id == id)
+			error = EBUSY;
+	mtx_unlock(&sw_dev_mtx);
+	if (error == 0)
+		error = swaponsomething(vp, id, nblks, strategy, close, NODEV,
+		    0);
+	sx_xunlock(&swdev_syscall_lock);
+	return (error);
+}
+
+int
+swapoff_provider(void *id, struct ucred *cred)
+{
+	struct swdevt *sp;
+	int error;
+
+	sx_xlock(&swdev_syscall_lock);
+	mtx_lock(&sw_dev_mtx);
+	TAILQ_FOREACH(sp, &swtailq, sw_list)
+		if (sp->sw_id == id)
+			break;
+	mtx_unlock(&sw_dev_mtx);
+	error = sp != NULL ? swapoff_one(sp, cred, 0) : ENOENT;
+	sx_xunlock(&swdev_syscall_lock);
+	return (error);
+}
+
+/*
  * SYSCALL: swapoff(devname)
  *
  * Disable swapping on the given device.

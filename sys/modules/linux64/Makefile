@@ -19,6 +19,7 @@ SRCS=	linux_dummy_machdep.c \
 	linux_ns.c \
 	linux_cgroup.c \
 	linux_compute.c \
+	linux_mts.c \
 	linux_pidfd.c \
 	linux_ptrace.c \
 	linux_rseq.c \

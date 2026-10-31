@@ -363,7 +363,8 @@ void
 linux_ns_map_show(struct proc *p, struct sbuf *sb, bool gid)
 {
 	const struct linux_ns_extent *e;
-	struct linux_ns *ns;
+	struct linux_ns *ns, *parent;
+	uint32_t outer;
 	u_int i, n;
 
 	ns = linux_ns_of(p);
@@ -373,19 +374,28 @@ linux_ns_map_show(struct proc *p, struct sbuf *sb, bool gid)
 	}
 	e = gid ? ns->ln_gid : ns->ln_uid;
 	n = gid ? ns->ln_ngid : ns->ln_nuid;
-	for (i = 0; i < n; i++)
-		sbuf_printf(sb, "%10u %10u %10u\n", e[i].inner, e[i].outer,
+	parent = ns->ln_parent;
+	for (i = 0; i < n; i++) {
+		outer = e[i].outer;
+		if (parent != NULL && parent->ln_user)
+			outer = gid ? linux_ns_to_inner(parent->ln_gid,
+			    parent->ln_ngid, outer) :
+			    linux_ns_to_inner(parent->ln_uid, parent->ln_nuid,
+			    outer);
+		sbuf_printf(sb, "%10u %10u %10u\n", e[i].inner, outer,
 		    e[i].count);
+	}
 }
 
 int
 linux_ns_map_write(struct thread *td, struct proc *p, char *text, bool gid)
 {
 	struct linux_ns_extent e[LINUX_NS_MAX_EXTENTS];
-	struct linux_ns *ns;
+	const struct linux_ns_extent *pe;
+	struct linux_ns *ns, *parent;
 	char *cursor, *end;
-	uint32_t own;
-	u_int n;
+	uint32_t first, last, own;
+	u_int n, pn;
 
 	ns = linux_ns_of(p);
 	if (ns == NULL || !ns->ln_user)
@@ -409,6 +419,21 @@ linux_ns_map_write(struct thread *td, struct proc *p, char *text, bool gid)
 		cursor = end;
 		while (*cursor == '\n' || *cursor == ' ')
 			cursor++;
+		/*
+		 * The second column names ids of the parent namespace.  Only
+		 * global ids are kept, so a nested map goes through its parent.
+		 */
+		parent = ns->ln_parent;
+		if (parent != NULL && parent->ln_user) {
+			pe = gid ? parent->ln_gid : parent->ln_uid;
+			pn = gid ? parent->ln_ngid : parent->ln_nuid;
+			if (!linux_ns_to_outer(pe, pn, e[n].outer, &first) ||
+			    !linux_ns_to_outer(pe, pn,
+			    e[n].outer + e[n].count - 1, &last) ||
+			    last - first != e[n].count - 1)
+				return (EPERM);
+			e[n].outer = first;
+		}
 		if (td->td_ucred->cr_uid != 0 &&
 		    (e[n].outer != own || e[n].count != 1))
 			return (EPERM);

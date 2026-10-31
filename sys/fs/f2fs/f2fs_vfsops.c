@@ -202,8 +202,12 @@ f2fs_vfs_mount(struct mount *mp)
 			g_topology_lock();
 			g_access(fm->fm_cp, 0, -1, 0);
 			g_topology_unlock();
+			return (error);
 		}
-		return (error);
+		MNT_ILOCK(mp);
+		mp->mnt_flag &= ~MNT_RDONLY;
+		MNT_IUNLOCK(mp);
+		return (0);
 	}
 	rw = !(mp->mnt_flag & MNT_RDONLY) &&
 	    !vfs_flagopt(mp->mnt_optnew, "ro", NULL, 0);

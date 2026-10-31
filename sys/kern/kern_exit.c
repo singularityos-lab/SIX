@@ -92,8 +92,6 @@
 #include <vm/vm.h>
 #include <vm/vm_extern.h>
 #include <vm/vm_param.h>
-#include <machine/frame.h>
-#include <machine/pcb.h>
 #include <vm/pmap.h>
 #include <vm/vm_map.h>
 #include <vm/vm_page.h>
@@ -254,17 +252,6 @@ exit1(struct thread *td, int rval, int signo)
 	TSPROCEXIT(td->td_proc->p_pid);
 
 	p = td->td_proc;
-	if (strcmp(p->p_comm, "steam") == 0) {
-		uint32_t us[12];
-		memset(us, 0, sizeof(us));
-		if (td->td_frame != NULL)
-			(void)copyin((void *)td->td_frame->tf_rsp, us, sizeof(us));
-		printf("SIXEXIT pid %d td %s rv %d sig %d rip %lx rsp %lx st %x %x %x %x %x %x %x %x %x %x %x %x\n",
-		    p->p_pid, td->td_name, rval, signo,
-		    td->td_frame != NULL ? td->td_frame->tf_rip : 0,
-		    td->td_frame != NULL ? td->td_frame->tf_rsp : 0,
-		    us[0],us[1],us[2],us[3],us[4],us[5],us[6],us[7],us[8],us[9],us[10],us[11]);
-	}
 	/*
 	 * In case we're rebooting we just let init die in order to
 	 * work around an issues where pid 1 might get a fatal signal.

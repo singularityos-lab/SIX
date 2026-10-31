@@ -156,7 +156,7 @@ sc_backing(vm_map_t map, vm_offset_t start, vm_offset_t end)
 		if ((entry->eflags & MAP_ENTRY_IS_SUB_MAP) != 0)
 			continue;
 		object = entry->object.vm_object;
-		if (object == NULL || object->type != OBJT_VNODE)
+		if (object == NULL || (object->flags & OBJ_ANON) != 0)
 			continue;
 		sum = sum * 31 + (uintptr_t)object;
 		sum = sum * 31 + object->size;

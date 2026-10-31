@@ -34,7 +34,9 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/capsicum.h>
 #include <sys/dirent.h>
+#include <sys/file.h>
 #include <sys/imgact.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
@@ -386,6 +388,78 @@ lcg_attach(struct lcg *cg, pid_t pid, struct thread *td)
 		lcg_rele(old);
 	}
 	return (0);
+}
+
+int
+linux_cgroup_fd_hold(struct thread *td, int fd, struct lcg **cgp)
+{
+	struct file *fp;
+	struct vnode *vp;
+	struct lcg_vn *vn;
+	int error;
+
+	error = fget(td, fd, &cap_no_rights, &fp);
+	if (error != 0)
+		return (error);
+	vp = fp->f_vnode;
+	if (fp->f_type != DTYPE_VNODE || vp == NULL ||
+	    vp->v_op != &lcg_vnodeops) {
+		fdrop(fp, td);
+		return (EBADF);
+	}
+	vn_lock(vp, LK_SHARED | LK_RETRY);
+	if (VN_IS_DOOMED(vp)) {
+		VOP_UNLOCK(vp);
+		fdrop(fp, td);
+		return (EBADF);
+	}
+	vn = vp->v_data;
+	sx_xlock(&lcg_lock);
+	if (vn->idx != LCG_DIRIDX) {
+		error = ENOTDIR;
+	} else if (vn->cg->dead) {
+		error = ENOENT;
+	} else {
+		vn->cg->refs++;
+		*cgp = vn->cg;
+	}
+	sx_xunlock(&lcg_lock);
+	VOP_UNLOCK(vp);
+	fdrop(fp, td);
+	return (error);
+}
+
+void
+linux_cgroup_fd_drop(struct lcg *cg)
+{
+
+	sx_xlock(&lcg_lock);
+	lcg_rele(cg);
+	sx_xunlock(&lcg_lock);
+}
+
+/* Moves a new, still stopped process.  Consumes the reference on cg. */
+void
+linux_cgroup_enter(struct proc *p, struct lcg *cg)
+{
+	struct linux_pemuldata *pem;
+	struct lcg *old;
+
+	pem = pem_find(p);
+	sx_xlock(&lcg_lock);
+	old = pem->pem_cgroup;
+	if (cg->parent == NULL) {
+		pem->pem_cgroup = NULL;
+		lcg_rele(cg);
+	} else {
+		cg->members++;
+		pem->pem_cgroup = cg;
+	}
+	if (old != NULL) {
+		old->members--;
+		lcg_rele(old);
+	}
+	sx_xunlock(&lcg_lock);
 }
 
 static void

@@ -91,6 +91,7 @@ struct l_clone_args {
 	l_ulong stack;
 	l_ulong stack_size;
 	l_ulong tls;
+	int cgroup_fd;
 };
 
 #define	LINUX_CLONE_ARGS_SIZE_VER0	64

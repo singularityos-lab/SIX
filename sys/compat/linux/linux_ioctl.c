@@ -56,6 +56,8 @@
 
 #include <net/if.h>
 #include <net/if_var.h>
+#include <net/if_private.h>
+#include <net/vnet.h>
 #include <net/if_dl.h>
 #include <net/if_types.h>
 
@@ -3811,7 +3813,9 @@ linux_ioctl_tun(struct thread *td, struct linux_ioctl_args *args)
 			if (error != 0)
 				break;
 			strlcpy(name, ifr.name, sizeof(name));
+			CURVNET_SET(ifp->if_vnet);
 			error = if_rename(ifp, name);
+			CURVNET_RESTORE();
 			if (error != 0)
 				break;
 		}

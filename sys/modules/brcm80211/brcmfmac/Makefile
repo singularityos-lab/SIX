@@ -95,6 +95,6 @@ CFLAGS+=	${LINUXKPI_INCLUDES}
 CFLAGS+=	-DKBUILD_MODNAME='"brcmfmac"'
 CFLAGS+=	-DLINUXKPI_VERSION=70000
 
-CWARNFLAGS+=	-Wno-error=incompatible-pointer-types
+CFLAGS+=	-Wno-error=incompatible-pointer-types
 
 .include <bsd.kmod.mk>

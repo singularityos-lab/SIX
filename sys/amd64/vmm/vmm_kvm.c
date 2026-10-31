@@ -1803,7 +1803,6 @@ kvm_extension(struct kvm_vm *kvm, u_long cap)
 	case 21:	/* DESTROY_MEMORY_REGION_WORKS */
 	case 22:	/* USER_NMI */
 	case 24:	/* REINJECT_CONTROL */
-	case 25:	/* IRQ_ROUTING */
 	case 26:	/* IRQ_INJECT_STATUS */
 	case 30:	/* JOIN_MEMORY_REGIONS_WORKS */
 	case 32:	/* IRQFD */
@@ -1828,6 +1827,8 @@ kvm_extension(struct kvm_vm *kvm, u_long cap)
 	case 66:	/* MAX_VCPUS */
 	case 128:	/* MAX_VCPU_ID */
 		return (KVM_MAX_VCPUS);
+	case 25:	/* IRQ_ROUTING */
+		return (1024);
 	case 10:	/* NR_MEMSLOTS */
 		return (KVM_MAX_SLOTS);
 	case 31:	/* MCE */

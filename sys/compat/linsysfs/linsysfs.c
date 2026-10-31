@@ -605,6 +605,10 @@ linsysfs_init(PFS_INIT_ARGS)
 	/* /sys/kernel/debug, mountpoint for lindebugfs. */
 	pfs_create_dir(kernel, NULL, "debug", NULL, NULL, NULL, 0);
 
+	/* /sys/fs/cgroup, mountpoint for the cgroup2 filesystem. */
+	pfs_create_dir(root, &dir, "fs", NULL, NULL, NULL, 0);
+	pfs_create_dir(dir, NULL, "cgroup", NULL, NULL, NULL, 0);
+
 	linsysfs_net_init();
 
 	return (0);

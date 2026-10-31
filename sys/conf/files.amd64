@@ -471,6 +471,7 @@ compat/linux/linux_ipc.c		optional	compat_linux
 compat/linux/linux_mib.c		optional	compat_linux
 compat/linux/linux_misc.c		optional	compat_linux
 compat/linux/linux_ns.c		optional	compat_linux
+compat/linux/linux_cgroup.c	optional	compat_linux
 compat/linux/linux_pidfd.c		optional	compat_linux
 compat/linux/linux_mmap.c		optional	compat_linux
 compat/linux/linux_netlink.c		optional	compat_linux

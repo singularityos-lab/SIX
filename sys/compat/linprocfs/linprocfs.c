@@ -143,6 +143,51 @@
 static char linux_state[] = "RRSTZDD";
 
 /*
+ * Filler function for proc/pid/cgroup
+ */
+static int
+linprocfs_doproccgroup(PFS_FILL_ARGS)
+{
+
+	linux_cgroup_proc_path(p, sb);
+	return (0);
+}
+
+/*
+ * Filler function for proc/pressure/cpu: run queue length beyond the
+ * processor count stands in for stall time.
+ */
+static int
+linprocfs_dopressurecpu(PFS_FILL_ARGS)
+{
+	u_int avg[3];
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		avg[i] = averunnable.ldavg[i] * 100 / averunnable.fscale;
+		avg[i] = avg[i] > (u_int)mp_ncpus * 100 ?
+		    (avg[i] - mp_ncpus * 100) * 100 / avg[i] : 0;
+	}
+	sbuf_printf(sb, "some avg10=%u.00 avg60=%u.00 avg300=%u.00 total=0\n"
+	    "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+	    avg[0], avg[1], avg[2]);
+	return (0);
+}
+
+/*
+ * Filler function for proc/pressure/memory and proc/pressure/io: the kernel
+ * keeps no stall accounting for them yet.
+ */
+static int
+linprocfs_dopressurenone(PFS_FILL_ARGS)
+{
+
+	sbuf_cat(sb, "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+	    "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n");
+	return (0);
+}
+
+/*
  * Filler function for proc/meminfo
  */
 static int
@@ -2483,6 +2528,13 @@ linprocfs_init(PFS_INIT_ARGS)
 	root = pi->pi_root;
 
 	/* /proc/... */
+	pfs_create_dir(root, &dir, "pressure", NULL, NULL, NULL, 0);
+	pfs_create_file(dir, NULL, "cpu", &linprocfs_dopressurecpu, NULL, NULL,
+	    NULL, PFS_RD);
+	pfs_create_file(dir, NULL, "memory", &linprocfs_dopressurenone, NULL,
+	    NULL, NULL, PFS_RD);
+	pfs_create_file(dir, NULL, "io", &linprocfs_dopressurenone, NULL, NULL,
+	    NULL, PFS_RD);
 	pfs_create_file(root, NULL, "cmdline", &linprocfs_docmdline, NULL, NULL,
 	    NULL, PFS_RD);
 	pfs_create_file(root, NULL, "cpuinfo", &linprocfs_docpuinfo, NULL, NULL,
@@ -2556,6 +2608,8 @@ linprocfs_init(PFS_INIT_ARGS)
 	    0);
 	pfs_create_file(dir, NULL, "auxv", &linprocfs_doauxv, NULL,
 	    &procfs_candebug, NULL, PFS_RD | PFS_RAWRD);
+	pfs_create_file(dir, NULL, "cgroup", &linprocfs_doproccgroup, NULL, NULL,
+	    NULL, PFS_RD);
 	pfs_create_file(dir, NULL, "limits", &linprocfs_doproclimits, NULL,
 	    NULL, NULL, PFS_RD);
 	pfs_create_file(dir, NULL, "oom_score_adj", &linprocfs_do_oom_score_adj,

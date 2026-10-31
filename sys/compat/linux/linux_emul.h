@@ -72,6 +72,7 @@ struct linux_pemuldata {
 	struct linux_seccomp_filter *pem_seccomp; /* installed filter chain */
 	struct linux_ns *pem_ns;	/* namespace emulation state */
 	struct linux_landlock *pem_landlock; /* filesystem restrictions */
+	struct lcg	*pem_cgroup;	/* cgroup, NULL for the root */
 };
 
 #define	LINUX_PEM_XLOCK(p)	sx_xlock(&(p)->pem_sx)
@@ -84,6 +85,10 @@ int	linux_seccomp_check(struct thread *);
 int	linux_landlock_check(struct thread *);
 void	linux_seccomp_inherit(struct linux_pemuldata *, struct linux_pemuldata *);
 void	linux_seccomp_release(struct linux_pemuldata *);
+void	linux_cgroup_inherit(struct linux_pemuldata *, struct linux_pemuldata *);
+void	linux_cgroup_release(struct linux_pemuldata *);
+struct sbuf;
+void	linux_cgroup_proc_path(struct proc *, struct sbuf *);
 struct sbuf;
 void	linux_ns_inherit(struct linux_pemuldata *, struct linux_pemuldata *);
 void	linux_ns_release(struct linux_pemuldata *);

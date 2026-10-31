@@ -233,6 +233,7 @@ do {									\
 /* prototypes */
 
 extern struct workqueue_struct *system_wq;
+#define	system_percpu_wq	system_wq
 extern struct workqueue_struct *system_long_wq;
 extern struct workqueue_struct *system_unbound_wq;
 extern struct workqueue_struct *system_highpri_wq;

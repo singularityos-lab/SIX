@@ -356,7 +356,6 @@ SUBDIR=	\
 	${_rtw89} \
 	${_athk_common} \
 	${_ath10k} \
-	${_ath11k} \
 	${_mt76} \
 	${_brcm80211} \
 	rtwn \
@@ -561,7 +560,6 @@ _iwlwifi=	iwlwifi
 _rtw88=		rtw88
 _athk_common=	athk_common
 _ath10k=	ath10k
-_ath11k=	ath11k
 _mt76=		mt76
 _brcm80211=	brcm80211
 # rtw89 currently cannot be compiled without ACPI (seems also broken in Linux).

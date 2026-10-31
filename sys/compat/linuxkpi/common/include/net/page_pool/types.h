@@ -27,6 +27,7 @@ struct page_pool_params {
 };
 
 struct page_pool {
+	enum dma_data_direction	dma_dir;
 };
 
 #define	PP_FLAG_DMA_MAP		BIT(0)

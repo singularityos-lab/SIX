@@ -950,8 +950,7 @@ mts_init(void *arg __unused)
 	mts_dev = make_dev_credf(MAKEDEV_ETERNAL_KLD, &mts_cdevsw, 0, NULL,
 	    UID_ROOT, GID_WHEEL, 0600, "mts");
 	linux_ioctl_register_handler(&mts_handler);
-	error = kproc_kthread_add(mts_demote_thread, NULL, NULL, NULL, 0, 0,
-	    "mts", "demote");
+	error = kproc_create(mts_demote_thread, NULL, NULL, 0, 0, "mts");
 	if (error != 0)
 		printf("mts: demotion thread: error %d\n", error);
 }

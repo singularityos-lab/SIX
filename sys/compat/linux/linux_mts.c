@@ -779,7 +779,8 @@ mts_proc_admitted(struct proc *p, u_int *batch)
 		for (i = 0; i < domain->ntiers; i++) {
 			if (domain->tiers[i]->online &&
 			    !domain->tiers[i]->draining) {
-				*batch = domain->tiers[i]->batch_pages;
+				*batch = domain->tiers[i]->batch_pages *
+				    domain->tiers[i]->queue_slots;
 				return (true);
 			}
 		}
@@ -906,8 +907,9 @@ mts_demote_thread(void *arg __unused)
 {
 	pid_t *pids;
 	struct proc *p;
-	u_int budget, batch, count, i;
+	u_int budget, batch, count, first, i;
 
+	first = 0;
 	pids = malloc(MTS_PROC_BATCH * sizeof(*pids), M_LINUX_MTS, M_WAITOK);
 	for (;;) {
 		tsleep(&mts_tiers, PVM, "mtsdem", MTS_PASS_TICKS);
@@ -931,7 +933,8 @@ mts_demote_thread(void *arg __unused)
 			continue;
 		budget = batch;
 		for (i = 0; i < count && budget > 0; i++)
-			mts_scan_proc(pids[i], &budget);
+			mts_scan_proc(pids[(first + i) % count], &budget);
+		first += i;
 		atomic_add_long(&mts_passes, 1);
 	}
 }

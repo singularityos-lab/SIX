@@ -163,6 +163,7 @@ linux_common_open_extra(struct thread *td, int dirfd, const char *path,
 {
 	struct proc *p = td->td_proc;
 	struct file *fp;
+	long ctty_arg = 0;
 	int fd;
 	int bsd_flags, error;
 
@@ -195,7 +196,7 @@ linux_common_open_extra(struct thread *td, int dirfd, const char *path,
 			PROC_UNLOCK(p);
 			sx_sunlock(&proctree_lock);
 			/* XXXPJD: Verify if TIOCSCTTY is allowed. */
-			(void) fo_ioctl(fp, TIOCSCTTY, (caddr_t) 0,
+			(void) fo_ioctl(fp, TIOCSCTTY, (caddr_t)&ctty_arg,
 			    td->td_ucred, td);
 		} else {
 			PROC_UNLOCK(p);

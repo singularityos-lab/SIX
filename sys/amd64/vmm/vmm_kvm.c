@@ -1988,6 +1988,7 @@ kvm_vm_ioctl(struct thread *td, struct kvm_vm *kvm, u_int cmd, void *uaddr,
 		td->td_retval[0] = 1;
 		return (0);
 	default:
+		printf("kvm: unsupported vm ioctl %#x\n", cmd);
 		return (ENOTTY);
 	}
 }
@@ -2049,6 +2050,8 @@ kvm_vcpu_ioctl(struct thread *td, struct kvm_vcpu *kv, u_int cmd, void *uaddr,
 		(void)vcpu_set_state(vcpu, VCPU_IDLE, false);
 		return (error);
 	case 0x90:
+	case 0x92:
+	case 0x93:
 	case 0x9c:
 	case 0x9e:
 	case 0xa0:
@@ -2071,6 +2074,7 @@ kvm_vcpu_ioctl(struct thread *td, struct kvm_vcpu *kv, u_int cmd, void *uaddr,
 		}
 		return (EINVAL);
 	default:
+		printf("kvm: unsupported vcpu ioctl %#x\n", cmd);
 		return (ENOTTY);
 	}
 

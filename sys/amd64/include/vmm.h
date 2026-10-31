@@ -239,6 +239,10 @@ int vm_get_seg_desc(struct vcpu *vcpu, int reg,
 		    struct seg_desc *ret_desc);
 int vm_set_seg_desc(struct vcpu *vcpu, int reg,
 		    struct seg_desc *desc);
+#define	VM_KVM_USER_RTC	0x1
+#define	VM_KVM_USER_HLT	0x2
+void vm_set_kvm_flags(struct vm *vm, int flags);
+int vm_kvm_flags(struct vm *vm);
 int vm_run(struct vcpu *vcpu);
 int vm_inject_nmi(struct vcpu *vcpu);
 int vm_nmi_pending(struct vcpu *vcpu);

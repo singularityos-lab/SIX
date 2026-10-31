@@ -419,6 +419,7 @@ SUBDIR=	\
 	vkbd \
 	${_vmd} \
 	${_vmm} \
+	${_linuxkvm} \
 	${_vmware} \
 	vr \
 	vte \
@@ -890,6 +891,7 @@ _hwt=		hwt
 .if ${MK_BHYVE} != "no" || defined(ALL_MODULES)
 .if ${KERN_OPTS:MSMP}
 _vmm=		vmm
+_linuxkvm=	linuxkvm
 .endif
 .endif
 .endif

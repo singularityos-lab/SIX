@@ -34,7 +34,7 @@ printf '%s\n' 'hint.uart.1.at="isa"' 'hint.uart.1.port="0x2f8"' \
     'hint.uart.1.irq="3"' >> "$B/loader.conf.local"
 readelf -sW "$B/SIX/kernel" > "$R/kernel.symbols"
 printf '%s\n' 'compat.linux.debug="3"' >> "$B/loader.conf.local"
-for module in linprocfs linsysfs fdescfs tmpfs nullfs; do
+for module in linprocfs linsysfs fdescfs tmpfs nullfs vmm linuxkvm; do
 	if awk -v name="${module}_vfsconf" '$8 == name { found = 1 } END { exit !found }' \
 	    "$R/kernel.symbols"; then
 		continue

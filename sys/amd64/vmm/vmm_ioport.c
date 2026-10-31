@@ -109,7 +109,10 @@ emulate_inout_port(struct vcpu *vcpu, struct vm_exit *vmexit, bool *retu)
 	 * If there is no handler for the I/O port then punt to userspace.
 	 */
 	if (vmexit->u.inout.port >= MAX_IOPORTS ||
-	    (handler = ioport_handler[vmexit->u.inout.port]) == NULL) {
+	    (handler = ioport_handler[vmexit->u.inout.port]) == NULL ||
+	    ((vm_kvm_flags(vcpu_vm(vcpu)) & VM_KVM_USER_RTC) != 0 &&
+	    (handler == vrtc_addr_handler || handler == vrtc_data_handler ||
+	    handler == vpmtmr_handler))) {
 		*retu = true;
 		return (0);
 	}

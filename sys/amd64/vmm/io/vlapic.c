@@ -81,7 +81,6 @@
 
 static void vlapic_set_error(struct vlapic *, uint32_t, bool);
 static void vlapic_callout_handler(void *arg);
-static void vlapic_reset(struct vlapic *vlapic);
 
 static __inline uint32_t
 vlapic_get_id(struct vlapic *vlapic)
@@ -1560,7 +1559,7 @@ vlapic_write(struct vlapic *vlapic, int mmio_access, uint64_t offset,
 	return (retval);
 }
 
-static void
+void
 vlapic_reset(struct vlapic *vlapic)
 {
 	struct LAPIC *lapic;

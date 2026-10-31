@@ -9,6 +9,7 @@ $L/usr/bin/id 2>&1 | /usr/bin/sed 's/^/SIX_SYS /'
 
 if ! /bin/df /tmp/sinty/data 2>/dev/null | /usr/bin/grep -q vtbd1; then
 	/bin/mkdir -p /tmp/sinty/data
+	/sbin/fsck_ffs -y /dev/vtbd1 2>&1 | /usr/bin/tail -n 1 | /usr/bin/cut -c1-80 | /usr/bin/sed "s/^/SIX_SYS fsck /"
 	/sbin/growfs -y /dev/vtbd1 2>&1 | /usr/bin/tail -n 1 | /usr/bin/cut -c1-80 | /usr/bin/sed 's/^/SIX_SYS growfs /'
 	if ! /sbin/mount -t ufs /dev/vtbd1 /tmp/sinty/data 2>/dev/null; then
 		/sbin/fsck_ffs -y /dev/vtbd1 2>&1 | /usr/bin/tail -n 2 | /usr/bin/cut -c1-100 | /usr/bin/sed 's/^/SIX_SYS fsck /'
@@ -33,7 +34,8 @@ printf 'SIX_SYS boots=%s\n' "$(/bin/cat $D/boots 2>/dev/null)"
 /sbin/mount -t fdescfs -o linrdlnk null $L/proc/.sixfd 2>&1 | /usr/bin/sed 's/^/SIX_SYS fd2 /'
 /sbin/mount -t fdescfs -o linrdlnk null $L/dev/fd 2>&1 | /usr/bin/sed 's/^/SIX_SYS fd /'
 /bin/mkdir -p $L/var/lib/singularity $L/var/lib/greetd $L/var/log
-[ -e $L/var/lib/sinty/1000.pub ] || { echo 1234 | $L/usr/bin/sintykey provision --uid 1000 --home /home/sinty 2>&1 | /usr/bin/cut -c1-100 | /usr/bin/sed "s/^/SIX_SYS sintykey /"; }
+echo 1234 | $L/usr/bin/sintykey verify-pin --uid 1000 >/dev/null 2>&1 || { echo 1234 | $L/usr/bin/sintykey provision --uid 1000 --home /home/sinty 2>&1 | /usr/bin/cut -c1-100 | /usr/bin/sed "s/^/SIX_SYS sintykey /"; }
+/sbin/sysctl kern.coredump=0 >/dev/null
 $L/usr/bin/ip link set lo up 2>&1 | /usr/bin/sed 's/^/SIX_SYS /'
 $L/usr/bin/ip link show 2>&1 | /usr/bin/cut -c1-120 | /usr/bin/sed 's/^/SIX_SYS /'
 $L/usr/bin/timeout -k 2 $((${SIX_WAIT:-480} + 2400)) $L/usr/lib/sinit/sinit init --force --debug --default-start-timeout 8s --target graphical.target > "$state/sinit.log" 2>&1 &

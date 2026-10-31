@@ -10,6 +10,7 @@ for p in os.listdir('/proc'):
     except Exception: pass
 if env is None:
     print('no session'); sys.exit(1)
+env.setdefault('HOME','/home/sinty'); env.setdefault('USER','sinty'); env.setdefault('XDG_RUNTIME_DIR','/run/user/1000')
 def drop():
     os.setgroups([500,28,111]); os.setgid(1000); os.setuid(1000)
 log=open(sys.argv[1],'wb')

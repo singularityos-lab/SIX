@@ -600,6 +600,9 @@ kvm_vcpu_setup(struct kvm_vcpu *kv)
 	error = vm_set_capability(vcpu, VM_CAP_HALT_EXIT, 1);
 	if (error != 0)
 		return (error);
+	error = vm_set_capability(vcpu, VM_CAP_IPI_EXIT, 1);
+	if (error != 0)
+		return (error);
 	(void)vm_set_capability(vcpu, VM_CAP_ENABLE_INVPCID, 1);
 	(void)vm_set_capability(vcpu, VM_CAP_RDPID, 1);
 	(void)vm_set_capability(vcpu, VM_CAP_RDTSCP, 1);
@@ -1352,6 +1355,7 @@ kvm_exit(struct thread *td, struct kvm_vcpu *kv, struct vm_exit *vme, int *errp)
 	struct kvm_u_run *run;
 	struct vm_inout_str *vis;
 	uint32_t n;
+	int i;
 	bool sig;
 
 	run = kv->run;
@@ -1415,6 +1419,13 @@ kvm_exit(struct thread *td, struct kvm_vcpu *kv, struct vm_exit *vme, int *errp)
 	case VM_EXITCODE_SPINUP_AP:
 		kvm_handle_spinup(kv, vme->u.spinup_ap.vcpu,
 		    vme->u.spinup_ap.rip);
+		return (true);
+	case VM_EXITCODE_IPI:
+		if (vme->u.ipi.mode == APIC_DELMODE_STARTUP) {
+			CPU_FOREACH_ISSET(i, vm_exitinfo_cpuset(kv->vcpu))
+				kvm_handle_spinup(kv, i,
+				    (uint64_t)vme->u.ipi.vector << PAGE_SHIFT);
+		}
 		return (true);
 	case VM_EXITCODE_SUSPENDED:
 		run->exit_reason = KVM_EXIT_SHUTDOWN;

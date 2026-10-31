@@ -94,7 +94,8 @@ struct linux_ns_extent {
 };
 
 struct linux_ns_mount {
-	fsid_t			lnm_fsid;
+	struct mount		*lnm_mp;
+	int			lnm_gen;
 	SLIST_ENTRY(linux_ns_mount) lnm_link;
 };
 
@@ -179,7 +180,13 @@ linux_ns_reap(void *arg, int pending __unused)
 	ns = arg;
 	while ((m = SLIST_FIRST(&ns->ln_mounts)) != NULL) {
 		SLIST_REMOVE_HEAD(&ns->ln_mounts, lnm_link);
-		mp = vfs_getvfs(&m->lnm_fsid);
+		mtx_lock(&mountlist_mtx);
+		TAILQ_FOREACH(mp, &mountlist, mnt_list)
+			if (mp == m->lnm_mp && mp->mnt_gen == m->lnm_gen) {
+				vfs_ref(mp);
+				break;
+			}
+		mtx_unlock(&mountlist_mtx);
 		if (mp != NULL)
 			(void)dounmount(mp, MNT_FORCE, curthread);
 		free(m, M_LINUX_NS);
@@ -446,7 +453,7 @@ linux_ns_owns(struct linux_ns *ns, struct mount *mp)
 	found = false;
 	mtx_lock(&ns->ln_lock);
 	SLIST_FOREACH(m, &ns->ln_mounts, lnm_link)
-		if (fsidcmp(&m->lnm_fsid, &mp->mnt_stat.f_fsid) == 0) {
+		if (m->lnm_mp == mp && m->lnm_gen == mp->mnt_gen) {
 			found = true;
 			break;
 		}
@@ -484,7 +491,8 @@ linux_ns_record(struct thread *td __unused, struct linux_ns *ns,
 		return;
 	NDFREE_PNBUF(&nd);
 	m = malloc(sizeof(*m), M_LINUX_NS, M_WAITOK);
-	m->lnm_fsid = nd.ni_vp->v_mount->mnt_stat.f_fsid;
+	m->lnm_mp = nd.ni_vp->v_mount;
+	m->lnm_gen = nd.ni_vp->v_mount->mnt_gen;
 	vrele(nd.ni_vp);
 	mtx_lock(&ns->ln_lock);
 	SLIST_INSERT_HEAD(&ns->ln_mounts, m, lnm_link);

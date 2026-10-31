@@ -451,8 +451,6 @@ unionfs_lookup_cleanup:
 		cache_enter(dvp, NULLVP, cnp);
 
 unionfs_lookup_return:
-	if (error != 0 && error != ENOENT && error != EJUSTRETURN && error != ERELOOKUP)
-		printf("SIXEB ulookup err=%d name=%.*s op=%ld u=%d l=%d dtype=%d uptype=%d lotype=%d\n", error, (int)cnp->cn_namelen, cnp->cn_nameptr, nameiop, uerror, lerror, dvp->v_type, udvp ? udvp->v_type : -1, ldvp ? ldvp->v_type : -1);
 	unionfs_clear_in_progress_flag(dvp, UNIONFS_LOOKUP_IN_PROGRESS);
 
 	UNIONFS_INTERNAL_DEBUG("unionfs_lookup: leave (%d)\n", error);

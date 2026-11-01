@@ -3976,6 +3976,8 @@ linux_ioctl_fallback(struct thread *td, struct linux_ioctl_args *args)
 		return (linux_ioctl_fscrypt(td, args));
 
 	case LINUX_BTRFS_IOC_CLONE:
+	case LINUX_BTRFS_IOC_CLONE_RANGE:
+	case LINUX_FS_IOC_GETFLAGS:
 	case LINUX_F2FS_IOC_GET_FEATURES:
 	case LINUX_FS_IOC_FIEMAP:
 		return (ENOTSUP);

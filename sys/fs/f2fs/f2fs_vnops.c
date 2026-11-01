@@ -997,6 +997,8 @@ f2fs_write(struct vop_write_args *ap)
 
 	if (vp->v_type != VREG)
 		return (EOPNOTSUPP);
+	if (fn->fn_pinned)
+		return (EPERM);
 	if (ap->a_ioflag & IO_APPEND)
 		uio->uio_offset = ip->size;
 	if (uio->uio_offset < 0)
@@ -1538,6 +1540,52 @@ f2fs_ioctl(struct vop_ioctl_args *ap)
 		a->filenames = fn->fn_ctx.filenames;
 		a->flags = fn->fn_ctx.flags;
 		memcpy(a->id, fn->fn_ctx.key_id, FSCRYPT_KEY_ID);
+		break;
+	}
+	case F2FSIO_TIER_MAP: {
+		struct f2fs_tier_map *m = ap->a_data;
+		uint64_t i;
+		uint32_t addr;
+
+		if (ap->a_fflag != 0) {
+			error = EPERM;
+			break;
+		}
+		f2fs_ctx_load(fm, fn);
+		if (fn->fn_enc || !fm->fm_rw ||
+		    m->nblocks > (fn->fn_ip.size >> F2FS_BLKBITS)) {
+			error = EOPNOTSUPP;
+			break;
+		}
+		for (i = 0; i < m->nblocks; i++) {
+			error = f2fs_bmap(&fm->fm_sb, &fn->fn_ip, i, &addr);
+			if (error != 0)
+				break;
+			if (addr == F2FS_NULL_ADDR || addr == F2FS_NEW_ADDR) {
+				error = EIO;
+				break;
+			}
+			m->blocks[i] = addr;
+		}
+		if (error != 0)
+			break;
+		for (i = 0; i < m->nblocks; i++)
+			f2fs_seg_pin(&fm->fm_sb, m->blocks[i], 1);
+		fn->fn_pinned = 1;
+		m->consumer = fm->fm_cp;
+		break;
+	}
+	case F2FSIO_TIER_UNMAP: {
+		struct f2fs_tier_map *m = ap->a_data;
+		uint64_t i;
+
+		if (ap->a_fflag != 0) {
+			error = EPERM;
+			break;
+		}
+		for (i = 0; i < m->nblocks; i++)
+			f2fs_seg_pin(&fm->fm_sb, m->blocks[i], 0);
+		fn->fn_pinned = 0;
 		break;
 	}
 	default:

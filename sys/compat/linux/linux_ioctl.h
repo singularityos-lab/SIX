@@ -788,6 +788,8 @@
  * Linux btrfs clone operation
  */
 #define LINUX_BTRFS_IOC_CLONE		0x9409 /* 0x40049409 */
+#define LINUX_BTRFS_IOC_CLONE_RANGE	0x940d /* 0x4020940d */
+#define LINUX_FS_IOC_GETFLAGS		0x6601 /* 0x80086601 */
 #define LINUX_FS_IOC_FIEMAP		0x660b
 
 /*

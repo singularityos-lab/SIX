@@ -50,6 +50,10 @@
 #include <vm/vm_radix.h>
 #include <vm/swap_pager.h>
 
+#include <geom/geom.h>
+
+#include <fs/f2fs/f2fs_ioctl.h>
+
 #include <machine/../linux/linux.h>
 #include <machine/../linux/linux_proto.h>
 #include <compat/linux/linux_emul.h>
@@ -154,6 +158,8 @@ struct mts_tier {
 	uint8_t		uuid[MTS_UUID_BYTES];
 	struct vnode	*vp;
 	struct ucred	*cred;
+	uint32_t	*blocks;
+	struct g_consumer *cp;
 	uint32_t	flags;
 	uint32_t	batch_pages;
 	uint64_t	capacity;
@@ -269,6 +275,84 @@ mts_tier_swap_close(struct thread *td __unused, struct swdevt *sp __unused)
 {
 }
 
+/* A mapped tier owns its blocks, so its I/O never enters the file system. */
+static int
+mts_tier_direct(struct mts_tier *tier, struct buf *bp)
+{
+	struct bio *bio;
+	uint64_t first, off;
+	uint32_t count, left;
+	char *data;
+	int error;
+
+	off = dbtob(bp->b_blkno) >> PAGE_SHIFT;
+	left = bp->b_bcount >> PAGE_SHIFT;
+	data = bp->b_data;
+	error = 0;
+	while (left > 0 && error == 0) {
+		first = tier->blocks[off];
+		for (count = 1; count < left &&
+		    tier->blocks[off + count] == first + count; count++)
+			;
+		while ((bio = g_new_bio()) == NULL)
+			pause("mtsbio", 1);
+		bio->bio_cmd = bp->b_iocmd;
+		bio->bio_done = NULL;
+		bio->bio_offset = first << PAGE_SHIFT;
+		bio->bio_length = (off_t)count << PAGE_SHIFT;
+		bio->bio_data = data;
+		g_io_request(bio, tier->cp);
+		error = biowait(bio, "mtsdio");
+		g_destroy_bio(bio);
+		off += count;
+		left -= count;
+		data += (size_t)count << PAGE_SHIFT;
+	}
+	return (error);
+}
+
+/* Without a map the tier stays on the file system path. */
+static void
+mts_tier_map(struct mts_tier *tier, uint64_t size, struct thread *td)
+{
+	struct f2fs_tier_map map;
+	int error;
+
+	vn_lock(tier->vp, LK_EXCLUSIVE | LK_RETRY);
+	error = VOP_FSYNC(tier->vp, MNT_WAIT, td);
+	VOP_UNLOCK(tier->vp);
+	if (error != 0)
+		return;
+	map.nblocks = size >> PAGE_SHIFT;
+	map.blocks = malloc(map.nblocks * sizeof(*map.blocks), M_LINUX_MTS,
+	    M_WAITOK);
+	map.consumer = NULL;
+	error = VOP_IOCTL(tier->vp, F2FSIO_TIER_MAP, &map, 0, tier->cred,
+	    td);
+	if (error != 0) {
+		free(map.blocks, M_LINUX_MTS);
+		return;
+	}
+	tier->blocks = map.blocks;
+	tier->cp = map.consumer;
+}
+
+static void
+mts_tier_unmap(struct mts_tier *tier)
+{
+	struct f2fs_tier_map map;
+
+	if (tier->blocks == NULL)
+		return;
+	map.blocks = tier->blocks;
+	map.nblocks = tier->capacity >> PAGE_SHIFT;
+	map.consumer = NULL;
+	(void)VOP_IOCTL(tier->vp, F2FSIO_TIER_UNMAP, &map, 0, tier->cred,
+	    curthread);
+	free(tier->blocks, M_LINUX_MTS);
+	tier->blocks = NULL;
+}
+
 static void
 mts_tier_worker(void *arg)
 {
@@ -292,10 +376,14 @@ mts_tier_worker(void *arg)
 		}
 		TAILQ_REMOVE(&tier->queue, bp, b_cluster.cluster_entry);
 		mtx_unlock(&tier->queue_mtx);
-		error = vn_rdwr(bp->b_iocmd == BIO_READ ? UIO_READ : UIO_WRITE,
-		    tier->vp, bp->b_data, bp->b_bcount, dbtob(bp->b_blkno),
-		    UIO_SYSSPACE, IO_NOMACCHECK, tier->cred, NOCRED, &resid,
-		    curthread);
+		resid = 0;
+		if (tier->blocks != NULL)
+			error = mts_tier_direct(tier, bp);
+		else
+			error = vn_rdwr(bp->b_iocmd == BIO_READ ? UIO_READ :
+			    UIO_WRITE, tier->vp, bp->b_data, bp->b_bcount,
+			    dbtob(bp->b_blkno), UIO_SYSSPACE, IO_NOMACCHECK,
+			    tier->cred, NOCRED, &resid, curthread);
 		if (error == 0 && resid != 0)
 			error = EIO;
 		bp->b_resid = error != 0 ? bp->b_bcount : 0;
@@ -353,6 +441,7 @@ mts_tier_free(struct mts_tier *tier)
 		msleep(&tier->worker_done, &tier->queue_mtx, PVM, "mtsstop", 0);
 	mtx_unlock(&tier->queue_mtx);
 	mtx_destroy(&tier->queue_mtx);
+	mts_tier_unmap(tier);
 	vrele(tier->vp);
 	crfree(tier->cred);
 	free(tier, M_LINUX_MTS);
@@ -505,6 +594,7 @@ mts_ioc_register(struct thread *td, void *uaddr)
 	tier->queue_slots = (uint64_t)MAX(req.tier.max_inflight_batches, 1);
 	tier->batch_pages = MAX(req.tier.max_batch_pages, 1);
 	tier->refs = 1;
+	mts_tier_map(tier, size, td);
 	mtx_init(&tier->queue_mtx, "mts tier", NULL, MTX_DEF);
 	TAILQ_INIT(&tier->queue);
 	error = kthread_add(mts_tier_worker, tier, NULL, NULL, 0, 0, "mtstier");

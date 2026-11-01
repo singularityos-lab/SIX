@@ -210,6 +210,7 @@ int	f2fs_data_write(struct f2fs_sb *sb, struct f2fs_inode *ip, uint64_t lblk,
 	    const void *src);
 int	f2fs_inline_convert(struct f2fs_sb *sb, struct f2fs_inode *ip);
 int	f2fs_gc(struct f2fs_sb *sb, uint32_t want);
+void	f2fs_seg_pin(struct f2fs_sb *sb, uint32_t blk, int pin);
 int	f2fs_reserve(struct f2fs_sb *sb);
 int	f2fs_create(struct f2fs_sb *sb, struct f2fs_inode *dip, const uint8_t *name,
 	    uint32_t len, uint16_t mode, uint32_t uid, uint32_t gid, int inlined,

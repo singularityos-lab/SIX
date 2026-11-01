@@ -43,6 +43,7 @@ MALLOC_DECLARE(M_F2FS);
 #define	CP_DISABLED	0x00001000u
 
 #define	SEG_DIRTYFREE	0x01
+#define	SEG_PINNED	0x02
 
 #define	SIT_PER_BLK	55
 #define	SIT_ENTRY_SIZE	74
@@ -2105,6 +2106,18 @@ f2fs_reserve(struct f2fs_sb *sb)
  * Free whole segments when few are left.  With want == 0 it runs only below
  * the reserve; a segment emptied here becomes usable after the checkpoint.
  */
+void
+f2fs_seg_pin(struct f2fs_sb *sb, uint32_t blk, int pin)
+{
+	uint32_t segno;
+
+	segno = (blk - sb->main_blkaddr) >> sb->log_bps;
+	if (pin)
+		sb->seg[segno].flags |= SEG_PINNED;
+	else
+		sb->seg[segno].flags &= ~SEG_PINNED;
+}
+
 int
 f2fs_gc(struct f2fs_sb *sb, uint32_t want)
 {
@@ -2129,7 +2142,7 @@ f2fs_gc(struct f2fs_sb *sb, uint32_t want)
 		bestv = sb->bps;
 		for (i = 0; i < sb->seg_count_main; i++) {
 			if (seg_is_cur(sb, i) || sb->seg[i].vblocks == 0 ||
-			    (sb->seg[i].flags & SEG_DIRTYFREE))
+			    (sb->seg[i].flags & (SEG_DIRTYFREE | SEG_PINNED)))
 				continue;
 			if (sb->seg[i].vblocks < bestv) {
 				bestv = sb->seg[i].vblocks;

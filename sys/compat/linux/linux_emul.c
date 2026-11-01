@@ -209,7 +209,9 @@ linux_on_exit(struct proc *p)
 		return;
 	(p->p_sysent->sv_thread_detach)(td);
 
+	PROC_LOCK(p);
 	p->p_emuldata = NULL;
+	PROC_UNLOCK(p);
 
 	linux_seccomp_release(pem);
 	linux_cgroup_release(pem);

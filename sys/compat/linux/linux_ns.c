@@ -102,6 +102,7 @@ struct linux_ns_mount {
 struct linux_ns {
 	u_int		ln_refs;
 	struct linux_ns	*ln_parent;
+	struct linux_ns	*ln_pidroot;
 	struct mtx	ln_lock;
 	bool		ln_user;
 	u_int		ln_nuid;
@@ -221,12 +222,15 @@ linux_ns_alloc(struct linux_ns *parent, int flags)
 	if (parent != NULL) {
 		refcount_acquire(&parent->ln_refs);
 		ns->ln_parent = parent;
+		ns->ln_pidroot = parent->ln_pidroot;
 		ns->ln_user = parent->ln_user;
 		ns->ln_nuid = parent->ln_nuid;
 		ns->ln_ngid = parent->ln_ngid;
 		memcpy(ns->ln_uid, parent->ln_uid, sizeof(ns->ln_uid));
 		memcpy(ns->ln_gid, parent->ln_gid, sizeof(ns->ln_gid));
 	}
+	if ((flags & LINUX_CLONE_NEWPID) != 0)
+		ns->ln_pidroot = ns;
 	if ((flags & LINUX_CLONE_NEWUSER) != 0) {
 		ns->ln_user = true;
 		ns->ln_nuid = 0;
@@ -251,6 +255,7 @@ linux_ns_inherit(struct linux_pemuldata *parent, struct linux_pemuldata *child)
 	if (parent != NULL && parent->pem_ns != NULL) {
 		refcount_acquire(&parent->pem_ns->ln_refs);
 		child->pem_ns = parent->pem_ns;
+		child->pem_pidroot = parent->pem_pidroot;
 	}
 	if (parent != NULL && parent->pem_landlock != NULL) {
 		refcount_acquire(&parent->pem_landlock->ll_refs);
@@ -272,7 +277,7 @@ int
 linux_ns_unshare_proc(struct proc *p, int flags)
 {
 	struct linux_pemuldata *pem;
-	struct linux_ns *ns;
+	struct linux_ns *ns, *old;
 
 	if ((flags & LINUX_NS_FLAGS) == 0)
 		return (0);
@@ -281,10 +286,60 @@ linux_ns_unshare_proc(struct proc *p, int flags)
 		return (EINVAL);
 	ns = linux_ns_alloc(pem->pem_ns, flags);
 	LINUX_PEM_XLOCK(pem);
-	linux_ns_drop(pem->pem_ns);
+	old = pem->pem_ns;
+	PROC_LOCK(p);
 	pem->pem_ns = ns;
+	pem->pem_pidroot = ns->ln_pidroot;
+	PROC_UNLOCK(p);
 	LINUX_PEM_XUNLOCK(pem);
+	linux_ns_drop(old);
 	return (0);
+}
+
+/*
+ * A process in a PID namespace sees its own namespace and those below it.
+ * The target's process lock keeps its namespace chain alive during the walk;
+ * the viewer's root is only compared.
+ */
+static bool
+linux_ns_visible(struct proc *viewer, struct proc *target)
+{
+	struct linux_pemuldata *vp, *tp;
+	struct linux_ns *ns;
+	void *root;
+
+	if (SV_PROC_ABI(viewer) != SV_ABI_LINUX)
+		return (true);
+	vp = viewer->p_emuldata;
+	if (vp == NULL || (root = vp->pem_pidroot) == NULL)
+		return (true);
+	PROC_LOCK_ASSERT(target, MA_OWNED);
+	if (SV_PROC_ABI(target) != SV_ABI_LINUX)
+		return (false);
+	tp = target->p_emuldata;
+	if (tp == NULL)
+		return (true);
+	for (ns = tp->pem_ns != NULL ? tp->pem_ns->ln_pidroot : NULL;
+	    ns != NULL; ns = ns->ln_parent != NULL ?
+	    ns->ln_parent->ln_pidroot : NULL) {
+		if (ns == root)
+			return (true);
+	}
+	return (false);
+}
+
+void
+linux_ns_visibility_init(void)
+{
+
+	proc_ns_visible_hook = linux_ns_visible;
+}
+
+void
+linux_ns_visibility_fini(void)
+{
+
+	proc_ns_visible_hook = NULL;
 }
 
 int

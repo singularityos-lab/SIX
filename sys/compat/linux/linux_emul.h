@@ -71,6 +71,7 @@ struct linux_pemuldata {
 	uint32_t	so_timestampns;	/* requested timespec */
 	struct linux_seccomp_filter *pem_seccomp; /* installed filter chain */
 	struct linux_ns *pem_ns;	/* namespace emulation state */
+	void	*pem_pidroot;		/* root of the PID namespace, compared only */
 	struct linux_landlock *pem_landlock; /* filesystem restrictions */
 	struct lcg	*pem_cgroup;	/* cgroup, NULL for the root */
 };
@@ -98,6 +99,8 @@ void	linux_cgroup_proc_path(struct proc *, struct sbuf *);
 struct sbuf;
 void	linux_ns_inherit(struct linux_pemuldata *, struct linux_pemuldata *);
 void	linux_ns_release(struct linux_pemuldata *);
+void	linux_ns_visibility_init(void);
+void	linux_ns_visibility_fini(void);
 int	linux_ns_unshare_proc(struct proc *, int);
 bool	linux_ns_active(struct thread *);
 int	linux_ns_mount(struct thread *, const char *, const char *, const char *,

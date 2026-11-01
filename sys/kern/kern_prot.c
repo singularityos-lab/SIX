@@ -2039,6 +2039,8 @@ cr_cansee(struct ucred *u1, struct ucred *u2)
  *        should be curthread.
  * References: td and p must be valid for the lifetime of the call
  */
+bool	(*proc_ns_visible_hook)(struct proc *, struct proc *);
+
 int
 p_cansee(struct thread *td, struct proc *p)
 {
@@ -2050,6 +2052,9 @@ p_cansee(struct thread *td, struct proc *p)
 		return (0);
 	if ((p->p_flag & P_SIX_TRANSITION) != 0 ||
 	    (p->p_ucred->cr_flags & CRED_FLAG_SIX_SHADOW) != 0)
+		return (ESRCH);
+	if (proc_ns_visible_hook != NULL &&
+	    !proc_ns_visible_hook(td->td_proc, p))
 		return (ESRCH);
 	return (cr_cansee(td->td_ucred, p->p_ucred));
 }
@@ -2177,6 +2182,9 @@ p_cansignal(struct thread *td, struct proc *p, int signum)
 	if ((p->p_flag & P_SIX_TRANSITION) != 0 ||
 	    (p->p_ucred->cr_flags & CRED_FLAG_SIX_SHADOW) != 0)
 		return (EPERM);
+	if (proc_ns_visible_hook != NULL &&
+	    !proc_ns_visible_hook(td->td_proc, p))
+		return (ESRCH);
 
 	/*
 	 * UNIX signalling semantics require that processes in the same

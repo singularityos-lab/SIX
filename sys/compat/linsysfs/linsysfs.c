@@ -542,8 +542,11 @@ linsysfs_compute_attr(PFS_FILL_ARGS)
 	enum linux_compute_attr attr;
 
 	attr = (enum linux_compute_attr)(uintptr_t)pn->pn_data;
-	if (uio != NULL && uio->uio_rw == UIO_WRITE)
+	if (uio != NULL && uio->uio_rw == UIO_WRITE) {
+		if (sbuf_finish(sb) != 0)
+			return (EINVAL);
 		return (linux_compute_store(attr, sbuf_data(sb)));
+	}
 	linux_compute_show(sb, attr);
 	return (0);
 }
@@ -552,8 +555,11 @@ static int
 linsysfs_sched_classes(PFS_FILL_ARGS)
 {
 
-	if (uio != NULL && uio->uio_rw == UIO_WRITE)
+	if (uio != NULL && uio->uio_rw == UIO_WRITE) {
+		if (sbuf_finish(sb) != 0)
+			return (EINVAL);
 		return (linux_cgroup_class_store(sbuf_data(sb)));
+	}
 	sbuf_cat(sb, "0\n");
 	return (0);
 }
@@ -563,6 +569,8 @@ linsysfs_sched_enable(PFS_FILL_ARGS)
 {
 
 	if (uio != NULL && uio->uio_rw == UIO_WRITE) {
+		if (sbuf_finish(sb) != 0)
+			return (EINVAL);
 		g_disk_sched_enable(sbuf_data(sb)[0] == '1');
 		return (0);
 	}

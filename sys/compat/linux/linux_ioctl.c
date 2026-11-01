@@ -67,6 +67,7 @@
 #include <net/route.h>
 #include <net/route/route_ctl.h>
 #include <netinet/in.h>
+#include <netinet/in_var.h>
 #include <dev/usb/usb_ioctl.h>
 
 #ifdef COMPAT_LINUX32
@@ -2318,6 +2319,54 @@ again:
 	return (error);
 }
 
+/*
+ * The stack has no single-address setters any more; replay them as an
+ * add of the address with its mask.
+ */
+static int
+linux_ioctl_setaddr(struct thread *td, int fd, u_int cmd, struct ifreq *req)
+{
+	struct in_aliasreq ar;
+	struct ifreq cur;
+	struct sockaddr_in *sin;
+	bool have;
+
+	bzero(&ar, sizeof(ar));
+	strlcpy(ar.ifra_name, req->ifr_name, sizeof(ar.ifra_name));
+	strlcpy(cur.ifr_name, req->ifr_name, sizeof(cur.ifr_name));
+	have = kern_ioctl(td, fd, SIOCGIFADDR, (caddr_t)&cur) == 0;
+	if (have)
+		bcopy(&cur.ifr_addr, &ar.ifra_addr, sizeof(ar.ifra_addr));
+	sin = &ar.ifra_mask;
+	sin->sin_len = sizeof(*sin);
+	sin->sin_family = AF_INET;
+	if (have) {
+		strlcpy(cur.ifr_name, req->ifr_name, sizeof(cur.ifr_name));
+		if (kern_ioctl(td, fd, SIOCGIFNETMASK, (caddr_t)&cur) == 0)
+			bcopy(&cur.ifr_addr, sin, sizeof(*sin));
+		sin->sin_len = sizeof(*sin);
+		sin->sin_family = AF_INET;
+	}
+	if (cmd == SIOCSIFADDR) {
+		bcopy(&req->ifr_addr, &ar.ifra_addr, sizeof(ar.ifra_addr));
+		ar.ifra_addr.sin_len = sizeof(ar.ifra_addr);
+		ar.ifra_addr.sin_family = AF_INET;
+		if (!have)
+			sin->sin_addr.s_addr = htonl(0xff000000);
+	} else {
+		if (!have)
+			return (EADDRNOTAVAIL);
+		sin->sin_addr =
+		    ((struct sockaddr_in *)&req->ifr_addr)->sin_addr;
+	}
+	if (have) {
+		strlcpy(cur.ifr_name, req->ifr_name, sizeof(cur.ifr_name));
+		(void)kern_ioctl(td, fd, SIOCGIFADDR, (caddr_t)&cur);
+		(void)kern_ioctl(td, fd, SIOCDIFADDR, (caddr_t)&cur);
+	}
+	return (kern_ioctl(td, fd, SIOCAIFADDR, (caddr_t)&ar));
+}
+
 static int
 linux_ioctl_socket_ifreq(struct thread *td, int fd, u_int cmd,
     struct l_ifreq *uifr)
@@ -2333,6 +2382,9 @@ linux_ioctl_socket_ifreq(struct thread *td, int fd, u_int cmd,
 		break;
 	case LINUX_SIOCGIFFLAGS:
 		cmd = SIOCGIFFLAGS;
+		break;
+	case LINUX_SIOCSIFFLAGS:
+		cmd = SIOCSIFFLAGS;
 		break;
 	case LINUX_SIOCGIFADDR:
 		cmd = SIOCGIFADDR;
@@ -2416,6 +2468,16 @@ linux_ioctl_socket_ifreq(struct thread *td, int fd, u_int cmd,
 		break;
 	}
 
+	if ((cmd == SIOCSIFADDR || cmd == SIOCSIFNETMASK) &&
+	    bifr.ifr_addr.sa_family == AF_INET)
+		return (linux_ioctl_setaddr(td, fd, cmd, &bifr));
+	if (cmd == SIOCSIFFLAGS) {
+		error = kern_ioctl(td, fd, SIOCGIFFLAGS, (caddr_t)&bifr);
+		if (error != 0)
+			return (error);
+		bifr.ifr_flags &= ~(IFF_UP | IFF_PROMISC);
+		bifr.ifr_flags |= lifr.ifr_flags & (IFF_UP | IFF_PROMISC);
+	}
 	error = kern_ioctl(td, fd, cmd, (caddr_t)&bifr);
 	if (error != 0)
 		return (error);
@@ -2466,6 +2528,7 @@ struct l_rtentry {
 static int
 linux_ioctl_addroute(struct thread *td, const void *uroute)
 {
+	struct epoch_tracker et;
 	struct rib_cmd_info rc;
 	struct rt_addrinfo info;
 	struct sockaddr_in dst, gw, mask;
@@ -2493,7 +2556,9 @@ linux_ioctl_addroute(struct thread *td, const void *uroute)
 	info.rti_info[RTAX_GATEWAY] = (struct sockaddr *)&gw;
 	info.rti_info[RTAX_NETMASK] = (struct sockaddr *)&mask;
 	CURVNET_SET(TD_TO_VNET(td));
+	NET_EPOCH_ENTER(et);
 	error = rib_action(td->td_proc->p_fibnum, RTM_ADD, &info, &rc);
+	NET_EPOCH_EXIT(et);
 	CURVNET_RESTORE();
 	return (error);
 }
@@ -3148,6 +3213,7 @@ linux_ioctl_special(struct thread *td, struct linux_ioctl_args *args)
 		args->cmd = SIOCSIFADDR;
 		error = sys_ioctl(td, (struct ioctl_args *)args);
 		break;
+	case LINUX_SIOCSIFFLAGS:
 	case LINUX_SIOCGIFFLAGS:
 		args->cmd = SIOCGIFFLAGS;
 		error = sys_ioctl(td, (struct ioctl_args *)args);

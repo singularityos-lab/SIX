@@ -906,6 +906,10 @@ tun_create_device(struct tuntap_driver *drv, int unit, struct ucred *cr,
 	args.mda_uid = UID_UUCP;
 	args.mda_gid = GID_DIALER;
 	args.mda_mode = 0600;
+#ifdef VIMAGE
+	if (cr != NULL && cr->cr_netns != NULL)
+		args.mda_uid = cr->cr_ruid;
+#endif
 	args.mda_unit = unit;
 	args.mda_si_drv1 = tp;
 	error = make_dev_s(&args, dev, "%s", name);

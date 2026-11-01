@@ -804,9 +804,9 @@ linux_ns_mount_one(struct thread *td, struct linux_ns *ns, const char *fstype,
 	ma = mount_arg(ma, "from", from, -1);
 	saved = linux_ns_cred_enter(td);
 	error = kernel_mount(ma, fsflags | MNT_NOSUID);
-	linux_ns_cred_exit(td, saved);
 	if (error == 0)
 		linux_ns_record(td, ns, to);
+	linux_ns_cred_exit(td, saved);
 	return (error);
 }
 

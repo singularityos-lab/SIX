@@ -873,6 +873,228 @@ static const char *linux_netlink_names[] = {
 	[LINUX_NETLINK_KOBJECT_UEVENT] = "KOBJECT_UEVENT",
 };
 
+/*
+ * Linux Bluetooth sockets.  L2CAP, RFCOMM and SCO share their address layout
+ * with the native netgraph sockets.  The HCI control channel has no kernel
+ * implementation here: binding to it connects the descriptor to the local
+ * daemon that speaks the management protocol.
+ */
+#define	LINUX_BTPROTO_L2CAP		0
+#define	LINUX_BTPROTO_HCI		1
+#define	LINUX_BTPROTO_SCO		2
+#define	LINUX_BTPROTO_RFCOMM		3
+#define	LINUX_SOL_HCI			0
+#define	LINUX_SOL_L2CAP			6
+#define	LINUX_SOL_SCO			17
+#define	LINUX_SOL_RFCOMM		18
+#define	LINUX_SOL_BLUETOOTH		274
+#define	LINUX_L2CAP_OPTIONS		1
+#define	LINUX_BT_SECURITY		4
+#define	LINUX_HCI_CHANNEL_RAW		0
+#define	LINUX_HCI_CHANNEL_CONTROL	3
+#define	NATIVE_BTPROTO_HCI		134
+#define	NATIVE_BTPROTO_L2CAP		135
+#define	NATIVE_BTPROTO_RFCOMM		136
+#define	NATIVE_BTPROTO_SCO		137
+#define	NATIVE_SOL_L2CAP		0x1609
+#define	NATIVE_SO_L2CAP_IMTU		1
+#define	NATIVE_SO_L2CAP_OMTU		2
+#define	LINUX_BT_MGMT_PATH		"/compat/linux/run/sixbtd.sock"
+
+struct linux_sockaddr_hci {
+	uint16_t	hci_family;
+	uint16_t	hci_dev;
+	uint16_t	hci_channel;
+};
+
+struct native_sockaddr_hci {
+	u_char		hci_len;
+	u_char		hci_family;
+	char		hci_node[32];
+};
+
+struct linux_l2cap_options {
+	uint16_t	omtu;
+	uint16_t	imtu;
+	uint16_t	flush_to;
+	uint8_t		mode;
+	uint8_t		fcs;
+	uint8_t		max_tx;
+	uint8_t		pad;
+	uint16_t	txwin;
+};
+
+static int
+linux_bt_protocol(int protocol, int *type)
+{
+
+	switch (protocol) {
+	case LINUX_BTPROTO_L2CAP:
+		if (*type == SOCK_STREAM)
+			*type = SOCK_SEQPACKET;
+		return (NATIVE_BTPROTO_L2CAP);
+	case LINUX_BTPROTO_HCI:
+		return (NATIVE_BTPROTO_HCI);
+	case LINUX_BTPROTO_SCO:
+		return (NATIVE_BTPROTO_SCO);
+	case LINUX_BTPROTO_RFCOMM:
+		return (NATIVE_BTPROTO_RFCOMM);
+	}
+	return (-1);
+}
+
+static bool
+linux_is_bt_socket(struct thread *td, int s)
+{
+	socklen_t len;
+	int domain;
+
+	len = sizeof(domain);
+	if (kern_getsockopt(td, s, SOL_SOCKET, SO_DOMAIN, &domain,
+	    UIO_SYSSPACE, &len) != 0)
+		return (false);
+	return (domain == AF_BLUETOOTH);
+}
+
+static bool
+linux_bt_level(int level)
+{
+
+	return (level == LINUX_SOL_HCI || level == LINUX_SOL_L2CAP ||
+	    level == LINUX_SOL_SCO || level == LINUX_SOL_RFCOMM ||
+	    level == LINUX_SOL_BLUETOOTH);
+}
+
+static int
+linux_bt_control_connect(struct thread *td, int s)
+{
+	struct sockaddr_un sun;
+	int error, flags, new;
+
+	error = kern_fcntl(td, s, F_GETFL, 0);
+	if (error != 0)
+		return (error);
+	flags = td->td_retval[0];
+	error = kern_socket(td, PF_LOCAL, SOCK_SEQPACKET, 0);
+	if (error != 0)
+		return (error);
+	new = td->td_retval[0];
+	memset(&sun, 0, sizeof(sun));
+	sun.sun_family = AF_LOCAL;
+	strlcpy(sun.sun_path, LINUX_BT_MGMT_PATH, sizeof(sun.sun_path));
+	sun.sun_len = SUN_LEN(&sun);
+	error = kern_connectat(td, AT_FDCWD, new, (struct sockaddr *)&sun);
+	if (error == 0 && (flags & O_NONBLOCK) != 0)
+		error = kern_fcntl(td, new, F_SETFL, O_NONBLOCK);
+	if (error == 0)
+		error = kern_dup(td, FDDUP_FIXED, 0, new, s);
+	if (error == 0)
+		error = kern_fcntl(td, s, F_SETFD, FD_CLOEXEC);
+	(void)kern_close(td, new);
+	td->td_retval[0] = 0;
+	return (error);
+}
+
+static int
+linux_bt_hci_bind(struct thread *td, struct linux_bind_args *args)
+{
+	struct linux_sockaddr_hci lsa;
+	struct native_sockaddr_hci nsa;
+	int error;
+
+	if (args->namelen < sizeof(lsa))
+		return (EINVAL);
+	error = copyin(PTRIN(args->name), &lsa, sizeof(lsa));
+	if (error != 0)
+		return (error);
+	switch (lsa.hci_channel) {
+	case LINUX_HCI_CHANNEL_RAW:
+		memset(&nsa, 0, sizeof(nsa));
+		nsa.hci_len = sizeof(nsa);
+		nsa.hci_family = AF_BLUETOOTH;
+		snprintf(nsa.hci_node, sizeof(nsa.hci_node), "ubt%uhci",
+		    lsa.hci_dev);
+		return (kern_bindat(td, AT_FDCWD, args->s,
+		    (struct sockaddr *)&nsa));
+	case LINUX_HCI_CHANNEL_CONTROL:
+		return (linux_bt_control_connect(td, args->s));
+	}
+	return (EOPNOTSUPP);
+}
+
+static int
+linux_bt_is_hci(struct thread *td, int s)
+{
+	socklen_t len;
+	int proto;
+
+	if (!linux_is_bt_socket(td, s))
+		return (false);
+	len = sizeof(proto);
+	if (kern_getsockopt(td, s, SOL_SOCKET, SO_PROTOCOL, &proto,
+	    UIO_SYSSPACE, &len) != 0)
+		return (false);
+	return (proto == NATIVE_BTPROTO_HCI);
+}
+
+static int
+linux_bt_setsockopt(struct thread *td, struct linux_setsockopt_args *args)
+{
+	struct linux_l2cap_options o;
+	int error;
+
+	if (args->level == LINUX_SOL_L2CAP &&
+	    args->optname == LINUX_L2CAP_OPTIONS &&
+	    args->optlen >= offsetof(struct linux_l2cap_options, mode)) {
+		error = copyin(PTRIN(args->optval), &o,
+		    offsetof(struct linux_l2cap_options, mode));
+		if (error != 0)
+			return (error);
+		(void)kern_setsockopt(td, args->s, NATIVE_SOL_L2CAP,
+		    NATIVE_SO_L2CAP_IMTU, &o.imtu, UIO_SYSSPACE,
+		    sizeof(o.imtu));
+	}
+	return (0);
+}
+
+static int
+linux_bt_getsockopt(struct thread *td, struct linux_getsockopt_args *args)
+{
+	struct linux_l2cap_options o;
+	char buf[32];
+	socklen_t len, ulen;
+	int error;
+
+	error = copyin(PTRIN(args->optlen), &ulen, sizeof(ulen));
+	if (error != 0)
+		return (error);
+	memset(buf, 0, sizeof(buf));
+	if (args->level == LINUX_SOL_L2CAP &&
+	    args->optname == LINUX_L2CAP_OPTIONS) {
+		memset(&o, 0, sizeof(o));
+		len = sizeof(o.imtu);
+		(void)kern_getsockopt(td, args->s, NATIVE_SOL_L2CAP,
+		    NATIVE_SO_L2CAP_IMTU, &o.imtu, UIO_SYSSPACE, &len);
+		len = sizeof(o.omtu);
+		(void)kern_getsockopt(td, args->s, NATIVE_SOL_L2CAP,
+		    NATIVE_SO_L2CAP_OMTU, &o.omtu, UIO_SYSSPACE, &len);
+		memcpy(buf, &o, sizeof(o));
+		len = sizeof(o);
+	} else if (args->level == LINUX_SOL_BLUETOOTH &&
+	    args->optname == LINUX_BT_SECURITY) {
+		buf[0] = 1;
+		buf[1] = 16;
+		len = 2;
+	} else
+		len = sizeof(int);
+	if (ulen < len)
+		len = ulen;
+	error = copyout(buf, PTRIN(args->optval), len);
+	if (error != 0)
+		return (error);
+	return (copyout(&len, PTRIN(args->optlen), sizeof(len)));
+}
+
 int
 linux_socket(struct thread *td, struct linux_socket_args *args)
 {
@@ -917,6 +1139,17 @@ linux_socket(struct thread *td, struct linux_socket_args *args)
 		return (EAFNOSUPPORT);
 	}
 
+	if (domain == AF_BLUETOOTH) {
+		int btproto, bttype;
+
+		bttype = type & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
+		btproto = linux_bt_protocol(args->protocol, &bttype);
+		if (btproto < 0)
+			return (EPROTONOSUPPORT);
+		return (kern_socket(td, domain, bttype |
+		    (type & (SOCK_CLOEXEC | SOCK_NONBLOCK)), btproto));
+	}
+
 	retval_socket = kern_socket(td, domain, type, args->protocol);
 	if (retval_socket)
 		return (retval_socket);
@@ -957,6 +1190,9 @@ linux_bind(struct thread *td, struct linux_bind_args *args)
 {
 	struct sockaddr *sa;
 	int error;
+
+	if (linux_bt_is_hci(td, args->s))
+		return (linux_bt_hci_bind(td, args));
 
 	error = linux_to_bsd_sockaddr(PTRIN(args->name), &sa,
 	    &args->namelen);
@@ -2062,6 +2298,9 @@ linux_setsockopt(struct thread *td, struct linux_setsockopt_args *args)
 	socklen_t len;
 	int error, level, name, val;
 
+	if (linux_bt_level(args->level) && linux_is_bt_socket(td, args->s))
+		return (linux_bt_setsockopt(td, args));
+
 	level = linux_to_bsd_sockopt_level(args->level);
 	switch (level) {
 	case SOL_SOCKET:
@@ -2258,6 +2497,9 @@ linux_getsockopt(struct thread *td, struct linux_getsockopt_args *args)
 	struct xucred xu;
 	struct l_ucred lxu;
 	int error, level, name, newval;
+
+	if (linux_bt_level(args->level) && linux_is_bt_socket(td, args->s))
+		return (linux_bt_getsockopt(td, args));
 
 	level = linux_to_bsd_sockopt_level(args->level);
 	switch (level) {

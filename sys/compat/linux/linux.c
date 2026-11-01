@@ -523,6 +523,8 @@ linux_to_bsd_domain(sa_family_t domain)
 		return (AF_APPLETALK);
 	case LINUX_AF_NETLINK:
 		return (AF_NETLINK);
+	case LINUX_AF_BLUETOOTH:
+		return (AF_BLUETOOTH);
 	}
 	return (AF_UNKNOWN);
 }
@@ -548,6 +550,8 @@ bsd_to_linux_domain(sa_family_t domain)
 		return (LINUX_AF_APPLETALK);
 	case AF_NETLINK:
 		return (LINUX_AF_NETLINK);
+	case AF_BLUETOOTH:
+		return (LINUX_AF_BLUETOOTH);
 	}
 	return (AF_UNKNOWN);
 }

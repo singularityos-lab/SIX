@@ -1738,6 +1738,45 @@ bsd_to_linux_flock64(struct flock *bsd_flock, struct l_flock64 *linux_flock)
 #endif /* __i386__ || (__amd64__ && COMPAT_LINUX32) */
 
 static int
+linux_ofd_lock(struct thread *td, int fd, int cmd, struct flock *lf)
+{
+	struct file *fp;
+	struct vnode *vp;
+	int error, flags, op;
+
+	if (lf->l_pid != 0)
+		return (EINVAL);
+	error = fget(td, fd, &cap_flock_rights, &fp);
+	if (error != 0)
+		return (error);
+	if (fp->f_type != DTYPE_VNODE) {
+		fdrop(fp, td);
+		return (EBADF);
+	}
+	vp = fp->f_vnode;
+	if (lf->l_whence == SEEK_CUR) {
+		lf->l_start += foffset_get(fp);
+		lf->l_whence = SEEK_SET;
+	}
+	flags = F_FLOCK;
+	if (cmd == LINUX_F_OFD_GETLK) {
+		op = F_GETLK;
+	} else if (lf->l_type == F_UNLCK) {
+		op = F_UNLCK;
+	} else {
+		op = F_SETLK;
+		if (cmd == LINUX_F_OFD_SETLKW)
+			flags |= F_WAIT;
+		atomic_set_int(&fp->f_flag, FHASLOCK);
+	}
+	error = VOP_ADVLOCK(vp, (caddr_t)fp, op, lf, flags);
+	if (error == 0 && op == F_GETLK && lf->l_type != F_UNLCK)
+		lf->l_pid = -1;
+	fdrop(fp, td);
+	return (error);
+}
+
+static int
 fcntl_common(struct thread *td, struct linux_fcntl_args *args)
 {
 	struct l_flock linux_flock;
@@ -1813,6 +1852,21 @@ fcntl_common(struct thread *td, struct linux_fcntl_args *args)
 		linux_to_bsd_flock(&linux_flock, &bsd_flock);
 		error = kern_fcntl(td, args->fd, F_GETLK, (intptr_t)&bsd_flock);
 		if (error)
+			return (error);
+		bsd_to_linux_flock(&bsd_flock, &linux_flock);
+		return (copyout(&linux_flock, (void *)args->arg,
+		    sizeof(linux_flock)));
+
+	case LINUX_F_OFD_GETLK:
+	case LINUX_F_OFD_SETLK:
+	case LINUX_F_OFD_SETLKW:
+		error = copyin((void *)args->arg, &linux_flock,
+		    sizeof(linux_flock));
+		if (error)
+			return (error);
+		linux_to_bsd_flock(&linux_flock, &bsd_flock);
+		error = linux_ofd_lock(td, args->fd, args->cmd, &bsd_flock);
+		if (error != 0 || args->cmd != LINUX_F_OFD_GETLK)
 			return (error);
 		bsd_to_linux_flock(&bsd_flock, &linux_flock);
 		return (copyout(&linux_flock, (void *)args->arg,
@@ -1934,6 +1988,21 @@ linux_fcntl64(struct thread *td, struct linux_fcntl64_args *args)
 		bsd_to_linux_flock64(&bsd_flock, &linux_flock);
 		return (copyout(&linux_flock, (void *)args->arg,
 			    sizeof(linux_flock)));
+
+	case LINUX_F_OFD_GETLK:
+	case LINUX_F_OFD_SETLK:
+	case LINUX_F_OFD_SETLKW:
+		error = copyin((void *)args->arg, &linux_flock,
+		    sizeof(linux_flock));
+		if (error)
+			return (error);
+		linux_to_bsd_flock64(&linux_flock, &bsd_flock);
+		error = linux_ofd_lock(td, args->fd, args->cmd, &bsd_flock);
+		if (error != 0 || args->cmd != LINUX_F_OFD_GETLK)
+			return (error);
+		bsd_to_linux_flock64(&bsd_flock, &linux_flock);
+		return (copyout(&linux_flock, (void *)args->arg,
+		    sizeof(linux_flock)));
 
 	case LINUX_F_SETLK64:
 		error = copyin((void *)args->arg, &linux_flock,

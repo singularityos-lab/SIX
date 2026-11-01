@@ -394,6 +394,9 @@ linux_madvise_common(struct thread *td, uintptr_t addr, size_t len, int behav)
 	case LINUX_MADV_SOFT_OFFLINE:
 		linux_msg(curthread, "unsupported madvise MADV_SOFT_OFFLINE");
 		return (EINVAL);
+	case LINUX_MADV_GUARD_INSTALL:
+	case LINUX_MADV_GUARD_REMOVE:
+		return (EINVAL);
 	case -1:
 		/*
 		 * -1 is sometimes used as a dummy value to detect simplistic

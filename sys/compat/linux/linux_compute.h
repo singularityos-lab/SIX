@@ -53,4 +53,6 @@ void	linux_compute_show(struct sbuf *, enum linux_compute_attr);
 int	linux_compute_store(enum linux_compute_attr, const char *);
 uint64_t linux_compute_counter(enum linux_compute_counter);
 
+int	linux_cgroup_class_store(char *);
+
 #endif /* !_LINUX_COMPUTE_H_ */

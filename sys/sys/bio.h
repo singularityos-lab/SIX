@@ -135,6 +135,8 @@ struct bio {
 	/* XXX: these go away when bio chaining is introduced */
 	daddr_t bio_pblkno;               /* physical block number */
 	struct kexterr bio_exterr;
+	sbintime_t bio_sched_t0;		/* Disk class dispatch time. */
+	uint8_t	bio_ioclass;			/* Disk class. */
 };
 
 /* Errno for BIO_ERROR. */

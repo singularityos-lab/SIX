@@ -49,6 +49,7 @@
 #include <sys/proc.h>
 #include <sys/resourcevar.h>
 #include <sys/sbuf.h>
+#include <sys/bio.h>
 #include <sys/signalvar.h>
 #include <sys/stat.h>
 #include <sys/sx.h>
@@ -59,6 +60,8 @@
 #include <vm/vm.h>
 #include <vm/pmap.h>
 #include <vm/vm_map.h>
+
+#include <geom/geom_disk_sched.h>
 
 #include <compat/linux/linux_emul.h>
 
@@ -153,6 +156,7 @@ struct lcg {
 	u_int			members;
 	bool			dead;
 	bool			frozen;
+	int			ioclass;
 	uid_t			uid;
 	gid_t			gid;
 	mode_t			mode;
@@ -459,6 +463,90 @@ linux_cgroup_proc_under(struct proc *p, struct lcg *cg)
 		under = cur == cg;
 	sx_sunlock(&lcg_lock);
 	return (under);
+}
+
+static int
+lcg_io_class(struct bio *bp)
+{
+	struct proc *p;
+	struct lcg *cg;
+	int class;
+
+	p = curproc;
+	if ((p->p_flag & P_SYSTEM) != 0)
+		return (bp->bio_cmd == BIO_READ ? G_IO_INTERACTIVE :
+		    G_IO_BACKGROUND);
+	class = 0;
+	PROC_LOCK(p);
+	for (cg = lcg_of_locked(p); cg != NULL && class == 0; cg = cg->parent)
+		class = atomic_load_int(&cg->ioclass);
+	PROC_UNLOCK(p);
+	return (class != 0 ? class - 1 : G_IO_NORMAL);
+}
+
+static void
+lcg_io_class_init(void *arg __unused)
+{
+
+	g_io_class_hook = lcg_io_class;
+}
+SYSINIT(lcg_io_class, SI_SUB_DRIVERS, SI_ORDER_ANY, lcg_io_class_init, NULL);
+
+static void
+lcg_class_clear(struct lcg *cg)
+{
+	struct lcg *child;
+
+	cg->ioclass = 0;
+	LIST_FOREACH(child, &cg->children, sibling)
+		lcg_class_clear(child);
+}
+
+/* Accepts "<class> <path>" or "clear". */
+int
+linux_cgroup_class_store(char *line)
+{
+	static const char *const names[] = { "interactive", "normal",
+	    "background" };
+	struct lcg *cg, *child;
+	char *path, *part;
+	int class, error;
+
+	line[strcspn(line, "\n")] = '\0';
+	sx_xlock(&lcg_lock);
+	if (strcmp(line, "clear") == 0) {
+		lcg_class_clear(lcg_rootnode());
+		sx_xunlock(&lcg_lock);
+		return (0);
+	}
+	error = EINVAL;
+	path = strchr(line, ' ');
+	if (path == NULL)
+		goto out;
+	*path++ = '\0';
+	for (class = 0; class < nitems(names); class++)
+		if (strcmp(line, names[class]) == 0)
+			break;
+	if (class == nitems(names))
+		goto out;
+	cg = lcg_rootnode();
+	while ((part = strsep(&path, "/")) != NULL) {
+		if (*part == '\0')
+			continue;
+		LIST_FOREACH(child, &cg->children, sibling)
+			if (!child->dead && strcmp(child->name, part) == 0)
+				break;
+		if (child == NULL) {
+			error = ENOENT;
+			goto out;
+		}
+		cg = child;
+	}
+	atomic_store_int(&cg->ioclass, class + 1);
+	error = 0;
+out:
+	sx_xunlock(&lcg_lock);
+	return (error);
 }
 
 uint64_t

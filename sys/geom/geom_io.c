@@ -55,6 +55,7 @@
 
 #include <sys/errno.h>
 #include <geom/geom.h>
+#include <geom/geom_disk_sched.h>
 #include <geom/geom_int.h>
 #include <sys/devicestat.h>
 
@@ -198,6 +199,7 @@ g_clone_bio(struct bio *bp)
 
 	bp2 = uma_zalloc(biozone, M_NOWAIT | M_ZERO);
 	if (bp2 != NULL) {
+		bp2->bio_ioclass = bp->bio_ioclass;
 		bp2->bio_parent = bp;
 		bp2->bio_cmd = bp->bio_cmd;
 		/*
@@ -243,7 +245,8 @@ g_duplicate_bio(struct bio *bp)
 
 	bp2 = uma_zalloc(biozone, M_WAITOK | M_ZERO);
 	bp2->bio_flags = bp->bio_flags & (BIO_UNMAPPED | BIO_VLIST | BIO_SWAP);
-	bp2->bio_parent = bp;
+	bp2->bio_ioclass = bp->bio_ioclass;
+		bp2->bio_parent = bp;
 	bp2->bio_cmd = bp->bio_cmd;
 	bp2->bio_length = bp->bio_length;
 	bp2->bio_offset = bp->bio_offset;
@@ -498,6 +501,8 @@ g_io_request(struct bio *bp, struct g_consumer *cp)
 	int direct, error, first;
 	uint8_t cmd;
 
+	if (bp->bio_parent == NULL && g_io_class_hook != NULL)
+		bp->bio_ioclass = g_io_class_hook(bp);
 	biotrack(bp, __func__);
 
 	KASSERT(cp != NULL, ("NULL cp in g_io_request"));

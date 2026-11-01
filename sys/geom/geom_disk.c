@@ -54,6 +54,7 @@
 #include <sys/lock.h>
 #include <sys/mutex.h>
 #include <geom/geom.h>
+#include <geom/geom_disk_sched.h>
 #include <geom/geom_disk.h>
 #include <geom/geom_int.h>
 
@@ -70,6 +71,7 @@ struct g_disk_softc {
 	uint32_t		state;
 	struct mtx		 done_mtx;
 	bool                    flush_notsup_succeed;
+	struct g_disk_sched	*sched;
 };
 
 static g_access_t g_disk_access;
@@ -265,6 +267,8 @@ g_disk_done(struct bio *bp)
 	if (bp2->bio_children == bp2->bio_inbed) {
 		mtx_unlock(&sc->done_mtx);
 		bp2->bio_resid = bp2->bio_bcount - bp2->bio_completed;
+		if (sc->sched != NULL && bp2->bio_sched_t0 != 0)
+			g_disk_sched_done(sc->sched, bp2);
 		g_io_deliver(bp2, bp2->bio_error);
 	} else
 		mtx_unlock(&sc->done_mtx);
@@ -441,6 +445,8 @@ g_disk_start(struct bio *bp)
 	dp = sc->dp;
 	KASSERT(dp != NULL && !dp->d_destroyed,
 	    ("g_disk_start(%p) on destroyed disk %s", bp, bp->bio_to->name));
+	if (sc->sched != NULL && g_disk_sched_enqueue(sc->sched, bp))
+		return;
 	error = EJUSTRETURN;
 	switch(bp->bio_cmd) {
 	case BIO_DELETE:
@@ -725,6 +731,7 @@ g_disk_create(void *arg, int flag)
 
 	sc = g_malloc(sizeof(*sc), M_WAITOK | M_ZERO);
 	mtx_init(&sc->done_mtx, "g_disk_done", NULL, MTX_DEF);
+	sc->sched = g_disk_sched_alloc(g_disk_start);
 	sc->dp = dp;
 	if (dp->d_devstat == NULL) {
 		dp->d_devstat = devstat_new_entry(dp->d_name, dp->d_unit,
@@ -816,6 +823,8 @@ g_disk_providergone(struct g_provider *pp)
 	}
 	pp->private = NULL;
 	pp->geom->softc = NULL;
+	if (sc->sched != NULL)
+		g_disk_sched_free(sc->sched);
 	mtx_destroy(&sc->done_mtx);
 	g_free(sc);
 }

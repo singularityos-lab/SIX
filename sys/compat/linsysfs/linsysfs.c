@@ -33,6 +33,7 @@
 #include <sys/malloc.h>
 #include <sys/mount.h>
 #include <sys/sbuf.h>
+#include <geom/geom_disk_sched.h>
 #include <sys/smp.h>
 #include <sys/bus.h>
 #include <sys/pciio.h>
@@ -548,6 +549,36 @@ linsysfs_compute_attr(PFS_FILL_ARGS)
 }
 
 static int
+linsysfs_sched_classes(PFS_FILL_ARGS)
+{
+
+	if (uio != NULL && uio->uio_rw == UIO_WRITE)
+		return (linux_cgroup_class_store(sbuf_data(sb)));
+	sbuf_cat(sb, "0\n");
+	return (0);
+}
+
+static int
+linsysfs_sched_enable(PFS_FILL_ARGS)
+{
+
+	if (uio != NULL && uio->uio_rw == UIO_WRITE) {
+		g_disk_sched_enable(sbuf_data(sb)[0] == '1');
+		return (0);
+	}
+	sbuf_printf(sb, "%d\n", g_disk_sched_enabled());
+	return (0);
+}
+
+static int
+linsysfs_sched_stats(PFS_FILL_ARGS)
+{
+
+	g_disk_sched_stats(sb);
+	return (0);
+}
+
+static int
 linsysfs_compute_counter(PFS_FILL_ARGS)
 {
 
@@ -659,6 +690,13 @@ linsysfs_init(PFS_INIT_ARGS)
 	    SC_COUNTER_SPENT_NS, PFS_RD);
 	linsysfs_compute_file(cpu, "invalidations", &linsysfs_compute_counter,
 	    SC_COUNTER_INVALIDATIONS, PFS_RD);
+	pfs_create_dir(kernel, &cpu, "sinty_scheduler", NULL, NULL, NULL, 0);
+	pfs_create_file(cpu, NULL, "classes", &linsysfs_sched_classes, NULL,
+	    NULL, NULL, PFS_RDWR);
+	pfs_create_file(cpu, NULL, "enable", &linsysfs_sched_enable, NULL,
+	    NULL, NULL, PFS_RDWR);
+	pfs_create_file(cpu, NULL, "stats", &linsysfs_sched_stats, NULL, NULL,
+	    NULL, PFS_RD);
 	/* /sys/kernel/debug, mountpoint for lindebugfs. */
 	pfs_create_dir(kernel, NULL, "debug", NULL, NULL, NULL, 0);
 

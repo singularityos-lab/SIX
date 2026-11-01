@@ -994,6 +994,26 @@ linux_ns_unmount_tree(struct linux_ns *ns, const char *global)
 	return (count == 0 ? ENOENT : 0);
 }
 
+static bool
+linux_ns_path_holds(const char *global, struct vnode *root)
+{
+	char *rpath, *rbuf;
+	size_t len;
+	bool held;
+
+	vref(root);
+	if (vn_fullpath_global(root, &rpath, &rbuf) != 0) {
+		vrele(root);
+		return (false);
+	}
+	vrele(root);
+	len = strlen(global);
+	held = strncmp(rpath, global, len) == 0 &&
+	    (rpath[len] == '\0' || rpath[len] == '/');
+	free(rbuf, M_TEMP);
+	return (held);
+}
+
 int
 linux_ns_umount(struct thread *td, const char *path, int flags __unused)
 {
@@ -1017,15 +1037,28 @@ linux_ns_umount(struct thread *td, const char *path, int flags __unused)
 		return (error);
 	pwd = pwd_hold(td);
 	isroot = vp == pwd->pwd_rdir || vp == pwd->pwd_adir;
-	pwd_drop(pwd);
 	if (isroot) {
+		pwd_drop(pwd);
 		vrele(vp);
 		return (0);
 	}
 	error = vn_fullpath_global(vp, &global, &gbuf);
 	vrele(vp);
-	if (error != 0)
+	if (error != 0) {
+		pwd_drop(pwd);
 		return (error);
+	}
+	/*
+	 * Linux detaches an old root from under a pivoted one.  Here the new
+	 * root is still mounted below it, so the old root stays until the
+	 * namespace goes away.
+	 */
+	isroot = linux_ns_path_holds(global, pwd->pwd_rdir);
+	pwd_drop(pwd);
+	if (isroot) {
+		free(gbuf, M_TEMP);
+		return (0);
+	}
 	ns = linux_ns_of(td->td_proc);
 	saved = linux_ns_cred_enter(td);
 	error = linux_ns_unmount_tree(ns, global);

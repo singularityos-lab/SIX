@@ -2063,6 +2063,10 @@ linux_recvmsg_common(struct thread *td, l_int s, struct l_msghdr *msghdr,
 	void *data, *udata;
 	int error, skiped;
 
+	/* The stack keeps no per-socket error queue. */
+	if ((flags & LINUX_MSG_ERRQUEUE) != 0)
+		return (EAGAIN);
+
 	error = copyin(msghdr, &l_msghdr, sizeof(l_msghdr));
 	if (error != 0)
 		return (error);

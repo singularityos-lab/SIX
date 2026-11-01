@@ -2082,6 +2082,20 @@ linux_prctl(struct thread *td, struct linux_prctl_args *args)
 
 		return (kern_procctl(td, P_PID, 0, PROC_REAP_ACQUIRE,
 		    NULL));
+	case LINUX_PR_CAP_AMBIENT:
+		/* Linux processes here hold no ambient capabilities. */
+		switch (args->arg2) {
+		case LINUX_PR_CAP_AMBIENT_RAISE:
+			error = EPERM;
+			break;
+		case LINUX_PR_CAP_AMBIENT_IS_SET:
+		case LINUX_PR_CAP_AMBIENT_LOWER:
+		case LINUX_PR_CAP_AMBIENT_CLEAR_ALL:
+			break;
+		default:
+			error = EINVAL;
+		}
+		break;
 	case LINUX_PR_SET_NO_NEW_PRIVS:
 		arg = args->arg2 == 1 ?
 		    PROC_NO_NEW_PRIVS_ENABLE : PROC_NO_NEW_PRIVS_DISABLE;

@@ -1029,7 +1029,11 @@ linux_bt_hci_bind(struct thread *td, struct linux_bind_args *args)
 		nsa.hci_family = AF_BLUETOOTH;
 		snprintf(nsa.hci_node, sizeof(nsa.hci_node), "ubt%uhci",
 		    lsa.hci_dev);
-		return (kern_bindat(td, AT_FDCWD, args->s,
+		error = kern_bindat(td, AT_FDCWD, args->s,
+		    (struct sockaddr *)&nsa);
+		if (error != 0)
+			return (error);
+		return (kern_connectat(td, AT_FDCWD, args->s,
 		    (struct sockaddr *)&nsa));
 	case LINUX_HCI_CHANNEL_CONTROL:
 		return (linux_bt_control_connect(td, args->s));

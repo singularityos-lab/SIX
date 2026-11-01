@@ -278,6 +278,7 @@ mts_tier_worker(void *arg)
 	int error;
 
 	tier = arg;
+	curthread->td_pflags |= TDP_NORUNNINGBUF;
 	for (;;) {
 		mtx_lock(&tier->queue_mtx);
 		while ((bp = TAILQ_FIRST(&tier->queue)) == NULL) {

@@ -7,6 +7,8 @@
 #ifndef _FS_F2FS_F2FS_H_
 #define	_FS_F2FS_F2FS_H_
 
+#include <sys/lock.h>
+#include <sys/mutex.h>
 #include <sys/queue.h>
 #include <opencrypto/cryptodev.h>
 
@@ -16,6 +18,18 @@
 MALLOC_DECLARE(M_F2FS);
 
 #define	F2FS_INO_HASH	256
+#define	F2FS_CACHE_HASH	1024
+#define	F2FS_CACHE_BLOCKS 8192
+#define	F2FS_CACHE_WRITES 1024
+
+struct f2fs_cblk {
+	LIST_ENTRY(f2fs_cblk) cb_hash;
+	TAILQ_ENTRY(f2fs_cblk) cb_lru;
+	uint64_t	cb_off;
+	uint8_t		*cb_data;
+	int		cb_busy;
+	int		cb_error;
+};
 
 struct f2fs_mkey {
 	LIST_ENTRY(f2fs_mkey) mk_link;
@@ -37,6 +51,14 @@ struct f2fs_mount {
 	int		fm_rw;
 	LIST_HEAD(, f2fs_mkey) fm_keys;
 	struct f2fs_nlist fm_ino[F2FS_INO_HASH];
+	struct mtx	fm_cmtx;
+	struct f2fs_cblk *fm_cblks;
+	uint8_t		*fm_cdata;
+	uint8_t		*fm_ctmp;
+	TAILQ_HEAD(, f2fs_cblk) fm_clru;
+	LIST_HEAD(, f2fs_cblk) fm_chash[F2FS_CACHE_HASH];
+	int		fm_cwrites;
+	int		fm_cerror;
 };
 
 struct f2fs_node {

@@ -12,6 +12,7 @@
 #include <sys/fcntl.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
+#include <sys/mutex.h>
 #include <sys/rwlock.h>
 #include <sys/malloc.h>
 #include <sys/module.h>
@@ -31,6 +32,8 @@
 MALLOC_DEFINE(M_F2FS, "f2fs", "F2FS mount, node and metadata buffers");
 
 #define	F2FS_IOSIZE	4096
+#define	F2FS_CACHE_NONE	UINT64_MAX
+#define	F2FS_CACHE_HASHVAL(off)	(((off) >> 12) & (F2FS_CACHE_HASH - 1))
 
 static vfs_mount_t	f2fs_vfs_mount;
 static vfs_unmount_t	f2fs_vfs_unmount;
@@ -41,28 +44,152 @@ static vfs_sync_t	f2fs_vfs_sync;
 static const char *f2fs_opts[] = { "from", "ro", "rw", "noatime", "export",
     NULL };
 
+static struct f2fs_cblk *
+f2fs_cache_find(struct f2fs_mount *fm, uint64_t off)
+{
+	struct f2fs_cblk *e;
+
+	LIST_FOREACH(e, &fm->fm_chash[F2FS_CACHE_HASHVAL(off)], cb_hash)
+		if (e->cb_off == off)
+			return (e);
+	return (NULL);
+}
+
+static struct f2fs_cblk *
+f2fs_cache_victim(struct f2fs_mount *fm, uint64_t off)
+{
+	struct f2fs_cblk *e;
+
+	mtx_assert(&fm->fm_cmtx, MA_OWNED);
+	for (;;) {
+		TAILQ_FOREACH(e, &fm->fm_clru, cb_lru)
+			if (e->cb_busy == 0)
+				break;
+		if (e != NULL)
+			break;
+		msleep(&fm->fm_cwrites, &fm->fm_cmtx, PRIBIO, "f2fsca", 0);
+	}
+	if (e->cb_off != F2FS_CACHE_NONE)
+		LIST_REMOVE(e, cb_hash);
+	e->cb_off = off;
+	LIST_INSERT_HEAD(&fm->fm_chash[F2FS_CACHE_HASHVAL(off)], e, cb_hash);
+	return (e);
+}
+
+static void
+f2fs_cache_drop(struct f2fs_mount *fm, struct f2fs_cblk *e)
+{
+
+	LIST_REMOVE(e, cb_hash);
+	e->cb_off = F2FS_CACHE_NONE;
+	TAILQ_REMOVE(&fm->fm_clru, e, cb_lru);
+	TAILQ_INSERT_HEAD(&fm->fm_clru, e, cb_lru);
+}
+
+static struct bio *
+f2fs_bio_get(struct f2fs_mount *fm)
+{
+	struct bio *bp;
+
+	while ((bp = g_new_bio()) == NULL)
+		pause("f2fsbi", 1);
+	bp->bio_caller1 = fm;
+	return (bp);
+}
+
+static void
+f2fs_read_done(struct bio *bp)
+{
+	struct f2fs_mount *fm = bp->bio_caller1;
+	struct f2fs_cblk *e = bp->bio_caller2;
+
+	mtx_lock(&fm->fm_cmtx);
+	e->cb_error = bp->bio_error;
+	e->cb_busy = 0;
+	wakeup(e);
+	wakeup(&fm->fm_cwrites);
+	mtx_unlock(&fm->fm_cmtx);
+	g_destroy_bio(bp);
+}
+
+static void
+f2fs_write_done(struct bio *bp)
+{
+	struct f2fs_mount *fm = bp->bio_caller1;
+	struct f2fs_cblk *e = bp->bio_caller2;
+
+	mtx_lock(&fm->fm_cmtx);
+	if (bp->bio_error != 0) {
+		if (fm->fm_cerror == 0)
+			fm->fm_cerror = bp->bio_error;
+		f2fs_cache_drop(fm, e);
+	}
+	e->cb_busy = 0;
+	fm->fm_cwrites--;
+	wakeup(e);
+	wakeup(&fm->fm_cwrites);
+	mtx_unlock(&fm->fm_cmtx);
+	g_destroy_bio(bp);
+}
+
 static int
 f2fs_devread(void *ctx, uint64_t off, uint32_t len, void *dst)
 {
 	struct f2fs_mount *fm = ctx;
-	struct buf *bp;
+	struct f2fs_cblk *e;
+	struct bio *bp;
 	uint8_t *d = dst;
+	uint64_t blk;
 	uint32_t in, n;
 	int error;
 
+	bp = NULL;
 	while (len > 0) {
 		in = off & (F2FS_IOSIZE - 1);
 		n = MIN(len, F2FS_IOSIZE - in);
-		error = bread(fm->fm_devvp, btodb(off - in), F2FS_IOSIZE,
-		    NOCRED, &bp);
-		if (error != 0)
-			return (error);
-		memcpy(d, (char *)bp->b_data + in, n);
-		brelse(bp);
+		blk = off - in;
+		mtx_lock(&fm->fm_cmtx);
+		while ((e = f2fs_cache_find(fm, blk)) != NULL &&
+		    e->cb_busy != 0)
+			msleep(e, &fm->fm_cmtx, PRIBIO, "f2fscb", 0);
+		if (e == NULL) {
+			if (bp == NULL) {
+				mtx_unlock(&fm->fm_cmtx);
+				bp = f2fs_bio_get(fm);
+				continue;
+			}
+			e = f2fs_cache_victim(fm, blk);
+			e->cb_busy = 1;
+			e->cb_error = 0;
+			mtx_unlock(&fm->fm_cmtx);
+			bp->bio_cmd = BIO_READ;
+			bp->bio_offset = blk;
+			bp->bio_length = F2FS_IOSIZE;
+			bp->bio_data = e->cb_data;
+			bp->bio_done = f2fs_read_done;
+			bp->bio_caller2 = e;
+			g_io_request(bp, fm->fm_cp);
+			bp = NULL;
+			mtx_lock(&fm->fm_cmtx);
+			while (e->cb_busy != 0)
+				msleep(e, &fm->fm_cmtx, PRIBIO, "f2fscr", 0);
+			error = e->cb_error;
+			if (error != 0) {
+				f2fs_cache_drop(fm, e);
+				mtx_unlock(&fm->fm_cmtx);
+				return (error);
+			}
+		}
+		TAILQ_REMOVE(&fm->fm_clru, e, cb_lru);
+		TAILQ_INSERT_TAIL(&fm->fm_clru, e, cb_lru);
+		memcpy(d, e->cb_data + in, n);
+		mtx_unlock(&fm->fm_cmtx);
 		d += n;
 		off += n;
 		len -= n;
 	}
+	if (bp != NULL)
+		g_destroy_bio(bp);
 	return (0);
 }
 
@@ -70,13 +197,32 @@ static int
 f2fs_devwrite(void *ctx, uint64_t off, uint32_t len, const void *src)
 {
 	struct f2fs_mount *fm = ctx;
-	struct buf *bp;
+	struct f2fs_cblk *e;
+	struct bio *bp;
 
 	KASSERT(len == F2FS_IOSIZE && (off & (F2FS_IOSIZE - 1)) == 0,
 	    ("f2fs: unaligned metadata write"));
-	bp = getblk(fm->fm_devvp, btodb(off), F2FS_IOSIZE, 0, 0, 0);
-	memcpy(bp->b_data, src, len);
-	bawrite(bp);
+	bp = f2fs_bio_get(fm);
+	mtx_lock(&fm->fm_cmtx);
+	while (fm->fm_cwrites >= F2FS_CACHE_WRITES)
+		msleep(&fm->fm_cwrites, &fm->fm_cmtx, PRIBIO, "f2fscw", 0);
+	while ((e = f2fs_cache_find(fm, off)) != NULL && e->cb_busy != 0)
+		msleep(e, &fm->fm_cmtx, PRIBIO, "f2fscb", 0);
+	if (e == NULL)
+		e = f2fs_cache_victim(fm, off);
+	e->cb_busy = 1;
+	fm->fm_cwrites++;
+	TAILQ_REMOVE(&fm->fm_clru, e, cb_lru);
+	TAILQ_INSERT_TAIL(&fm->fm_clru, e, cb_lru);
+	mtx_unlock(&fm->fm_cmtx);
+	memcpy(e->cb_data, src, len);
+	bp->bio_cmd = BIO_WRITE;
+	bp->bio_offset = off;
+	bp->bio_length = len;
+	bp->bio_data = e->cb_data;
+	bp->bio_done = f2fs_write_done;
+	bp->bio_caller2 = e;
+	g_io_request(bp, fm->fm_cp);
 	return (0);
 }
 
@@ -84,15 +230,54 @@ static int
 f2fs_devflush(void *ctx)
 {
 	struct f2fs_mount *fm = ctx;
-	struct bufobj *bo = &fm->fm_devvp->v_bufobj;
 	int error;
 
-	BO_LOCK(bo);
-	error = bufobj_wwait(bo, 0, 0);
-	BO_UNLOCK(bo);
+	mtx_lock(&fm->fm_cmtx);
+	while (fm->fm_cwrites != 0)
+		msleep(&fm->fm_cwrites, &fm->fm_cmtx, PRIBIO, "f2fscf", 0);
+	error = fm->fm_cerror;
+	fm->fm_cerror = 0;
+	mtx_unlock(&fm->fm_cmtx);
 	if (error != 0)
 		return (error);
 	return (g_io_flush(fm->fm_cp));
+}
+
+static void
+f2fs_cache_init(struct f2fs_mount *fm)
+{
+	struct f2fs_cblk *e;
+	int i;
+
+	mtx_init(&fm->fm_cmtx, "f2fs cache", NULL, MTX_DEF);
+	TAILQ_INIT(&fm->fm_clru);
+	for (i = 0; i < F2FS_CACHE_HASH; i++)
+		LIST_INIT(&fm->fm_chash[i]);
+	fm->fm_cblks = malloc(F2FS_CACHE_BLOCKS * sizeof(*fm->fm_cblks),
+	    M_F2FS, M_WAITOK | M_ZERO);
+	fm->fm_cdata = malloc(F2FS_CACHE_BLOCKS * F2FS_IOSIZE, M_F2FS,
+	    M_WAITOK);
+	fm->fm_ctmp = malloc(F2FS_BLKSIZE, M_F2FS, M_WAITOK);
+	for (i = 0; i < F2FS_CACHE_BLOCKS; i++) {
+		e = &fm->fm_cblks[i];
+		e->cb_off = F2FS_CACHE_NONE;
+		e->cb_data = fm->fm_cdata + i * F2FS_IOSIZE;
+		TAILQ_INSERT_TAIL(&fm->fm_clru, e, cb_lru);
+	}
+}
+
+static void
+f2fs_cache_fini(struct f2fs_mount *fm)
+{
+
+	mtx_lock(&fm->fm_cmtx);
+	while (fm->fm_cwrites != 0)
+		msleep(&fm->fm_cwrites, &fm->fm_cmtx, PRIBIO, "f2fscf", 0);
+	mtx_unlock(&fm->fm_cmtx);
+	free(fm->fm_ctmp, M_F2FS);
+	free(fm->fm_cdata, M_F2FS);
+	free(fm->fm_cblks, M_F2FS);
+	mtx_destroy(&fm->fm_cmtx);
 }
 
 static struct f2fs_inode *
@@ -136,6 +321,7 @@ f2fs_mountfs(struct vnode *devvp, struct mount *mp, int rw)
 	fm->fm_dev = dev;
 	fm->fm_rw = rw;
 	sx_init(&fm->fm_lock, "f2fs");
+	f2fs_cache_init(fm);
 	LIST_INIT(&fm->fm_keys);
 	for (i = 0; i < F2FS_INO_HASH; i++)
 		LIST_INIT(&fm->fm_ino[i]);
@@ -146,6 +332,7 @@ f2fs_mountfs(struct vnode *devvp, struct mount *mp, int rw)
 			f2fs_unmount(&fm->fm_sb);
 	}
 	if (error != 0) {
+		f2fs_cache_fini(fm);
 		sx_destroy(&fm->fm_lock);
 		free(fm, M_F2FS);
 		goto fail;
@@ -264,6 +451,7 @@ f2fs_vfs_unmount(struct mount *mp, int mntflags)
 		LIST_REMOVE(k, mk_link);
 		zfree(k, M_F2FS);
 	}
+	f2fs_cache_fini(fm);
 	g_topology_lock();
 	g_vfs_close(fm->fm_cp);
 	g_topology_unlock();

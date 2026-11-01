@@ -1122,7 +1122,7 @@ f2fs_strategy(struct vop_strategy_args *ap)
 		f2fs_ctx_load(fm, fn);
 		error = 0;
 		if (fn->fn_enc) {
-			tmp = malloc(F2FS_BLKSIZE, M_F2FS, M_WAITOK);
+			tmp = fm->fm_ctmp;
 			error = content_key(fm, fn);
 			if (error == 0)
 				error = crypt_run(fn->fn_sid, iv, sizeof(iv), src,
@@ -1150,8 +1150,6 @@ f2fs_strategy(struct vop_strategy_args *ap)
 		if (error == 0)
 			error = f2fs_inode_flush(&fm->fm_sb, ip);
 		sx_xunlock(&fm->fm_lock);
-		if (tmp != NULL)
-			free(tmp, M_F2FS);
 	}
 	if (error != 0) {
 		bp->b_error = error;

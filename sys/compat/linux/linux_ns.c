@@ -62,6 +62,8 @@
 #include <sys/ucred.h>
 #include <sys/vnode.h>
 
+#include <net/vnet.h>
+
 #ifdef COMPAT_LINUX32
 #include <machine/../linux32/linux.h>
 #include <machine/../linux32/linux32_proto.h>
@@ -273,6 +275,28 @@ linux_ns_release(struct linux_pemuldata *pem)
 	pem->pem_landlock = NULL;
 }
 
+/*
+ * Consumes the caller's reference.  A thread picks the credential up when it
+ * next returns to user mode.
+ */
+static void
+linux_ns_set_netns(struct proc *p, struct vnet_ns *net)
+{
+	struct ucred *newcred, *oldcred;
+	struct vnet_ns *old;
+
+	newcred = crget();
+	PROC_LOCK(p);
+	oldcred = crcopysafe(p, newcred);
+	old = newcred->cr_netns;
+	newcred->cr_netns = net;
+	proc_set_cred(p, newcred);
+	PROC_UNLOCK(p);
+	if (old != NULL)
+		vnet_ns_drop(old);
+	crfree(oldcred);
+}
+
 int
 linux_ns_unshare_proc(struct proc *p, int flags)
 {
@@ -281,6 +305,8 @@ linux_ns_unshare_proc(struct proc *p, int flags)
 
 	if ((flags & LINUX_NS_FLAGS) == 0)
 		return (0);
+	if ((flags & LINUX_CLONE_NEWNET) != 0)
+		linux_ns_set_netns(p, vnet_ns_alloc());
 	pem = pem_find(p);
 	if (pem == NULL)
 		return (EINVAL);
@@ -349,11 +375,170 @@ linux_unshare(struct thread *td, struct linux_unshare_args *args __unused)
 	return (linux_ns_unshare_proc(td->td_proc, (int)td->td_sa.args[0]));
 }
 
-int
-linux_setns(struct thread *td __unused, struct linux_setns_args *args __unused)
+struct linux_nsfile {
+	int		lnf_kind;
+	struct linux_ns	*lnf_ns;
+	struct vnet_ns	*lnf_net;
+};
+
+static int
+linux_nsfile_close(struct file *fp, struct thread *td __unused)
+{
+	struct linux_nsfile *nf;
+
+	nf = fp->f_data;
+	if (nf->lnf_ns != NULL)
+		linux_ns_drop(nf->lnf_ns);
+	if (nf->lnf_net != NULL)
+		vnet_ns_drop(nf->lnf_net);
+	free(nf, M_LINUX_NS);
+	return (0);
+}
+
+static int
+linux_nsfile_stat(struct file *fp __unused, struct stat *sb,
+    struct ucred *cred __unused)
 {
 
-	return (EINVAL);
+	bzero(sb, sizeof(*sb));
+	sb->st_mode = S_IFREG | 0444;
+	return (0);
+}
+
+static int
+linux_nsfile_fill(struct file *fp __unused, struct kinfo_file *kif __unused,
+    struct filedesc *fdp __unused)
+{
+
+	return (0);
+}
+
+static const struct fileops linux_nsfile_ops = {
+	.fo_read = invfo_rdwr,
+	.fo_write = invfo_rdwr,
+	.fo_truncate = invfo_truncate,
+	.fo_ioctl = invfo_ioctl,
+	.fo_poll = invfo_poll,
+	.fo_kqfilter = invfo_kqfilter,
+	.fo_stat = linux_nsfile_stat,
+	.fo_close = linux_nsfile_close,
+	.fo_chmod = invfo_chmod,
+	.fo_chown = invfo_chown,
+	.fo_sendfile = invfo_sendfile,
+	.fo_fill_kinfo = linux_nsfile_fill,
+	.fo_flags = DFLAG_PASSABLE,
+};
+
+/*
+ * Open /proc/<pid>/ns/{net,user} as a descriptor setns() accepts.  Returns
+ * ENOENT for every other path so the caller's normal open proceeds.
+ */
+int
+linux_ns_open(struct thread *td, const char *upath, int *fdp)
+{
+	struct linux_nsfile *nf;
+	struct linux_pemuldata *pem;
+	struct file *fp;
+	struct proc *p;
+	char path[48], *end;
+	long pid;
+	int error, fd, kind;
+
+	if (copyinstr(upath, path, sizeof(path), NULL) != 0 ||
+	    strncmp(path, "/proc/", 6) != 0)
+		return (ENOENT);
+	if (strncmp(path + 6, "self/", 5) == 0) {
+		pid = td->td_proc->p_pid;
+		end = path + 10;
+	} else {
+		pid = strtol(path + 6, &end, 10);
+		if (end == path + 6 || *end != '/')
+			return (ENOENT);
+	}
+	if (strcmp(end, "/ns/net") == 0)
+		kind = LINUX_CLONE_NEWNET;
+	else if (strcmp(end, "/ns/user") == 0)
+		kind = LINUX_CLONE_NEWUSER;
+	else
+		return (ENOENT);
+	error = pget(pid, PGET_CANDEBUG | PGET_NOTWEXIT, &p);
+	if (error != 0)
+		return (error);
+	nf = malloc(sizeof(*nf), M_LINUX_NS, M_NOWAIT | M_ZERO);
+	if (nf == NULL) {
+		PROC_UNLOCK(p);
+		return (ENOMEM);
+	}
+	nf->lnf_kind = kind;
+	if (kind == LINUX_CLONE_NEWNET) {
+		nf->lnf_net = p->p_ucred->cr_netns;
+		if (nf->lnf_net != NULL)
+			vnet_ns_hold(nf->lnf_net);
+	} else if (SV_PROC_ABI(p) == SV_ABI_LINUX &&
+	    (pem = p->p_emuldata) != NULL && pem->pem_ns != NULL) {
+		refcount_acquire(&pem->pem_ns->ln_refs);
+		nf->lnf_ns = pem->pem_ns;
+	}
+	PROC_UNLOCK(p);
+	error = falloc(td, &fp, &fd, O_CLOEXEC);
+	if (error != 0)
+		goto fail;
+	finit(fp, FREAD, DTYPE_LINUXNS, nf, &linux_nsfile_ops);
+	fdrop(fp, td);
+	*fdp = fd;
+	return (0);
+fail:
+	if (nf->lnf_ns != NULL)
+		linux_ns_drop(nf->lnf_ns);
+	if (nf->lnf_net != NULL)
+		vnet_ns_drop(nf->lnf_net);
+	free(nf, M_LINUX_NS);
+	return (error);
+}
+
+int
+linux_setns(struct thread *td, struct linux_setns_args *args __unused)
+{
+	struct linux_pemuldata *pem;
+	struct linux_nsfile *nf;
+	struct linux_ns *old;
+	struct file *fp;
+	int error, type;
+
+	type = (int)td->td_sa.args[1];
+	error = fget(td, (int)td->td_sa.args[0], &cap_no_rights, &fp);
+	if (error != 0)
+		return (error);
+	if (fp->f_ops != &linux_nsfile_ops) {
+		fdrop(fp, td);
+		return (EINVAL);
+	}
+	nf = fp->f_data;
+	if (type != 0 && type != nf->lnf_kind) {
+		fdrop(fp, td);
+		return (EINVAL);
+	}
+	if (nf->lnf_kind == LINUX_CLONE_NEWNET) {
+		/* No way back to the host stack from a private one. */
+		if (nf->lnf_net == NULL)
+			error = td->td_ucred->cr_netns == NULL ? 0 : EPERM;
+		else {
+			vnet_ns_hold(nf->lnf_net);
+			linux_ns_set_netns(td->td_proc, nf->lnf_net);
+		}
+	} else if (nf->lnf_ns != NULL) {
+		pem = pem_find(td->td_proc);
+		LINUX_PEM_XLOCK(pem);
+		old = pem->pem_ns;
+		refcount_acquire(&nf->lnf_ns->ln_refs);
+		PROC_LOCK(td->td_proc);
+		pem->pem_ns = nf->lnf_ns;
+		PROC_UNLOCK(td->td_proc);
+		LINUX_PEM_XUNLOCK(pem);
+		linux_ns_drop(old);
+	}
+	fdrop(fp, td);
+	return (error);
 }
 
 static uint32_t
@@ -573,16 +758,35 @@ linux_ns_record(struct thread *td __unused, struct linux_ns *ns,
     const char *path)
 {
 	struct linux_ns_mount *m;
+	struct mount *mp;
 	struct nameidata nd;
+	int gen;
 
 	NDINIT(&nd, LOOKUP, FOLLOW, UIO_SYSSPACE, path);
-	if (namei(&nd) != 0)
-		return;
-	NDFREE_PNBUF(&nd);
+	if (namei(&nd) == 0) {
+		mp = nd.ni_vp->v_mount;
+		NDFREE_PNBUF(&nd);
+		gen = mp->mnt_gen;
+		vrele(nd.ni_vp);
+	} else {
+		/*
+		 * The filesystem below a bind may refuse this credential;
+		 * the covered vnode still names the mount.
+		 */
+		NDINIT(&nd, LOOKUP, FOLLOW | NOCROSSMOUNT | LOCKLEAF,
+		    UIO_SYSSPACE, path);
+		if (namei(&nd) != 0)
+			return;
+		NDFREE_PNBUF(&nd);
+		mp = nd.ni_vp->v_mountedhere;
+		gen = mp != NULL ? mp->mnt_gen : 0;
+		vput(nd.ni_vp);
+		if (mp == NULL)
+			return;
+	}
 	m = malloc(sizeof(*m), M_LINUX_NS, M_WAITOK);
-	m->lnm_mp = nd.ni_vp->v_mount;
-	m->lnm_gen = nd.ni_vp->v_mount->mnt_gen;
-	vrele(nd.ni_vp);
+	m->lnm_mp = mp;
+	m->lnm_gen = gen;
 	mtx_lock(&ns->ln_lock);
 	SLIST_INSERT_HEAD(&ns->ln_mounts, m, lnm_link);
 	mtx_unlock(&ns->ln_lock);

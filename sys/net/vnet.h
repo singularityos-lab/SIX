@@ -244,7 +244,21 @@ void vnet_log_recursion(struct vnet *, const char *, int);
 extern struct vnet *vnet0;
 #define	IS_DEFAULT_VNET(arg)	((arg) == vnet0)
 
-#define	CRED_TO_VNET(cr)	(cr)->cr_prison->pr_vnet
+#include <sys/_task.h>
+
+struct vnet_ns {
+	u_int		vn_refs;
+	struct vnet	*vn_vnet;
+	struct task	vn_task;
+};
+
+struct vnet_ns *vnet_ns_alloc(void);
+void	vnet_ns_hold(struct vnet_ns *);
+void	vnet_ns_drop(struct vnet_ns *);
+
+#define	CRED_TO_VNET(cr)						\
+	((cr)->cr_netns != NULL ? (cr)->cr_netns->vn_vnet :		\
+	    (cr)->cr_prison->pr_vnet)
 #define	TD_TO_VNET(td)		CRED_TO_VNET((td)->td_ucred)
 #define	P_TO_VNET(p)		CRED_TO_VNET((p)->p_ucred)
 

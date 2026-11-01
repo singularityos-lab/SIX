@@ -51,6 +51,8 @@
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
+#include <sys/taskqueue.h>
+#include <sys/refcount.h>
 #include <sys/socket.h>
 #include <sys/sx.h>
 #include <sys/sysctl.h>
@@ -311,6 +313,43 @@ vnet_destroy(struct vnet *vnet)
 	vnet->vnet_magic_n = 0xdeadbeef;
 	free(vnet, M_VNET);
 	SDT_PROBE1(vnet, functions, vnet_destroy, return, __LINE__);
+}
+
+static void
+vnet_ns_destroy(void *arg, int pending __unused)
+{
+	struct vnet_ns *ns;
+
+	ns = arg;
+	vnet_destroy(ns->vn_vnet);
+	free(ns, M_VNET);
+}
+
+struct vnet_ns *
+vnet_ns_alloc(void)
+{
+	struct vnet_ns *ns;
+
+	ns = malloc(sizeof(*ns), M_VNET, M_WAITOK | M_ZERO);
+	refcount_init(&ns->vn_refs, 1);
+	TASK_INIT(&ns->vn_task, 0, vnet_ns_destroy, ns);
+	ns->vn_vnet = vnet_alloc();
+	return (ns);
+}
+
+void
+vnet_ns_hold(struct vnet_ns *ns)
+{
+
+	refcount_acquire(&ns->vn_refs);
+}
+
+void
+vnet_ns_drop(struct vnet_ns *ns)
+{
+
+	if (refcount_release(&ns->vn_refs))
+		taskqueue_enqueue(taskqueue_thread, &ns->vn_task);
 }
 
 /*

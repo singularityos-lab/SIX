@@ -102,6 +102,7 @@ void	linux_ns_release(struct linux_pemuldata *);
 void	linux_ns_visibility_init(void);
 void	linux_ns_visibility_fini(void);
 int	linux_ns_unshare_proc(struct proc *, int);
+int	linux_ns_open(struct thread *, const char *, int *);
 bool	linux_ns_active(struct thread *);
 int	linux_ns_mount(struct thread *, const char *, const char *, const char *,
 	    const char *, uint32_t);

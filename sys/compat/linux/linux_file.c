@@ -213,6 +213,12 @@ static int
 linux_common_open(struct thread *td, int dirfd, const char *path, int l_flags,
     int mode, enum uio_seg seg)
 {
+	int nsfd;
+
+	if (seg == UIO_USERSPACE && linux_ns_open(td, path, &nsfd) == 0) {
+		td->td_retval[0] = nsfd;
+		return (0);
+	}
 
 	return (linux_common_open_extra(td, dirfd, path, l_flags, 0, mode, seg));
 }

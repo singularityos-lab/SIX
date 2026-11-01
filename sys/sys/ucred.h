@@ -92,7 +92,8 @@ struct ucred {
 	struct uidinfo	*cr_ruidinfo;	/* per ruid resource consumption */
 	struct prison	*cr_prison;	/* jail(2) */
 	struct loginclass	*cr_loginclass; /* login class */
-	void		*cr_pspare2[2];	/* general use 2 */
+	struct vnet_ns	*cr_netns;	/* per-namespace network stack */
+	void		*cr_pspare2[1];	/* general use 2 */
 #define	cr_endcopy	cr_label
 	struct label	*cr_label;	/* MAC label */
 	gid_t	*cr_groups;		/* groups */

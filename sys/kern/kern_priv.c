@@ -165,6 +165,12 @@ priv_check_cred(struct ucred *cred, int priv)
 		return (priv_check_cred_vfs_generation(cred));
 	}
 
+#ifdef VIMAGE
+	if (cred->cr_netns != NULL && priv >= PRIV_NET_BRIDGE &&
+	    priv < PRIV_NETSMB)
+		return (0);
+#endif
+
 	/*
 	 * We first evaluate policies that may deny the granting of
 	 * privilege unilaterally.

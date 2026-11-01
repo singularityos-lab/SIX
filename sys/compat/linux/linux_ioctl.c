@@ -33,6 +33,7 @@
 #include <sys/disk.h>
 #include <sys/dvdio.h>
 #include <sys/fcntl.h>
+#include <sys/filedesc.h>
 #include <sys/filio.h>
 #include <sys/jail.h>
 #include <sys/kbio.h>
@@ -63,6 +64,9 @@
 
 #include <dev/evdev/input.h>
 #include <net/bpf.h>
+#include <net/route.h>
+#include <net/route/route_ctl.h>
+#include <netinet/in.h>
 #include <dev/usb/usb_ioctl.h>
 
 #ifdef COMPAT_LINUX32
@@ -2451,6 +2455,49 @@ linux_ioctl_socket_ifreq(struct thread *td, int fd, u_int cmd,
  * Socket related ioctls
  */
 
+struct l_rtentry {
+	l_ulong			rt_pad1;
+	struct l_sockaddr	rt_dst;
+	struct l_sockaddr	rt_gateway;
+	struct l_sockaddr	rt_genmask;
+	unsigned short		rt_flags;
+};
+
+static int
+linux_ioctl_addroute(struct thread *td, const void *uroute)
+{
+	struct rib_cmd_info rc;
+	struct rt_addrinfo info;
+	struct sockaddr_in dst, gw, mask;
+	struct l_rtentry r;
+	int error;
+
+	error = priv_check(td, PRIV_NET_ROUTE);
+	if (error != 0)
+		return (error);
+	error = copyin(uroute, &r, sizeof(r));
+	if (error != 0)
+		return (error);
+	if (r.rt_dst.sa_family != AF_INET || r.rt_gateway.sa_family != AF_INET)
+		return (EAFNOSUPPORT);
+	bzero(&dst, sizeof(dst));
+	dst.sin_len = sizeof(dst);
+	dst.sin_family = AF_INET;
+	gw = mask = dst;
+	memcpy(&dst.sin_addr, r.rt_dst.sa_data + 2, sizeof(dst.sin_addr));
+	memcpy(&gw.sin_addr, r.rt_gateway.sa_data + 2, sizeof(gw.sin_addr));
+	memcpy(&mask.sin_addr, r.rt_genmask.sa_data + 2, sizeof(mask.sin_addr));
+	bzero(&info, sizeof(info));
+	info.rti_flags = RTF_UP | RTF_STATIC | RTF_GATEWAY;
+	info.rti_info[RTAX_DST] = (struct sockaddr *)&dst;
+	info.rti_info[RTAX_GATEWAY] = (struct sockaddr *)&gw;
+	info.rti_info[RTAX_NETMASK] = (struct sockaddr *)&mask;
+	CURVNET_SET(TD_TO_VNET(td));
+	error = rib_action(td->td_proc->p_fibnum, RTM_ADD, &info, &rc);
+	CURVNET_RESTORE();
+	return (error);
+}
+
 static int
 linux_ioctl_socket(struct thread *td, struct linux_ioctl_args *args)
 {
@@ -2462,6 +2509,9 @@ linux_ioctl_socket(struct thread *td, struct linux_ioctl_args *args)
 		return (error);
 	type = fp->f_type;
 	fdrop(fp, td);
+
+	if (type == DTYPE_SOCKET && (args->cmd & 0xffff) == LINUX_SIOCADDRT)
+		return (linux_ioctl_addroute(td, (void *)args->arg));
 
 	CURVNET_SET(TD_TO_VNET(td));
 
@@ -3905,6 +3955,49 @@ linux_ioctl(struct thread *td, struct linux_ioctl_args *args)
 
 int	tun_cdev_ifp(struct cdev *, struct ifnet **);
 
+/*
+ * The character of a clone is fixed when it opens, so a descriptor from
+ * /dev/net/tun asking for TAP is replaced by a fresh TAP clone.
+ */
+static int
+linux_tun_to_tap(struct thread *td, int fd, struct file **fpp,
+    struct ifnet **ifpp)
+{
+	struct ucred *saved, *cred;
+	struct file *fp;
+	struct vnode *vp;
+	int error, tap;
+
+	saved = td->td_ucred;
+	cred = crget();
+	crcopy(cred, saved);
+	cred->cr_uid = cred->cr_ruid = cred->cr_svuid = 0;
+	td->td_ucred = cred;
+	error = kern_openat(td, AT_FDCWD, "/dev/tap", UIO_SYSSPACE, O_RDWR, 0);
+	td->td_ucred = saved;
+	crfree(cred);
+	if (error != 0)
+		return (error);
+	tap = td->td_retval[0];
+	error = kern_dup(td, FDDUP_FIXED, 0, tap, fd);
+	(void)kern_close(td, tap);
+	if (error != 0)
+		return (error);
+	error = fget(td, fd, &cap_no_rights, &fp);
+	if (error != 0)
+		return (error);
+	vp = fp->f_vnode;
+	if (fp->f_type != DTYPE_VNODE || vp == NULL || vp->v_rdev == NULL ||
+	    tun_cdev_ifp(vp->v_rdev, ifpp) != 0) {
+		fdrop(fp, td);
+		return (ENXIO);
+	}
+	fdrop(*fpp, td);
+	*fpp = fp;
+	td->td_retval[0] = 0;
+	return (0);
+}
+
 static int
 linux_ioctl_tun(struct thread *td, struct linux_ioctl_args *args)
 {
@@ -3934,10 +4027,16 @@ linux_ioctl_tun(struct thread *td, struct linux_ioctl_args *args)
 		error = copyin((void *)args->arg, &ifr, sizeof(ifr));
 		if (error != 0)
 			break;
-		if ((ifr.flags & LINUX_TUN_IFF_TUN) == 0 ||
-		    (ifr.flags & LINUX_TUN_IFF_NO_PI) == 0) {
+		if ((ifr.flags & LINUX_TUN_IFF_NO_PI) == 0 ||
+		    (ifr.flags & (LINUX_TUN_IFF_TUN | LINUX_TUN_IFF_TAP)) == 0) {
 			error = EINVAL;
 			break;
+		}
+		if ((ifr.flags & LINUX_TUN_IFF_TAP) != 0 &&
+		    (if_getflags(ifp) & IFF_BROADCAST) == 0) {
+			error = linux_tun_to_tap(td, args->fd, &fp, &ifp);
+			if (error != 0)
+				break;
 		}
 		ifr.name[IFNAMSIZ - 1] = '\0';
 		if (ifr.name[0] != '\0' && strchr(ifr.name, '%') == NULL &&
@@ -3958,7 +4057,9 @@ linux_ioctl_tun(struct thread *td, struct linux_ioctl_args *args)
 	case LINUX_TUNGETIFF:
 		bzero(&ifr, sizeof(ifr));
 		strlcpy(ifr.name, if_name(ifp), sizeof(ifr.name));
-		ifr.flags = LINUX_TUN_IFF_TUN | LINUX_TUN_IFF_NO_PI;
+		ifr.flags = LINUX_TUN_IFF_NO_PI |
+		    ((if_getflags(ifp) & IFF_BROADCAST) != 0 ?
+		    LINUX_TUN_IFF_TAP : LINUX_TUN_IFF_TUN);
 		error = copyout(&ifr, (void *)args->arg, sizeof(ifr));
 		break;
 	case LINUX_TUNSETPERSIST:

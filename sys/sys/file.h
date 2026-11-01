@@ -75,6 +75,7 @@ struct nameidata;
 #define	DTYPE_JAILDESC	16	/* jail descriptor */
 #define	DTYPE_SIGNALFD	17	/* signal descriptor */
 #define	DTYPE_PIDFD	18	/* Linux process descriptor */
+#define	DTYPE_LINUXNS	19	/* Linux namespace descriptor */
 
 #ifdef _KERNEL
 

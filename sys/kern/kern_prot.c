@@ -94,6 +94,9 @@ static MALLOC_DEFINE(M_CRED, "cred", "credentials");
 SYSCTL_NODE(_security, OID_AUTO, bsd, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
     "BSD security policy");
 
+struct vnet_ns;
+void	vnet_ns_hold(struct vnet_ns *);
+void	vnet_ns_drop(struct vnet_ns *);
 static void crfree_final(struct ucred *cr);
 
 static inline void
@@ -2724,6 +2727,10 @@ crfree_final(struct ucred *cr)
 		prison_free(cr->cr_prison);
 	if (cr->cr_loginclass != NULL)
 		loginclass_free(cr->cr_loginclass);
+#ifdef VIMAGE
+	if (cr->cr_netns != NULL)
+		vnet_ns_drop(cr->cr_netns);
+#endif
 #ifdef AUDIT
 	audit_cred_destroy(cr);
 #endif
@@ -2752,6 +2759,10 @@ crcopy(struct ucred *dest, struct ucred *src)
 	uihold(dest->cr_ruidinfo);
 	prison_hold(dest->cr_prison);
 	loginclass_hold(dest->cr_loginclass);
+#ifdef VIMAGE
+	if (dest->cr_netns != NULL)
+		vnet_ns_hold(dest->cr_netns);
+#endif
 #ifdef AUDIT
 	audit_cred_copy(src, dest);
 #endif

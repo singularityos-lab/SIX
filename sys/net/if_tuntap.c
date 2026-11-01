@@ -1621,7 +1621,8 @@ tun_cdev_ifp(struct cdev *dev, struct ifnet **ifpp)
 {
 	struct tuntap_softc *tp;
 
-	if (dev->si_devsw != &tuntap_drivers[0].cdevsw)
+	if (dev->si_devsw != &tuntap_drivers[0].cdevsw &&
+	    dev->si_devsw != &tuntap_drivers[1].cdevsw)
 		return (EINVAL);
 	tp = dev->si_drv1;
 	if (tp == NULL)

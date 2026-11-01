@@ -899,6 +899,9 @@ static const char *linux_netlink_names[] = {
 #define	NATIVE_SOL_L2CAP		0x1609
 #define	NATIVE_SO_L2CAP_IMTU		1
 #define	NATIVE_SO_L2CAP_OMTU		2
+#define	LINUX_HCI_FILTER		2
+#define	NATIVE_SOL_HCI_RAW		0x0802
+#define	NATIVE_SO_HCI_RAW_FILTER	1
 #define	LINUX_BT_MGMT_PATH		"/compat/linux/run/sixbtd.sock"
 
 struct linux_sockaddr_hci {
@@ -911,6 +914,18 @@ struct native_sockaddr_hci {
 	u_char		hci_len;
 	u_char		hci_family;
 	char		hci_node[32];
+};
+
+struct linux_hci_filter {
+	uint32_t	type_mask;
+	uint32_t	event_mask[2];
+	uint16_t	opcode;
+	uint16_t	pad;
+};
+
+struct native_hci_filter {
+	uint8_t		packet_mask[8];
+	uint8_t		event_mask[8];
 };
 
 struct linux_l2cap_options {
@@ -982,7 +997,7 @@ linux_bt_control_connect(struct thread *td, int s)
 	memset(&sun, 0, sizeof(sun));
 	sun.sun_family = AF_LOCAL;
 	strlcpy(sun.sun_path, LINUX_BT_MGMT_PATH, sizeof(sun.sun_path));
-	sun.sun_len = SUN_LEN(&sun);
+	sun.sun_len = sizeof(sun);
 	error = kern_connectat(td, AT_FDCWD, new, (struct sockaddr *)&sun);
 	if (error == 0 && (flags & O_NONBLOCK) != 0)
 		error = kern_fcntl(td, new, F_SETFL, O_NONBLOCK);
@@ -1041,8 +1056,28 @@ static int
 linux_bt_setsockopt(struct thread *td, struct linux_setsockopt_args *args)
 {
 	struct linux_l2cap_options o;
-	int error;
+	struct linux_hci_filter lf;
+	struct native_hci_filter nf;
+	int error, i;
 
+	if (args->level == LINUX_SOL_HCI && args->optname == LINUX_HCI_FILTER) {
+		if (args->optlen < sizeof(lf))
+			return (EINVAL);
+		error = copyin(PTRIN(args->optval), &lf, sizeof(lf));
+		if (error != 0)
+			return (error);
+		memset(&nf, 0, sizeof(nf));
+		for (i = 1; i < 32; i++)
+			if ((lf.type_mask & (1u << i)) != 0)
+				nf.packet_mask[(i - 1) / 8] |=
+				    1 << ((i - 1) % 8);
+		for (i = 1; i < 64; i++)
+			if ((lf.event_mask[i / 32] & (1u << (i % 32))) != 0)
+				nf.event_mask[(i - 1) / 8] |=
+				    1 << ((i - 1) % 8);
+		return (kern_setsockopt(td, args->s, NATIVE_SOL_HCI_RAW,
+		    NATIVE_SO_HCI_RAW_FILTER, &nf, UIO_SYSSPACE, sizeof(nf)));
+	}
 	if (args->level == LINUX_SOL_L2CAP &&
 	    args->optname == LINUX_L2CAP_OPTIONS &&
 	    args->optlen >= offsetof(struct linux_l2cap_options, mode)) {

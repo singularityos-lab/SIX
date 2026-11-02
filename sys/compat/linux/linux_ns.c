@@ -1067,7 +1067,7 @@ linux_ns_mount(struct thread *td, const char *fstype, const char *from,
 	struct mntarg *ma;
 	struct ucred *saved;
 	uint64_t fsflags;
-	char number[16], *copy, *cursor, *opt, *value;
+	char uidstr[16], gidstr[16], *copy, *cursor, *opt, *value;
 	bool has_mode;
 	int error;
 
@@ -1118,6 +1118,7 @@ linux_ns_mount(struct thread *td, const char *fstype, const char *from,
 	else if (strcmp(fstype, "mqueue") == 0)
 		fstype = "mqueuefs";
 	ma = NULL;
+	copy = NULL;
 	if (strcmp(fstype, "tmpfs") == 0) {
 		has_mode = false;
 		copy = data != NULL ? strdup(data, M_TEMP) : NULL;
@@ -1135,14 +1136,14 @@ linux_ns_mount(struct thread *td, const char *fstype, const char *from,
 		}
 		if (!has_mode)
 			ma = mount_arg(ma, "mode", "01777", -1);
-		snprintf(number, sizeof(number), "%u", td->td_ucred->cr_ruid);
-		ma = mount_arg(ma, "uid", number, -1);
-		snprintf(number, sizeof(number), "%u", td->td_ucred->cr_rgid);
-		ma = mount_arg(ma, "gid", number, -1);
-		free(copy, M_TEMP);
+		snprintf(uidstr, sizeof(uidstr), "%u", td->td_ucred->cr_ruid);
+		ma = mount_arg(ma, "uid", uidstr, -1);
+		snprintf(gidstr, sizeof(gidstr), "%u", td->td_ucred->cr_rgid);
+		ma = mount_arg(ma, "gid", gidstr, -1);
 	}
 	error = linux_ns_mount_one(td, ns, fstype,
 	    from[0] != '\0' ? from : fstype, to, ma, fsflags);
+	free(copy, M_TEMP);
 #ifdef SIX
 	if (error == 0 && strcmp(fstype, "linprocfs") == 0) {
 		char *fdpath;

@@ -51,6 +51,7 @@ MALLOC_DECLARE(M_F2FS);
 #define	SUM_JOURNAL_SIZE	507
 #define	SUM_ENTRIES_SIZE	(512 * 7)
 #define	SUM_FOOTER_OFF		(SUM_ENTRIES_SIZE + SUM_JOURNAL_SIZE)
+#define	NODE_FOOTER_NID		4072
 
 #define	LOG_HOT_DATA	0
 #define	LOG_WARM_DATA	1
@@ -1782,7 +1783,33 @@ out:
 	return (error);
 }
 
+static /*
+ * After a checkpoint without CP_UMOUNT the summary of an open node segment is
+ * on no disk block: its entries have to be rebuilt from the node footers.
+ */
 static int
+node_sum_restore(struct f2fs_sb *sb, struct f2fs_curseg *c)
+{
+	uint8_t *b;
+	uint64_t base;
+	uint32_t j;
+	int error = 0;
+
+	memset(c->sum, 0, F2FS_BLKSIZE);
+	b = F2FS_ALLOC(F2FS_BLKSIZE);
+	base = (uint64_t)sb->main_blkaddr + ((uint64_t)c->segno << sb->log_bps);
+	for (j = 0; j < sb->bps; j++) {
+		if (!msb_test(sb->seg[c->segno].map, j))
+			continue;
+		if ((error = rd_blk(sb, base + j, b)) != 0)
+			break;
+		memcpy(c->sum + j * 7, b + NODE_FOOTER_NID, 4);
+	}
+	F2FS_FREE(b);
+	return (error);
+}
+
+int
 curseg_load(struct f2fs_sb *sb, const uint8_t *cp)
 {
 	uint8_t *b = NULL;
@@ -1847,8 +1874,7 @@ curseg_load(struct f2fs_sb *sb, const uint8_t *cp)
 		if (sb->cp_flags & CP_UMOUNT)
 			error = rd_blk(sb, nsum + (i - 3), c->sum);
 		else
-			error = rd_blk(sb, (uint64_t)sb->ssa_blkaddr + c->segno,
-			    c->sum);
+			error = node_sum_restore(sb, c);
 		if (error != 0)
 			goto out;
 		memset(c->sum + SUM_ENTRIES_SIZE, 0, SUM_JOURNAL_SIZE);
@@ -2228,6 +2254,17 @@ gc_segment(struct f2fs_sb *sb, uint32_t segno)
 	if ((error = rd_blk(sb, (uint64_t)sb->ssa_blkaddr + segno, sum)) != 0)
 		goto out;
 	isnode = sum[SUM_FOOTER_OFF] & 1;
+	for (i = 0; i < sb->bps; i++) {
+		if (msb_test(s->map, i) && (g32(sum + i * 7) == 0 ||
+		    isnode != (s->type >= LOG_HOT_NODE))) {
+#ifdef _KERNEL
+			printf("f2fs: segment %u has no usable summary, left in place\n",
+			    segno);
+#endif
+			s->flags |= SEG_PINNED;
+			goto out;
+		}
+	}
 	for (i = 0; i < sb->bps; i++) {
 		if (!msb_test(s->map, i))
 			continue;

@@ -138,6 +138,8 @@ struct disk {
 #define	DISKFLAG_WRITE_PROTECT		0x0100
 
 struct disk *disk_alloc(void);
+struct g_provider;
+struct devstat *g_disk_provider_stat(struct g_provider *pp);
 void disk_create(struct disk *disk, int version);
 void disk_destroy(struct disk *disk);
 void disk_gone(struct disk *disk);

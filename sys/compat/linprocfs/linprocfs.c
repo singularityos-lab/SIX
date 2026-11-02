@@ -112,6 +112,7 @@
 
 #include <sys/devicestat.h>
 #include <geom/geom.h>
+#include <geom/geom_disk.h>
 #include <geom/geom_int.h>
 
 #if defined(__i386__) || defined(__amd64__)
@@ -793,7 +794,7 @@ linprocfs_dodiskstats(PFS_FILL_ARGS)
 			continue;
 		LIST_FOREACH(gp, &cp->geom, geom) {
 			LIST_FOREACH(pp, &gp->provider, provider) {
-				ds = pp->stat;
+				ds = g_disk_provider_stat(pp);
 				if (ds == NULL)
 					continue;
 				if (linux_driver_get_major_minor(pp->name,

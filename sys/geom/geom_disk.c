@@ -891,6 +891,18 @@ disk_alloc(void)
 	return (dp);
 }
 
+struct devstat *
+g_disk_provider_stat(struct g_provider *pp)
+{
+	struct g_disk_softc *sc;
+
+	g_topology_assert();
+	sc = pp->geom->softc;
+	if (sc == NULL || sc->dp == NULL)
+		return (NULL);
+	return (sc->dp->d_devstat);
+}
+
 void
 disk_create(struct disk *dp, int version)
 {

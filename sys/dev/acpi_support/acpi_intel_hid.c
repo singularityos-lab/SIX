@@ -77,7 +77,7 @@ intel_hid_notify(ACPI_HANDLE h, UINT32 notify, void *context __unused)
 			intel_hid_report(event);
 		break;
 	case INTEL_HID_NOTIFY_POWER_PRESS:
-		AcpiOsExecute(OSL_NOTIFY_HANDLER, acpi_event_power_button_sleep,
+		acpi_event_power_button_sleep(
 		    devclass_get_softc(devclass_find("acpi"), 0));
 		break;
 	default:

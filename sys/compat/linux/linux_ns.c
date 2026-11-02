@@ -1067,7 +1067,7 @@ linux_ns_mount(struct thread *td, const char *fstype, const char *from,
 	struct mntarg *ma;
 	struct ucred *saved;
 	uint64_t fsflags;
-	char uidstr[16], gidstr[16], *copy, *cursor, *opt, *value;
+	char uidstr[16], gidstr[16], *copy, *cursor, *end, *opt, *value;
 	bool has_mode;
 	int error;
 
@@ -1131,8 +1131,18 @@ linux_ns_mount(struct thread *td, const char *fstype, const char *from,
 			if (strcmp(opt, "mode") == 0) {
 				ma = mount_arg(ma, "mode", value, -1);
 				has_mode = true;
-			} else if (strcmp(opt, "size") == 0)
+			} else if (strcmp(opt, "size") == 0) {
+				/*
+				 * Linux charges only file data against size;
+				 * tmpfs here charges its nodes too, so a tiny
+				 * limit such as slirp4netns's size=1k would
+				 * leave no room for a single directory.
+				 */
+				if (strtoul(value, &end, 10) < 64 &&
+				    (*end == 'k' || *end == 'K'))
+					value = "64k";
 				ma = mount_arg(ma, "size", value, -1);
+			}
 		}
 		if (!has_mode)
 			ma = mount_arg(ma, "mode", "01777", -1);

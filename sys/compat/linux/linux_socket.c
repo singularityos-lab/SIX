@@ -30,6 +30,7 @@
 
 #include <sys/param.h>
 #include <sys/capsicum.h>
+#include <sys/domain.h>
 #include <sys/filedesc.h>
 #include <sys/limits.h>
 #include <sys/malloc.h>
@@ -2330,6 +2331,26 @@ linux_shutdown(struct thread *td, struct linux_shutdown_args *args)
 	return (kern_shutdown(td, args->s, args->how));
 }
 
+/*
+ * libudev installs a packet filter and asks for credentials on its monitor.
+ * The uevent family delivers kernel-originated messages only and libudev
+ * repeats the match in userland, so both requests are satisfied as they are.
+ */
+static bool
+linux_socket_is_netlink(struct thread *td, int s)
+{
+	struct file *fp;
+	struct socket *so;
+	bool res;
+
+	if (getsock(td, s, &cap_setsockopt_rights, &fp) != 0)
+		return (false);
+	so = fp->f_data;
+	res = so->so_proto->pr_domain->dom_family == AF_NETLINK;
+	fdrop(fp, td);
+	return (res);
+}
+
 int
 linux_setsockopt(struct thread *td, struct linux_setsockopt_args *args)
 {
@@ -2343,6 +2364,12 @@ linux_setsockopt(struct thread *td, struct linux_setsockopt_args *args)
 
 	if (linux_bt_level(args->level) && linux_is_bt_socket(td, args->s))
 		return (linux_bt_setsockopt(td, args));
+
+	if (args->level == LINUX_SOL_SOCKET &&
+	    (args->optname == LINUX_SO_ATTACH_FILTER ||
+	    args->optname == LINUX_SO_PASSCRED) &&
+	    linux_socket_is_netlink(td, args->s))
+		return (0);
 
 	level = linux_to_bsd_sockopt_level(args->level);
 	switch (level) {

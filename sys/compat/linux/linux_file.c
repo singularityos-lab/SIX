@@ -2309,18 +2309,126 @@ linux_memfd_create(struct thread *td, struct linux_memfd_create_args *args)
 	    memfd_name, NULL));
 }
 
+#define	LINUX_SPLICE_CHUNK	(64 * 1024)
+#define	LINUX_SPLICE_PIPE_RETRY	(hz / 100 + 1)
+
+static bool
+linux_splice_is_pipe(struct thread *td, int fd, int *errorp)
+{
+	struct file *fp;
+	bool pipe;
+
+	*errorp = fget(td, fd, &cap_no_rights, &fp);
+	if (*errorp != 0)
+		return (false);
+	pipe = fp->f_type == DTYPE_PIPE;
+	fdrop(fp, td);
+	return (pipe);
+}
+
+static int
+linux_splice_io(struct thread *td, int fd, void *buf, size_t len, off_t off,
+    bool haveoff, enum uio_rw rw, size_t *done)
+{
+	struct iovec iov;
+	struct uio uio;
+	int error;
+
+	iov.iov_base = buf;
+	iov.iov_len = len;
+	uio.uio_iov = &iov;
+	uio.uio_iovcnt = 1;
+	uio.uio_offset = 0;
+	uio.uio_resid = len;
+	uio.uio_segflg = UIO_SYSSPACE;
+	uio.uio_rw = rw;
+	uio.uio_td = td;
+	if (rw == UIO_READ)
+		error = haveoff ? kern_preadv(td, fd, &uio, off) :
+		    kern_readv(td, fd, &uio);
+	else
+		error = haveoff ? kern_pwritev(td, fd, &uio, off) :
+		    kern_writev(td, fd, &uio);
+	*done = error == 0 ? td->td_retval[0] : 0;
+	return (error);
+}
+
+/*
+ * One side must be a pipe, as on Linux.  The data goes through a kernel buffer
+ * instead of moving pipe pages.  Bytes already read are always written out, so
+ * a non-blocking pipe with no room makes this wait rather than lose them.
+ */
 int
 linux_splice(struct thread *td, struct linux_splice_args *args)
 {
+	l_loff_t inoff, outoff;
+	size_t got, len, put, sent;
+	void *buf;
+	int error, ierror, oerror;
+	bool inpipe, outpipe;
 
-	linux_msg(td, "syscall splice not really implemented");
-
-	/*
-	 * splice(2) is documented to return EINVAL in various circumstances;
-	 * returning it instead of ENOSYS should hint the caller to use fallback
-	 * instead.
-	 */
-	return (EINVAL);
+	inpipe = linux_splice_is_pipe(td, args->fd_in, &ierror);
+	if (ierror != 0)
+		return (ierror);
+	outpipe = linux_splice_is_pipe(td, args->fd_out, &oerror);
+	if (oerror != 0)
+		return (oerror);
+	if (!inpipe && !outpipe)
+		return (EINVAL);
+	if ((inpipe && args->off_in != NULL) ||
+	    (outpipe && args->off_out != NULL))
+		return (ESPIPE);
+	inoff = outoff = 0;
+	if (args->off_in != NULL) {
+		error = copyin(args->off_in, &inoff, sizeof(inoff));
+		if (error != 0)
+			return (error);
+		if (inoff < 0)
+			return (EINVAL);
+	}
+	if (args->off_out != NULL) {
+		error = copyin(args->off_out, &outoff, sizeof(outoff));
+		if (error != 0)
+			return (error);
+		if (outoff < 0)
+			return (EINVAL);
+	}
+	len = MIN(args->len, LINUX_SPLICE_CHUNK);
+	if (len == 0) {
+		td->td_retval[0] = 0;
+		return (0);
+	}
+	buf = malloc(len, M_LINUX, M_WAITOK);
+	error = linux_splice_io(td, args->fd_in, buf, len, inoff,
+	    args->off_in != NULL, UIO_READ, &got);
+	sent = 0;
+	while (error == 0 && sent < got) {
+		error = linux_splice_io(td, args->fd_out, (char *)buf + sent,
+		    got - sent, outoff + sent, args->off_out != NULL, UIO_WRITE,
+		    &put);
+		sent += put;
+		if (error == EAGAIN) {
+			error = tsleep(&sent, PCATCH, "lsplice",
+			    LINUX_SPLICE_PIPE_RETRY);
+			if (error == EWOULDBLOCK)
+				error = 0;
+		}
+	}
+	free(buf, M_LINUX);
+	if (sent > 0)
+		error = 0;
+	if (error != 0)
+		return (error);
+	if (args->off_in != NULL) {
+		inoff += sent;
+		error = copyout(&inoff, args->off_in, sizeof(inoff));
+	}
+	if (error == 0 && args->off_out != NULL) {
+		outoff += sent;
+		error = copyout(&outoff, args->off_out, sizeof(outoff));
+	}
+	td->td_retval[0] = sent;
+	return (error);
 }
 
 int

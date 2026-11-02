@@ -42,6 +42,7 @@
 #include <sys/eventhandler.h>
 #include <sys/pciio.h>
 
+#include <sys/conf.h>
 #include <fs/devfs/devfs_int.h>
 
 #include <dev/pci/pcivar.h>

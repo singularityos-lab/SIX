@@ -234,6 +234,145 @@ disk_name(struct f2fs_mount *fm, struct f2fs_node *dn, const char *name,
 	    (const uint8_t *)name, len, out, outlen));
 }
 
+static void
+ip_touch(struct f2fs_inode *ip, int mod)
+{
+	struct timespec ts;
+
+	vfs_timestamp(&ts);
+	ip->ctime = ts.tv_sec;
+	ip->ctime_ns = ts.tv_nsec;
+	if (mod) {
+		ip->mtime = ts.tv_sec;
+		ip->mtime_ns = ts.tv_nsec;
+	}
+}
+
+/*
+ * A whiteout is stored the way Linux overlayfs stores one: a character device
+ * numbered 0:0.  An opaque directory carries user.overlay.opaque, as written
+ * under the userxattr mount option, so the same data reads back under Linux.
+ */
+#define	F2FS_FT_CHRDEV		3
+#define	F2FS_OPAQUE_XATTR	"overlay.opaque"
+
+static int
+wh_check(struct f2fs_sb *sb, const struct f2fs_dirent *de,
+    struct f2fs_inode *ip)
+{
+	uint32_t rdev;
+
+	if (de->type != F2FS_FT_CHRDEV)
+		return (0);
+	if (f2fs_inode_read(sb, de->ino, ip) != 0 || !S_ISCHR(ip->mode))
+		return (0);
+	memcpy(&rdev, ip->raw + 360 + ip->extra_words * 4, sizeof(rdev));
+	return (rdev == 0);
+}
+
+static int
+wh_drop(struct f2fs_mount *fm, struct f2fs_inode *dip, const uint8_t *name,
+    uint32_t len)
+{
+	struct f2fs_dirent *de;
+	struct f2fs_inode *ip;
+	int error;
+
+	de = malloc(sizeof(*de), M_F2FS, M_WAITOK);
+	ip = malloc(sizeof(*ip), M_F2FS, M_WAITOK);
+	error = f2fs_dir_find(&fm->fm_sb, dip, name, len, de);
+	if (error == 0 && !wh_check(&fm->fm_sb, de, ip))
+		error = EEXIST;
+	if (error == 0)
+		error = f2fs_dir_remove(&fm->fm_sb, dip, name, len);
+	if (error == 0)
+		error = f2fs_inode_free(&fm->fm_sb, ip);
+	if (error == 0) {
+		ip_touch(dip, 1);
+		error = f2fs_inode_flush(&fm->fm_sb, dip);
+	}
+	free(ip, M_F2FS);
+	free(de, M_F2FS);
+	return (error);
+}
+
+static int
+wh_make(struct f2fs_mount *fm, struct f2fs_node *dn, struct componentname *cnp)
+{
+	struct f2fs_inode *ip;
+	uint8_t *dname;
+	uint32_t dlen;
+	int error;
+
+	dname = malloc(256, M_F2FS, M_WAITOK);
+	ip = malloc(sizeof(*ip), M_F2FS, M_WAITOK);
+	error = disk_name(fm, dn, cnp->cn_nameptr, cnp->cn_namelen, dname, &dlen);
+	if (error == 0)
+		error = f2fs_create(&fm->fm_sb, &dn->fn_ip, dname, dlen, S_IFCHR,
+		    cnp->cn_cred->cr_uid, cnp->cn_cred->cr_gid, 0, ip);
+	if (error == 0)
+		error = f2fs_inode_flush(&fm->fm_sb, ip);
+	if (error == 0) {
+		ip_touch(&dn->fn_ip, 1);
+		error = f2fs_inode_flush(&fm->fm_sb, &dn->fn_ip);
+	}
+	free(ip, M_F2FS);
+	free(dname, M_F2FS);
+	return (error);
+}
+
+/* Entries other than whiteouts keep a directory from being removed. */
+static int
+wh_only(struct f2fs_mount *fm, const struct f2fs_inode *dip)
+{
+	struct f2fs_dirent *de;
+	struct f2fs_inode *ip;
+	uint64_t pos = 0;
+	int only = 1;
+
+	de = malloc(sizeof(*de), M_F2FS, M_WAITOK);
+	ip = malloc(sizeof(*ip), M_F2FS, M_WAITOK);
+	while (f2fs_dir_next(&fm->fm_sb, dip, &pos, de) == 0) {
+		if ((de->namelen == 1 && de->name[0] == '.') ||
+		    (de->namelen == 2 && de->name[0] == '.' &&
+		    de->name[1] == '.'))
+			continue;
+		if (!wh_check(&fm->fm_sb, de, ip)) {
+			only = 0;
+			break;
+		}
+	}
+	free(ip, M_F2FS);
+	free(de, M_F2FS);
+	return (only);
+}
+
+static int
+wh_clear(struct f2fs_mount *fm, struct f2fs_inode *dip)
+{
+	struct f2fs_dirent *de;
+	uint64_t pos;
+	int error, found;
+
+	de = malloc(sizeof(*de), M_F2FS, M_WAITOK);
+	error = 0;
+	do {
+		found = 0;
+		pos = 0;
+		while (f2fs_dir_next(&fm->fm_sb, dip, &pos, de) == 0) {
+			if ((de->namelen == 1 && de->name[0] == '.') ||
+			    (de->namelen == 2 && de->name[0] == '.' &&
+			    de->name[1] == '.'))
+				continue;
+			error = wh_drop(fm, dip, de->name, de->namelen);
+			found = 1;
+			break;
+		}
+	} while (found && error == 0);
+	free(de, M_F2FS);
+	return (error);
+}
+
 static int
 f2fs_lookup(struct vop_cachedlookup_args *ap)
 {
@@ -273,6 +412,16 @@ f2fs_lookup(struct vop_cachedlookup_args *ap)
 		if (error == 0)
 			error = f2fs_dir_find(&fm->fm_sb, &dn->fn_ip, dname, dlen,
 			    de);
+		if (error == 0 && de->type == F2FS_FT_CHRDEV) {
+			struct f2fs_inode *wip;
+
+			wip = malloc(sizeof(*wip), M_F2FS, M_WAITOK);
+			if (wh_check(&fm->fm_sb, de, wip)) {
+				cnp->cn_flags |= ISWHITEOUT;
+				error = ENOENT;
+			}
+			free(wip, M_F2FS);
+		}
 		if (error == 0)
 			nid = de->ino;
 	}
@@ -282,7 +431,10 @@ f2fs_lookup(struct vop_cachedlookup_args *ap)
 		return (cnp->cn_nameiop == CREATE ? EACCES : ENOENT);
 	if (error == ENOENT) {
 		if (last && (cnp->cn_nameiop == CREATE ||
-		    cnp->cn_nameiop == RENAME)) {
+		    cnp->cn_nameiop == RENAME ||
+		    (cnp->cn_nameiop == DELETE &&
+		    (cnp->cn_flags & DOWHITEOUT) != 0 &&
+		    (cnp->cn_flags & ISWHITEOUT) != 0))) {
 			if (dvp->v_mount->mnt_flag & MNT_RDONLY)
 				return (EROFS);
 			error = VOP_ACCESS(dvp, VWRITE, cnp->cn_cred, curthread);
@@ -315,20 +467,6 @@ f2fs_lookup(struct vop_cachedlookup_args *ap)
 	return (0);
 }
 
-static void
-ip_touch(struct f2fs_inode *ip, int mod)
-{
-	struct timespec ts;
-
-	vfs_timestamp(&ts);
-	ip->ctime = ts.tv_sec;
-	ip->ctime_ns = ts.tv_nsec;
-	if (mod) {
-		ip->mtime = ts.tv_sec;
-		ip->mtime_ns = ts.tv_nsec;
-	}
-}
-
 static int
 new_inode(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
     uint16_t mode, const char *target, uint32_t tlen)
@@ -339,7 +477,7 @@ new_inode(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
 	uint8_t *dname, ctxraw[FSCRYPT_CTX_SIZE];
 	uint32_t dlen;
 	uint32_t gid;
-	int error, enc;
+	int error, enc, opaque;
 
 	gid = dip->gid;
 	if (dip->mode & S_ISGID) {
@@ -360,6 +498,12 @@ new_inode(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
 	enc = dn->fn_enc;
 	if (enc && (error = name_key(fm, dn)) != 0)
 		goto out;
+	opaque = S_ISDIR(mode) && (cnp->cn_flags & ISWHITEOUT) != 0;
+	if ((cnp->cn_flags & ISWHITEOUT) != 0) {
+		error = wh_drop(fm, dip, dname, dlen);
+		if (error != 0 && error != ENOENT)
+			goto out;
+	}
 	error = f2fs_create(&fm->fm_sb, dip, dname, dlen, mode,
 	    cnp->cn_cred->cr_uid, gid, !enc && S_ISREG(mode), ip);
 	if (error != 0)
@@ -399,6 +543,13 @@ new_inode(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
 		}
 		if (error != 0)
 			goto out;
+	}
+	if (opaque) {
+		error = f2fs_xattr_set(&fm->fm_sb, ip, F2FS_XATTR_USER,
+		    F2FS_OPAQUE_XATTR, "y", 1);
+		if (error != 0)
+			goto out;
+		fn->fn_opaque = 2;
 	}
 	LIST_INSERT_HEAD(&fm->fm_ino[ip->ino % F2FS_INO_HASH], fn, fn_link);
 	fn->fn_listed = 1;
@@ -523,6 +674,8 @@ f2fs_remove(struct vop_remove_args *ap)
 	sx_xlock(&fm->fm_lock);
 	if ((error = f2fs_reserve(&fm->fm_sb)) == 0)
 		error = dirent_of(fm, VTOFN(ap->a_dvp), ap->a_vp, ap->a_cnp, 0);
+	if (error == 0 && (ap->a_cnp->cn_flags & DOWHITEOUT) != 0)
+		error = wh_make(fm, VTOFN(ap->a_dvp), ap->a_cnp);
 	sx_xunlock(&fm->fm_lock);
 	return (error);
 }
@@ -534,10 +687,13 @@ f2fs_rmdir(struct vop_rmdir_args *ap)
 	int error;
 
 	sx_xlock(&fm->fm_lock);
-	if (!f2fs_dir_empty(&fm->fm_sb, &VTOFN(ap->a_vp)->fn_ip))
+	if (!wh_only(fm, &VTOFN(ap->a_vp)->fn_ip))
 		error = ENOTEMPTY;
-	else if ((error = f2fs_reserve(&fm->fm_sb)) == 0)
+	else if ((error = f2fs_reserve(&fm->fm_sb)) == 0 &&
+	    (error = wh_clear(fm, &VTOFN(ap->a_vp)->fn_ip)) == 0)
 		error = dirent_of(fm, VTOFN(ap->a_dvp), ap->a_vp, ap->a_cnp, 1);
+	if (error == 0 && (ap->a_cnp->cn_flags & DOWHITEOUT) != 0)
+		error = wh_make(fm, VTOFN(ap->a_dvp), ap->a_cnp);
 	sx_xunlock(&fm->fm_lock);
 	if (error == 0)
 		cache_purge(ap->a_vp);
@@ -567,6 +723,11 @@ f2fs_link(struct vop_link_args *ap)
 		goto out;
 	error = disk_name(fm, dn, ap->a_cnp->cn_nameptr, ap->a_cnp->cn_namelen,
 	    dname, &dlen);
+	if (error == 0 && (ap->a_cnp->cn_flags & ISWHITEOUT) != 0) {
+		error = wh_drop(fm, &dn->fn_ip, dname, dlen);
+		if (error == ENOENT)
+			error = 0;
+	}
 	if (error == 0)
 		error = f2fs_dir_add(&fm->fm_sb, &dn->fn_ip, dname, dlen,
 		    fn->fn_ip.ino, fn->fn_ip.mode);
@@ -654,10 +815,12 @@ f2fs_rename(struct vop_rename_args *ap)
 			error = EISDIR;
 			goto out;
 		}
-		if (isdir && !f2fs_dir_empty(&fm->fm_sb, &tn->fn_ip)) {
+		if (isdir && !wh_only(fm, &tn->fn_ip)) {
 			error = ENOTEMPTY;
 			goto out;
 		}
+		if (isdir && (error = wh_clear(fm, &tn->fn_ip)) != 0)
+			goto out;
 	}
 	error = disk_name(fm, fdn, fcnp->cn_nameptr, fcnp->cn_namelen, fname,
 	    &flen);
@@ -692,6 +855,11 @@ f2fs_rename(struct vop_rename_args *ap)
 			f2fs_orphan_add(&fm->fm_sb, tn->fn_ip.ino);
 		f2fs_inode_flush(&fm->fm_sb, &tn->fn_ip);
 	} else {
+		if ((tcnp->cn_flags & ISWHITEOUT) != 0) {
+			error = wh_drop(fm, &tdn->fn_ip, tname, tlen);
+			if (error != 0 && error != ENOENT)
+				goto out;
+		}
 		error = f2fs_dir_add(&fm->fm_sb, &tdn->fn_ip, tname, tlen,
 		    fn->fn_ip.ino, fn->fn_ip.mode);
 		if (error != 0)
@@ -700,6 +868,11 @@ f2fs_rename(struct vop_rename_args *ap)
 	error = f2fs_dir_remove(&fm->fm_sb, &fdn->fn_ip, fname, flen);
 	if (error != 0)
 		goto out;
+	if ((fcnp->cn_flags & DOWHITEOUT) != 0) {
+		error = wh_make(fm, fdn, fcnp);
+		if (error != 0)
+			goto out;
+	}
 	if (isdir && tdn != fdn) {
 		error = f2fs_dir_retarget(&fm->fm_sb, &fn->fn_ip,
 		    (const uint8_t *)"..", 2, tdn->fn_ip.ino, S_IFDIR);
@@ -779,6 +952,24 @@ f2fs_access(struct vop_access_args *ap)
 static uint64_t f2fs_link_size(struct vnode *);
 
 static int
+dir_opaque(struct vnode *vp)
+{
+	struct f2fs_mount *fm = FM_OF(vp);
+	struct f2fs_node *fn = VTOFN(vp);
+	char val[2];
+	uint32_t len;
+
+	if (fn->fn_opaque == 0) {
+		sx_xlock(&fm->fm_lock);
+		fn->fn_opaque = f2fs_xattr_get(&fm->fm_sb, &fn->fn_ip,
+		    F2FS_XATTR_USER, F2FS_OPAQUE_XATTR, val, sizeof(val),
+		    &len) == 0 ? 2 : 1;
+		sx_xunlock(&fm->fm_lock);
+	}
+	return (fn->fn_opaque == 2);
+}
+
+static int
 f2fs_getattr(struct vop_getattr_args *ap)
 {
 	struct vnode *vp = ap->a_vp;
@@ -803,6 +994,8 @@ f2fs_getattr(struct vop_getattr_args *ap)
 	vap->va_birthtime = vap->va_ctime;
 	vap->va_gen = ip->gen;
 	vap->va_flags = 0;
+	if (vp->v_type == VDIR && dir_opaque(vp))
+		vap->va_flags |= OPAQUE;
 	vap->va_rdev = NODEV;
 	vap->va_bytes = ip->blocks > 0 ? (ip->blocks - 1) * F2FS_BLKSIZE : 0;
 	vap->va_filerev = 0;
@@ -1354,6 +1547,16 @@ f2fs_readdir(struct vop_readdir_args *ap)
 		d->d_off = next;
 		d->d_namlen = nl;
 		d->d_type = dt_of(de->type);
+		if (de->type == F2FS_FT_CHRDEV) {
+			struct f2fs_inode *wip;
+
+			wip = malloc(sizeof(*wip), M_F2FS, M_WAITOK);
+			sx_xlock(&fm->fm_lock);
+			if (wh_check(&fm->fm_sb, de, wip))
+				d->d_type = DT_WHT;
+			sx_xunlock(&fm->fm_lock);
+			free(wip, M_F2FS);
+		}
 		d->d_reclen = GENERIC_DIRSIZ(d);
 		dirent_terminate(d);
 		if (d->d_reclen > uio->uio_resid)
@@ -1365,6 +1568,37 @@ f2fs_readdir(struct vop_readdir_args *ap)
 	free(de, M_F2FS);
 	free(d, M_F2FS);
 	uio->uio_offset = pos;
+	return (error);
+}
+
+static int
+f2fs_whiteout(struct vop_whiteout_args *ap)
+{
+	struct f2fs_mount *fm = FM_OF(ap->a_dvp);
+	struct f2fs_node *dn = VTOFN(ap->a_dvp);
+	struct componentname *cnp = ap->a_cnp;
+	uint8_t *dname;
+	uint32_t dlen;
+	int error;
+
+	if (ap->a_flags == LOOKUP)
+		return (0);
+	if (ap->a_flags != CREATE && ap->a_flags != DELETE)
+		return (EINVAL);
+	sx_xlock(&fm->fm_lock);
+	error = f2fs_reserve(&fm->fm_sb);
+	if (error == 0 && ap->a_flags == CREATE) {
+		error = wh_make(fm, dn, cnp);
+	} else if (error == 0) {
+		dname = malloc(256, M_F2FS, M_WAITOK);
+		error = disk_name(fm, dn, cnp->cn_nameptr, cnp->cn_namelen,
+		    dname, &dlen);
+		if (error == 0)
+			error = wh_drop(fm, &dn->fn_ip, dname, dlen);
+		free(dname, M_F2FS);
+	}
+	sx_xunlock(&fm->fm_lock);
+	cache_purge_negative(ap->a_dvp);
 	return (error);
 }
 
@@ -1718,6 +1952,7 @@ struct vop_vector f2fs_vnodeops = {
 	.vop_setextattr =	f2fs_setextattr,
 	.vop_strategy =		f2fs_strategy,
 	.vop_symlink =		f2fs_symlink,
+	.vop_whiteout =		f2fs_whiteout,
 	.vop_write =		f2fs_write,
 };
 VFS_VOP_VECTOR_REGISTER(f2fs_vnodeops);

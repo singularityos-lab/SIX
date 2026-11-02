@@ -66,6 +66,7 @@ struct f2fs_node {
 	LIST_ENTRY(f2fs_node) fn_link;
 	int		fn_listed;
 	int		fn_ctx_loaded;
+	int		fn_opaque;
 	int		fn_enc;
 	int		fn_pinned;
 	uint32_t	fn_linklen;

@@ -31,7 +31,7 @@
 #define	LINUX_SYS_linux_ioctl	29
 #define	LINUX_SYS_linux_ioprio_set	30
 #define	LINUX_SYS_linux_ioprio_get	31
-#define	LINUX_SYS_flock	32
+#define	LINUX_SYS_linux_flock	32
 #define	LINUX_SYS_linux_mknodat	33
 #define	LINUX_SYS_linux_mkdirat	34
 #define	LINUX_SYS_linux_unlinkat	35

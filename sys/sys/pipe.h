@@ -152,5 +152,7 @@ struct pipepair {
 void	pipe_dtor(struct pipe *dpipe);
 int	pipe_named_ctor(struct pipe **ppipe, struct thread *td);
 void	pipeselwakeup(struct pipe *cpipe);
+int	pipe_peek(struct pipe *rpipe, void *buf, size_t len, size_t *got,
+	    bool *eof);
 #endif
 #endif /* !_SYS_PIPE_H_ */

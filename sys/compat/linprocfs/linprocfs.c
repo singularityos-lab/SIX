@@ -1356,6 +1356,47 @@ linprocfs_doprocstatus(PFS_FILL_ARGS)
 }
 
 /*
+ * A Linux process resolves absolute paths inside the emulation root, so a
+ * path it reads from here must not carry that root as a prefix.
+ */
+static const char *
+linprocfs_linux_path(const char *path)
+{
+	size_t len;
+
+	if (SV_CURPROC_ABI() != SV_ABI_LINUX)
+		return (path);
+	len = strlen(linux_emul_path);
+	if (len == 0 || strncmp(path, linux_emul_path, len) != 0)
+		return (path);
+	if (path[len] == '/')
+		return (path + len);
+	if (path[len] == '\0')
+		return ("/");
+	return (path);
+}
+
+/*
+ * Filler function for proc/pid/exe
+ */
+static int
+linprocfs_doprocexe(PFS_FILL_ARGS)
+{
+	char *fullpath, *freepath, *binpath;
+	int error;
+
+	freepath = NULL;
+	binpath = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+	PROC_LOCK(p);
+	error = proc_get_binpath(p, binpath, &fullpath, &freepath);
+	if (error == 0)
+		sbuf_cat(sb, linprocfs_linux_path(fullpath));
+	free(binpath, M_TEMP);
+	free(freepath, M_TEMP);
+	return (error);
+}
+
+/*
  * Filler function for proc/pid/cwd
  */
 static int
@@ -1367,7 +1408,7 @@ linprocfs_doproccwd(PFS_FILL_ARGS)
 
 	pwd = pwd_hold_proc(p);
 	vn_fullpath(pwd->pwd_cdir, &fullpath, &freepath);
-	sbuf_printf(sb, "%s", fullpath);
+	sbuf_printf(sb, "%s", linprocfs_linux_path(fullpath));
 	if (freepath)
 		free(freepath, M_TEMP);
 	pwd_drop(pwd);
@@ -1529,6 +1570,8 @@ linprocfs_doprocmaps(PFS_FILL_ARGS)
 			VM_OBJECT_RUNLOCK(obj);
 			if (vp != NULL) {
 				vn_fullpath(vp, &name, &freename);
+				name = __DECONST(char *,
+				    linprocfs_linux_path(name));
 				vn_lock(vp, LK_SHARED | LK_RETRY);
 				VOP_GETATTR(vp, &vat, td->td_ucred);
 				ino = vat.va_fileid;
@@ -2803,7 +2846,7 @@ linprocfs_init(PFS_INIT_ARGS)
 	    NULL, 0);
 	pfs_create_file(dir, NULL, "environ", &linprocfs_doprocenviron, NULL,
 	    &procfs_candebug, NULL, PFS_RD);
-	pfs_create_link(dir, NULL, "exe", &procfs_doprocfile, NULL,
+	pfs_create_link(dir, NULL, "exe", &linprocfs_doprocexe, NULL,
 	    &procfs_notsystem, NULL, 0);
 	pfs_create_file(dir, NULL, "maps", &linprocfs_doprocmaps, NULL, NULL,
 	    NULL, PFS_RD | PFS_AUTODRAIN);

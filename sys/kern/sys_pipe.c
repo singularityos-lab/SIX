@@ -779,6 +779,42 @@ pipe_create(struct pipe *pipe, bool large_backing)
 }
 
 /* ARGSUSED */
+/*
+ * Copy buffered data out of a pipe without consuming it.  Data held by a
+ * pending direct write stays invisible until the writer falls back to the
+ * buffer or a reader takes it.
+ */
+int
+pipe_peek(struct pipe *rpipe, void *buf, size_t len, size_t *got, bool *eof)
+{
+	size_t first, size;
+	int error;
+
+	*got = 0;
+	PIPE_LOCK(rpipe);
+	error = pipelock(rpipe, true);
+	if (error != 0) {
+		PIPE_UNLOCK(rpipe);
+		return (error);
+	}
+	len = MIN(len, rpipe->pipe_buffer.cnt);
+	*eof = len == 0 && (rpipe->pipe_state & PIPE_EOF) != 0;
+	if (len != 0) {
+		PIPE_UNLOCK(rpipe);
+		size = rpipe->pipe_buffer.size;
+		first = MIN(len, size - rpipe->pipe_buffer.out);
+		memcpy(buf, rpipe->pipe_buffer.buffer + rpipe->pipe_buffer.out,
+		    first);
+		memcpy((char *)buf + first, rpipe->pipe_buffer.buffer,
+		    len - first);
+		*got = len;
+		PIPE_LOCK(rpipe);
+	}
+	pipeunlock(rpipe);
+	PIPE_UNLOCK(rpipe);
+	return (0);
+}
+
 static int
 pipe_read(struct file *fp, struct uio *uio, struct ucred *active_cred,
     int flags, struct thread *td)

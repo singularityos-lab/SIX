@@ -2311,6 +2311,8 @@ linux_memfd_create(struct thread *td, struct linux_memfd_create_args *args)
 
 #define	LINUX_SPLICE_CHUNK	(64 * 1024)
 #define	LINUX_SPLICE_PIPE_RETRY	(hz / 100 + 1)
+#define	LINUX_SPLICE_F_NONBLOCK	0x02
+#define	LINUX_SPLICE_F_ALL	0x0f
 
 static bool
 linux_splice_is_pipe(struct thread *td, int fd, int *errorp)
@@ -2429,6 +2431,127 @@ linux_splice(struct thread *td, struct linux_splice_args *args)
 	}
 	td->td_retval[0] = sent;
 	return (error);
+}
+
+/*
+ * tee(2) duplicates what a pipe holds into another pipe.  The bytes are copied
+ * rather than shared, which readers of either pipe cannot tell apart.
+ */
+int
+linux_tee(struct thread *td, struct linux_tee_args *args)
+{
+	struct file *in, *out;
+	size_t got, len, put;
+	void *buf;
+	int error;
+	bool eof;
+
+	if ((args->flags & ~LINUX_SPLICE_F_ALL) != 0)
+		return (EINVAL);
+	error = fget(td, args->fd_in, &cap_read_rights, &in);
+	if (error != 0)
+		return (error);
+	error = fget(td, args->fd_out, &cap_write_rights, &out);
+	if (error != 0) {
+		fdrop(in, td);
+		return (error);
+	}
+	if (in->f_type != DTYPE_PIPE || out->f_type != DTYPE_PIPE ||
+	    in->f_data == out->f_data || (in->f_flag & FREAD) == 0 ||
+	    (out->f_flag & FWRITE) == 0) {
+		error = EINVAL;
+		goto done;
+	}
+	len = MIN(args->len, LINUX_SPLICE_CHUNK);
+	if (len == 0) {
+		td->td_retval[0] = 0;
+		goto done;
+	}
+	buf = malloc(len, M_LINUX, M_WAITOK);
+	for (;;) {
+		error = pipe_peek(in->f_data, buf, len, &got, &eof);
+		if (error != 0 || got != 0 || eof)
+			break;
+		if ((args->flags & LINUX_SPLICE_F_NONBLOCK) != 0 ||
+		    (in->f_flag & FNONBLOCK) != 0) {
+			error = EAGAIN;
+			break;
+		}
+		error = tsleep(&got, PCATCH, "ltee", LINUX_SPLICE_PIPE_RETRY);
+		if (error != EWOULDBLOCK)
+			break;
+	}
+	if (error == 0 && got != 0) {
+		error = linux_splice_io(td, args->fd_out, buf, got, 0, false,
+		    UIO_WRITE, &put);
+		if (error == 0)
+			td->td_retval[0] = put;
+	} else if (error == 0)
+		td->td_retval[0] = 0;
+	free(buf, M_LINUX);
+done:
+	fdrop(out, td);
+	fdrop(in, td);
+	return (error);
+}
+
+/*
+ * vmsplice(2) copies instead of mapping the pages.  A caller that keeps
+ * changing its buffer after the call therefore sees the safer behaviour.
+ */
+int
+linux_vmsplice(struct thread *td, struct linux_vmsplice_args *args)
+{
+	struct file *fp;
+	struct uio *auio;
+	int error, fflag;
+
+	if ((args->flags & ~LINUX_SPLICE_F_ALL) != 0)
+		return (EINVAL);
+	error = fget(td, args->fd, &cap_no_rights, &fp);
+	if (error != 0)
+		return (error);
+	fflag = fp->f_flag;
+	error = fp->f_type == DTYPE_PIPE ? 0 : EBADF;
+	fdrop(fp, td);
+	if (error != 0)
+		return (error);
+#ifdef COMPAT_LINUX32
+	error = freebsd32_copyinuio(PTRIN(args->vec), args->vlen, &auio);
+#else
+	error = copyinuio(args->vec, args->vlen, &auio);
+#endif
+	if (error != 0)
+		return (error);
+	if ((fflag & FWRITE) != 0)
+		error = kern_writev(td, args->fd, auio);
+	else
+		error = kern_readv(td, args->fd, auio);
+	freeuio(auio);
+	return (error);
+}
+
+/*
+ * Linux lets flock(2) succeed on any descriptor.  Only one holder can ever
+ * matter for a pipe or a socket, and programs use it there as a no-op.
+ */
+int
+linux_flock(struct thread *td, struct linux_flock_args *args)
+{
+	struct flock_args bargs;
+	struct file *fp;
+	int error, type;
+
+	error = fget(td, args->fd, &cap_flock_rights, &fp);
+	if (error != 0)
+		return (error);
+	type = fp->f_type;
+	fdrop(fp, td);
+	if (type == DTYPE_PIPE || type == DTYPE_SOCKET)
+		return (0);
+	bargs.fd = args->fd;
+	bargs.how = args->how;
+	return (sys_flock(td, &bargs));
 }
 
 int

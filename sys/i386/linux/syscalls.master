@@ -766,7 +766,7 @@
 		);
 	}
 143	AUE_FLOCK	NOPROTO {
-		int flock(
+		int linux_flock(
 		    int fd,
 		    int how
 		);
@@ -1776,10 +1776,20 @@
 		);
 	}
 315	AUE_NULL	STD {
-		int linux_tee(void);
+		int linux_tee(
+		    int fd_in,
+		    int fd_out,
+		    l_size_t len,
+		    l_uint flags
+		);
 	}
 316	AUE_NULL	STD {
-		int linux_vmsplice(void);
+		int linux_vmsplice(
+		    int fd,
+		    const struct iovec *vec,
+		    l_ulong vlen,
+		    l_uint flags
+		);
 	}
 ; Linux 2.6.18:
 317	AUE_NULL	STD {

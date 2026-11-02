@@ -39,6 +39,7 @@
 #include <sys/uio.h>
 
 extern int linux_debug;
+extern char linux_emul_path[];
 
 MALLOC_DECLARE(M_LINUX);
 MALLOC_DECLARE(M_EPOLL);

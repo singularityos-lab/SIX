@@ -26,6 +26,7 @@
 #include <sys/queue.h>
 #include <sys/stat.h>
 #include <sys/sx.h>
+#include <sys/sysctl.h>
 
 #include <machine/metadata.h>
 
@@ -514,12 +515,47 @@ static struct cdevsw sixdrm_fb_cdevsw = {
 	.d_mmap =	sixdrm_fb_mmap,
 };
 
+static SYSCTL_NODE(_hw, OID_AUTO, sixdrm, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
+    "SIX software render device");
+
 static void
-sixdrm_init(void *arg __unused)
+sixdrm_render_create(void)
 {
 
 	sixdrm_render = make_dev(&sixdrm_cdevsw, 128, UID_ROOT, GID_WHEEL, 0666,
 	    "dri/renderD128");
+}
+
+/*
+ * A GPU driver owns the dri names.  Userland retires this node before loading
+ * one, and brings it back when the driver attached nothing.
+ */
+static int
+sixdrm_render_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	int error, on;
+
+	on = sixdrm_render != NULL;
+	error = sysctl_handle_int(oidp, &on, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (on != 0 && sixdrm_render == NULL)
+		sixdrm_render_create();
+	else if (on == 0 && sixdrm_render != NULL) {
+		destroy_dev(sixdrm_render);
+		sixdrm_render = NULL;
+	}
+	return (0);
+}
+SYSCTL_PROC(_hw_sixdrm, OID_AUTO, render,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0, sixdrm_render_sysctl,
+    "I", "software render node present");
+
+static void
+sixdrm_init(void *arg __unused)
+{
+
+	sixdrm_render_create();
 	if (sixdrm_efifb() != NULL)
 		make_dev(&sixdrm_fb_cdevsw, 0, UID_ROOT, GID_WHEEL, 0600,
 		    "dri/sixfb");

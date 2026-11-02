@@ -269,7 +269,7 @@ linsysfs_fill_uevent_drm(PFS_FILL_ARGS)
 	dev = (device_t)pn->pn_data;
 	unit = device_get_unit(dev);
 	sbuf_printf(sb,
-	    "MAJOR=226\nMINOR=%d\nDEVNAME=dri/card%d\nDEVTYPE=drm_minor\n",
+	    "MAJOR=226\nMINOR=%d\nDEVNAME=drm/%d\nDEVTYPE=drm_minor\n",
 	    unit, unit);
 	return (0);
 }
@@ -283,7 +283,7 @@ linsysfs_fill_uevent_render(PFS_FILL_ARGS)
 	dev = (device_t)pn->pn_data;
 	unit = device_get_unit(dev);
 	sbuf_printf(sb,
-	    "MAJOR=226\nMINOR=%d\nDEVNAME=dri/renderD%d\nDEVTYPE=drm_minor\n",
+	    "MAJOR=226\nMINOR=%d\nDEVNAME=drm/%d\nDEVTYPE=drm_minor\n",
 	    128 + unit, 128 + unit);
 	return (0);
 }

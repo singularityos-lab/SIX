@@ -776,6 +776,8 @@ f2fs_access(struct vop_access_args *ap)
 	    ap->a_accmode, ap->a_cred));
 }
 
+static uint64_t f2fs_link_size(struct vnode *);
+
 static int
 f2fs_getattr(struct vop_getattr_args *ap)
 {
@@ -790,7 +792,7 @@ f2fs_getattr(struct vop_getattr_args *ap)
 	vap->va_gid = ip->gid;
 	vap->va_fsid = vp->v_mount->mnt_stat.f_fsid.val[0];
 	vap->va_fileid = ip->ino;
-	vap->va_size = ip->size;
+	vap->va_size = vp->v_type == VLNK ? f2fs_link_size(vp) : ip->size;
 	vap->va_blocksize = F2FS_BLKSIZE;
 	vap->va_mtime.tv_sec = ip->mtime;
 	vap->va_mtime.tv_nsec = ip->mtime_ns;
@@ -1205,21 +1207,15 @@ f2fs_fsync(struct vop_fsync_args *ap)
 	return (error);
 }
 
+/* Reads a symlink into a buffer of two blocks, in the clear. */
 static int
-f2fs_readlink(struct vop_readlink_args *ap)
+f2fs_link_read(struct f2fs_mount *fm, struct f2fs_node *fn, uint8_t *buf,
+    uint32_t *len)
 {
-	struct vnode *vp = ap->a_vp;
-	struct f2fs_mount *fm = FM_OF(vp);
-	struct f2fs_node *fn = VTOFN(vp);
 	struct f2fs_inode *ip = &fn->fn_ip;
-	uint8_t *buf;
 	uint32_t l, ol;
 	int error;
 
-	if (ip->size > F2FS_BLKSIZE)
-		return (EIO);
-	buf = malloc(F2FS_BLKSIZE * 2, M_F2FS, M_WAITOK | M_ZERO);
-	sx_xlock(&fm->fm_lock);
 	f2fs_ctx_load(fm, fn);
 	error = f2fs_file_read(&fm->fm_sb, ip, 0, (uint32_t)ip->size, buf);
 	ol = (uint32_t)ip->size;
@@ -1235,11 +1231,56 @@ f2fs_readlink(struct vop_readlink_args *ap)
 		if (error == 0)
 			memmove(buf, buf + F2FS_BLKSIZE, ol);
 	}
+	if (error == 0)
+		*len = ol;
+	return (error);
+}
+
+static int
+f2fs_readlink(struct vop_readlink_args *ap)
+{
+	struct vnode *vp = ap->a_vp;
+	struct f2fs_mount *fm = FM_OF(vp);
+	struct f2fs_node *fn = VTOFN(vp);
+	uint8_t *buf;
+	uint32_t ol;
+	int error;
+
+	if (fn->fn_ip.size > F2FS_BLKSIZE)
+		return (EIO);
+	buf = malloc(F2FS_BLKSIZE * 2, M_F2FS, M_WAITOK | M_ZERO);
+	sx_xlock(&fm->fm_lock);
+	error = f2fs_link_read(fm, fn, buf, &ol);
 	sx_xunlock(&fm->fm_lock);
 	if (error == 0)
 		error = uiomove(buf, ol, ap->a_uio);
 	free(buf, M_F2FS);
 	return (error);
+}
+
+/*
+ * An encrypted symlink stores more bytes than its target has, and stat has to
+ * answer with the target.  Without the key only the stored size is known.
+ */
+static uint64_t
+f2fs_link_size(struct vnode *vp)
+{
+	struct f2fs_mount *fm = FM_OF(vp);
+	struct f2fs_node *fn = VTOFN(vp);
+	uint8_t *buf;
+	uint32_t ol;
+
+	if (fn->fn_linklen != 0)
+		return (fn->fn_linklen);
+	if (fn->fn_ip.size > F2FS_BLKSIZE)
+		return (fn->fn_ip.size);
+	buf = malloc(F2FS_BLKSIZE * 2, M_F2FS, M_WAITOK | M_ZERO);
+	sx_xlock(&fm->fm_lock);
+	if (f2fs_link_read(fm, fn, buf, &ol) == 0)
+		fn->fn_linklen = ol;
+	sx_xunlock(&fm->fm_lock);
+	free(buf, M_F2FS);
+	return (fn->fn_linklen != 0 ? fn->fn_linklen : fn->fn_ip.size);
 }
 
 static uint8_t

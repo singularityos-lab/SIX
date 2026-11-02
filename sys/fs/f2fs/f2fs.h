@@ -68,6 +68,7 @@ struct f2fs_node {
 	int		fn_ctx_loaded;
 	int		fn_enc;
 	int		fn_pinned;
+	uint32_t	fn_linklen;
 	struct fscrypt_ctx fn_ctx;
 	int		fn_ckey;
 	crypto_session_t fn_sid;

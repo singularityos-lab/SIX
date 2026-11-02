@@ -356,6 +356,10 @@ struct linux_fcntl_args {
 	char cmd_l_[PADL_(l_uint)]; l_uint cmd; char cmd_r_[PADR_(l_uint)];
 	char arg_l_[PADL_(l_ulong)]; l_ulong arg; char arg_r_[PADR_(l_ulong)];
 };
+struct linux_flock_args {
+	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
+	char how_l_[PADL_(int)]; int how; char how_r_[PADR_(int)];
+};
 struct linux_fdatasync_args {
 	char fd_l_[PADL_(l_uint)]; l_uint fd; char fd_r_[PADR_(l_uint)];
 };
@@ -1529,6 +1533,7 @@ int	linux_msgsnd(struct thread *, struct linux_msgsnd_args *);
 int	linux_msgrcv(struct thread *, struct linux_msgrcv_args *);
 int	linux_msgctl(struct thread *, struct linux_msgctl_args *);
 int	linux_fcntl(struct thread *, struct linux_fcntl_args *);
+int	linux_flock(struct thread *, struct linux_flock_args *);
 int	linux_fdatasync(struct thread *, struct linux_fdatasync_args *);
 int	linux_truncate(struct thread *, struct linux_truncate_args *);
 int	linux_ftruncate(struct thread *, struct linux_ftruncate_args *);
@@ -1839,6 +1844,7 @@ int	linux_map_shadow_stack(struct thread *, struct linux_map_shadow_stack_args *
 #define	LINUX_SYS_AUE_linux_msgrcv	AUE_NULL
 #define	LINUX_SYS_AUE_linux_msgctl	AUE_NULL
 #define	LINUX_SYS_AUE_linux_fcntl	AUE_FCNTL
+#define	LINUX_SYS_AUE_linux_flock	AUE_FLOCK
 #define	LINUX_SYS_AUE_linux_fdatasync	AUE_NULL
 #define	LINUX_SYS_AUE_linux_truncate	AUE_TRUNCATE
 #define	LINUX_SYS_AUE_linux_ftruncate	AUE_FTRUNCATE

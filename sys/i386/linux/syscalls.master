@@ -765,7 +765,7 @@
 		    struct l_timeval *timeout
 		);
 	}
-143	AUE_FLOCK	NOPROTO {
+143	AUE_FLOCK	STD {
 		int linux_flock(
 		    int fd,
 		    int how

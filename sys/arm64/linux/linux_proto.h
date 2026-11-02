@@ -163,6 +163,10 @@ struct linux_ioprio_get_args {
 	char which_l_[PADL_(l_int)]; l_int which; char which_r_[PADR_(l_int)];
 	char who_l_[PADL_(l_int)]; l_int who; char who_r_[PADR_(l_int)];
 };
+struct linux_flock_args {
+	char fd_l_[PADL_(int)]; int fd; char fd_r_[PADR_(int)];
+	char how_l_[PADL_(int)]; int how; char how_r_[PADR_(int)];
+};
 struct linux_mknodat_args {
 	char dfd_l_[PADL_(l_int)]; l_int dfd; char dfd_r_[PADR_(l_int)];
 	char filename_l_[PADL_(const char *)]; const char * filename; char filename_r_[PADR_(const char *)];
@@ -1295,6 +1299,7 @@ int	linux_inotify_rm_watch(struct thread *, struct linux_inotify_rm_watch_args *
 int	linux_ioctl(struct thread *, struct linux_ioctl_args *);
 int	linux_ioprio_set(struct thread *, struct linux_ioprio_set_args *);
 int	linux_ioprio_get(struct thread *, struct linux_ioprio_get_args *);
+int	linux_flock(struct thread *, struct linux_flock_args *);
 int	linux_mknodat(struct thread *, struct linux_mknodat_args *);
 int	linux_mkdirat(struct thread *, struct linux_mkdirat_args *);
 int	linux_unlinkat(struct thread *, struct linux_unlinkat_args *);
@@ -1555,6 +1560,7 @@ int	linux_fchmodat2(struct thread *, struct linux_fchmodat2_args *);
 #define	LINUX_SYS_AUE_linux_ioctl	AUE_IOCTL
 #define	LINUX_SYS_AUE_linux_ioprio_set	AUE_SETPRIORITY
 #define	LINUX_SYS_AUE_linux_ioprio_get	AUE_GETPRIORITY
+#define	LINUX_SYS_AUE_linux_flock	AUE_FLOCK
 #define	LINUX_SYS_AUE_linux_mknodat	AUE_MKNODAT
 #define	LINUX_SYS_AUE_linux_mkdirat	AUE_MKDIRAT
 #define	LINUX_SYS_AUE_linux_unlinkat	AUE_UNLINKAT

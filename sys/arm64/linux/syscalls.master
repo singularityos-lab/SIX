@@ -202,7 +202,7 @@
 		    l_int who
 		);
 	}
-32	AUE_FLOCK	NOPROTO	{
+32	AUE_FLOCK	STD	{
 		int linux_flock(
 		    int fd,
 		    int how

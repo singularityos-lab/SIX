@@ -525,7 +525,7 @@
 		    l_ulong arg
 		);
 	}
-73	AUE_FLOCK	NOPROTO {
+73	AUE_FLOCK	STD {
 		int linux_flock(
 		    int fd,
 		    int how

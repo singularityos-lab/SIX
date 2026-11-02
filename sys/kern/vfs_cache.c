@@ -4172,6 +4172,14 @@ vn_fullpath_hardlink(struct vnode *vp, struct vnode *dvp,
 		goto out_bad;
 	}
 	if (type != VDIR) {
+		/*
+		 * A file mounted over a file has vp_crossmp as its parent, and
+		 * no name can be built from that.
+		 */
+		if (dvp == vp_crossmp) {
+			error = ENOENT;
+			goto out_bad;
+		}
 		addend = hrdl_name_length + 2;
 		if (*buflen < addend) {
 			error = ENOMEM;

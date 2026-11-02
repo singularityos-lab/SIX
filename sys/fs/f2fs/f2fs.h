@@ -25,8 +25,9 @@ MALLOC_DECLARE(M_F2FS);
 #define	F2FS_DIO	256
 #define	F2FS_PLUGS	8
 #define	F2FS_PLUG_BLOCKS 256
-#define	F2FS_RA_MAX	64
-#define	F2FS_RA_STEP	16
+#define	F2FS_RA_MAX	256
+#define	F2FS_RA_STEP	64
+#define	F2FS_RB	8
 #define	F2FS_CACHE_WRITES 1024
 
 struct f2fs_cblk {
@@ -56,6 +57,17 @@ struct f2fs_plug {
 	uint32_t	pl_count;
 	int		pl_busy;
 	uint8_t		*pl_data;
+};
+
+struct f2fs_rb {
+	struct task	rb_task;
+	struct f2fs_mount *rb_fm;
+	struct f2fs_node *rb_fn;
+	uint32_t	rb_count;
+	int		rb_busy;
+	int		rb_error;
+	uint8_t		*rb_data;
+	struct buf	*rb_bufs[F2FS_RA_MAX];
 };
 
 struct f2fs_mkey {
@@ -90,6 +102,8 @@ struct f2fs_mount {
 	struct f2fs_plug fm_plugs[F2FS_PLUGS];
 	struct f2fs_plug *fm_plug;
 	uint8_t		*fm_pdata;
+	struct f2fs_rb	fm_rbs[F2FS_RB];
+	uint8_t		*fm_rdata;
 	TAILQ_HEAD(, f2fs_cblk) fm_clru;
 	u_int		fm_delwri;
 	LIST_HEAD(, f2fs_cblk) fm_chash[F2FS_CACHE_HASH];
@@ -129,6 +143,7 @@ struct f2fs_mkey *f2fs_key_find(struct f2fs_mount *fm, const uint8_t *id);
 struct bio *f2fs_bio_get(struct f2fs_mount *fm);
 int	f2fs_cache_copy(struct f2fs_mount *fm, uint64_t off, void *dst);
 void	f2fs_cache_forget(struct f2fs_mount *fm, uint64_t off);
+uint32_t	f2fs_cache_clear_run(struct f2fs_mount *fm, uint64_t off, uint32_t n);
 void	f2fs_plug_add(struct f2fs_mount *fm, uint32_t blk, const void *src);
 
 #endif

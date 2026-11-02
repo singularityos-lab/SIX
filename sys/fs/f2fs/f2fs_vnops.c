@@ -40,6 +40,7 @@
 #include <vm/vm_extern.h>
 #include <vm/vm_page.h>
 #include <vm/vm_object.h>
+#include <vm/vm_pager.h>
 #include <vm/vnode_pager.h>
 
 #include <geom/geom.h>
@@ -1148,6 +1149,9 @@ f2fs_setattr(struct vop_setattr_args *ap)
 	return (0);
 }
 
+static void batch_read(struct f2fs_mount *, struct f2fs_node *, struct vnode *,
+    daddr_t, daddr_t);
+
 static int
 f2fs_read(struct vop_read_args *ap)
 {
@@ -1156,11 +1160,10 @@ f2fs_read(struct vop_read_args *ap)
 	struct f2fs_node *fn = VTOFN(vp);
 	struct f2fs_inode *ip = &fn->fn_ip;
 	struct buf *bp;
-	daddr_t ra[F2FS_RA_MAX], lbn, start, end;
-	int rs[F2FS_RA_MAX];
+	daddr_t lbn, start, end;
 	off_t left;
 	uint32_t in, n;
-	int error = 0, nra, seq;
+	int error = 0, seq;
 
 	if (vp->v_type == VDIR)
 		return (EISDIR);
@@ -1176,20 +1179,19 @@ f2fs_read(struct vop_read_args *ap)
 		n = MIN(F2FS_BLKSIZE - in, MIN(uio->uio_resid, left));
 		lbn = uio->uio_offset >> F2FS_BLKBITS;
 		seq = ap->a_ioflag >> IO_SEQSHIFT;
-		nra = 0;
-		if (seq > 1 && (lbn & (F2FS_RA_STEP - 1)) == 0) {
-			start = MAX(lbn + 1, fn->fn_ra_end);
-			end = MIN(lbn + 1 + MIN(seq * 4, F2FS_RA_MAX),
-			    (daddr_t)((ip->size - 1) >> F2FS_BLKBITS) + 1);
-			for (; start < end; start++, nra++) {
-				ra[nra] = start;
-				rs[nra] = F2FS_BLKSIZE;
-			}
-			fn->fn_ra_end = end;
-		} else if (seq <= 1) {
-			fn->fn_ra_end = 0;
+		if (seq <= 1 || lbn > fn->fn_ra_end) {
+			fn->fn_ra_end = seq > 1 ? lbn : 0;
 		}
-		error = breadn(vp, lbn, F2FS_BLKSIZE, ra, rs, nra, NOCRED, &bp);
+		if (seq > 1 && lbn + F2FS_RA_STEP >= fn->fn_ra_end) {
+			start = MAX(lbn, fn->fn_ra_end);
+			end = MIN(lbn + MIN(seq * 16, F2FS_RA_MAX),
+			    (daddr_t)((ip->size - 1) >> F2FS_BLKBITS) + 1);
+			if (end > start) {
+				batch_read(FM_OF(vp), fn, vp, start, end);
+				fn->fn_ra_end = end;
+			}
+		}
+		error = bread(vp, lbn, F2FS_BLKSIZE, NOCRED, &bp);
 		if (error != 0)
 			break;
 		error = uiomove((char *)bp->b_data + in, n, uio);
@@ -1365,6 +1367,160 @@ read_decrypt(void *arg, int pending __unused)
 	    bp->b_data, F2FS_BLKSIZE, 0);
 	dio_put(di);
 	io_finish(fm, bp, error, 1);
+}
+
+static void
+batch_task(void *arg, int pending __unused)
+{
+	struct f2fs_rb *rb = arg;
+	struct f2fs_mount *fm = rb->rb_fm;
+	struct buf *bp;
+	uint8_t iv[AES_XTS_IV_LEN];
+	uint32_t i;
+	int error;
+
+	for (i = 0; i < rb->rb_count; i++) {
+		bp = rb->rb_bufs[i];
+		error = rb->rb_error;
+		if (error == 0) {
+			memcpy(bp->b_data, rb->rb_data + i * F2FS_BLKSIZE,
+			    F2FS_BLKSIZE);
+			if (rb->rb_fn->fn_enc) {
+				le64enc(iv, bp->b_lblkno);
+				error = crypt_run(rb->rb_fn->fn_sid, iv,
+				    sizeof(iv), bp->b_data, bp->b_data,
+				    F2FS_BLKSIZE, 0);
+			}
+		}
+		io_finish(fm, bp, error, 0);
+	}
+	mtx_lock(&fm->fm_cmtx);
+	rb->rb_busy = 0;
+	if (--fm->fm_dio == 0)
+		wakeup(&fm->fm_cwrites);
+	mtx_unlock(&fm->fm_cmtx);
+}
+
+static void
+batch_done(struct bio *bio)
+{
+	struct f2fs_rb *rb = bio->bio_caller2;
+	struct f2fs_mount *fm = rb->rb_fm;
+
+	rb->rb_error = bio->bio_error;
+	g_destroy_bio(bio);
+	TASK_INIT(&rb->rb_task, 0, batch_task, rb);
+	taskqueue_enqueue(fm->fm_tq, &rb->rb_task);
+}
+
+/* Reads uncached blocks of a contiguous run with a single device request. */
+static void
+batch_run(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
+    daddr_t lbn, uint32_t addr, uint32_t n)
+{
+	struct f2fs_rb *rb = NULL;
+	struct bio *bio;
+	struct buf *bp;
+	uint32_t i, k = 0;
+	int j;
+
+	bio = f2fs_bio_get(fm);
+	mtx_lock(&fm->fm_cmtx);
+	n = f2fs_cache_clear_run(fm, (uint64_t)addr << F2FS_BLKBITS, n);
+	for (j = 0; j < F2FS_RB && n != 0; j++) {
+		if (!fm->fm_rbs[j].rb_busy) {
+			rb = &fm->fm_rbs[j];
+			rb->rb_busy = 1;
+			fm->fm_dio++;
+			break;
+		}
+	}
+	mtx_unlock(&fm->fm_cmtx);
+	if (rb == NULL) {
+		g_destroy_bio(bio);
+		return;
+	}
+	for (i = 0; i < n; i++) {
+		bp = getblk(vp, lbn + i, F2FS_BLKSIZE, 0, 0, GB_LOCK_NOWAIT);
+		if (bp == NULL)
+			break;
+		if (bp->b_flags & (B_CACHE | B_DELWRI)) {
+			bqrelse(bp);
+			break;
+		}
+		bp->b_iocmd = BIO_READ;
+		bp->b_flags |= B_ASYNC;
+		bp->b_flags &= ~B_INVAL;
+		bp->b_ioflags &= ~BIO_ERROR;
+		bp->b_iooffset = 0;
+		vfs_busy_pages(bp, 0);
+		BUF_KERNPROC(bp);
+		rb->rb_bufs[k++] = bp;
+	}
+	if (k == 0) {
+		mtx_lock(&fm->fm_cmtx);
+		rb->rb_busy = 0;
+		if (--fm->fm_dio == 0)
+			wakeup(&fm->fm_cwrites);
+		mtx_unlock(&fm->fm_cmtx);
+		g_destroy_bio(bio);
+		return;
+	}
+	rb->rb_fn = fn;
+	rb->rb_count = k;
+	rb->rb_error = 0;
+	bio->bio_cmd = BIO_READ;
+	bio->bio_offset = (uint64_t)addr << F2FS_BLKBITS;
+	bio->bio_length = (off_t)k * F2FS_BLKSIZE;
+	bio->bio_data = rb->rb_data;
+	bio->bio_done = batch_done;
+	bio->bio_caller2 = rb;
+	g_io_request(bio, fm->fm_cp);
+}
+
+/* Starts reading [lbn, end) in the background, skipping what is in memory. */
+static void
+batch_read(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
+    daddr_t lbn, daddr_t end)
+{
+	struct f2fs_inode *ip = &fn->fn_ip;
+	struct bufobj *bo = &vp->v_bufobj;
+	struct buf *bp;
+	uint32_t addr, run, n;
+	int error, have;
+
+	if (!fn->fn_ctx_loaded || (fn->fn_enc && !fn->fn_ckey) ||
+	    (ip->inl & F2FS_INL_DATA))
+		return;
+	while (lbn < end) {
+		BO_RLOCK(bo);
+		bp = gbincore(bo, lbn);
+		BO_RUNLOCK(bo);
+		if (bp != NULL) {
+			lbn++;
+			continue;
+		}
+		sx_slock(&fm->fm_lock);
+		error = f2fs_bmap_run(&fm->fm_sb, ip, lbn, &addr, &run);
+		sx_sunlock(&fm->fm_lock);
+		if (error != 0)
+			return;
+		if (addr == F2FS_NULL_ADDR || addr == F2FS_NEW_ADDR) {
+			lbn += run;
+			continue;
+		}
+		n = MIN(run, MIN(end - lbn, F2FS_RA_MAX));
+		for (have = 0; have < (int)n; have++) {
+			BO_RLOCK(bo);
+			bp = gbincore(bo, lbn + have);
+			BO_RUNLOCK(bo);
+			if (bp != NULL)
+				break;
+		}
+		if (have > 0)
+			batch_run(fm, fn, vp, lbn, addr, have);
+		lbn += MAX(have, 1);
+	}
 }
 
 static void
@@ -1621,8 +1777,23 @@ gp_blksz(struct vnode *vp, daddr_t lbn, long *sz)
 static int
 f2fs_getpages(struct vop_getpages_args *ap)
 {
-	return (vfs_bio_getpages(ap->a_vp, ap->a_m, ap->a_count, ap->a_rbehind,
-	    ap->a_rahead, gp_blkno, gp_blksz));
+	struct vnode *vp = ap->a_vp;
+	struct f2fs_node *fn = VTOFN(vp);
+	struct f2fs_inode *ip = &fn->fn_ip;
+	daddr_t after, last;
+	int rv;
+
+	rv = vfs_bio_getpages(vp, ap->a_m, ap->a_count, ap->a_rbehind,
+	    ap->a_rahead, gp_blkno, gp_blksz);
+	if (rv == VM_PAGER_OK && ap->a_rahead != NULL && *ap->a_rahead > 0 &&
+	    ip->size > 0) {
+		after = ap->a_m[ap->a_count - 1]->pindex + *ap->a_rahead + 1;
+		last = (daddr_t)((ip->size - 1) >> F2FS_BLKBITS) + 1;
+		if (after < last)
+			batch_read(FM_OF(vp), fn, vp, after,
+			    MIN(after + F2FS_RA_STEP, last));
+	}
+	return (rv);
 }
 
 static int

@@ -132,6 +132,30 @@ f2fs_cache_copy(struct f2fs_mount *fm, uint64_t off, void *dst)
 	return (0);
 }
 
+/* How many of these blocks can only be found on the disk.  Holds fm_cmtx. */
+uint32_t
+f2fs_cache_clear_run(struct f2fs_mount *fm, uint64_t off, uint32_t n)
+{
+	struct f2fs_plug *pl;
+	uint64_t o;
+	uint32_t k;
+	int i;
+
+	mtx_assert(&fm->fm_cmtx, MA_OWNED);
+	for (k = 0; k < n; k++) {
+		o = off + (uint64_t)k * F2FS_IOSIZE;
+		if (f2fs_cache_find(fm, o) != NULL)
+			return (k);
+		for (i = 0; i < F2FS_PLUGS; i++) {
+			pl = &fm->fm_plugs[i];
+			if (pl->pl_count != 0 && o >= pl->pl_start && o -
+			    pl->pl_start < (uint64_t)pl->pl_count * F2FS_IOSIZE)
+				return (k);
+		}
+	}
+	return (n);
+}
+
 static void
 f2fs_plug_done(struct bio *bio)
 {
@@ -426,6 +450,13 @@ f2fs_cache_init(struct f2fs_mount *fm)
 		fm->fm_plugs[i].pl_data = fm->fm_pdata +
 		    i * F2FS_PLUG_BLOCKS * F2FS_IOSIZE;
 	}
+	fm->fm_rdata = malloc(F2FS_RB * F2FS_RA_MAX * F2FS_IOSIZE, M_F2FS,
+	    M_WAITOK);
+	for (i = 0; i < F2FS_RB; i++) {
+		fm->fm_rbs[i].rb_fm = fm;
+		fm->fm_rbs[i].rb_data = fm->fm_rdata +
+		    i * F2FS_RA_MAX * F2FS_IOSIZE;
+	}
 	fm->fm_tq = taskqueue_create("f2fs", M_WAITOK,
 	    taskqueue_thread_enqueue, &fm->fm_tq);
 	taskqueue_start_threads(&fm->fm_tq, mp_ncpus, PRIBIO, "f2fs crypt");
@@ -440,6 +471,7 @@ f2fs_cache_fini(struct f2fs_mount *fm)
 		msleep(&fm->fm_cwrites, &fm->fm_cmtx, PRIBIO, "f2fscf", 0);
 	mtx_unlock(&fm->fm_cmtx);
 	taskqueue_free(fm->fm_tq);
+	free(fm->fm_rdata, M_F2FS);
 	free(fm->fm_pdata, M_F2FS);
 	free(fm->fm_dtmp, M_F2FS);
 	free(fm->fm_dios, M_F2FS);

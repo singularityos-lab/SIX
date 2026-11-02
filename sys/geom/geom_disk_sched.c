@@ -27,6 +27,10 @@
 #define	GDS_MIN_NORMAL		8
 #define	GDS_CUT			(5 * SBT_1MS)
 #define	GDS_RAMP		(50 * SBT_1MS)
+#define	GDS_LAT_BUCKETS		24
+#define	GDS_LAT_WINDOW		4096
+#define	GDS_LAT_READ		0
+#define	GDS_LAT_SYNC		1
 
 static MALLOC_DEFINE(M_GDS, "disk_sched", "Disk I/O classes");
 
@@ -51,6 +55,8 @@ struct g_disk_sched {
 	sbintime_t	last_violation;
 	uint64_t	violations;
 	uint64_t	cuts;
+	uint32_t	lat[2][GDS_LAT_BUCKETS];
+	uint32_t	lat_count[2];
 };
 
 static struct mtx gds_list_lock;
@@ -192,6 +198,50 @@ gds_ramp(struct g_disk_sched *sd, sbintime_t now)
 	    MAX(1, sd->limit_background / 8));
 }
 
+static void
+gds_lat_add(struct g_disk_sched *sd, int kind, sbintime_t took)
+{
+	uint64_t us;
+	int b, i;
+
+	us = took / SBT_1US;
+	b = us == 0 ? 0 : flsll(us) - 1;
+	if (b >= GDS_LAT_BUCKETS)
+		b = GDS_LAT_BUCKETS - 1;
+	sd->lat[kind][b]++;
+	if (++sd->lat_count[kind] < GDS_LAT_WINDOW)
+		return;
+	sd->lat_count[kind] = 0;
+	for (i = 0; i < GDS_LAT_BUCKETS; i++) {
+		sd->lat[kind][i] /= 2;
+		sd->lat_count[kind] += sd->lat[kind][i];
+	}
+}
+
+static uint64_t
+gds_lat_p99(const struct g_disk_sched *sd, int kind)
+{
+	uint64_t rank, seen, total;
+	int b;
+
+	total = 0;
+	for (b = 0; b < GDS_LAT_BUCKETS; b++)
+		total += sd->lat[kind][b];
+	if (total == 0)
+		return (0);
+	rank = total - total / 100;
+	seen = 0;
+	for (b = 0; b < GDS_LAT_BUCKETS; b++) {
+		if (sd->lat[kind][b] == 0)
+			continue;
+		if (seen + sd->lat[kind][b] >= rank)
+			return ((1ULL << b) + (1ULL << b) * (rank - seen) /
+			    sd->lat[kind][b]);
+		seen += sd->lat[kind][b];
+	}
+	return (1ULL << GDS_LAT_BUCKETS);
+}
+
 void
 g_disk_sched_done(struct g_disk_sched *sd, struct bio *bp)
 {
@@ -206,6 +256,10 @@ g_disk_sched_done(struct g_disk_sched *sd, struct bio *bp)
 	    gds_sync_target_us) * SBT_1US;
 	mtx_lock(&sd->lock);
 	sd->inflight[class]--;
+	if (bp->bio_cmd == BIO_READ)
+		gds_lat_add(sd, GDS_LAT_READ, now - bp->bio_sched_t0);
+	else if (class != G_IO_BACKGROUND)
+		gds_lat_add(sd, GDS_LAT_SYNC, now - bp->bio_sched_t0);
 	if (class != G_IO_BACKGROUND && (bp->bio_cmd == BIO_READ ||
 	    class == G_IO_INTERACTIVE) && now - bp->bio_sched_t0 > target)
 		gds_cut(sd, now);
@@ -234,7 +288,7 @@ g_disk_sched_stats(struct sbuf *sb)
 {
 	struct g_disk_sched *sd;
 	uint64_t ios[GDS_CLASSES], bytes[GDS_CLASSES];
-	uint64_t violations, cuts;
+	uint64_t read_p99, sync_p99, violations, cuts;
 	u_int inflight[GDS_CLASSES], queued[GDS_CLASSES];
 	u_int lb, ln;
 	int i;
@@ -243,7 +297,7 @@ g_disk_sched_stats(struct sbuf *sb)
 	memset(bytes, 0, sizeof(bytes));
 	memset(inflight, 0, sizeof(inflight));
 	memset(queued, 0, sizeof(queued));
-	violations = cuts = 0;
+	read_p99 = sync_p99 = violations = cuts = 0;
 	lb = ln = 0;
 	mtx_lock(&gds_list_lock);
 	LIST_FOREACH(sd, &gds_list, link) {
@@ -256,6 +310,8 @@ g_disk_sched_stats(struct sbuf *sb)
 		}
 		violations += sd->violations;
 		cuts += sd->cuts;
+		read_p99 = MAX(read_p99, gds_lat_p99(sd, GDS_LAT_READ));
+		sync_p99 = MAX(sync_p99, gds_lat_p99(sd, GDS_LAT_SYNC));
 		lb = MAX(lb, sd->limit_background);
 		ln = MAX(ln, sd->limit_normal);
 		mtx_unlock(&sd->lock);
@@ -269,4 +325,6 @@ g_disk_sched_stats(struct sbuf *sb)
 	sbuf_printf(sb, "background_limit %u\nnormal_limit %u\n", lb, ln);
 	sbuf_printf(sb, "violations %ju\ncuts %ju\n", (uintmax_t)violations,
 	    (uintmax_t)cuts);
+	sbuf_printf(sb, "read_p99_us %ju\nsync_p99_us %ju\n",
+	    (uintmax_t)read_p99, (uintmax_t)sync_p99);
 }

@@ -1129,7 +1129,7 @@ vfs_domount_first(
 	struct mount *mp;
 	struct vnode *newdp, *rootvp;
 	int error, error1;
-	bool unmounted;
+	bool shared, unmounted;
 
 	ASSERT_VOP_ELOCKED(vp, __func__);
 	KASSERT((fsflags & MNT_UPDATE) == 0, ("MNT_UPDATE shouldn't be here"));
@@ -1280,8 +1280,16 @@ vfs_domount_first(
 	 *
 	 * Use vn_lock_pair to avoid establishing an ordering between vnodes
 	 * from different filesystems.
+	 *
+	 * A nullfs mount over its own target shares one lock between both
+	 * vnodes, and vn_lock_pair would retry forever on it.
 	 */
-	vn_lock_pair(vp, false, LK_EXCLUSIVE, newdp, false, LK_EXCLUSIVE);
+	shared = vp->v_vnlock == newdp->v_vnlock;
+	if (shared)
+		vn_lock(newdp, LK_EXCLUSIVE | LK_RETRY);
+	else
+		vn_lock_pair(vp, false, LK_EXCLUSIVE, newdp, false,
+		    LK_EXCLUSIVE);
 
 	VI_LOCK(vp);
 	vp->v_iflag &= ~VI_MOUNT;
@@ -1291,7 +1299,8 @@ vfs_domount_first(
 	TAILQ_INSERT_TAIL(&mountlist, mp, mnt_list);
 	mtx_unlock(&mountlist_mtx);
 	vfs_event_signal(NULL, VQ_MOUNT, 0);
-	VOP_UNLOCK(vp);
+	if (!shared)
+		VOP_UNLOCK(vp);
 	EVENTHANDLER_DIRECT_INVOKE(vfs_mounted, mp, newdp, td);
 	VOP_UNLOCK(newdp);
 	mount_devctl_event("MOUNT", mp, false);

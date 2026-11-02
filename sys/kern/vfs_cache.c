@@ -4176,7 +4176,7 @@ vn_fullpath_hardlink(struct vnode *vp, struct vnode *dvp,
 		 * A file mounted over a file has vp_crossmp as its parent, and
 		 * no name can be built from that.
 		 */
-		if (dvp == vp_crossmp) {
+		if ((vn_irflag_read(dvp) & VIRF_CROSSMP) != 0) {
 			error = ENOENT;
 			goto out_bad;
 		}

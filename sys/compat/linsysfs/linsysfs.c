@@ -31,6 +31,9 @@
 #include <sys/ctype.h>
 #include <sys/kernel.h>
 #include <sys/malloc.h>
+#include <sys/lock.h>
+#include <sys/sx.h>
+#include <sys/module.h>
 #include <sys/mount.h>
 #include <sys/sbuf.h>
 #include <geom/geom_disk_sched.h>
@@ -116,6 +119,8 @@ linsysfs_link_scsi_host(PFS_FILL_ARGS)
 	return (0);
 }
 
+#define DRMN_DEV "drmn"
+
 static int
 linsysfs_fill_data(PFS_FILL_ARGS)
 {
@@ -188,15 +193,44 @@ linsysfs_fill_config(PFS_FILL_ARGS)
 /*
  * Filler function for PCI uevent file
  */
+/* The Linux name of the driver behind an attached display device. */
+static const char *
+linsysfs_display_driver(device_t dev)
+{
+	device_t drmn;
+	module_t radeon;
+
+	if (pci_get_class(dev) != PCIC_DISPLAY)
+		return (NULL);
+	drmn = device_find_child(dev, DRMN_DEV, DEVICE_UNIT_ANY);
+	if (drmn == NULL || !device_is_attached(drmn))
+		return (NULL);
+	switch (pci_get_vendor(dev)) {
+	case 0x8086:
+		return ("i915");
+	case 0x1002:
+		MOD_SLOCK;
+		radeon = module_lookupbyname("radeonkms");
+		MOD_SUNLOCK;
+		return (radeon != NULL ? "radeon" : "amdgpu");
+	case 0x10de:
+		return ("nouveau");
+	}
+	return (NULL);
+}
+
 static int
 linsysfs_fill_uevent_pci(PFS_FILL_ARGS)
 {
 	device_t dev;
+	const char *drv;
 
 	dev = (device_t)pn->pn_data;
+	drv = linsysfs_display_driver(dev);
 	sbuf_printf(sb, "DRIVER=%s\nPCI_CLASS=%X\nPCI_ID=%04X:%04X\n"
 	    "PCI_SUBSYS_ID=%04X:%04X\nPCI_SLOT_NAME=%04d:%02x:%02x.%x\n",
-	    linux_driver_get_name_dev(dev), pci_get_class(dev),
+	    drv != NULL ? drv : linux_driver_get_name_dev(dev),
+	    pci_get_class(dev),
 	    pci_get_vendor(dev), pci_get_device(dev), pci_get_subvendor(dev),
 	    pci_get_subdevice(dev), pci_get_domain(dev), pci_get_bus(dev),
 	    pci_get_slot(dev), pci_get_function(dev));
@@ -211,7 +245,6 @@ linsysfs_fill_sixdrm(PFS_FILL_ARGS)
 	return (0);
 }
 
-#define DRMN_DEV "drmn"
 static struct pfs_node *linsysfs_sixdrm_node;
 static struct pfs_node *linsysfs_chardev;
 static struct pfs_node *linsysfs_drm;

@@ -15,6 +15,7 @@
 #include <sys/fcntl.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
+#include <sys/event.h>
 #include <sys/ioccom.h>
 #include <sys/kernel.h>
 #include <sys/linker.h>
@@ -22,11 +23,15 @@
 #include <sys/malloc.h>
 #include <sys/mman.h>
 #include <sys/module.h>
+#include <sys/mutex.h>
+#include <sys/poll.h>
 #include <sys/proc.h>
 #include <sys/queue.h>
+#include <sys/selinfo.h>
 #include <sys/stat.h>
 #include <sys/sx.h>
 #include <sys/sysctl.h>
+#include <sys/uio.h>
 
 #include <machine/metadata.h>
 
@@ -515,6 +520,139 @@ static struct cdevsw sixdrm_fb_cdevsw = {
 	.d_mmap =	sixdrm_fb_mmap,
 };
 
+static struct mtx sixdrm_hp_lock;
+MTX_SYSINIT(sixdrm_hp_lock, &sixdrm_hp_lock, "sixdrm hotplug", MTX_DEF);
+static struct selinfo sixdrm_hp_sel;
+static uint32_t sixdrm_hp_seq;
+
+void sixdrm_hotplug(void);
+
+/* Called by GPU drivers when a connector changed. */
+void
+sixdrm_hotplug(void)
+{
+
+	mtx_lock(&sixdrm_hp_lock);
+	sixdrm_hp_seq++;
+	selwakeup(&sixdrm_hp_sel);
+	KNOTE_LOCKED(&sixdrm_hp_sel.si_note, 0);
+	mtx_unlock(&sixdrm_hp_lock);
+}
+
+static void
+sixdrm_hp_dtor(void *data)
+{
+
+	free(data, M_SIXDRM);
+}
+
+static int
+sixdrm_hp_open(struct cdev *dev __unused, int oflags __unused,
+    int devtype __unused, struct thread *td __unused)
+{
+	uint32_t *seen;
+	int error;
+
+	seen = malloc(sizeof(*seen), M_SIXDRM, M_WAITOK);
+	mtx_lock(&sixdrm_hp_lock);
+	*seen = sixdrm_hp_seq;
+	mtx_unlock(&sixdrm_hp_lock);
+	error = devfs_set_cdevpriv(seen, sixdrm_hp_dtor);
+	if (error != 0)
+		free(seen, M_SIXDRM);
+	return (error);
+}
+
+static int
+sixdrm_hp_read(struct cdev *dev __unused, struct uio *uio, int ioflag __unused)
+{
+	uint32_t *seen, seq;
+	int error;
+
+	error = devfs_get_cdevpriv((void **)&seen);
+	if (error != 0)
+		return (error);
+	if (uio->uio_resid < sizeof(seq))
+		return (EINVAL);
+	mtx_lock(&sixdrm_hp_lock);
+	seq = sixdrm_hp_seq;
+	if (seq == *seen) {
+		mtx_unlock(&sixdrm_hp_lock);
+		return (EAGAIN);
+	}
+	*seen = seq;
+	mtx_unlock(&sixdrm_hp_lock);
+	return (uiomove(&seq, sizeof(seq), uio));
+}
+
+static int
+sixdrm_hp_poll(struct cdev *dev __unused, int events, struct thread *td)
+{
+	uint32_t *seen;
+	int revents;
+
+	revents = 0;
+	if (devfs_get_cdevpriv((void **)&seen) != 0)
+		return (POLLHUP);
+	mtx_lock(&sixdrm_hp_lock);
+	if (*seen != sixdrm_hp_seq)
+		revents = events & (POLLIN | POLLRDNORM);
+	else if ((events & (POLLIN | POLLRDNORM)) != 0)
+		selrecord(td, &sixdrm_hp_sel);
+	mtx_unlock(&sixdrm_hp_lock);
+	return (revents);
+}
+
+static void
+sixdrm_hp_kqdetach(struct knote *kn)
+{
+
+	knlist_remove(&sixdrm_hp_sel.si_note, kn, 0);
+}
+
+static int
+sixdrm_hp_kqevent(struct knote *kn, long hint __unused)
+{
+	uint32_t *seen;
+
+	seen = kn->kn_hook;
+	mtx_assert(&sixdrm_hp_lock, MA_OWNED);
+	kn->kn_data = *seen != sixdrm_hp_seq ? sizeof(uint32_t) : 0;
+	return (kn->kn_data != 0);
+}
+
+static const struct filterops sixdrm_hp_rfiltops = {
+	.f_isfd =	1,
+	.f_detach =	sixdrm_hp_kqdetach,
+	.f_event =	sixdrm_hp_kqevent,
+};
+
+static int
+sixdrm_hp_kqfilter(struct cdev *dev __unused, struct knote *kn)
+{
+	uint32_t *seen;
+	int error;
+
+	if (kn->kn_filter != EVFILT_READ)
+		return (EINVAL);
+	error = devfs_get_cdevpriv((void **)&seen);
+	if (error != 0)
+		return (error);
+	kn->kn_fop = &sixdrm_hp_rfiltops;
+	kn->kn_hook = seen;
+	knlist_add(&sixdrm_hp_sel.si_note, kn, 0);
+	return (0);
+}
+
+static struct cdevsw sixdrm_hp_cdevsw = {
+	.d_version =	D_VERSION,
+	.d_name =	"sixhotplug",
+	.d_open =	sixdrm_hp_open,
+	.d_read =	sixdrm_hp_read,
+	.d_poll =	sixdrm_hp_poll,
+	.d_kqfilter =	sixdrm_hp_kqfilter,
+};
+
 static SYSCTL_NODE(_hw, OID_AUTO, sixdrm, CTLFLAG_RD | CTLFLAG_MPSAFE, 0,
     "SIX software render device");
 
@@ -547,6 +685,21 @@ sixdrm_render_sysctl(SYSCTL_HANDLER_ARGS)
 	}
 	return (0);
 }
+static int
+sixdrm_hp_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	int error, v;
+
+	v = 0;
+	error = sysctl_handle_int(oidp, &v, 0, req);
+	if (error == 0 && req->newptr != NULL && v != 0)
+		sixdrm_hotplug();
+	return (error);
+}
+SYSCTL_PROC(_hw_sixdrm, OID_AUTO, hotplug,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0, sixdrm_hp_sysctl,
+    "I", "write 1 to signal a connector change");
+
 SYSCTL_PROC(_hw_sixdrm, OID_AUTO, render,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0, sixdrm_render_sysctl,
     "I", "software render node present");
@@ -556,6 +709,9 @@ sixdrm_init(void *arg __unused)
 {
 
 	sixdrm_render_create();
+	knlist_init_mtx(&sixdrm_hp_sel.si_note, &sixdrm_hp_lock);
+	make_dev(&sixdrm_hp_cdevsw, 0, UID_ROOT, GID_WHEEL, 0444,
+	    "dri/sixhotplug");
 	if (sixdrm_efifb() != NULL)
 		make_dev(&sixdrm_fb_cdevsw, 0, UID_ROOT, GID_WHEEL, 0600,
 		    "dri/sixfb");

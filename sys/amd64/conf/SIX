@@ -19,6 +19,7 @@ options		P1003_1B_MQUEUE
 options		UFS_EXTATTR
 options		UFS_EXTATTR_AUTOSTART
 device		pty
+device		sixdrm
 options		UNIONFS
 device		mac_veriexec_parser
 device		tpm

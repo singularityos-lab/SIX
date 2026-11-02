@@ -2257,9 +2257,13 @@ out:
 int
 f2fs_reserve(struct f2fs_sb *sb)
 {
+	uint32_t floor_ = F2FS_NR_CURSEG * 2 + 2, room;
 	int error;
 
-	if (sb->ndirty > 1024) {
+	/* Writing the dirty nodes out must always find free segments. */
+	room = sb->free_segs > floor_ ? (sb->free_segs - floor_) * sb->bps / 2 : 0;
+	room = MAX(F2FS_DIRTY_MIN, MIN(F2FS_DIRTY_MAX, room));
+	if (sb->ndirty > room) {
 		if ((error = f2fs_checkpoint(sb)) != 0)
 			return (error);
 	}

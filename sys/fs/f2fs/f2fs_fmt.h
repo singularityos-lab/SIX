@@ -93,7 +93,9 @@ struct f2fs_natd {
 	uint8_t		used;
 };
 
-#define	F2FS_NBUF_HASH		256
+#define	F2FS_NBUF_HASH		4096
+#define	F2FS_DIRTY_MAX		8192
+#define	F2FS_DIRTY_MIN		256
 
 struct f2fs_nat_journal {
 	uint32_t	nid;

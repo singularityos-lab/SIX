@@ -42,6 +42,8 @@
 #include <sys/eventhandler.h>
 #include <sys/pciio.h>
 
+#include <fs/devfs/devfs_int.h>
+
 #include <dev/pci/pcivar.h>
 #include <dev/pci/pcireg.h>
 
@@ -766,6 +768,72 @@ linsysfs_compute_file(struct pfs_node *dir, const char *name, pfs_fill_t fill,
 	node->pn_data = (void *)(uintptr_t)which;
 }
 
+#define	LINSYSFS_INPUT_MAX	32
+
+static int
+linsysfs_input_vis(PFS_VIS_ARGS)
+{
+	char name[32];
+
+	snprintf(name, sizeof(name), "input/event%d",
+	    (int)(uintptr_t)pn->pn_data);
+	return (devfs_dev_exists(name));
+}
+
+static int
+linsysfs_input_uevent(PFS_FILL_ARGS)
+{
+	int unit;
+
+	unit = (int)(uintptr_t)pn->pn_data;
+	sbuf_printf(sb, "MAJOR=13\nMINOR=%d\nDEVNAME=input/event%d\n",
+	    64 + unit, unit);
+	return (0);
+}
+
+static int
+linsysfs_input_dev(PFS_FILL_ARGS)
+{
+
+	sbuf_printf(sb, "13:%d\n", 64 + (int)(uintptr_t)pn->pn_data);
+	return (0);
+}
+
+static void
+linsysfs_input_node(struct pfs_node *parent, const char *name, int unit)
+{
+	struct pfs_node *dir, *cur;
+
+	pfs_create_dir(parent, &dir, name, NULL, &linsysfs_input_vis, NULL, 0);
+	dir->pn_data = (void *)(uintptr_t)unit;
+	pfs_create_file(dir, &cur, "uevent", &linsysfs_input_uevent, NULL, NULL,
+	    NULL, PFS_RD);
+	cur->pn_data = (void *)(uintptr_t)unit;
+	pfs_create_file(dir, &cur, "dev", &linsysfs_input_dev, NULL, NULL, NULL,
+	    PFS_RD);
+	cur->pn_data = (void *)(uintptr_t)unit;
+	pfs_create_link(dir, &cur, "subsystem", &linsysfs_fill_data, NULL, NULL,
+	    NULL, 0);
+	cur->pn_data = "/sys/class/input";
+}
+
+/* Input devices come and go; each slot shows only while its node exists. */
+static void
+linsysfs_input_nodes(struct pfs_node *class, struct pfs_node *chardev)
+{
+	struct pfs_node *input;
+	char name[16];
+	int i;
+
+	pfs_create_dir(class, &input, "input", NULL, NULL, NULL, 0);
+	for (i = 0; i < LINSYSFS_INPUT_MAX; i++) {
+		snprintf(name, sizeof(name), "event%d", i);
+		linsysfs_input_node(input, name, i);
+		snprintf(name, sizeof(name), "13:%d", 64 + i);
+		linsysfs_input_node(chardev, name, i);
+	}
+}
+
 static int
 linsysfs_init(PFS_INIT_ARGS)
 {
@@ -817,6 +885,7 @@ linsysfs_init(PFS_INIT_ARGS)
 	linsysfs_chardev = chardev;
 	linsysfs_drm = drm;
 	linsysfs_sixdrm_nodes(chardev);
+	linsysfs_input_nodes(class, chardev);
 	linsysfs_run_bus(dev, pci, scsi, chardev, drm, "/pci0000:00", "0000");
 
 	/* /sys/devices/system */

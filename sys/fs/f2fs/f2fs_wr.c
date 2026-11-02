@@ -1173,6 +1173,110 @@ blk_geom(uint8_t *b, struct dgeom *g)
 	g->slots = DENTRY_SLOTS;
 }
 
+/* Directory blocks change on every entry, so they reach the disk at checkpoints. */
+static int
+dir_load(struct f2fs_sb *sb, const struct f2fs_inode *dip, uint64_t lblk,
+    uint8_t *b)
+{
+	struct f2fs_dbuf *d;
+	uint32_t addr;
+	int error;
+
+	if ((d = f2fs_dbuf_find(sb, dip->ino, lblk)) != NULL) {
+		memcpy(b, d->data, F2FS_BLKSIZE);
+		return (0);
+	}
+	if ((error = f2fs_bmap(sb, dip, lblk, &addr)) != 0)
+		return (error);
+	if (addr == F2FS_NULL_ADDR || addr == F2FS_NEW_ADDR)
+		return (ENOENT);
+	return (rd_blk(sb, addr, b));
+}
+
+int
+f2fs_dir_flush(struct f2fs_sb *sb, uint32_t ino)
+{
+	struct f2fs_dbuf **pp, *d;
+	struct f2fs_inode *ip;
+	uint32_t h;
+	int error;
+
+	for (h = 0; h < F2FS_DB_HASH; h++) {
+		pp = &sb->db[h];
+		while ((d = *pp) != NULL) {
+			if (ino != 0 && d->ino != ino) {
+				pp = &d->next;
+				continue;
+			}
+			ip = sb->ip_find != NULL ? sb->ip_find(sb->ctx, d->ino) :
+			    NULL;
+			if (ip == NULL)
+				return (EIO);
+			error = data_alloc_write(sb, ip, d->lblk, d->data);
+			if (error == 0)
+				error = f2fs_inode_flush(sb, ip);
+			if (error != 0)
+				return (error);
+			*pp = d->next;
+			sb->ndb--;
+			F2FS_FREE(d);
+		}
+	}
+	return (0);
+}
+
+static void
+dir_forget(struct f2fs_sb *sb, uint32_t ino)
+{
+	struct f2fs_dbuf **pp, *d;
+	uint32_t h;
+
+	if (sb->ndb == 0)
+		return;
+	for (h = 0; h < F2FS_DB_HASH; h++) {
+		pp = &sb->db[h];
+		while ((d = *pp) != NULL) {
+			if (d->ino == ino) {
+				*pp = d->next;
+				sb->ndb--;
+				F2FS_FREE(d);
+			} else {
+				pp = &d->next;
+			}
+		}
+	}
+}
+
+static int
+dir_store(struct f2fs_sb *sb, struct f2fs_inode *dip, uint64_t lblk,
+    const uint8_t *b)
+{
+	struct f2fs_dbuf *d;
+	uint32_t addr, h;
+	int error;
+
+	if ((d = f2fs_dbuf_find(sb, dip->ino, lblk)) != NULL) {
+		memcpy(d->data, b, F2FS_BLKSIZE);
+		return (0);
+	}
+	if ((error = f2fs_bmap(sb, dip, lblk, &addr)) != 0)
+		return (error);
+	if (addr == F2FS_NULL_ADDR || addr == F2FS_NEW_ADDR)
+		return (data_alloc_write(sb, dip, lblk, b));
+	if (sb->ndb >= F2FS_NDB && (error = f2fs_dir_flush(sb, 0)) != 0)
+		return (error);
+	d = F2FS_ALLOC(sizeof(*d));
+	d->ino = dip->ino;
+	d->lblk = lblk;
+	memcpy(d->data, b, F2FS_BLKSIZE);
+	h = (dip->ino ^ lblk) % F2FS_DB_HASH;
+	d->next = sb->db[h];
+	sb->db[h] = d;
+	sb->ndb++;
+	sb->dirty = 1;
+	return (0);
+}
+
 static int
 inline_dent_convert(struct f2fs_sb *sb, struct f2fs_inode *ip)
 {
@@ -1236,7 +1340,7 @@ f2fs_dir_add(struct f2fs_sb *sb, struct f2fs_inode *dip, const uint8_t *name,
 	struct dgeom g;
 	uint8_t *b;
 	uint64_t bidx;
-	uint32_t hash, need, at, level, i, addr, depth;
+	uint32_t hash, need, at, level, i, depth;
 	int error = 0;
 
 	hash = f2fs_dentry_hash(name, len);
@@ -1256,18 +1360,19 @@ f2fs_dir_add(struct f2fs_sb *sb, struct f2fs_inode *dip, const uint8_t *name,
 		bidx = dir_bidx(level, dip->dir_level,
 		    hash % dir_buckets(level, dip->dir_level));
 		for (i = 0; i < bucket_blocks(level); i++, bidx++) {
-			if ((error = f2fs_bmap(sb, dip, bidx, &addr)) != 0)
-				goto out;
-			if (bidx << F2FS_BLKBITS >= dip->size ||
-			    addr == F2FS_NULL_ADDR || addr == F2FS_NEW_ADDR)
+			if (bidx << F2FS_BLKBITS >= dip->size) {
 				memset(b, 0, F2FS_BLKSIZE);
-			else if ((error = rd_blk(sb, addr, b)) != 0)
-				goto out;
+			} else if ((error = dir_load(sb, dip, bidx, b)) != 0) {
+				if (error != ENOENT)
+					goto out;
+				error = 0;
+				memset(b, 0, F2FS_BLKSIZE);
+			}
 			blk_geom(b, &g);
 			if (!room_find(&g, need, &at))
 				continue;
 			dent_put(&g, at, name, len, hash, ino, nfile_type(mode));
-			if ((error = data_alloc_write(sb, dip, bidx, b)) != 0)
+			if ((error = dir_store(sb, dip, bidx, b)) != 0)
 				goto out;
 			if ((bidx + 1) << F2FS_BLKBITS > dip->size)
 				dip->size = (bidx + 1) << F2FS_BLKBITS;
@@ -1288,30 +1393,39 @@ dir_locate(struct f2fs_sb *sb, const struct f2fs_inode *dip, const uint8_t *name
     uint32_t len, uint64_t *bidx, uint32_t *slot, uint8_t *b)
 {
 	struct dgeom g;
-	uint32_t s, l, a, nblk;
 	uint64_t i;
+	uint32_t depth, hash, k, level, s, l;
 	int error;
 
-	nblk = (dip->size + F2FS_BLKSIZE - 1) >> F2FS_BLKBITS;
-	for (i = 0; i < nblk; i++) {
-		if ((error = f2fs_bmap(sb, dip, i, &a)) != 0)
-			return (error);
-		if (a == F2FS_NULL_ADDR || a == F2FS_NEW_ADDR)
-			continue;
-		if ((error = rd_blk(sb, a, b)) != 0)
-			return (error);
-		blk_geom(b, &g);
-		for (s = 0; s < g.slots; s++) {
-			if (!lsb_test(g.bm, s))
-				continue;
-			l = g16(g.d + s * DENTRY_SIZE + 8);
-			if (l == len && memcmp(g.n + s * SLOT_LEN, name, len) == 0) {
-				*bidx = i;
-				*slot = s;
-				return (0);
+	hash = f2fs_dentry_hash(name, len);
+	depth = g32(dip->raw + 72);
+	if (depth == 0)
+		depth = 1;
+	for (level = 0; level < depth && level < MAX_DIR_DEPTH; level++) {
+		i = dir_bidx(level, dip->dir_level,
+		    hash % dir_buckets(level, dip->dir_level));
+		for (k = 0; k < bucket_blocks(level); k++, i++) {
+			if (i << F2FS_BLKBITS >= dip->size)
+				break;
+			if ((error = dir_load(sb, dip, i, b)) != 0) {
+				if (error == ENOENT)
+					continue;
+				return (error);
 			}
-			if (l > SLOT_LEN)
-				s += (l + SLOT_LEN - 1) / SLOT_LEN - 1;
+			blk_geom(b, &g);
+			for (s = 0; s < g.slots; s++) {
+				if (!lsb_test(g.bm, s))
+					continue;
+				l = g16(g.d + s * DENTRY_SIZE + 8);
+				if (l == len && g32(g.d + s * DENTRY_SIZE) == hash &&
+				    memcmp(g.n + s * SLOT_LEN, name, len) == 0) {
+					*bidx = i;
+					*slot = s;
+					return (0);
+				}
+				if (l > SLOT_LEN)
+					s += (l + SLOT_LEN - 1) / SLOT_LEN - 1;
+			}
 		}
 	}
 	return (ENOENT);
@@ -1399,7 +1513,7 @@ f2fs_dir_remove(struct f2fs_sb *sb, struct f2fs_inode *dip, const uint8_t *name,
 	if ((error = dir_locate(sb, dip, name, len, &bidx, &slot, b)) == 0) {
 		blk_geom(b, &g);
 		dent_clear(&g, slot, len);
-		if ((error = data_alloc_write(sb, dip, bidx, b)) == 0)
+		if ((error = dir_store(sb, dip, bidx, b)) == 0)
 			error = f2fs_inode_flush(sb, dip);
 	}
 	F2FS_FREE(b);
@@ -1429,7 +1543,7 @@ f2fs_dir_retarget(struct f2fs_sb *sb, struct f2fs_inode *dip,
 		e = b + DENTRY_D + slot * DENTRY_SIZE;
 		p32(e + 4, ino);
 		e[10] = nfile_type(mode);
-		if ((error = data_alloc_write(sb, dip, bidx, b)) == 0)
+		if ((error = dir_store(sb, dip, bidx, b)) == 0)
 			error = f2fs_inode_flush(sb, dip);
 	}
 	F2FS_FREE(b);
@@ -1557,6 +1671,7 @@ f2fs_inode_free(struct f2fs_sb *sb, struct f2fs_inode *ip)
 {
 	int error;
 
+	dir_forget(sb, ip->ino);
 	if (ip->inl & (F2FS_INL_DATA | F2FS_INL_DENTRY)) {
 		memset(ip->raw + 360 + ip->extra_words * 4, 0, ip->addrs * 4);
 		ip->inl &= ~(F2FS_INL_DATA | F2FS_INL_DENTRY);
@@ -2243,21 +2358,19 @@ f2fs_checkpoint(struct f2fs_sb *sb)
 	uint32_t i, flags, total, cko, nor, orph_blk, p;
 	int error;
 
-	if (!sb->dirty && sb->ndirty == 0)
+	if (!sb->dirty && sb->ndirty == 0 && sb->ndb == 0)
 		return (0);
 	s = F2FS_ALLOC(F2FS_BLKSIZE);
+	if ((error = f2fs_dir_flush(sb, 0)) != 0)
+		goto out;
 	if ((error = nodes_flush(sb)) != 0)
 		goto out;
 	for (i = 0; i < F2FS_NR_CURSEG; i++)
 		if ((error = sum_flush(sb, i)) != 0)
 			goto out;
-	if ((error = sb->flush(sb->ctx)) != 0)
-		goto out;
 	if ((error = nat_flush(sb)) != 0)
 		goto out;
 	if ((error = sit_flush(sb)) != 0)
-		goto out;
-	if ((error = sb->flush(sb->ctx)) != 0)
 		goto out;
 	cp = sb->cpblk;
 	ver = sb->cp_ver + 1;

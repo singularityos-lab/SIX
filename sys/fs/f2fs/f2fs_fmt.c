@@ -347,6 +347,17 @@ f2fs_nat_lookup(struct f2fs_sb *sb, uint32_t nid, uint32_t *blk, uint32_t *ino)
 	return (0);
 }
 
+struct f2fs_dbuf *
+f2fs_dbuf_find(struct f2fs_sb *sb, uint32_t ino, uint64_t lblk)
+{
+	struct f2fs_dbuf *d;
+
+	for (d = sb->db[(ino ^ lblk) % F2FS_DB_HASH]; d != NULL; d = d->next)
+		if (d->ino == ino && d->lblk == lblk)
+			return (d);
+	return (NULL);
+}
+
 static int
 node_read(struct f2fs_sb *sb, uint32_t nid, uint8_t *d)
 {
@@ -562,6 +573,7 @@ int
 f2fs_dir_next(struct f2fs_sb *sb, const struct f2fs_inode *ip, uint64_t *pos,
     struct f2fs_dirent *de)
 {
+	struct f2fs_dbuf *db;
 	uint8_t *b;
 	uint64_t blk;
 	uint32_t slot, addr, nblk;
@@ -586,14 +598,18 @@ f2fs_dir_next(struct f2fs_sb *sb, const struct f2fs_inode *ip, uint64_t *pos,
 	slot = *pos % DENTRY_SLOTS;
 	error = ENOENT;
 	for (; blk < nblk; blk++, slot = 0) {
-		if ((error = f2fs_bmap(sb, ip, blk, &addr)) != 0)
-			break;
-		if (addr == F2FS_NULL_ADDR || addr == F2FS_NEW_ADDR) {
-			error = ENOENT;
-			continue;
+		if ((db = f2fs_dbuf_find(sb, ip->ino, blk)) != NULL) {
+			memcpy(b, db->data, F2FS_BLKSIZE);
+		} else {
+			if ((error = f2fs_bmap(sb, ip, blk, &addr)) != 0)
+				break;
+			if (addr == F2FS_NULL_ADDR || addr == F2FS_NEW_ADDR) {
+				error = ENOENT;
+				continue;
+			}
+			if ((error = rdblk(sb, addr, b)) != 0)
+				break;
 		}
-		if ((error = rdblk(sb, addr, b)) != 0)
-			break;
 		error = dentry_at(b, b + DENTRY_BITMAP + DENTRY_RESERVED,
 		    b + DENTRY_BITMAP + DENTRY_RESERVED +
 		    DENTRY_SLOTS * DENTRY_SIZE, DENTRY_SLOTS, &slot, de);

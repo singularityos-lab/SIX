@@ -1153,13 +1153,14 @@ f2fs_read(struct vop_read_args *ap)
 {
 	struct vnode *vp = ap->a_vp;
 	struct uio *uio = ap->a_uio;
-	struct f2fs_inode *ip = &VTOFN(vp)->fn_ip;
+	struct f2fs_node *fn = VTOFN(vp);
+	struct f2fs_inode *ip = &fn->fn_ip;
 	struct buf *bp;
-	daddr_t ra[F2FS_RA_MAX], lbn;
+	daddr_t ra[F2FS_RA_MAX], lbn, start, end;
 	int rs[F2FS_RA_MAX];
 	off_t left;
 	uint32_t in, n;
-	int error = 0, i, nra, seq;
+	int error = 0, nra, seq;
 
 	if (vp->v_type == VDIR)
 		return (EISDIR);
@@ -1177,15 +1178,18 @@ f2fs_read(struct vop_read_args *ap)
 		seq = ap->a_ioflag >> IO_SEQSHIFT;
 		nra = 0;
 		if (seq > 1 && (lbn & (F2FS_RA_STEP - 1)) == 0) {
-			nra = MIN(seq * 4, F2FS_RA_MAX);
-			nra = MIN(nra, (ip->size - 1) / F2FS_BLKSIZE - lbn);
-			for (i = 0; i < nra; i++) {
-				ra[i] = lbn + 1 + i;
-				rs[i] = F2FS_BLKSIZE;
+			start = MAX(lbn + 1, fn->fn_ra_end);
+			end = MIN(lbn + 1 + MIN(seq * 4, F2FS_RA_MAX),
+			    (daddr_t)((ip->size - 1) >> F2FS_BLKBITS) + 1);
+			for (; start < end; start++, nra++) {
+				ra[nra] = start;
+				rs[nra] = F2FS_BLKSIZE;
 			}
+			fn->fn_ra_end = end;
+		} else if (seq <= 1) {
+			fn->fn_ra_end = 0;
 		}
-		error = breadn(vp, lbn, F2FS_BLKSIZE, ra, rs, MAX(nra, 0), NOCRED,
-		    &bp);
+		error = breadn(vp, lbn, F2FS_BLKSIZE, ra, rs, nra, NOCRED, &bp);
 		if (error != 0)
 			break;
 		error = uiomove((char *)bp->b_data + in, n, uio);
@@ -1290,6 +1294,11 @@ f2fs_write(struct vop_write_args *ap)
 	    priv_check_cred(ap->a_cred, PRIV_VFS_RETAINSUGID))
 		ip->mode &= ~(S_ISUID | S_ISGID);
 	f2fs_inode_flush(&fm->fm_sb, ip);
+	if (error == 0 && (ap->a_ioflag & IO_SYNC)) {
+		ip->ordered = 0;
+		f2fs_inode_flush(&fm->fm_sb, ip);
+		error = f2fs_checkpoint(&fm->fm_sb);
+	}
 	sx_xunlock(&fm->fm_lock);
 	return (error);
 }
@@ -1386,42 +1395,6 @@ read_done_enc(struct bio *bio)
 	}
 	TASK_INIT(&di->di_task, 0, read_decrypt, di);
 	taskqueue_enqueue(fm->fm_tq, &di->di_task);
-}
-
-static void
-write_done(struct bio *bio)
-{
-	struct f2fs_mount *fm = bio->bio_caller1;
-	struct buf *bp = bio->bio_caller2;
-	int error = bio->bio_error;
-
-	g_destroy_bio(bio);
-	if (error != 0) {
-		mtx_lock(&fm->fm_cmtx);
-		if (fm->fm_cerror == 0)
-			fm->fm_cerror = error;
-		mtx_unlock(&fm->fm_cmtx);
-	}
-	io_finish(fm, bp, error, 1);
-}
-
-static void
-write_done_enc(struct bio *bio)
-{
-	struct f2fs_mount *fm = bio->bio_caller1;
-	struct f2fs_dio *di = bio->bio_caller2;
-	struct buf *bp = di->di_bp;
-	int error = bio->bio_error;
-
-	g_destroy_bio(bio);
-	dio_put(di);
-	if (error != 0) {
-		mtx_lock(&fm->fm_cmtx);
-		if (fm->fm_cerror == 0)
-			fm->fm_cerror = error;
-		mtx_unlock(&fm->fm_cmtx);
-	}
-	io_finish(fm, bp, error, 1);
 }
 
 /* Takes fm_cmtx; on a hit the block is counted as in flight. */
@@ -1551,7 +1524,6 @@ strategy_write(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 {
 	struct f2fs_inode *ip = &fn->fn_ip;
 	struct f2fs_dio *di = NULL;
-	struct bio *bio;
 	const void *src = bp->b_data;
 	uint64_t lbn = bp->b_lblkno;
 	uint8_t iv[AES_XTS_IV_LEN];
@@ -1578,7 +1550,6 @@ strategy_write(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 	}
 	if (error != 0)
 		goto fail;
-	bio = f2fs_bio_get(fm);
 	sx_xlock(&fm->fm_lock);
 	error = f2fs_reserve(&fm->fm_sb);
 	if (error == 0 && (ip->inl & F2FS_INL_DATA)) {
@@ -1590,7 +1561,6 @@ strategy_write(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 			if (error == 0)
 				error = f2fs_inode_flush(&fm->fm_sb, ip);
 			sx_xunlock(&fm->fm_lock);
-			g_destroy_bio(bio);
 			goto fail;
 		} else {
 			uint64_t keep = ip->size;
@@ -1603,27 +1573,11 @@ strategy_write(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 	if (error == 0)
 		error = f2fs_data_alloc(&fm->fm_sb, ip, lbn, &blk);
 	if (error == 0) {
+		f2fs_plug_add(fm, blk, src);
 		size_commit(vp, ip, lbn);
 		error = f2fs_inode_flush(&fm->fm_sb, ip);
 	}
-	if (error != 0) {
-		sx_xunlock(&fm->fm_lock);
-		g_destroy_bio(bio);
-		goto fail;
-	}
-	mtx_lock(&fm->fm_cmtx);
-	f2fs_cache_forget(fm, (uint64_t)blk << F2FS_BLKBITS);
-	fm->fm_dio++;
-	mtx_unlock(&fm->fm_cmtx);
 	sx_xunlock(&fm->fm_lock);
-	bio->bio_cmd = BIO_WRITE;
-	bio->bio_offset = (uint64_t)blk << F2FS_BLKBITS;
-	bio->bio_length = F2FS_BLKSIZE;
-	bio->bio_data = __DECONST(void *, src);
-	bio->bio_done = di != NULL ? write_done_enc : write_done;
-	bio->bio_caller2 = di != NULL ? (void *)di : (void *)bp;
-	g_io_request(bio, fm->fm_cp);
-	return;
 fail:
 	if (di != NULL)
 		dio_put(di);
@@ -2205,6 +2159,8 @@ f2fs_reclaim(struct vop_reclaim_args *ap)
 	vfs_hash_remove(vp);
 	sx_xlock(&fm->fm_lock);
 	if (fn->fn_listed) {
+		if (fm->fm_rw && vp->v_type == VDIR)
+			(void)f2fs_dir_flush(&fm->fm_sb, fn->fn_ip.ino);
 		fn->fn_ip.ordered = 0;
 		if (fn->fn_ip.mode != 0 && fm->fm_rw)
 			(void)f2fs_inode_flush(&fm->fm_sb, &fn->fn_ip);

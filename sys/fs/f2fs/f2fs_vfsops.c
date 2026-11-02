@@ -107,14 +107,104 @@ int
 f2fs_cache_copy(struct f2fs_mount *fm, uint64_t off, void *dst)
 {
 	struct f2fs_cblk *e;
+	struct f2fs_plug *pl;
+	int i;
 
 	mtx_lock(&fm->fm_cmtx);
 	while ((e = f2fs_cache_find(fm, off)) != NULL && e->cb_busy != 0)
 		msleep(e, &fm->fm_cmtx, PRIBIO, "f2fscb", 0);
-	if (e != NULL)
+	if (e != NULL) {
 		memcpy(dst, e->cb_data, F2FS_IOSIZE);
+		mtx_unlock(&fm->fm_cmtx);
+		return (1);
+	}
+	for (i = 0; i < F2FS_PLUGS; i++) {
+		pl = &fm->fm_plugs[i];
+		if (pl->pl_count != 0 && off >= pl->pl_start &&
+		    off - pl->pl_start < (uint64_t)pl->pl_count * F2FS_IOSIZE) {
+			memcpy(dst, pl->pl_data + (off - pl->pl_start),
+			    F2FS_IOSIZE);
+			mtx_unlock(&fm->fm_cmtx);
+			return (1);
+		}
+	}
 	mtx_unlock(&fm->fm_cmtx);
-	return (e != NULL);
+	return (0);
+}
+
+static void
+f2fs_plug_done(struct bio *bio)
+{
+	struct f2fs_plug *pl = bio->bio_caller2;
+	struct f2fs_mount *fm = pl->pl_fm;
+
+	mtx_lock(&fm->fm_cmtx);
+	if (bio->bio_error != 0 && fm->fm_cerror == 0)
+		fm->fm_cerror = bio->bio_error;
+	pl->pl_count = 0;
+	pl->pl_busy = 0;
+	wakeup(&fm->fm_plugs);
+	if (--fm->fm_dio == 0)
+		wakeup(&fm->fm_cwrites);
+	mtx_unlock(&fm->fm_cmtx);
+	g_destroy_bio(bio);
+}
+
+/* The caller holds fm_lock, which serialises every use of the open plug. */
+static void
+f2fs_plug_submit(struct f2fs_mount *fm)
+{
+	struct f2fs_plug *pl = fm->fm_plug;
+	struct bio *bio;
+
+	if (pl == NULL)
+		return;
+	bio = f2fs_bio_get(fm);
+	mtx_lock(&fm->fm_cmtx);
+	fm->fm_plug = NULL;
+	pl->pl_busy = 1;
+	fm->fm_dio++;
+	mtx_unlock(&fm->fm_cmtx);
+	bio->bio_cmd = BIO_WRITE;
+	bio->bio_offset = pl->pl_start;
+	bio->bio_length = (off_t)pl->pl_count * F2FS_IOSIZE;
+	bio->bio_data = pl->pl_data;
+	bio->bio_done = f2fs_plug_done;
+	bio->bio_caller2 = pl;
+	g_io_request(bio, fm->fm_cp);
+}
+
+void
+f2fs_plug_add(struct f2fs_mount *fm, uint32_t blk, const void *src)
+{
+	struct f2fs_plug *pl = fm->fm_plug;
+	uint64_t off = (uint64_t)blk << 12;
+	int i;
+
+	if (pl != NULL && (pl->pl_count >= F2FS_PLUG_BLOCKS ||
+	    pl->pl_start + (uint64_t)pl->pl_count * F2FS_IOSIZE != off)) {
+		f2fs_plug_submit(fm);
+		pl = NULL;
+	}
+	mtx_lock(&fm->fm_cmtx);
+	f2fs_cache_forget(fm, off);
+	while (pl == NULL) {
+		for (i = 0; i < F2FS_PLUGS; i++) {
+			if (!fm->fm_plugs[i].pl_busy) {
+				pl = &fm->fm_plugs[i];
+				pl->pl_start = off;
+				pl->pl_count = 0;
+				fm->fm_plug = pl;
+				break;
+			}
+		}
+		if (pl == NULL)
+			msleep(&fm->fm_plugs, &fm->fm_cmtx, PRIBIO, "f2fspl", 0);
+	}
+	memcpy(pl->pl_data + (uint64_t)pl->pl_count * F2FS_IOSIZE, src,
+	    F2FS_IOSIZE);
+	pl->pl_count++;
+	mtx_unlock(&fm->fm_cmtx);
 }
 
 void
@@ -263,6 +353,7 @@ f2fs_devdrain(void *ctx)
 {
 	struct f2fs_mount *fm = ctx;
 
+	f2fs_plug_submit(fm);
 	mtx_lock(&fm->fm_cmtx);
 	while (fm->fm_dio != 0)
 		msleep(&fm->fm_cwrites, &fm->fm_cmtx, PRIBIO, "f2fsdd", 0);
@@ -286,6 +377,7 @@ f2fs_devflush(void *ctx)
 	struct f2fs_mount *fm = ctx;
 	int error;
 
+	f2fs_plug_submit(fm);
 	mtx_lock(&fm->fm_cmtx);
 	while (fm->fm_cwrites != 0 || fm->fm_dio != 0)
 		msleep(&fm->fm_cwrites, &fm->fm_cmtx, PRIBIO, "f2fscf", 0);
@@ -327,6 +419,13 @@ f2fs_cache_init(struct f2fs_mount *fm)
 		fm->fm_dios[i].di_tmp = fm->fm_dtmp + i * F2FS_IOSIZE;
 		SLIST_INSERT_HEAD(&fm->fm_dfree, &fm->fm_dios[i], di_link);
 	}
+	fm->fm_pdata = malloc(F2FS_PLUGS * F2FS_PLUG_BLOCKS * F2FS_IOSIZE, M_F2FS,
+	    M_WAITOK);
+	for (i = 0; i < F2FS_PLUGS; i++) {
+		fm->fm_plugs[i].pl_fm = fm;
+		fm->fm_plugs[i].pl_data = fm->fm_pdata +
+		    i * F2FS_PLUG_BLOCKS * F2FS_IOSIZE;
+	}
 	fm->fm_tq = taskqueue_create("f2fs", M_WAITOK,
 	    taskqueue_thread_enqueue, &fm->fm_tq);
 	taskqueue_start_threads(&fm->fm_tq, mp_ncpus, PRIBIO, "f2fs crypt");
@@ -341,6 +440,7 @@ f2fs_cache_fini(struct f2fs_mount *fm)
 		msleep(&fm->fm_cwrites, &fm->fm_cmtx, PRIBIO, "f2fscf", 0);
 	mtx_unlock(&fm->fm_cmtx);
 	taskqueue_free(fm->fm_tq);
+	free(fm->fm_pdata, M_F2FS);
 	free(fm->fm_dtmp, M_F2FS);
 	free(fm->fm_dios, M_F2FS);
 	free(fm->fm_cdata, M_F2FS);

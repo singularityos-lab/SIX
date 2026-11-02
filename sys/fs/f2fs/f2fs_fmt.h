@@ -53,6 +53,16 @@ typedef int f2fs_write_t(void *ctx, uint64_t off, uint32_t len,
     const void *src);
 typedef int f2fs_flush_t(void *ctx);
 
+#define	F2FS_NDB	1024
+#define	F2FS_DB_HASH	256
+
+struct f2fs_dbuf {
+	struct f2fs_dbuf *next;
+	uint32_t	ino;
+	uint64_t	lblk;
+	uint8_t		data[F2FS_BLKSIZE];
+};
+
 struct f2fs_seginfo {
 	uint16_t	vblocks;
 	uint8_t		type;
@@ -152,6 +162,8 @@ struct f2fs_sb {
 	struct f2fs_inode *(*ip_find)(void *ctx, uint32_t ino);
 	void		(*ext_inval)(void *ctx, struct f2fs_inode *ip);
 	f2fs_flush_t	*drain;
+	struct f2fs_dbuf *db[F2FS_DB_HASH];
+	uint32_t	ndb;
 };
 
 #define	F2FS_NEXT	8
@@ -208,6 +220,8 @@ int	f2fs_nat_lookup(struct f2fs_sb *sb, uint32_t nid, uint32_t *blk,
 int	f2fs_inode_read(struct f2fs_sb *sb, uint32_t ino, struct f2fs_inode *ip);
 int	f2fs_bmap_run(struct f2fs_sb *sb, const struct f2fs_inode *ip, uint64_t lblk,
 	    uint32_t *addr, uint32_t *run);
+struct f2fs_dbuf *f2fs_dbuf_find(struct f2fs_sb *sb, uint32_t ino, uint64_t lblk);
+int	f2fs_dir_flush(struct f2fs_sb *sb, uint32_t ino);
 int	f2fs_data_alloc(struct f2fs_sb *sb, struct f2fs_inode *ip, uint64_t lblk,
 	    uint32_t *blk);
 int	f2fs_bmap(struct f2fs_sb *sb, const struct f2fs_inode *ip, uint64_t lblk,

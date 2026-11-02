@@ -20,9 +20,14 @@
 #include <sys/namei.h>
 #include <sys/priv.h>
 #include <sys/proc.h>
+#include <sys/smp.h>
 #include <sys/stat.h>
 #include <sys/sx.h>
+#include <sys/taskqueue.h>
 #include <sys/vnode.h>
+
+#include <vm/vm.h>
+#include <vm/vm_param.h>
 
 #include <geom/geom.h>
 #include <geom/geom_vfs.h>
@@ -86,7 +91,7 @@ f2fs_cache_drop(struct f2fs_mount *fm, struct f2fs_cblk *e)
 	TAILQ_INSERT_HEAD(&fm->fm_clru, e, cb_lru);
 }
 
-static struct bio *
+struct bio *
 f2fs_bio_get(struct f2fs_mount *fm)
 {
 	struct bio *bp;
@@ -95,6 +100,33 @@ f2fs_bio_get(struct f2fs_mount *fm)
 		pause("f2fsbi", 1);
 	bp->bio_caller1 = fm;
 	return (bp);
+}
+
+/* Data blocks skip the cache, except those the cleaner just moved through it. */
+int
+f2fs_cache_copy(struct f2fs_mount *fm, uint64_t off, void *dst)
+{
+	struct f2fs_cblk *e;
+
+	mtx_lock(&fm->fm_cmtx);
+	while ((e = f2fs_cache_find(fm, off)) != NULL && e->cb_busy != 0)
+		msleep(e, &fm->fm_cmtx, PRIBIO, "f2fscb", 0);
+	if (e != NULL)
+		memcpy(dst, e->cb_data, F2FS_IOSIZE);
+	mtx_unlock(&fm->fm_cmtx);
+	return (e != NULL);
+}
+
+void
+f2fs_cache_forget(struct f2fs_mount *fm, uint64_t off)
+{
+	struct f2fs_cblk *e;
+
+	mtx_assert(&fm->fm_cmtx, MA_OWNED);
+	while ((e = f2fs_cache_find(fm, off)) != NULL && e->cb_busy != 0)
+		msleep(e, &fm->fm_cmtx, PRIBIO, "f2fscb", 0);
+	if (e != NULL)
+		f2fs_cache_drop(fm, e);
 }
 
 static void
@@ -227,13 +259,35 @@ f2fs_devwrite(void *ctx, uint64_t off, uint32_t len, const void *src)
 }
 
 static int
+f2fs_devdrain(void *ctx)
+{
+	struct f2fs_mount *fm = ctx;
+
+	mtx_lock(&fm->fm_cmtx);
+	while (fm->fm_dio != 0)
+		msleep(&fm->fm_cwrites, &fm->fm_cmtx, PRIBIO, "f2fsdd", 0);
+	mtx_unlock(&fm->fm_cmtx);
+	return (0);
+}
+
+static void
+f2fs_ext_inval(void *ctx, struct f2fs_inode *ip)
+{
+	struct f2fs_mount *fm = ctx;
+
+	mtx_lock(&fm->fm_cmtx);
+	memset(ip->ext, 0, sizeof(ip->ext));
+	mtx_unlock(&fm->fm_cmtx);
+}
+
+static int
 f2fs_devflush(void *ctx)
 {
 	struct f2fs_mount *fm = ctx;
 	int error;
 
 	mtx_lock(&fm->fm_cmtx);
-	while (fm->fm_cwrites != 0)
+	while (fm->fm_cwrites != 0 || fm->fm_dio != 0)
 		msleep(&fm->fm_cwrites, &fm->fm_cmtx, PRIBIO, "f2fscf", 0);
 	error = fm->fm_cerror;
 	fm->fm_cerror = 0;
@@ -253,17 +307,29 @@ f2fs_cache_init(struct f2fs_mount *fm)
 	TAILQ_INIT(&fm->fm_clru);
 	for (i = 0; i < F2FS_CACHE_HASH; i++)
 		LIST_INIT(&fm->fm_chash[i]);
-	fm->fm_cblks = malloc(F2FS_CACHE_BLOCKS * sizeof(*fm->fm_cblks),
-	    M_F2FS, M_WAITOK | M_ZERO);
-	fm->fm_cdata = malloc(F2FS_CACHE_BLOCKS * F2FS_IOSIZE, M_F2FS,
+	fm->fm_ccount = MAX(F2FS_CACHE_BLOCKS, MIN(F2FS_CACHE_MAX,
+	    physmem / 64));
+	fm->fm_cblks = malloc(fm->fm_ccount * sizeof(*fm->fm_cblks), M_F2FS,
+	    M_WAITOK | M_ZERO);
+	fm->fm_cdata = malloc((size_t)fm->fm_ccount * F2FS_IOSIZE, M_F2FS,
 	    M_WAITOK);
-	fm->fm_ctmp = malloc(F2FS_BLKSIZE, M_F2FS, M_WAITOK);
-	for (i = 0; i < F2FS_CACHE_BLOCKS; i++) {
+	for (i = 0; i < fm->fm_ccount; i++) {
 		e = &fm->fm_cblks[i];
 		e->cb_off = F2FS_CACHE_NONE;
 		e->cb_data = fm->fm_cdata + i * F2FS_IOSIZE;
 		TAILQ_INSERT_TAIL(&fm->fm_clru, e, cb_lru);
 	}
+	fm->fm_dios = malloc(F2FS_DIO * sizeof(*fm->fm_dios), M_F2FS,
+	    M_WAITOK | M_ZERO);
+	fm->fm_dtmp = malloc(F2FS_DIO * F2FS_IOSIZE, M_F2FS, M_WAITOK);
+	SLIST_INIT(&fm->fm_dfree);
+	for (i = 0; i < F2FS_DIO; i++) {
+		fm->fm_dios[i].di_tmp = fm->fm_dtmp + i * F2FS_IOSIZE;
+		SLIST_INSERT_HEAD(&fm->fm_dfree, &fm->fm_dios[i], di_link);
+	}
+	fm->fm_tq = taskqueue_create("f2fs", M_WAITOK,
+	    taskqueue_thread_enqueue, &fm->fm_tq);
+	taskqueue_start_threads(&fm->fm_tq, mp_ncpus, PRIBIO, "f2fs crypt");
 }
 
 static void
@@ -271,10 +337,12 @@ f2fs_cache_fini(struct f2fs_mount *fm)
 {
 
 	mtx_lock(&fm->fm_cmtx);
-	while (fm->fm_cwrites != 0)
+	while (fm->fm_cwrites != 0 || fm->fm_dio != 0)
 		msleep(&fm->fm_cwrites, &fm->fm_cmtx, PRIBIO, "f2fscf", 0);
 	mtx_unlock(&fm->fm_cmtx);
-	free(fm->fm_ctmp, M_F2FS);
+	taskqueue_free(fm->fm_tq);
+	free(fm->fm_dtmp, M_F2FS);
+	free(fm->fm_dios, M_F2FS);
 	free(fm->fm_cdata, M_F2FS);
 	free(fm->fm_cblks, M_F2FS);
 	mtx_destroy(&fm->fm_cmtx);
@@ -338,6 +406,8 @@ f2fs_mountfs(struct vnode *devvp, struct mount *mp, int rw)
 		goto fail;
 	}
 	fm->fm_sb.ip_find = f2fs_ip_find;
+	fm->fm_sb.ext_inval = f2fs_ext_inval;
+	fm->fm_sb.drain = f2fs_devdrain;
 	mp->mnt_data = fm;
 	mp->mnt_stat.f_fsid.val[0] = dev2udev(dev);
 	mp->mnt_stat.f_fsid.val[1] = mp->mnt_vfc->vfc_typenum;

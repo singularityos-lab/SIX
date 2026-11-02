@@ -525,7 +525,7 @@ ip_refresh(struct f2fs_inode *ip)
 	p32(r + 4, ip->uid);
 	p32(r + 8, ip->gid);
 	p32(r + 12, ip->nlink);
-	p64(r + 16, ip->size);
+	p64(r + 16, ip->ordered ? ip->dsize : ip->size);
 	p64(r + 24, ip->blocks);
 	p64(r + 32, ip->atime);
 	p64(r + 40, ip->ctime);
@@ -672,8 +672,8 @@ dn_slot(struct f2fs_inode *ip, struct dnpos *dp)
 }
 
 static int
-data_alloc_write(struct f2fs_sb *sb, struct f2fs_inode *ip, uint64_t lblk,
-    const void *src)
+data_place(struct f2fs_sb *sb, struct f2fs_inode *ip, uint64_t lblk,
+    const void *src, uint32_t *out)
 {
 	struct dnpos dp;
 	uint8_t *slot;
@@ -691,7 +691,7 @@ data_alloc_write(struct f2fs_sb *sb, struct f2fs_inode *ip, uint64_t lblk,
 	    &blk, nid, nat_ver(sb, nid), ofs);
 	if (error != 0)
 		return (error);
-	if ((error = wr_blk(sb, blk, src)) != 0)
+	if (src != NULL && (error = wr_blk(sb, blk, src)) != 0)
 		return (error);
 	if (old == F2FS_NULL_ADDR || old == F2FS_NEW_ADDR) {
 		if (sb->valid_blocks + 1 > sb->user_blocks) {
@@ -702,9 +702,28 @@ data_alloc_write(struct f2fs_sb *sb, struct f2fs_inode *ip, uint64_t lblk,
 		sb->valid_blocks++;
 	} else {
 		blk_invalidate(sb, old);
+		if (sb->ext_inval != NULL)
+			sb->ext_inval(sb->ctx, ip);
 	}
 	p32(slot, blk);
+	if (out != NULL)
+		*out = blk;
 	return (0);
+}
+
+static int
+data_alloc_write(struct f2fs_sb *sb, struct f2fs_inode *ip, uint64_t lblk,
+    const void *src)
+{
+	return (data_place(sb, ip, lblk, src, NULL));
+}
+
+/* Maps a block for a caller that writes the contents itself. */
+int
+f2fs_data_alloc(struct f2fs_sb *sb, struct f2fs_inode *ip, uint64_t lblk,
+    uint32_t *blk)
+{
+	return (data_place(sb, ip, lblk, NULL, blk));
 }
 
 int
@@ -895,6 +914,10 @@ trunc_common(struct f2fs_sb *sb, struct f2fs_inode *ip, uint64_t size, int zero)
 	uint32_t in;
 	int i, error, gone;
 
+	if (ip->ordered && size < ip->dsize)
+		ip->dsize = size;
+	if (sb->ext_inval != NULL)
+		sb->ext_inval(sb->ctx, ip);
 	if (ip->inl & F2FS_INL_DATA) {
 		uint32_t max = (ip->addrs - 1) * 4;
 		uint8_t *r = ip->raw + 360 + (ip->extra_words + 1) * 4;
@@ -915,6 +938,8 @@ trunc_common(struct f2fs_sb *sb, struct f2fs_inode *ip, uint64_t size, int zero)
 			return (error);
 		if (a != F2FS_NULL_ADDR && a != F2FS_NEW_ADDR) {
 			z = F2FS_ALLOC(F2FS_BLKSIZE);
+			if (sb->drain != NULL)
+				(void)sb->drain(sb->ctx);
 			if ((error = rd_blk(sb, a, z)) == 0) {
 				memset(z + in, 0, F2FS_BLKSIZE - in);
 				error = data_alloc_write(sb, ip,
@@ -1989,8 +2014,11 @@ ext_drop(struct f2fs_sb *sb, uint32_t ino)
 	int error;
 
 	ip = sb->ip_find != NULL ? sb->ip_find(sb->ctx, ino) : NULL;
-	if (ip != NULL)
+	if (ip != NULL) {
+		if (sb->ext_inval != NULL)
+			sb->ext_inval(sb->ctx, ip);
 		return (f2fs_inode_flush(sb, ip));
+	}
 	if ((error = nbuf_get(sb, ino, LOG_COLD_NODE, &n)) != 0)
 		return (error);
 	memset(n->data + F2FS_I_EXT, 0, F2FS_I_EXT_SIZE);
@@ -2055,8 +2083,11 @@ gc_move_data(struct f2fs_sb *sb, uint32_t oldblk, const uint8_t *e, int log)
 		return (error);
 	p32(slot, blk);
 	blk_invalidate(sb, oldblk);
-	if (oip != NULL)
+	if (oip != NULL) {
+		if (sb->ext_inval != NULL)
+			sb->ext_inval(sb->ctx, oip);
 		return (f2fs_inode_flush(sb, oip));
+	}
 	return (ext_drop(sb, ni));
 }
 
@@ -2070,6 +2101,8 @@ gc_segment(struct f2fs_sb *sb, uint32_t segno)
 	int error = 0, isnode;
 
 	sum = F2FS_ALLOC(F2FS_BLKSIZE);
+	if (sb->drain != NULL)
+		(void)sb->drain(sb->ctx);
 	if ((error = rd_blk(sb, (uint64_t)sb->ssa_blkaddr + segno, sum)) != 0)
 		goto out;
 	isnode = sum[SUM_FOOTER_OFF] & 1;

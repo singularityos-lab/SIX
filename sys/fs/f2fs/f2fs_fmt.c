@@ -378,6 +378,10 @@ f2fs_inode_read(struct f2fs_sb *sb, uint32_t ino, struct f2fs_inode *ip)
 
 	if ((error = node_read(sb, ino, r)) != 0)
 		return (error);
+	ip->ordered = 0;
+	ip->dsize = 0;
+	ip->ext_next = 0;
+	memset(ip->ext, 0, sizeof(ip->ext));
 	if (le32(r + NODE_FOOTER_NID + 4) != ino)
 		return (EIO);
 	ip->ino = ino;
@@ -420,6 +424,16 @@ int
 f2fs_bmap(struct f2fs_sb *sb, const struct f2fs_inode *ip, uint64_t lblk,
     uint32_t *addr)
 {
+	uint32_t run;
+
+	return (f2fs_bmap_run(sb, ip, lblk, addr, &run));
+}
+
+/* Also reports how many following blocks are contiguous on disk. */
+int
+f2fs_bmap_run(struct f2fs_sb *sb, const struct f2fs_inode *ip, uint64_t lblk,
+    uint32_t *addr, uint32_t *run)
+{
 	const uint8_t *in = ip->raw;
 	const uint8_t *iaddr = in + 360 + ip->extra_words * 4;
 	uint8_t *n;
@@ -428,8 +442,13 @@ f2fs_bmap(struct f2fs_sb *sb, const struct f2fs_inode *ip, uint64_t lblk,
 	int lev, i, error = 0;
 
 	*addr = F2FS_NULL_ADDR;
+	*run = 1;
 	if (lblk < ip->addrs) {
 		*addr = le32(iaddr + lblk * 4);
+		if (*addr != F2FS_NULL_ADDR && *addr != F2FS_NEW_ADDR)
+			while (lblk + *run < ip->addrs &&
+			    le32(iaddr + (lblk + *run) * 4) == *addr + *run)
+				(*run)++;
 		return (0);
 	}
 	b = lblk - ip->addrs;
@@ -467,6 +486,10 @@ f2fs_bmap(struct f2fs_sb *sb, const struct f2fs_inode *ip, uint64_t lblk,
 			goto out;
 	}
 	*addr = nid;
+	if (nid != F2FS_NULL_ADDR && nid != F2FS_NEW_ADDR)
+		while (idx[lev] + *run < F2FS_ADDRS_PER_BLK &&
+		    le32(n + (idx[lev] + *run) * 4) == nid + *run)
+			(*run)++;
 out:
 	F2FS_FREE(n);
 	return (error == ENOENT ? 0 : error);

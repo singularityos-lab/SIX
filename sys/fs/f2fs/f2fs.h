@@ -10,6 +10,7 @@
 #include <sys/lock.h>
 #include <sys/mutex.h>
 #include <sys/queue.h>
+#include <sys/taskqueue.h>
 #include <opencrypto/cryptodev.h>
 
 #include <fs/f2fs/f2fs_fmt.h>
@@ -18,8 +19,12 @@
 MALLOC_DECLARE(M_F2FS);
 
 #define	F2FS_INO_HASH	256
-#define	F2FS_CACHE_HASH	1024
+#define	F2FS_CACHE_HASH	8192
 #define	F2FS_CACHE_BLOCKS 8192
+#define	F2FS_CACHE_MAX	65536
+#define	F2FS_DIO	256
+#define	F2FS_RA_MAX	64
+#define	F2FS_RA_STEP	16
 #define	F2FS_CACHE_WRITES 1024
 
 struct f2fs_cblk {
@@ -29,6 +34,18 @@ struct f2fs_cblk {
 	uint8_t		*cb_data;
 	int		cb_busy;
 	int		cb_error;
+};
+
+struct f2fs_node;
+struct f2fs_mount;
+
+struct f2fs_dio {
+	struct task	di_task;
+	SLIST_ENTRY(f2fs_dio) di_link;
+	struct f2fs_mount *di_fm;
+	struct f2fs_node *di_fn;
+	struct buf	*di_bp;
+	uint8_t		*di_tmp;
 };
 
 struct f2fs_mkey {
@@ -54,7 +71,12 @@ struct f2fs_mount {
 	struct mtx	fm_cmtx;
 	struct f2fs_cblk *fm_cblks;
 	uint8_t		*fm_cdata;
-	uint8_t		*fm_ctmp;
+	u_int		fm_ccount;
+	struct f2fs_dio	*fm_dios;
+	uint8_t		*fm_dtmp;
+	SLIST_HEAD(, f2fs_dio) fm_dfree;
+	struct taskqueue *fm_tq;
+	u_int		fm_dio;
 	TAILQ_HEAD(, f2fs_cblk) fm_clru;
 	u_int		fm_delwri;
 	LIST_HEAD(, f2fs_cblk) fm_chash[F2FS_CACHE_HASH];
@@ -90,5 +112,8 @@ int	f2fs_node_attach(struct mount *mp, struct f2fs_node *fn, int flags,
 	    struct vnode **vpp);
 void	f2fs_ctx_load(struct f2fs_mount *fm, struct f2fs_node *fn);
 struct f2fs_mkey *f2fs_key_find(struct f2fs_mount *fm, const uint8_t *id);
+struct bio *f2fs_bio_get(struct f2fs_mount *fm);
+int	f2fs_cache_copy(struct f2fs_mount *fm, uint64_t off, void *dst);
+void	f2fs_cache_forget(struct f2fs_mount *fm, uint64_t off);
 
 #endif

@@ -150,6 +150,16 @@ struct f2fs_sb {
 	uint32_t	gc_segs;
 	uint32_t	rsvd_segs;
 	struct f2fs_inode *(*ip_find)(void *ctx, uint32_t ino);
+	void		(*ext_inval)(void *ctx, struct f2fs_inode *ip);
+	f2fs_flush_t	*drain;
+};
+
+#define	F2FS_NEXT	8
+
+struct f2fs_ext {
+	uint64_t	lbn;
+	uint32_t	addr;
+	uint32_t	len;
 };
 
 struct f2fs_inode {
@@ -176,6 +186,10 @@ struct f2fs_inode {
 	uint32_t	xattr_words;
 	uint32_t	addrs;
 	uint32_t	dir_level;
+	uint64_t	dsize;
+	int		ordered;
+	uint32_t	ext_next;
+	struct f2fs_ext	ext[F2FS_NEXT];
 	uint8_t		raw[F2FS_BLKSIZE];
 };
 
@@ -192,6 +206,10 @@ void	f2fs_unmount(struct f2fs_sb *sb);
 int	f2fs_nat_lookup(struct f2fs_sb *sb, uint32_t nid, uint32_t *blk,
 	    uint32_t *ino);
 int	f2fs_inode_read(struct f2fs_sb *sb, uint32_t ino, struct f2fs_inode *ip);
+int	f2fs_bmap_run(struct f2fs_sb *sb, const struct f2fs_inode *ip, uint64_t lblk,
+	    uint32_t *addr, uint32_t *run);
+int	f2fs_data_alloc(struct f2fs_sb *sb, struct f2fs_inode *ip, uint64_t lblk,
+	    uint32_t *blk);
 int	f2fs_bmap(struct f2fs_sb *sb, const struct f2fs_inode *ip, uint64_t lblk,
 	    uint32_t *addr);
 int	f2fs_file_read(struct f2fs_sb *sb, const struct f2fs_inode *ip,

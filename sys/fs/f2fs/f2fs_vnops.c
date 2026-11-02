@@ -42,6 +42,8 @@
 #include <vm/vm_object.h>
 #include <vm/vnode_pager.h>
 
+#include <geom/geom.h>
+
 #include <opencrypto/xform_enc.h>
 
 #include <fs/f2fs/f2fs.h>
@@ -1153,9 +1155,11 @@ f2fs_read(struct vop_read_args *ap)
 	struct uio *uio = ap->a_uio;
 	struct f2fs_inode *ip = &VTOFN(vp)->fn_ip;
 	struct buf *bp;
+	daddr_t ra[F2FS_RA_MAX], lbn;
+	int rs[F2FS_RA_MAX];
 	off_t left;
 	uint32_t in, n;
-	int error = 0;
+	int error = 0, i, nra, seq;
 
 	if (vp->v_type == VDIR)
 		return (EISDIR);
@@ -1169,8 +1173,19 @@ f2fs_read(struct vop_read_args *ap)
 			break;
 		in = uio->uio_offset & (F2FS_BLKSIZE - 1);
 		n = MIN(F2FS_BLKSIZE - in, MIN(uio->uio_resid, left));
-		error = bread(vp, uio->uio_offset >> F2FS_BLKBITS, F2FS_BLKSIZE,
-		    NOCRED, &bp);
+		lbn = uio->uio_offset >> F2FS_BLKBITS;
+		seq = ap->a_ioflag >> IO_SEQSHIFT;
+		nra = 0;
+		if (seq > 1 && (lbn & (F2FS_RA_STEP - 1)) == 0) {
+			nra = MIN(seq * 4, F2FS_RA_MAX);
+			nra = MIN(nra, (ip->size - 1) / F2FS_BLKSIZE - lbn);
+			for (i = 0; i < nra; i++) {
+				ra[i] = lbn + 1 + i;
+				rs[i] = F2FS_BLKSIZE;
+			}
+		}
+		error = breadn(vp, lbn, F2FS_BLKSIZE, ra, rs, MAX(nra, 0), NOCRED,
+		    &bp);
 		if (error != 0)
 			break;
 		error = uiomove((char *)bp->b_data + in, n, uio);
@@ -1243,8 +1258,13 @@ f2fs_write(struct vop_write_args *ap)
 			break;
 		}
 		sx_xlock(&fm->fm_lock);
-		if ((uint64_t)uio->uio_offset > ip->size)
+		if ((uint64_t)uio->uio_offset > ip->size) {
+			if (!ip->ordered) {
+				ip->dsize = ip->size;
+				ip->ordered = 1;
+			}
 			ip->size = uio->uio_offset;
+		}
 		sx_xunlock(&fm->fm_lock);
 		if ((bp->b_flags & B_DELWRI) == 0 && bp->b_fsprivate1 == NULL) {
 			bp->b_fsprivate1 = fm;
@@ -1253,7 +1273,8 @@ f2fs_write(struct vop_write_args *ap)
 		if (ap->a_ioflag & IO_SYNC)
 			error = bwrite(bp);
 		else if (buf_dirty_count_severe() ||
-		    (ap->a_ioflag & IO_ASYNC))
+		    (ap->a_ioflag & IO_ASYNC) ||
+		    (full && (ap->a_ioflag >> IO_SEQSHIFT) > 1))
 			bawrite(bp);
 		else
 			bdwrite(bp);
@@ -1273,95 +1294,36 @@ f2fs_write(struct vop_write_args *ap)
 	return (error);
 }
 
-static int
-f2fs_strategy(struct vop_strategy_args *ap)
+static struct f2fs_dio *
+dio_get(struct f2fs_mount *fm, struct f2fs_node *fn, struct buf *bp)
 {
-	struct buf *bp = ap->a_bp;
-	struct vnode *vp = ap->a_vp;
-	struct f2fs_mount *fm = FM_OF(vp);
-	struct f2fs_node *fn = VTOFN(vp);
-	struct f2fs_inode *ip = &fn->fn_ip;
-	uint64_t lbn = bp->b_lblkno;
-	uint32_t addr, max;
-	uint8_t iv[AES_XTS_IV_LEN], *tmp = NULL;
-	int error;
+	struct f2fs_dio *di;
 
-	if (bp->b_bcount != F2FS_BLKSIZE) {
-		bp->b_error = EIO;
-		bp->b_ioflags |= BIO_ERROR;
-		bufdone(bp);
-		return (0);
-	}
-	le64enc(iv, lbn);
-	if (bp->b_iocmd == BIO_READ) {
-		sx_xlock(&fm->fm_lock);
-		f2fs_ctx_load(fm, fn);
-		if (ip->inl & F2FS_INL_DATA) {
-			memset(bp->b_data, 0, F2FS_BLKSIZE);
-			max = (ip->addrs - 1) * 4;
-			error = 0;
-			if (lbn == 0)
-				error = f2fs_file_read(&fm->fm_sb, ip, 0,
-				    MIN(max, (uint32_t)ip->size), bp->b_data);
-		} else {
-			error = f2fs_bmap(&fm->fm_sb, ip, lbn, &addr);
-			if (error == 0 && (addr == F2FS_NULL_ADDR ||
-			    addr == F2FS_NEW_ADDR)) {
-				memset(bp->b_data, 0, F2FS_BLKSIZE);
-			} else if (error == 0) {
-				error = fm->fm_sb.read(fm->fm_sb.ctx,
-				    (uint64_t)addr << F2FS_BLKBITS, F2FS_BLKSIZE,
-				    bp->b_data);
-				if (error == 0 && fn->fn_enc) {
-					error = content_key(fm, fn);
-					if (error == 0)
-						error = crypt_run(fn->fn_sid, iv,
-						    sizeof(iv), bp->b_data,
-						    bp->b_data, F2FS_BLKSIZE, 0);
-				}
-			}
-		}
-		sx_xunlock(&fm->fm_lock);
-	} else {
-		const void *src = bp->b_data;
+	mtx_lock(&fm->fm_cmtx);
+	while ((di = SLIST_FIRST(&fm->fm_dfree)) == NULL)
+		msleep(&fm->fm_dfree, &fm->fm_cmtx, PRIBIO, "f2fsdi", 0);
+	SLIST_REMOVE_HEAD(&fm->fm_dfree, di_link);
+	mtx_unlock(&fm->fm_cmtx);
+	di->di_fm = fm;
+	di->di_fn = fn;
+	di->di_bp = bp;
+	return (di);
+}
 
-		if (bp->b_fsprivate1 != NULL) {
-			bp->b_fsprivate1 = NULL;
-			atomic_subtract_int(&fm->fm_delwri, 1);
-		}
-		sx_xlock(&fm->fm_lock);
-		f2fs_ctx_load(fm, fn);
-		error = 0;
-		if (fn->fn_enc) {
-			tmp = fm->fm_ctmp;
-			error = content_key(fm, fn);
-			if (error == 0)
-				error = crypt_run(fn->fn_sid, iv, sizeof(iv), src,
-				    tmp, F2FS_BLKSIZE, 1);
-			src = tmp;
-		}
-		if (error == 0)
-			error = f2fs_reserve(&fm->fm_sb);
-		if (error == 0 && (ip->inl & F2FS_INL_DATA)) {
-			max = (ip->addrs - 1) * 4;
-			if (lbn == 0 && ip->size <= max) {
-				error = f2fs_file_write(&fm->fm_sb, ip, 0,
-				    (uint32_t)ip->size, src);
-				src = NULL;
-			} else {
-				uint64_t keep = ip->size;
+static void
+dio_put(struct f2fs_dio *di)
+{
+	struct f2fs_mount *fm = di->di_fm;
 
-				ip->size = MIN(keep, max);
-				error = f2fs_inline_convert(&fm->fm_sb, ip);
-				ip->size = keep;
-			}
-		}
-		if (error == 0 && src != NULL)
-			error = f2fs_data_write(&fm->fm_sb, ip, lbn, src);
-		if (error == 0)
-			error = f2fs_inode_flush(&fm->fm_sb, ip);
-		sx_xunlock(&fm->fm_lock);
-	}
+	mtx_lock(&fm->fm_cmtx);
+	SLIST_INSERT_HEAD(&fm->fm_dfree, di, di_link);
+	wakeup(&fm->fm_dfree);
+	mtx_unlock(&fm->fm_cmtx);
+}
+
+static void
+io_finish(struct f2fs_mount *fm, struct buf *bp, int error, int counted)
+{
 	if (error != 0) {
 		bp->b_error = error;
 		bp->b_ioflags |= BIO_ERROR;
@@ -1372,6 +1334,320 @@ f2fs_strategy(struct vop_strategy_args *ap)
 		bp->b_resid = 0;
 	}
 	bufdone(bp);
+	if (counted) {
+		mtx_lock(&fm->fm_cmtx);
+		if (--fm->fm_dio == 0)
+			wakeup(&fm->fm_cwrites);
+		mtx_unlock(&fm->fm_cmtx);
+	}
+}
+
+static void
+read_decrypt(void *arg, int pending __unused)
+{
+	struct f2fs_dio *di = arg;
+	struct buf *bp = di->di_bp;
+	struct f2fs_mount *fm = di->di_fm;
+	uint8_t iv[AES_XTS_IV_LEN];
+	int error;
+
+	le64enc(iv, bp->b_lblkno);
+	error = crypt_run(di->di_fn->fn_sid, iv, sizeof(iv), bp->b_data,
+	    bp->b_data, F2FS_BLKSIZE, 0);
+	dio_put(di);
+	io_finish(fm, bp, error, 1);
+}
+
+static void
+read_done(struct bio *bio)
+{
+	struct f2fs_mount *fm = bio->bio_caller1;
+	struct buf *bp = bio->bio_caller2;
+	int error = bio->bio_error;
+
+	g_destroy_bio(bio);
+	io_finish(fm, bp, error, 1);
+}
+
+static void
+read_done_enc(struct bio *bio)
+{
+	struct f2fs_dio *di = bio->bio_caller2;
+	struct f2fs_mount *fm = bio->bio_caller1;
+	int error = bio->bio_error;
+
+	g_destroy_bio(bio);
+	if (error != 0) {
+		struct buf *bp = di->di_bp;
+
+		dio_put(di);
+		io_finish(fm, bp, error, 1);
+		return;
+	}
+	TASK_INIT(&di->di_task, 0, read_decrypt, di);
+	taskqueue_enqueue(fm->fm_tq, &di->di_task);
+}
+
+static void
+write_done(struct bio *bio)
+{
+	struct f2fs_mount *fm = bio->bio_caller1;
+	struct buf *bp = bio->bio_caller2;
+	int error = bio->bio_error;
+
+	g_destroy_bio(bio);
+	if (error != 0) {
+		mtx_lock(&fm->fm_cmtx);
+		if (fm->fm_cerror == 0)
+			fm->fm_cerror = error;
+		mtx_unlock(&fm->fm_cmtx);
+	}
+	io_finish(fm, bp, error, 1);
+}
+
+static void
+write_done_enc(struct bio *bio)
+{
+	struct f2fs_mount *fm = bio->bio_caller1;
+	struct f2fs_dio *di = bio->bio_caller2;
+	struct buf *bp = di->di_bp;
+	int error = bio->bio_error;
+
+	g_destroy_bio(bio);
+	dio_put(di);
+	if (error != 0) {
+		mtx_lock(&fm->fm_cmtx);
+		if (fm->fm_cerror == 0)
+			fm->fm_cerror = error;
+		mtx_unlock(&fm->fm_cmtx);
+	}
+	io_finish(fm, bp, error, 1);
+}
+
+/* Takes fm_cmtx; on a hit the block is counted as in flight. */
+static int
+ext_hit(struct f2fs_mount *fm, struct f2fs_inode *ip, uint64_t lbn,
+    uint32_t *addr)
+{
+	struct f2fs_ext *e;
+	int i;
+
+	mtx_lock(&fm->fm_cmtx);
+	for (i = 0; i < F2FS_NEXT; i++) {
+		e = &ip->ext[i];
+		if (e->len != 0 && lbn >= e->lbn && lbn - e->lbn < e->len) {
+			*addr = e->addr + (uint32_t)(lbn - e->lbn);
+			fm->fm_dio++;
+			mtx_unlock(&fm->fm_cmtx);
+			return (1);
+		}
+	}
+	mtx_unlock(&fm->fm_cmtx);
+	return (0);
+}
+
+/* The caller holds fm_lock, so the mapping cannot change under the insert. */
+static void
+ext_add(struct f2fs_mount *fm, struct f2fs_inode *ip, uint64_t lbn,
+    uint32_t addr, uint32_t run)
+{
+	struct f2fs_ext *e;
+
+	mtx_lock(&fm->fm_cmtx);
+	e = &ip->ext[ip->ext_next++ % F2FS_NEXT];
+	e->lbn = lbn;
+	e->addr = addr;
+	e->len = run;
+	fm->fm_dio++;
+	mtx_unlock(&fm->fm_cmtx);
+}
+
+static void
+size_commit(struct vnode *vp, struct f2fs_inode *ip, uint64_t lbn)
+{
+	uint64_t end = (lbn + 1) << F2FS_BLKBITS;
+
+	if (!ip->ordered)
+		return;
+	if ((lbn << F2FS_BLKBITS) <= ip->dsize && end > ip->dsize)
+		ip->dsize = MIN(end, ip->size);
+	if (ip->dsize >= ip->size || vp->v_bufobj.bo_dirty.bv_cnt == 0)
+		ip->ordered = 0;
+}
+
+static void
+strategy_read(struct f2fs_mount *fm, struct f2fs_node *fn, struct buf *bp)
+{
+	struct f2fs_inode *ip = &fn->fn_ip;
+	struct f2fs_dio *di = NULL;
+	struct bio *bio;
+	uint64_t lbn = bp->b_lblkno;
+	uint32_t addr, max, run;
+	int error = 0, excl, hit;
+
+	bio = f2fs_bio_get(fm);
+	hit = ext_hit(fm, ip, lbn, &addr);
+	if (!hit) {
+		excl = !fn->fn_ctx_loaded || (fn->fn_enc && !fn->fn_ckey);
+		if (excl) {
+			sx_xlock(&fm->fm_lock);
+			f2fs_ctx_load(fm, fn);
+		} else {
+			sx_slock(&fm->fm_lock);
+		}
+		if (ip->inl & F2FS_INL_DATA) {
+			memset(bp->b_data, 0, F2FS_BLKSIZE);
+			max = (ip->addrs - 1) * 4;
+			if (lbn == 0)
+				error = f2fs_file_read(&fm->fm_sb, ip, 0,
+				    MIN(max, (uint32_t)ip->size), bp->b_data);
+		} else {
+			error = f2fs_bmap_run(&fm->fm_sb, ip, lbn, &addr, &run);
+			if (error == 0 && (addr == F2FS_NULL_ADDR ||
+			    addr == F2FS_NEW_ADDR)) {
+				memset(bp->b_data, 0, F2FS_BLKSIZE);
+			} else if (error == 0 && fn->fn_enc &&
+			    (error = content_key(fm, fn)) == 0) {
+				hit = 1;
+			} else if (error == 0) {
+				hit = 1;
+			}
+			if (hit)
+				ext_add(fm, ip, lbn, addr, run);
+		}
+		if (excl)
+			sx_xunlock(&fm->fm_lock);
+		else
+			sx_sunlock(&fm->fm_lock);
+		if (!hit) {
+			g_destroy_bio(bio);
+			io_finish(fm, bp, error, 0);
+			return;
+		}
+	}
+	if (fn->fn_enc)
+		di = dio_get(fm, fn, bp);
+	if (f2fs_cache_copy(fm, (uint64_t)addr << F2FS_BLKBITS, bp->b_data)) {
+		g_destroy_bio(bio);
+		if (di != NULL) {
+			read_decrypt(di, 0);
+			return;
+		}
+		io_finish(fm, bp, 0, 1);
+		return;
+	}
+	bio->bio_cmd = BIO_READ;
+	bio->bio_offset = (uint64_t)addr << F2FS_BLKBITS;
+	bio->bio_length = F2FS_BLKSIZE;
+	bio->bio_data = bp->b_data;
+	bio->bio_done = di != NULL ? read_done_enc : read_done;
+	bio->bio_caller2 = di != NULL ? (void *)di : (void *)bp;
+	g_io_request(bio, fm->fm_cp);
+}
+
+static void
+strategy_write(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
+    struct buf *bp)
+{
+	struct f2fs_inode *ip = &fn->fn_ip;
+	struct f2fs_dio *di = NULL;
+	struct bio *bio;
+	const void *src = bp->b_data;
+	uint64_t lbn = bp->b_lblkno;
+	uint8_t iv[AES_XTS_IV_LEN];
+	uint32_t blk, max;
+	int error = 0;
+
+	if (bp->b_fsprivate1 != NULL) {
+		bp->b_fsprivate1 = NULL;
+		atomic_subtract_int(&fm->fm_delwri, 1);
+	}
+	if (!fn->fn_ctx_loaded || (fn->fn_enc && !fn->fn_ckey)) {
+		sx_xlock(&fm->fm_lock);
+		f2fs_ctx_load(fm, fn);
+		if (fn->fn_enc)
+			error = content_key(fm, fn);
+		sx_xunlock(&fm->fm_lock);
+	}
+	if (error == 0 && fn->fn_enc) {
+		di = dio_get(fm, fn, bp);
+		le64enc(iv, lbn);
+		error = crypt_run(fn->fn_sid, iv, sizeof(iv), src, di->di_tmp,
+		    F2FS_BLKSIZE, 1);
+		src = di->di_tmp;
+	}
+	if (error != 0)
+		goto fail;
+	bio = f2fs_bio_get(fm);
+	sx_xlock(&fm->fm_lock);
+	error = f2fs_reserve(&fm->fm_sb);
+	if (error == 0 && (ip->inl & F2FS_INL_DATA)) {
+		max = (ip->addrs - 1) * 4;
+		if (lbn == 0 && ip->size <= max) {
+			error = f2fs_file_write(&fm->fm_sb, ip, 0,
+			    (uint32_t)ip->size, src);
+			size_commit(vp, ip, lbn);
+			if (error == 0)
+				error = f2fs_inode_flush(&fm->fm_sb, ip);
+			sx_xunlock(&fm->fm_lock);
+			g_destroy_bio(bio);
+			goto fail;
+		} else {
+			uint64_t keep = ip->size;
+
+			ip->size = MIN(keep, max);
+			error = f2fs_inline_convert(&fm->fm_sb, ip);
+			ip->size = keep;
+		}
+	}
+	if (error == 0)
+		error = f2fs_data_alloc(&fm->fm_sb, ip, lbn, &blk);
+	if (error == 0) {
+		size_commit(vp, ip, lbn);
+		error = f2fs_inode_flush(&fm->fm_sb, ip);
+	}
+	if (error != 0) {
+		sx_xunlock(&fm->fm_lock);
+		g_destroy_bio(bio);
+		goto fail;
+	}
+	mtx_lock(&fm->fm_cmtx);
+	f2fs_cache_forget(fm, (uint64_t)blk << F2FS_BLKBITS);
+	fm->fm_dio++;
+	mtx_unlock(&fm->fm_cmtx);
+	sx_xunlock(&fm->fm_lock);
+	bio->bio_cmd = BIO_WRITE;
+	bio->bio_offset = (uint64_t)blk << F2FS_BLKBITS;
+	bio->bio_length = F2FS_BLKSIZE;
+	bio->bio_data = __DECONST(void *, src);
+	bio->bio_done = di != NULL ? write_done_enc : write_done;
+	bio->bio_caller2 = di != NULL ? (void *)di : (void *)bp;
+	g_io_request(bio, fm->fm_cp);
+	return;
+fail:
+	if (di != NULL)
+		dio_put(di);
+	io_finish(fm, bp, error, 0);
+}
+
+static int
+f2fs_strategy(struct vop_strategy_args *ap)
+{
+	struct buf *bp = ap->a_bp;
+	struct vnode *vp = ap->a_vp;
+	struct f2fs_mount *fm = FM_OF(vp);
+	struct f2fs_node *fn = VTOFN(vp);
+
+	if (bp->b_bcount != F2FS_BLKSIZE) {
+		bp->b_error = EIO;
+		bp->b_ioflags |= BIO_ERROR;
+		bufdone(bp);
+		return (0);
+	}
+	if (bp->b_iocmd == BIO_READ)
+		strategy_read(fm, fn, bp);
+	else
+		strategy_write(fm, fn, vp, bp);
 	return (0);
 }
 
@@ -1406,13 +1682,20 @@ f2fs_fsync(struct vop_fsync_args *ap)
 {
 	struct vnode *vp = ap->a_vp;
 	struct f2fs_mount *fm = FM_OF(vp);
+	struct f2fs_inode *ip = &VTOFN(vp)->fn_ip;
 	int error;
 
 	vop_stdfsync(ap);
-	if (ap->a_waitfor != MNT_WAIT || !fm->fm_rw)
+	if (!fm->fm_rw)
 		return (0);
 	sx_xlock(&fm->fm_lock);
-	error = f2fs_checkpoint(&fm->fm_sb);
+	error = 0;
+	if (ip->ordered && vp->v_bufobj.bo_dirty.bv_cnt == 0) {
+		ip->ordered = 0;
+		error = f2fs_inode_flush(&fm->fm_sb, ip);
+	}
+	if (error == 0 && ap->a_waitfor == MNT_WAIT)
+		error = f2fs_checkpoint(&fm->fm_sb);
 	sx_xunlock(&fm->fm_lock);
 	return (error);
 }
@@ -1922,6 +2205,7 @@ f2fs_reclaim(struct vop_reclaim_args *ap)
 	vfs_hash_remove(vp);
 	sx_xlock(&fm->fm_lock);
 	if (fn->fn_listed) {
+		fn->fn_ip.ordered = 0;
 		if (fn->fn_ip.mode != 0 && fm->fm_rw)
 			(void)f2fs_inode_flush(&fm->fm_sb, &fn->fn_ip);
 		LIST_REMOVE(fn, fn_link);

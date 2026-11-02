@@ -547,6 +547,8 @@ f2fs_inode_flush(struct f2fs_sb *sb, struct f2fs_inode *ip)
 	struct f2fs_nbuf *n;
 	int error;
 
+	if (ip->dying)
+		return (0);
 	ip_refresh(ip);
 	error = nbuf_get(sb, ip->ino, S_ISDIR(ip->mode) ? LOG_HOT_NODE :
 	    LOG_COLD_NODE, &n);
@@ -1671,6 +1673,7 @@ f2fs_inode_free(struct f2fs_sb *sb, struct f2fs_inode *ip)
 {
 	int error;
 
+	ip->dying = 1;
 	dir_forget(sb, ip->ino);
 	if (ip->inl & (F2FS_INL_DATA | F2FS_INL_DENTRY)) {
 		memset(ip->raw + 360 + ip->extra_words * 4, 0, ip->addrs * 4);
@@ -1687,6 +1690,7 @@ f2fs_inode_free(struct f2fs_sb *sb, struct f2fs_inode *ip)
 	}
 	if ((error = node_free(sb, ip->ino)) != 0)
 		return (error);
+	ip->dying = 0;
 	if (sb->valid_inodes > 0)
 		sb->valid_inodes--;
 	f2fs_orphan_del(sb, ip->ino);

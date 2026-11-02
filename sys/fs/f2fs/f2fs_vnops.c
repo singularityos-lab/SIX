@@ -661,7 +661,7 @@ dirent_of(struct f2fs_mount *fm, struct f2fs_node *dn, struct vnode *vp,
 	if (ip->nlink == 0)
 		f2fs_orphan_add(&fm->fm_sb, ip->ino);
 	error = f2fs_inode_flush(&fm->fm_sb, dip);
-	if (error == 0)
+	if (error == 0 && ip->nlink != 0)
 		error = f2fs_inode_flush(&fm->fm_sb, ip);
 	return (error);
 }

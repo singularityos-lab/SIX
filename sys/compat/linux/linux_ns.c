@@ -608,10 +608,10 @@ linux_ns_id(struct proc *p)
 }
 
 void
-linux_ns_map_show(struct proc *p, struct sbuf *sb, bool gid)
+linux_ns_map_show(struct proc *viewer, struct proc *p, struct sbuf *sb, bool gid)
 {
 	const struct linux_ns_extent *e;
-	struct linux_ns *ns, *parent;
+	struct linux_ns *ns, *parent, *seen;
 	uint32_t outer;
 	u_int i, n;
 
@@ -622,7 +622,12 @@ linux_ns_map_show(struct proc *p, struct sbuf *sb, bool gid)
 	}
 	e = gid ? ns->ln_gid : ns->ln_uid;
 	n = gid ? ns->ln_ngid : ns->ln_nuid;
-	parent = ns->ln_parent;
+	/*
+	 * As on Linux, a reader inside the namespace sees the second column
+	 * relative to the parent; any other reader sees it relative to itself.
+	 */
+	seen = linux_ns_of(viewer);
+	parent = seen == ns ? ns->ln_parent : seen;
 	for (i = 0; i < n; i++) {
 		outer = e[i].outer;
 		if (parent != NULL && parent->ln_user)

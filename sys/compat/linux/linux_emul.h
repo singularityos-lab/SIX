@@ -111,7 +111,7 @@ int	linux_ns_umount(struct thread *, const char *, int);
 uint32_t linux_ns_id(struct proc *);
 uint32_t linux_ns_uid(uint32_t);
 uint32_t linux_ns_gid(uint32_t);
-void	linux_ns_map_show(struct proc *, struct sbuf *, bool);
+void	linux_ns_map_show(struct proc *, struct proc *, struct sbuf *, bool);
 int	linux_ns_map_write(struct thread *, struct proc *, char *, bool);
 void	linux_ns_syscall_enter(struct thread *);
 int	linux_ns_syscall_exit(struct thread *, int);

@@ -2318,7 +2318,7 @@ linprocfs_do_idmap(PFS_FILL_ARGS, bool gid)
 	if (uio == NULL)
 		return (EOPNOTSUPP);
 	if (uio->uio_rw == UIO_READ) {
-		linux_ns_map_show(p, sb, gid);
+		linux_ns_map_show(td->td_proc, p, sb, gid);
 		return (0);
 	}
 	if (p != td->td_proc &&

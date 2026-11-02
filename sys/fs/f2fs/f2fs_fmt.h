@@ -46,6 +46,8 @@
 #define	F2FS_NR_CURSEG		6
 #define	F2FS_XATTR_ENCRYPTION	9
 
+#define	F2FS_GC_BACKOFF	256
+
 typedef int f2fs_read_t(void *ctx, uint64_t off, uint32_t len, void *dst);
 typedef int f2fs_write_t(void *ctx, uint64_t off, uint32_t len,
     const void *src);
@@ -144,6 +146,7 @@ struct f2fs_sb {
 	uint32_t	orphan_cap;
 	uint8_t		dirty;
 	uint8_t		ingc;
+	uint32_t	gc_wait;
 	uint32_t	gc_segs;
 	uint32_t	rsvd_segs;
 	struct f2fs_inode *(*ip_find)(void *ctx, uint32_t ino);

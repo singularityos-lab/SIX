@@ -672,7 +672,8 @@ f2fs_remove(struct vop_remove_args *ap)
 	if (ap->a_vp->v_type == VDIR)
 		return (EISDIR);
 	sx_xlock(&fm->fm_lock);
-	if ((error = f2fs_reserve(&fm->fm_sb)) == 0)
+	error = f2fs_reserve(&fm->fm_sb);
+	if (error == 0 || error == ENOSPC)
 		error = dirent_of(fm, VTOFN(ap->a_dvp), ap->a_vp, ap->a_cnp, 0);
 	if (error == 0 && (ap->a_cnp->cn_flags & DOWHITEOUT) != 0)
 		error = wh_make(fm, VTOFN(ap->a_dvp), ap->a_cnp);
@@ -689,9 +690,14 @@ f2fs_rmdir(struct vop_rmdir_args *ap)
 	sx_xlock(&fm->fm_lock);
 	if (!wh_only(fm, &VTOFN(ap->a_vp)->fn_ip))
 		error = ENOTEMPTY;
-	else if ((error = f2fs_reserve(&fm->fm_sb)) == 0 &&
-	    (error = wh_clear(fm, &VTOFN(ap->a_vp)->fn_ip)) == 0)
-		error = dirent_of(fm, VTOFN(ap->a_dvp), ap->a_vp, ap->a_cnp, 1);
+	else {
+		error = f2fs_reserve(&fm->fm_sb);
+		if (error == 0 || error == ENOSPC)
+			error = wh_clear(fm, &VTOFN(ap->a_vp)->fn_ip);
+		if (error == 0)
+			error = dirent_of(fm, VTOFN(ap->a_dvp), ap->a_vp,
+			    ap->a_cnp, 1);
+	}
 	if (error == 0 && (ap->a_cnp->cn_flags & DOWHITEOUT) != 0)
 		error = wh_make(fm, VTOFN(ap->a_dvp), ap->a_cnp);
 	sx_xunlock(&fm->fm_lock);
@@ -1202,8 +1208,8 @@ f2fs_write(struct vop_write_args *ap)
 		return (0);
 	if ((error = vn_rlimit_fsize(vp, uio, uio->uio_td)) != 0)
 		return (error);
-	if (fm->fm_sb.valid_blocks + (uio->uio_resid >> F2FS_BLKBITS) + 32768 >
-	    fm->fm_sb.user_blocks)
+	if (fm->fm_sb.valid_blocks + atomic_load_int(&fm->fm_delwri) +
+	    (uio->uio_resid >> F2FS_BLKBITS) + 32768 > fm->fm_sb.user_blocks)
 		return (ENOSPC);
 	error = inline_fit(fm, ip, uio->uio_offset + uio->uio_resid);
 	if (error != 0)
@@ -1240,6 +1246,10 @@ f2fs_write(struct vop_write_args *ap)
 		if ((uint64_t)uio->uio_offset > ip->size)
 			ip->size = uio->uio_offset;
 		sx_xunlock(&fm->fm_lock);
+		if ((bp->b_flags & B_DELWRI) == 0 && bp->b_fsprivate1 == NULL) {
+			bp->b_fsprivate1 = fm;
+			atomic_add_int(&fm->fm_delwri, 1);
+		}
 		if (ap->a_ioflag & IO_SYNC)
 			error = bwrite(bp);
 		else if (buf_dirty_count_severe() ||
@@ -1315,6 +1325,10 @@ f2fs_strategy(struct vop_strategy_args *ap)
 	} else {
 		const void *src = bp->b_data;
 
+		if (bp->b_fsprivate1 != NULL) {
+			bp->b_fsprivate1 = NULL;
+			atomic_subtract_int(&fm->fm_delwri, 1);
+		}
 		sx_xlock(&fm->fm_lock);
 		f2fs_ctx_load(fm, fn);
 		error = 0;
@@ -1351,6 +1365,9 @@ f2fs_strategy(struct vop_strategy_args *ap)
 	if (error != 0) {
 		bp->b_error = error;
 		bp->b_ioflags |= BIO_ERROR;
+		/* A rewrite cannot succeed; keeping it dirty stalls every writer. */
+		if (error == ENOSPC && bp->b_iocmd == BIO_WRITE)
+			bp->b_flags |= B_INVAL | B_RELBUF;
 	} else {
 		bp->b_resid = 0;
 	}

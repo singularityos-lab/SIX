@@ -1997,6 +1997,20 @@ ext_drop(struct f2fs_sb *sb, uint32_t ino)
 	return (0);
 }
 
+/*
+ * The owner recorded in the summary no longer points at this block, so nothing
+ * can read it.  Dropping it reclaims the space a crash left marked as valid.
+ */
+static int
+gc_stale(struct f2fs_sb *sb, uint32_t blk, uint32_t nid)
+{
+#ifdef _KERNEL
+	printf("f2fs: reclaiming block %u not referenced by node %u\n", blk, nid);
+#endif
+	blk_invalidate(sb, blk);
+	return (0);
+}
+
 static int
 gc_move_data(struct f2fs_sb *sb, uint32_t oldblk, const uint8_t *e, int log)
 {
@@ -2009,7 +2023,7 @@ gc_move_data(struct f2fs_sb *sb, uint32_t oldblk, const uint8_t *e, int log)
 	if ((error = f2fs_nat_lookup(sb, nid, &nb, &ni)) != 0)
 		return (error);
 	if (nb == F2FS_NULL_ADDR)
-		return (EIO);
+		return (gc_stale(sb, oldblk, nid));
 	isino = nid == ni;
 	if (isino && sb->ip_find != NULL)
 		oip = sb->ip_find(sb->ctx, ni);
@@ -2029,7 +2043,7 @@ gc_move_data(struct f2fs_sb *sb, uint32_t oldblk, const uint8_t *e, int log)
 		}
 	}
 	if (g32(slot) != oldblk)
-		return (EIO);
+		return (gc_stale(sb, oldblk, nid));
 	d = F2FS_ALLOC(F2FS_BLKSIZE);
 	error = rd_blk(sb, oldblk, d);
 	if (error == 0)
@@ -2069,8 +2083,10 @@ gc_segment(struct f2fs_sb *sb, uint32_t segno)
 			if ((error = f2fs_nat_lookup(sb, nid, &cur, &ino)) != 0)
 				break;
 			if (cur != blk && f2fs_nbuf_find(sb, nid) == NULL) {
-				error = EIO;
-				break;
+				error = gc_stale(sb, blk, nid);
+				if (error != 0)
+					break;
+				continue;
 			}
 			error = nbuf_get(sb, nid, s->type >= LOG_HOT_NODE ?
 			    s->type : LOG_COLD_NODE, &n);
@@ -2121,22 +2137,24 @@ f2fs_seg_pin(struct f2fs_sb *sb, uint32_t blk, int pin)
 int
 f2fs_gc(struct f2fs_sb *sb, uint32_t want)
 {
-	uint32_t i, best, bestv, need, limit, n = 0;
+	uint32_t i, best, bestv, need, limit, floor_, n = 0;
 	int error;
 
 	if (sb->ingc)
 		return (0);
 	limit = sb->rsvd_segs / 2 + F2FS_NR_CURSEG * 2 + 2;
+	floor_ = F2FS_NR_CURSEG * 2 + 2;
 	need = want != 0 ? want : limit;
 	if (want == 0 && sb->free_segs >= limit)
 		return (0);
+	if (want == 0 && sb->free_segs >= floor_ && sb->gc_wait > 0) {
+		sb->gc_wait--;
+		return (0);
+	}
 	sb->ingc = 1;
 	if ((error = f2fs_checkpoint(sb)) != 0)
 		goto out;
-	sb->free_segs = 0;
-	for (i = 0; i < sb->seg_count_main; i++)
-		if (sb->seg[i].vblocks == 0 && !seg_is_cur(sb, i))
-			sb->free_segs++;
+	sb->free_segs = free_count(sb);
 	while (sb->free_segs < need) {
 		best = sb->seg_count_main;
 		bestv = sb->bps;
@@ -2151,23 +2169,36 @@ f2fs_gc(struct f2fs_sb *sb, uint32_t want)
 		}
 		if (best == sb->seg_count_main) {
 			error = want == 0 && sb->free_segs > 0 ? 0 : ENOSPC;
-			goto out;
+			break;
+		}
+		if (want == 0 && sb->free_segs >= floor_ &&
+		    bestv > sb->bps / 4 * 3) {
+			error = 0;
+			break;
 		}
 		if ((error = gc_segment(sb, best)) != 0)
-			goto out;
+			break;
 		sb->gc_segs++;
-		if (++n % 16 == 0 || sb->free_segs < F2FS_NR_CURSEG + 2) {
+		if (++n % 8 == 0 || sb->free_segs < floor_ + 8) {
 			if ((error = f2fs_checkpoint(sb)) != 0)
-				goto out;
-			sb->free_segs = free_count(sb);
-		} else if ((error = f2fs_checkpoint(sb)) != 0) {
-			goto out;
-		} else {
+				break;
 			sb->free_segs = free_count(sb);
 		}
 	}
+	if (n % 8 != 0 && error == 0) {
+		error = f2fs_checkpoint(sb);
+		sb->free_segs = free_count(sb);
+	}
 out:
 	sb->ingc = 0;
+	if (want == 0 && sb->free_segs < limit)
+		sb->gc_wait = F2FS_GC_BACKOFF;
+	if (want == 0 && error != 0 && sb->free_segs >= floor_) {
+#ifdef _KERNEL
+		printf("f2fs: background clean failed: %d\n", error);
+#endif
+		error = 0;
+	}
 	return (error);
 }
 

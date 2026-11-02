@@ -56,6 +56,7 @@ struct f2fs_mount {
 	uint8_t		*fm_cdata;
 	uint8_t		*fm_ctmp;
 	TAILQ_HEAD(, f2fs_cblk) fm_clru;
+	u_int		fm_delwri;
 	LIST_HEAD(, f2fs_cblk) fm_chash[F2FS_CACHE_HASH];
 	int		fm_cwrites;
 	int		fm_cerror;

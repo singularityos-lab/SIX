@@ -1783,7 +1783,7 @@ out:
 	return (error);
 }
 
-static /*
+/*
  * After a checkpoint without CP_UMOUNT the summary of an open node segment is
  * on no disk block: its entries have to be rebuilt from the node footers.
  */
@@ -1809,7 +1809,7 @@ node_sum_restore(struct f2fs_sb *sb, struct f2fs_curseg *c)
 	return (error);
 }
 
-int
+static int
 curseg_load(struct f2fs_sb *sb, const uint8_t *cp)
 {
 	uint8_t *b = NULL;

@@ -31,3 +31,5 @@ device		mac_veriexec_parser
 device		tpm
 
 makeoptions	NEWVERS_ARGS+="TYPE=SIX REVISION=0.1 BRANCH=DEVELOPMENT"
+device		hasus			# ASUS N-KEY hot keys
+device		hidraw			# raw HID for security keys

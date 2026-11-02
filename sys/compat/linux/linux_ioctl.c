@@ -63,6 +63,8 @@
 #include <net/if_types.h>
 
 #include <dev/evdev/input.h>
+#include <dev/hid/hid.h>
+#include <dev/hid/hidraw.h>
 #include <net/bpf.h>
 #include <net/route.h>
 #include <net/route/route_ctl.h>
@@ -122,6 +124,7 @@ DEFINE_LINUX_IOCTL_SET(v4l, VIDEO);
 DEFINE_LINUX_IOCTL_SET(v4l2, VIDEO2);
 DEFINE_LINUX_IOCTL_SET(fbsd_usb, FBSD_LUSB);
 DEFINE_LINUX_IOCTL_SET(evdev, EVDEV);
+DEFINE_LINUX_IOCTL_SET(hidraw, HIDRAW);
 DEFINE_LINUX_IOCTL_SET(kcov, KCOV);
 #ifndef COMPAT_LINUX32
 DEFINE_LINUX_IOCTL_SET(nvme, NVME);
@@ -3726,6 +3729,61 @@ linux_ioctl_evdev(struct thread *td, struct linux_ioctl_args *args)
 	    ((EVIOCGMTSLOTS(0) & ~IOC_DIRMASK) | IOC_OUT))
 		args->cmd = (args->cmd & ~IOC_DIRMASK) | IOC_INOUT;
 
+	return (sys_ioctl(td, (struct ioctl_args *)args));
+}
+
+/*
+ * Linux numbers the hidraw ioctls from 'H', the native driver from 'U'; the
+ * payloads are the same.
+ */
+static int
+linux_ioctl_hidraw(struct thread *td, struct linux_ioctl_args *args)
+{
+	u_int len;
+
+	len = (args->cmd >> 16) & 0x3fff;
+	if (len > IOCPARM_MAX)
+		return (EINVAL);
+	switch (args->cmd & 0xff) {
+	case 0x01:
+		args->cmd = HIDIOCGRDESCSIZE;
+		break;
+	case 0x02:
+		args->cmd = HIDIOCGRDESC;
+		break;
+	case 0x03:
+		args->cmd = HIDIOCGRAWINFO;
+		break;
+	case 0x04:
+		args->cmd = HIDIOCGRAWNAME(len);
+		break;
+	case 0x05:
+		args->cmd = HIDIOCGRAWPHYS(len);
+		break;
+	case 0x06:
+		args->cmd = HIDIOCSFEATURE(len);
+		break;
+	case 0x07:
+		args->cmd = HIDIOCGFEATURE(len);
+		break;
+	case 0x08:
+		args->cmd = HIDIOCGRAWUNIQ(len);
+		break;
+	case 0x09:
+		args->cmd = HIDIOCSINPUT(len);
+		break;
+	case 0x0a:
+		args->cmd = HIDIOCGINPUT(len);
+		break;
+	case 0x0b:
+		args->cmd = HIDIOCSOUTPUT(len);
+		break;
+	case 0x0c:
+		args->cmd = HIDIOCGOUTPUT(len);
+		break;
+	default:
+		return (ENOIOCTL);
+	}
 	return (sys_ioctl(td, (struct ioctl_args *)args));
 }
 

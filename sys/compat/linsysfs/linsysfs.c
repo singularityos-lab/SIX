@@ -45,6 +45,8 @@
 #include <sys/conf.h>
 #include <fs/devfs/devfs_int.h>
 
+#include <dev/hid/hid.h>
+#include <dev/hid/hidbus.h>
 #include <dev/pci/pcivar.h>
 #include <dev/pci/pcireg.h>
 
@@ -839,6 +841,151 @@ linsysfs_input_nodes(struct pfs_node *class, struct pfs_node *chardev)
 	}
 }
 
+#define	LINSYSFS_HIDRAW_MAX	16
+
+static int
+linsysfs_hidraw_vis(PFS_VIS_ARGS)
+{
+	char name[16];
+	int exists;
+
+	snprintf(name, sizeof(name), "hidraw%d", (int)(uintptr_t)pn->pn_data);
+	dev_lock();
+	exists = devfs_dev_exists(name);
+	dev_unlock();
+	return (exists);
+}
+
+static device_t
+linsysfs_hidraw_dev(int unit)
+{
+	devclass_t dc;
+
+	dc = devclass_find("hidraw");
+	return (dc != NULL ? devclass_get_device(dc, unit) : NULL);
+}
+
+static int
+linsysfs_hidraw_parent_uevent(PFS_FILL_ARGS)
+{
+	const struct hid_device_info *hw;
+	device_t dev;
+
+	bus_topo_lock();
+	dev = linsysfs_hidraw_dev((int)(uintptr_t)pn->pn_data);
+	if (dev != NULL) {
+		hw = hid_get_device_info(dev);
+		sbuf_printf(sb, "DRIVER=hid-generic\n"
+		    "HID_ID=%04X:%08X:%08X\nHID_NAME=%s\nHID_PHYS=%s\n"
+		    "HID_UNIQ=%s\n", hw->idBus, hw->idVendor, hw->idProduct,
+		    hw->name, device_get_nameunit(dev), hw->serial);
+	}
+	bus_topo_unlock();
+	return (0);
+}
+
+static int
+linsysfs_hidraw_rdesc(PFS_FILL_ARGS)
+{
+	device_t dev;
+	void *desc;
+	hid_size_t len;
+
+	bus_topo_lock();
+	dev = linsysfs_hidraw_dev((int)(uintptr_t)pn->pn_data);
+	if (dev != NULL && hid_get_report_descr(dev, &desc, &len) == 0)
+		sbuf_bcat(sb, desc, len);
+	bus_topo_unlock();
+	return (0);
+}
+
+static int
+linsysfs_hidraw_uevent(PFS_FILL_ARGS)
+{
+	int unit;
+
+	unit = (int)(uintptr_t)pn->pn_data;
+	sbuf_printf(sb, "MAJOR=240\nMINOR=%d\nDEVNAME=hidraw%d\n", unit, unit);
+	return (0);
+}
+
+static int
+linsysfs_hidraw_dev_nr(PFS_FILL_ARGS)
+{
+
+	sbuf_printf(sb, "240:%d\n", (int)(uintptr_t)pn->pn_data);
+	return (0);
+}
+
+static void
+linsysfs_hidraw_link(struct pfs_node *parent, const char *name, void *target,
+    pfs_vis_t vis, int unit)
+{
+	struct pfs_node *link;
+
+	pfs_create_link(parent, &link, name, &linsysfs_fill_data, NULL, vis,
+	    NULL, 0);
+	if (vis != NULL)
+		link->pn_data = (void *)(uintptr_t)unit;
+	else
+		link->pn_data = target;
+}
+
+static int
+linsysfs_hidraw_target(PFS_FILL_ARGS)
+{
+	int unit;
+
+	unit = (int)(uintptr_t)pn->pn_data;
+	sbuf_printf(sb, "/sys/devices/hid/hid%d/hidraw/hidraw%d", unit, unit);
+	return (0);
+}
+
+static void
+linsysfs_hidraw_nodes(struct pfs_node *class, struct pfs_node *devices,
+    struct pfs_node *chardev)
+{
+	struct pfs_node *cls, *top, *dir, *raw, *cur;
+	char name[16];
+	int i;
+
+	pfs_create_dir(class, &cls, "hidraw", NULL, NULL, NULL, 0);
+	pfs_create_dir(devices, &top, "hid", NULL, NULL, NULL, 0);
+	for (i = 0; i < LINSYSFS_HIDRAW_MAX; i++) {
+		snprintf(name, sizeof(name), "hid%d", i);
+		pfs_create_dir(top, &dir, name, NULL, &linsysfs_hidraw_vis,
+		    NULL, 0);
+		dir->pn_data = (void *)(uintptr_t)i;
+		pfs_create_file(dir, &cur, "uevent",
+		    &linsysfs_hidraw_parent_uevent, NULL, NULL, NULL, PFS_RD);
+		cur->pn_data = (void *)(uintptr_t)i;
+		pfs_create_file(dir, &cur, "report_descriptor",
+		    &linsysfs_hidraw_rdesc, NULL, NULL, NULL, PFS_RD);
+		cur->pn_data = (void *)(uintptr_t)i;
+		linsysfs_hidraw_link(dir, "subsystem", "/sys/bus/hid", NULL, 0);
+		pfs_create_dir(dir, &raw, "hidraw", NULL, NULL, NULL, 0);
+		snprintf(name, sizeof(name), "hidraw%d", i);
+		pfs_create_dir(raw, &cur, name, NULL, NULL, NULL, 0);
+		raw = cur;
+		pfs_create_file(raw, &cur, "uevent", &linsysfs_hidraw_uevent,
+		    NULL, NULL, NULL, PFS_RD);
+		cur->pn_data = (void *)(uintptr_t)i;
+		pfs_create_file(raw, &cur, "dev", &linsysfs_hidraw_dev_nr, NULL,
+		    NULL, NULL, PFS_RD);
+		cur->pn_data = (void *)(uintptr_t)i;
+		linsysfs_hidraw_link(raw, "subsystem", "/sys/class/hidraw",
+		    NULL, 0);
+		linsysfs_hidraw_link(raw, "device", "../..", NULL, 0);
+		pfs_create_link(cls, &cur, name, &linsysfs_hidraw_target, NULL,
+		    &linsysfs_hidraw_vis, NULL, 0);
+		cur->pn_data = (void *)(uintptr_t)i;
+		snprintf(name, sizeof(name), "240:%d", i);
+		pfs_create_link(chardev, &cur, name, &linsysfs_hidraw_target,
+		    NULL, &linsysfs_hidraw_vis, NULL, 0);
+		cur->pn_data = (void *)(uintptr_t)i;
+	}
+}
+
 static int
 linsysfs_init(PFS_INIT_ARGS)
 {
@@ -891,6 +1038,7 @@ linsysfs_init(PFS_INIT_ARGS)
 	linsysfs_drm = drm;
 	linsysfs_sixdrm_nodes(chardev);
 	linsysfs_input_nodes(class, chardev);
+	linsysfs_hidraw_nodes(class, dir, chardev);
 	linsysfs_run_bus(dev, pci, scsi, chardev, drm, "/pci0000:00", "0000");
 
 	/* /sys/devices/system */
@@ -981,6 +1129,7 @@ linsysfs_uninit(PFS_INIT_ARGS)
 PSEUDOFS(linsysfs, 1, VFCF_JAIL);
 #if defined(__aarch64__) || defined(__amd64__)
 MODULE_DEPEND(linsysfs, linux_common, 1, 1, 1);
+MODULE_DEPEND(linsysfs, hidbus, 1, 1, 1);
 #else
 MODULE_DEPEND(linsysfs, linux, 1, 1, 1);
 #endif

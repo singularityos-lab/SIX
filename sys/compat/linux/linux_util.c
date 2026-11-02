@@ -171,6 +171,14 @@ linux_driver_get_major_minor(const char *node, int *major, int *minor)
 		return (0);
 	}
 
+	sz = sizeof("hidraw") - 1;
+	if (strncmp(node, "hidraw", sz) == 0 && node[sz] != '\0') {
+		devno = strtoul(node + sz, NULL, 10);
+		*major = 240;
+		*minor = devno;
+		return (0);
+	}
+
 	sz = sizeof("input/event") - 1;
 	if (strncmp(node, "input/event", sz) == 0 && node[sz] != '\0') {
 		devno = strtoul(node + sz, NULL, 10);

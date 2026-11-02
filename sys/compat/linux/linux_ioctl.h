@@ -795,6 +795,9 @@
 /*
  * Linux evdev ioctl min and max
  */
+#define LINUX_IOCTL_HIDRAW_MIN		0x4800
+#define LINUX_IOCTL_HIDRAW_MAX		0x48ff
+
 #define LINUX_IOCTL_EVDEV_MIN		0x4500
 #define LINUX_IOCTL_EVDEV_MAX		0x45ff
 #define LINUX_IOCTL_EVDEV_CLK		LINUX_CLOCK_REALTIME |	\

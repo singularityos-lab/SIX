@@ -43,6 +43,8 @@
 #include <vm/vm_pager.h>
 #include <vm/vnode_pager.h>
 
+#include <machine/vmparam.h>
+
 #include <geom/geom.h>
 
 #include <opencrypto/xform_enc.h>
@@ -1152,6 +1154,30 @@ f2fs_setattr(struct vop_setattr_args *ap)
 static void batch_read(struct f2fs_mount *, struct f2fs_node *, struct vnode *,
     daddr_t, daddr_t);
 
+/* Copies a resident block without mapping a buffer for it. */
+static int
+read_cached(struct vnode *vp, struct uio *uio, daddr_t lbn, uint32_t in,
+    uint32_t n)
+{
+	vm_object_t obj = vp->v_object;
+	vm_page_t m;
+	int error;
+
+	if (obj == NULL)
+		return (EJUSTRETURN);
+	m = vm_page_grab_unlocked(obj, lbn, VM_ALLOC_NOCREAT | VM_ALLOC_SBUSY |
+	    VM_ALLOC_IGN_SBUSY | VM_ALLOC_NOWAIT);
+	if (m == NULL)
+		return (EJUSTRETURN);
+	if (!vm_page_all_valid(m)) {
+		vm_page_sunbusy(m);
+		return (EJUSTRETURN);
+	}
+	error = uiomove_fromphys(&m, in, n, uio);
+	vm_page_sunbusy(m);
+	return (error);
+}
+
 static int
 f2fs_read(struct vop_read_args *ap)
 {
@@ -1191,6 +1217,11 @@ f2fs_read(struct vop_read_args *ap)
 				fn->fn_ra_end = end;
 			}
 		}
+		error = read_cached(vp, uio, lbn, in, n);
+		if (error == 0)
+			continue;
+		if (error != EJUSTRETURN)
+			break;
 		error = bread(vp, lbn, F2FS_BLKSIZE, NOCRED, &bp);
 		if (error != 0)
 			break;
@@ -1245,7 +1276,8 @@ f2fs_write(struct vop_write_args *ap)
 		if (uio->uio_offset + n > (off_t)ip->size)
 			vnode_pager_setsize(vp, uio->uio_offset + n);
 		if (full || ((uint64_t)lbn << F2FS_BLKBITS) >= ip->size) {
-			bp = getblk(vp, lbn, F2FS_BLKSIZE, PCATCH, 0, 0);
+			bp = getblk(vp, lbn, F2FS_BLKSIZE, PCATCH, 0,
+			    full ? GB_UNMAPPED : 0);
 			if (bp == NULL) {
 				error = EINTR;
 				break;
@@ -1256,7 +1288,10 @@ f2fs_write(struct vop_write_args *ap)
 		    &bp)) != 0) {
 			break;
 		}
-		error = uiomove((char *)bp->b_data + in, n, uio);
+		if (buf_mapped(bp))
+			error = uiomove((char *)bp->b_data + in, n, uio);
+		else
+			error = uiomove_fromphys(bp->b_pages, in, n, uio);
 		if (error != 0) {
 			if (bp->b_bufsize == 0 || (bp->b_flags & B_DELWRI) == 0)
 				bp->b_flags |= B_INVAL | B_RELBUF;
@@ -1382,8 +1417,13 @@ batch_task(void *arg, int pending __unused)
 		bp = rb->rb_bufs[i];
 		error = rb->rb_error;
 		if (error == 0) {
-			memcpy(bp->b_data, rb->rb_data + i * F2FS_BLKSIZE,
-			    F2FS_BLKSIZE);
+			if (buf_mapped(bp))
+				memcpy(bp->b_data, rb->rb_data +
+				    i * F2FS_BLKSIZE, F2FS_BLKSIZE);
+			else
+				physcopyin(rb->rb_data + i * F2FS_BLKSIZE,
+				    VM_PAGE_TO_PHYS(bp->b_pages[0]),
+				    F2FS_BLKSIZE);
 			if (rb->rb_fn->fn_enc) {
 				le64enc(iv, bp->b_lblkno);
 				error = crypt_run(rb->rb_fn->fn_sid, iv,
@@ -1440,7 +1480,8 @@ batch_run(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 		return;
 	}
 	for (i = 0; i < n; i++) {
-		bp = getblk(vp, lbn + i, F2FS_BLKSIZE, 0, 0, GB_LOCK_NOWAIT);
+		bp = getblk(vp, lbn + i, F2FS_BLKSIZE, 0, 0, GB_LOCK_NOWAIT |
+		    (fn->fn_enc ? 0 : GB_UNMAPPED));
 		if (bp == NULL)
 			break;
 		if (bp->b_flags & (B_CACHE | B_DELWRI)) {
@@ -1679,7 +1720,8 @@ strategy_write(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 {
 	struct f2fs_inode *ip = &fn->fn_ip;
 	struct f2fs_dio *di = NULL;
-	const void *src = bp->b_data;
+	const void *src = buf_mapped(bp) ? bp->b_data :
+	    (void *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS(bp->b_pages[0]));
 	uint64_t lbn = bp->b_lblkno;
 	uint8_t iv[AES_XTS_IV_LEN];
 	uint32_t blk, max;

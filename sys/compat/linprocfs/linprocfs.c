@@ -110,6 +110,7 @@
 
 #include <machine/clock.h>
 
+#include <sys/devicestat.h>
 #include <geom/geom.h>
 #include <geom/geom_int.h>
 
@@ -767,6 +768,56 @@ linprocfs_dopartitions(PFS_FILL_ARGS)
 					     0, 0, 0, 0, 0, 0);
 				}
 			}
+	}
+	g_topology_unlock();
+
+	return (0);
+}
+
+/*
+ * Filler function for proc/diskstats
+ */
+static int
+linprocfs_dodiskstats(PFS_FILL_ARGS)
+{
+	struct g_class *cp;
+	struct g_geom *gp;
+	struct g_provider *pp;
+	struct devstat *ds;
+	const char *name;
+	int major, minor, unit;
+
+	g_topology_lock();
+	LIST_FOREACH(cp, &g_classes, class) {
+		if (strcmp(cp->name, "DISK") != 0)
+			continue;
+		LIST_FOREACH(gp, &cp->geom, geom) {
+			LIST_FOREACH(pp, &gp->provider, provider) {
+				ds = pp->stat;
+				if (ds == NULL)
+					continue;
+				if (linux_driver_get_major_minor(pp->name,
+				    &major, &minor) != 0) {
+					major = 0;
+					minor = 0;
+				}
+				name = pp->name;
+				if (sscanf(name, "nda%d", &unit) == 1 ||
+				    sscanf(name, "nvd%d", &unit) == 1)
+					sbuf_printf(sb, "%d %d nvme%dn1 ", major,
+					    minor, unit);
+				else
+					sbuf_printf(sb, "%d %d %s ", major,
+					    minor, name);
+				sbuf_printf(sb, "%ju 0 %ju 0 %ju 0 %ju 0 "
+				    "%u 0 0\n",
+				    (uintmax_t)ds->operations[DEVSTAT_READ],
+				    (uintmax_t)(ds->bytes[DEVSTAT_READ] / 512),
+				    (uintmax_t)ds->operations[DEVSTAT_WRITE],
+				    (uintmax_t)(ds->bytes[DEVSTAT_WRITE] / 512),
+				    ds->start_count - ds->end_count);
+			}
+		}
 	}
 	g_topology_unlock();
 
@@ -2708,6 +2759,8 @@ linprocfs_init(PFS_INIT_ARGS)
 	    NULL, PFS_RD);
 	pfs_create_file(root, NULL, "mtab", &linprocfs_domtab, NULL, NULL, NULL,
 	    PFS_RD);
+	pfs_create_file(root, NULL, "diskstats", &linprocfs_dodiskstats, NULL,
+	    NULL, NULL, PFS_RD);
 	pfs_create_file(root, NULL, "partitions", &linprocfs_dopartitions, NULL,
 	    NULL, NULL, PFS_RD);
 	pfs_create_link(root, NULL, "self", &procfs_docurproc, NULL, NULL, NULL,

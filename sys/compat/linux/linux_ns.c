@@ -114,7 +114,12 @@ struct linux_ns {
 	SLIST_HEAD(, linux_ns_mount) ln_mounts;
 	struct task	ln_task;
 	char		ln_oldroot[MNAMELEN];
+	char		ln_view[MNAMELEN];
 };
+
+#define	LINUX_NS_VIEW	"/.linux-ns-view."
+
+static u_int linux_ns_views;
 
 #define	LINUX_LANDLOCK_ABI		3
 #define	LINUX_LANDLOCK_VERSION_FLAG	1
@@ -197,6 +202,9 @@ linux_ns_reap(void *arg, int pending __unused)
 			(void)dounmount(mp, MNT_FORCE, curthread);
 		free(m, M_LINUX_NS);
 	}
+	if (ns->ln_view[0] != '\0')
+		(void)kern_frmdirat(curthread, AT_FDCWD, ns->ln_view, FD_NONE,
+		    UIO_SYSSPACE, 0);
 	parent = ns->ln_parent;
 	mtx_destroy(&ns->ln_lock);
 	free(ns, M_LINUX_NS);
@@ -862,6 +870,8 @@ linux_ns_collect(struct linux_ns_children *list, const char *prefix,
 		if (strncmp(on, prefix, plen) != 0 || on[plen] != '/' ||
 		    on[plen + 1] == '\0')
 			continue;
+		if (strstr(on, LINUX_NS_VIEW) != NULL)
+			continue;
 		if (skip != NULL && strncmp(on, skip, slen) == 0 &&
 		    (on[slen] == '\0' || on[slen] == '/'))
 			continue;
@@ -962,6 +972,90 @@ out:
 	free(fbuf, M_TEMP);
 	free(abuf, M_TEMP);
 	free(tobuf, M_TEMP);
+	return (error);
+}
+
+/*
+ * Mounts are global here and a namespace is a private root over them.  A
+ * process still on the shared root that mounts over a directory it shares with
+ * others, as slirp4netns and bubblewrap do with /tmp, first gets a root of its
+ * own, so that nobody else sees the mount.
+ */
+static bool
+linux_ns_shared_target(struct thread *td, struct linux_ns *ns, const char *path)
+{
+	struct nameidata nd;
+	struct vattr va;
+	bool shared;
+
+	if (ns == NULL || ns->ln_view[0] != '\0')
+		return (false);
+	NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF, UIO_SYSSPACE, path);
+	if (namei(&nd) != 0)
+		return (false);
+	NDFREE_PNBUF(&nd);
+	shared = false;
+	if (!linux_ns_owns(ns, nd.ni_vp->v_mount) &&
+	    VOP_GETATTR(nd.ni_vp, &va, td->td_ucred) == 0)
+		shared = (va.va_mode & S_ISTXT) != 0 ||
+		    va.va_uid != td->td_ucred->cr_ruid;
+	vput(nd.ni_vp);
+	return (shared);
+}
+
+static int
+linux_ns_private_view(struct thread *td, struct linux_ns *ns)
+{
+	struct ucred *saved;
+	struct vnode *vp;
+	struct pwd *pwd;
+	struct nameidata nd;
+	char *path, *global, *fbuf, *cwd, *cbuf, *inner;
+	int error;
+
+	path = malloc(MNAMELEN, M_TEMP, M_WAITOK);
+	snprintf(path, MNAMELEN, "/tmp" LINUX_NS_VIEW "%u",
+	    atomic_fetchadd_int(&linux_ns_views, 1));
+	saved = linux_ns_cred_enter(td);
+	error = kern_mkdirat(td, AT_FDCWD, path, UIO_SYSSPACE, 0700);
+	linux_ns_cred_exit(td, saved);
+	if (error != 0)
+		goto out;
+	error = linux_ns_vnode(path, &vp);
+	if (error != 0)
+		goto out;
+	error = vn_fullpath_global(vp, &global, &fbuf);
+	vrele(vp);
+	if (error != 0)
+		goto out;
+	strlcpy(ns->ln_view, global, sizeof(ns->ln_view));
+	free(fbuf, M_TEMP);
+	cwd = NULL;
+	pwd = pwd_hold(td);
+	if (vn_fullpath(pwd->pwd_cdir, &cwd, &cbuf) != 0)
+		cwd = NULL;
+	pwd_drop(pwd);
+	error = linux_ns_bind(td, ns, "/", path, true, 0);
+	if (error == 0)
+		error = linux_ns_vnode(path, &vp);
+	if (error == 0) {
+		error = pwd_chroot_ns(td, vp);
+		vrele(vp);
+	}
+	if (error == 0) {
+		inner = cwd != NULL ? cwd : "/";
+		NDINIT(&nd, LOOKUP, FOLLOW, UIO_SYSSPACE, inner);
+		if (namei(&nd) == 0) {
+			NDFREE_PNBUF(&nd);
+			pwd_chdir(td, nd.ni_vp);
+		} else if (linux_ns_vnode("/", &vp) == 0) {
+			pwd_chdir(td, vp);
+		}
+	}
+	if (cwd != NULL)
+		free(cbuf, M_TEMP);
+out:
+	free(path, M_TEMP);
 	return (error);
 }
 
@@ -1086,6 +1180,11 @@ linux_ns_mount(struct thread *td, const char *fstype, const char *from,
 		error = kernel_mount(ma, fsflags | MNT_UPDATE | MNT_NOSUID);
 		linux_ns_cred_exit(td, saved);
 		return (error == EOPNOTSUPP ? 0 : error);
+	}
+	if (linux_ns_shared_target(td, ns, to)) {
+		error = linux_ns_private_view(td, ns);
+		if (error != 0)
+			return (error);
 	}
 	error = linux_ns_target_check(td, ns, to);
 	if (error != 0)

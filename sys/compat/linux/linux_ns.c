@@ -1483,7 +1483,16 @@ linux_landlock_path(struct thread *td, int dfd, const char *upath, bool follow,
 		if (vp->v_type != VDIR && vp->v_mount != NULL &&
 		    strcmp(vp->v_mount->mnt_stat.f_fstypename, "fdescfs") == 0)
 			*type = VNON;
-		if (vp->v_type == VDIR || nd.ni_dvp == NULL ||
+		if (nd.ni_dvp != NULL &&
+		    (vn_irflag_read(nd.ni_dvp) & VIRF_CROSSMP) != 0 &&
+		    vp->v_type != VDIR) {
+			/*
+			 * A file mounted over a file has no parent to name it
+			 * from; the mount point is its path.
+			 */
+			*out = strdup(vp->v_mount->mnt_stat.f_mntonname,
+			    M_TEMP);
+		} else if (vp->v_type == VDIR || nd.ni_dvp == NULL ||
 		    nd.ni_dvp == vp) {
 			error = vn_fullpath_global(vp, &full, &fbuf);
 			if (error == 0) {

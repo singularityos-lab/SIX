@@ -768,8 +768,10 @@ f2fs_node_attach(struct mount *mp, struct f2fs_node *fn, int flags,
 	error = vfs_hash_insert(vp, ip->ino, flags, curthread, vpp, NULL, NULL);
 	if (error != 0 || *vpp != NULL)
 		return (error);
-	if (vp->v_type == VREG)
+	if (vp->v_type == VREG) {
 		vnode_create_vobject(vp, ip->size, curthread);
+		vn_irflag_set_cond(vp, VIRF_PGREAD);
+	}
 	*vpp = vp;
 	return (0);
 }

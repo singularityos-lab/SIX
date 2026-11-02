@@ -1279,8 +1279,7 @@ f2fs_write(struct vop_write_args *ap)
 		if (ap->a_ioflag & IO_SYNC)
 			error = bwrite(bp);
 		else if (buf_dirty_count_severe() ||
-		    (ap->a_ioflag & IO_ASYNC) ||
-		    (full && (ap->a_ioflag >> IO_SEQSHIFT) > 1))
+		    (ap->a_ioflag & IO_ASYNC))
 			bawrite(bp);
 		else
 			bdwrite(bp);

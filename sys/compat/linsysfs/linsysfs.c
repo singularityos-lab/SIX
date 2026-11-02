@@ -775,10 +775,14 @@ static int
 linsysfs_input_vis(PFS_VIS_ARGS)
 {
 	char name[32];
+	int exists;
 
 	snprintf(name, sizeof(name), "input/event%d",
 	    (int)(uintptr_t)pn->pn_data);
-	return (devfs_dev_exists(name));
+	dev_lock();
+	exists = devfs_dev_exists(name);
+	dev_unlock();
+	return (exists);
 }
 
 static int

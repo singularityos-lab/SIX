@@ -391,6 +391,7 @@ f2fs_inode_read(struct f2fs_sb *sb, uint32_t ino, struct f2fs_inode *ip)
 		return (error);
 	ip->ordered = 0;
 	ip->dying = 0;
+	ip->mod_ver = sb->cp_ver;
 	ip->dsize = 0;
 	ip->ext_next = 0;
 	memset(ip->ext, 0, sizeof(ip->ext));

@@ -549,6 +549,7 @@ f2fs_inode_flush(struct f2fs_sb *sb, struct f2fs_inode *ip)
 
 	if (ip->dying)
 		return (0);
+	ip->mod_ver = sb->cp_ver;
 	ip_refresh(ip);
 	error = nbuf_get(sb, ip->ino, S_ISDIR(ip->mode) ? LOG_HOT_NODE :
 	    LOG_COLD_NODE, &n);
@@ -683,6 +684,7 @@ data_place(struct f2fs_sb *sb, struct f2fs_inode *ip, uint64_t lblk,
 	uint16_t ofs;
 	int error;
 
+	ip->mod_ver = sb->cp_ver;
 	if ((error = dn_get(sb, ip, lblk, 1, &dp)) != 0)
 		return (error);
 	slot = dn_slot(ip, &dp);
@@ -1588,6 +1590,7 @@ f2fs_create(struct f2fs_sb *sb, struct f2fs_inode *dip, const uint8_t *name,
 	log = S_ISDIR(mode) ? LOG_HOT_NODE : LOG_COLD_NODE;
 	n = node_new(sb, nid, nid, 0, log);
 	memset(ip, 0, sizeof(*ip));
+	ip->mod_ver = sb->cp_ver;
 	r = ip->raw;
 	ip->ino = nid;
 	ip->mode = mode;

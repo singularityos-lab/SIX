@@ -203,6 +203,7 @@ struct f2fs_inode {
 	uint64_t	dsize;
 	int		ordered;
 	int		dying;
+	uint64_t	mod_ver;
 	uint32_t	ext_next;
 	struct f2fs_ext	ext[F2FS_NEXT];
 	uint8_t		raw[F2FS_BLKSIZE];

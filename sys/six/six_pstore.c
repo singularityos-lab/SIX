@@ -108,10 +108,17 @@ six_pstore_root(void *arg __unused)
 static void
 six_pstore_init(void *arg __unused)
 {
-	six_pstore_stage("kernel-up");
+	six_pstore_stage("drivers");
 	EVENTHANDLER_REGISTER(mountroot, six_pstore_root, NULL,
 	    EVENTHANDLER_PRI_ANY);
 	EVENTHANDLER_REGISTER(shutdown_post_sync, six_pstore_panic, NULL,
 	    EVENTHANDLER_PRI_FIRST);
 }
-SYSINIT(six_pstore, SI_SUB_LAST, SI_ORDER_ANY, six_pstore_init, NULL);
+SYSINIT(six_pstore, SI_SUB_DRIVERS, SI_ORDER_ANY, six_pstore_init, NULL);
+
+static void
+six_pstore_up(void *arg __unused)
+{
+	six_pstore_stage("kernel-up");
+}
+SYSINIT(six_pstore_up, SI_SUB_LAST, SI_ORDER_ANY, six_pstore_up, NULL);

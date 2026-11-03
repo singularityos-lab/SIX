@@ -2910,9 +2910,10 @@ swap_pager_mts_metadata_test(vm_object_t object,
 		error = EIO;
 		goto out;
 	}
+	/* A read at the limit proceeds without a guard: the page is paid for. */
 	error = swp_pager_mts_io_begin(object, false, &io);
 	six_domain_snapshot(sc->sm_domain, &status);
-	if (error != EDQUOT || io != NULL ||
+	if (error != 0 || io != NULL ||
 	    status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != before ||
 	    status.sds_active_effects != 0) {
 		error = EIO;

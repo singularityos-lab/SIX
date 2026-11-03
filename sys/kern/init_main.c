@@ -85,6 +85,9 @@
 #include <sys/vnode.h>
 
 #include <machine/cpu.h>
+#ifdef __amd64__
+#include <machine/md_var.h>
+#endif
 
 #include <security/audit/audit.h>
 #include <security/mac/mac_framework.h>
@@ -265,6 +268,9 @@ mi_startup(void)
 {
 	struct sysinit *sip;
 	int last;
+#ifdef __amd64__
+	u_int marks;
+#endif
 #if defined(VERBOSE_SYSINIT)
 	int verbose;
 #endif
@@ -278,6 +284,9 @@ mi_startup(void)
 	sysinit_mklist(&sysinit_list, SET_BEGIN(sysinit_set), SET_LIMIT(sysinit_set));
 
 	last = SI_SUB_DUMMY;
+#ifdef __amd64__
+	marks = 0;
+#endif
 #if defined(VERBOSE_SYSINIT)
 	TUNABLE_INT_FETCH("debug.verbose_sysinit", &verbose_sysinit);
 	verbose = 0;
@@ -302,6 +311,10 @@ mi_startup(void)
 
 		if (sip->subsystem > last)
 			BOOTTRACE_INIT("sysinit 0x%7x", sip->subsystem);
+#ifdef __amd64__
+		if (sip->subsystem != last)
+			six_mark_sysinit(marks++, sip->subsystem);
+#endif
 
 #if defined(VERBOSE_SYSINIT)
 		if (sip->subsystem != last && verbose_sysinit != 0) {

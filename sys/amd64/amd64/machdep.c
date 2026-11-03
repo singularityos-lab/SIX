@@ -1323,6 +1323,41 @@ six_mark(int stage)
 	}
 }
 
+/*
+ * Later progress, one small square per sysinit subsystem below the early
+ * marks, ten to a group and a hundred to a row.  The square is drawn before
+ * the first task of its subsystem runs, so the last square on the screen
+ * names the subsystem that never finished.  A verbose boot also prints the
+ * index so a capture from a machine with a console maps it back.
+ */
+void
+six_mark_sysinit(u_int n, u_int subsystem)
+{
+	static const uint32_t colors[] = { 0x00ff0000, 0x0000ff00,
+	    0x000000ff, 0x00ffff00, 0x00ff00ff, 0x0000ffff, 0x00ffffff,
+	    0x00ff8000 };
+	struct efi_fb *fb;
+	uint32_t *row;
+	u_int col, x, x0, y, y0;
+
+	if (bootverbose)
+		printf("six: sysinit mark %u subsystem %#x\n", n, subsystem);
+	fb = six_mark_fb;
+	if (fb == NULL || six_mark_va == 0 || fb->fb_stride == 0)
+		return;
+	col = n % 100;
+	x0 = 8 + col * 14 + (col / 10) * 10;
+	y0 = 40 + (n / 100) * 20;
+	if (x0 + 10 > fb->fb_width || y0 + 14 > fb->fb_height)
+		return;
+	for (y = y0; y < y0 + 14; y++) {
+		row = (uint32_t *)(six_mark_va + (vm_offset_t)y *
+		    fb->fb_stride * 4);
+		for (x = x0; x < x0 + 10; x++)
+			row[x] = colors[n % nitems(colors)];
+	}
+}
+
 u_int64_t
 hammer_time(u_int64_t modulep, u_int64_t physfree)
 {

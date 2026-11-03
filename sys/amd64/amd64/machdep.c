@@ -1327,8 +1327,8 @@ six_mark(int stage)
  * Later progress, one small square per sysinit subsystem below the early
  * marks, ten to a group and a hundred to a row.  The square is drawn before
  * the first task of its subsystem runs, so the last square on the screen
- * names the subsystem that never finished.  A verbose boot also prints the
- * index so a capture from a machine with a console maps it back.
+ * names the subsystem that never finished.  The index is also printed, so
+ * a capture from a machine with a console maps it back.
  */
 void
 six_mark_sysinit(u_int n, u_int subsystem)
@@ -1340,8 +1340,7 @@ six_mark_sysinit(u_int n, u_int subsystem)
 	uint32_t *row;
 	u_int col, x, x0, y, y0;
 
-	if (bootverbose)
-		printf("six: sysinit mark %u subsystem %#x\n", n, subsystem);
+	printf("six: sysinit mark %u subsystem %#x\n", n, subsystem);
 	fb = six_mark_fb;
 	if (fb == NULL || six_mark_va == 0 || fb->fb_stride == 0)
 		return;

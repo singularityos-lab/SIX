@@ -36,6 +36,7 @@
 #include <sys/module.h>
 #include <sys/mount.h>
 #include <sys/sbuf.h>
+#include <sys/vnode.h>
 #include <geom/geom_disk_sched.h>
 #include <sys/smp.h>
 #include <sys/bus.h>

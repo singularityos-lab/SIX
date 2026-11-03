@@ -26,6 +26,7 @@
 #include <sys/proc.h>
 #include <sys/resourcevar.h>
 #include <sys/rwlock.h>
+#include <sys/sf_buf.h>
 #include <sys/stat.h>
 #include <sys/sx.h>
 #include <sys/time.h>
@@ -37,6 +38,7 @@
 #include <crypto/sha2/sha512.h>
 
 #include <vm/vm.h>
+#include <vm/pmap.h>
 #include <vm/vm_extern.h>
 #include <vm/vm_page.h>
 #include <vm/vm_object.h>
@@ -1166,7 +1168,7 @@ read_cached(struct vnode *vp, struct uio *uio, daddr_t lbn, uint32_t in,
 	if (obj == NULL)
 		return (EJUSTRETURN);
 	m = vm_page_grab_unlocked(obj, lbn, VM_ALLOC_NOCREAT | VM_ALLOC_SBUSY |
-	    VM_ALLOC_IGN_SBUSY | VM_ALLOC_NOWAIT);
+	    VM_ALLOC_IGN_SBUSY);
 	if (m == NULL)
 		return (EJUSTRETURN);
 	if (!vm_page_all_valid(m)) {
@@ -1537,6 +1539,163 @@ batch_run(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 }
 
 /*
+ * A read-ahead request that fills the pages of the file's VM object directly,
+ * without a buffer for each block.
+ */
+struct f2fs_pr {
+	struct task	pr_task;
+	struct f2fs_mount *pr_fm;
+	struct f2fs_node *pr_fn;
+	vm_object_t	pr_obj;
+	daddr_t		pr_lbn;
+	int		pr_n;
+	int		pr_error;
+	vm_page_t	pr_ma[F2FS_RA_MAX];
+};
+
+static void
+page_finish(struct f2fs_pr *pr)
+{
+	struct f2fs_mount *fm = pr->pr_fm;
+	vm_object_t obj = pr->pr_obj;
+	vm_ooffset_t size, off;
+	vm_page_t m;
+	int i;
+
+	if (pr->pr_error != 0) {
+		VM_OBJECT_WLOCK(obj);
+		for (i = 0; i < pr->pr_n; i++)
+			vm_page_free_invalid(pr->pr_ma[i]);
+		VM_OBJECT_WUNLOCK(obj);
+	} else {
+		VM_OBJECT_RLOCK(obj);
+		size = obj->un_pager.vnp.vnp_size;
+		for (i = 0; i < pr->pr_n; i++) {
+			m = pr->pr_ma[i];
+			off = IDX_TO_OFF(m->pindex);
+			if (off >= size)
+				pmap_zero_page(m);
+			else if (off + PAGE_SIZE > size)
+				pmap_zero_page_area(m, size - off,
+				    PAGE_SIZE - (size - off));
+			vm_page_valid(m);
+			vm_page_readahead_finish(m);
+		}
+		VM_OBJECT_RUNLOCK(obj);
+	}
+	vm_object_pip_wakeupn(obj, pr->pr_n);
+	free(pr, M_F2FS);
+	mtx_lock(&fm->fm_cmtx);
+	if (--fm->fm_dio == 0)
+		wakeup(&fm->fm_cwrites);
+	mtx_unlock(&fm->fm_cmtx);
+}
+
+static void
+page_task(void *arg, int pending __unused)
+{
+	struct f2fs_pr *pr = arg;
+	uint8_t iv[AES_XTS_IV_LEN];
+	struct sf_buf *sf;
+	int i;
+
+	for (i = 0; pr->pr_error == 0 && pr->pr_fn->fn_enc && i < pr->pr_n;
+	    i++) {
+		sf = sf_buf_alloc(pr->pr_ma[i], 0);
+		le64enc(iv, pr->pr_lbn + i);
+		pr->pr_error = crypt_run(pr->pr_fn->fn_sid, iv, sizeof(iv),
+		    (void *)sf_buf_kva(sf), (void *)sf_buf_kva(sf),
+		    F2FS_BLKSIZE, 0);
+		sf_buf_free(sf);
+	}
+	page_finish(pr);
+}
+
+static void
+page_done(struct bio *bio)
+{
+	struct f2fs_pr *pr = bio->bio_caller2;
+
+	pr->pr_error = bio->bio_error;
+	g_destroy_bio(bio);
+	if (pr->pr_error == 0 && !pr->pr_fn->fn_enc) {
+		page_finish(pr);
+		return;
+	}
+	TASK_INIT(&pr->pr_task, 0, page_task, pr);
+	taskqueue_enqueue(pr->pr_fm->fm_tq, &pr->pr_task);
+}
+
+/*
+ * Reads the absent pages at the start of a contiguous run with one unmapped
+ * device request.  A page that is already valid or busy ends the run, so the
+ * buffer cache and pages being written keep their contents.  Returns how many
+ * pages were queued, or -1 when no request could be allocated.
+ */
+static int
+page_run(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
+    daddr_t lbn, uint32_t addr, uint32_t n)
+{
+	vm_object_t obj = vp->v_object;
+	struct f2fs_pr *pr;
+	struct bio *bio;
+	vm_page_t m;
+	uint32_t k;
+
+	if (obj == NULL)
+		return (0);
+	pr = malloc(sizeof(*pr), M_F2FS, M_NOWAIT);
+	if (pr == NULL)
+		return (-1);
+	mtx_lock(&fm->fm_cmtx);
+	n = f2fs_cache_clear_run(fm, (uint64_t)addr << F2FS_BLKBITS, n);
+	if (n != 0)
+		fm->fm_dio++;
+	mtx_unlock(&fm->fm_cmtx);
+	for (k = 0; k < n; k++) {
+		m = vm_page_grab_unlocked(obj, lbn + k, VM_ALLOC_NORMAL |
+		    VM_ALLOC_NOWAIT);
+		if (m == NULL)
+			break;
+		if (!vm_page_none_valid(m)) {
+			vm_page_xunbusy(m);
+			break;
+		}
+		pr->pr_ma[k] = m;
+	}
+	if (k == 0) {
+		free(pr, M_F2FS);
+		if (n != 0) {
+			mtx_lock(&fm->fm_cmtx);
+			if (--fm->fm_dio == 0)
+				wakeup(&fm->fm_cwrites);
+			mtx_unlock(&fm->fm_cmtx);
+		}
+		return (0);
+	}
+	vm_object_pip_add(obj, k);
+	pr->pr_fm = fm;
+	pr->pr_fn = fn;
+	pr->pr_obj = obj;
+	pr->pr_lbn = lbn;
+	pr->pr_n = k;
+	pr->pr_error = 0;
+	bio = f2fs_bio_get(fm);
+	bio->bio_cmd = BIO_READ;
+	bio->bio_offset = (uint64_t)addr << F2FS_BLKBITS;
+	bio->bio_length = (off_t)k * F2FS_BLKSIZE;
+	bio->bio_ma = pr->pr_ma;
+	bio->bio_ma_n = k;
+	bio->bio_ma_offset = 0;
+	bio->bio_data = unmapped_buf;
+	bio->bio_flags |= BIO_UNMAPPED;
+	bio->bio_done = page_done;
+	bio->bio_caller2 = pr;
+	g_io_request(bio, fm->fm_cp);
+	return (k);
+}
+
+/*
  * Starts reading [lbn, end) in the background, skipping what is in memory.
  * Returns where it stopped: end, or the first block it had no request slot for.
  */
@@ -1548,7 +1707,7 @@ batch_read(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 	struct bufobj *bo = &vp->v_bufobj;
 	struct buf *bp;
 	uint32_t addr, run, n;
-	int error, have;
+	int error, got, have;
 
 	if (!fn->fn_ctx_loaded || (fn->fn_enc && !fn->fn_ckey) ||
 	    (ip->inl & F2FS_INL_DATA))
@@ -1577,6 +1736,13 @@ batch_read(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 			BO_RUNLOCK(bo);
 			if (bp != NULL)
 				break;
+		}
+		if (have > 0 && fm->fm_unmapped) {
+			got = page_run(fm, fn, vp, lbn, addr, have);
+			if (got < 0)
+				return (lbn);
+			lbn += MAX(got, 1);
+			continue;
 		}
 		if (have > 0 && batch_run(fm, fn, vp, lbn, addr, have) < 0)
 			return (lbn);

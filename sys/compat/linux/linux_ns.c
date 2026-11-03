@@ -67,6 +67,7 @@
 #ifdef COMPAT_LINUX32
 #include <machine/../linux32/linux.h>
 #include <machine/../linux32/linux32_proto.h>
+#include <machine/../linux32/linux32_syscall.h>
 #else
 #include <machine/../linux/linux.h>
 #include <machine/../linux/linux_proto.h>
@@ -1990,7 +1991,13 @@ linux_landlock_restrict_self(struct thread *td,
 	return (0);
 }
 
-#if defined(__amd64__) && !defined(COMPAT_LINUX32)
+#if defined(__amd64__)
+#ifdef COMPAT_LINUX32
+#define	NS_SYS(name)	LINUX32_SYS_##name
+#else
+#define	NS_SYS(name)	LINUX_SYS_##name
+#endif
+
 void
 linux_ns_syscall_enter(struct thread *td)
 {
@@ -2008,33 +2015,33 @@ linux_ns_syscall_enter(struct thread *td)
 	count = 0;
 	gid = false;
 	switch (sa->code) {
-	case LINUX_SYS_setuid:
+	case NS_SYS(setuid):
 		count = 1;
 		break;
-	case LINUX_SYS_setgid:
+	case NS_SYS(setgid):
 		count = 1;
 		gid = true;
 		break;
-	case LINUX_SYS_setreuid:
+	case NS_SYS(setreuid):
 		count = 2;
 		break;
-	case LINUX_SYS_setregid:
+	case NS_SYS(setregid):
 		count = 2;
 		gid = true;
 		break;
-	case LINUX_SYS_setresuid:
+	case NS_SYS(setresuid):
 		count = 3;
 		break;
-	case LINUX_SYS_setresgid:
+	case NS_SYS(setresgid):
 		count = 3;
 		gid = true;
 		break;
-	case LINUX_SYS_linux_chown:
-	case LINUX_SYS_linux_lchown:
-	case LINUX_SYS_fchown:
+	case NS_SYS(linux_chown):
+	case NS_SYS(linux_lchown):
+	case NS_SYS(fchown):
 		first = 1;
 		break;
-	case LINUX_SYS_linux_fchownat:
+	case NS_SYS(linux_fchownat):
 		first = 2;
 		break;
 	default:
@@ -2083,23 +2090,31 @@ linux_ns_syscall_exit(struct thread *td, int error)
 	sa = &td->td_sa;
 	cred = td->td_ucred;
 	switch (sa->code) {
-	case LINUX_SYS_linux_getuid:
-	case LINUX_SYS_geteuid:
+#ifdef COMPAT_LINUX32
+	case LINUX32_SYS_linux_getuid16:
+	case LINUX32_SYS_linux_geteuid16:
+#endif
+	case NS_SYS(linux_getuid):
+	case NS_SYS(geteuid):
 		if (error == 0)
 			td->td_retval[0] = linux_ns_to_inner(ns->ln_uid,
 			    ns->ln_nuid, td->td_retval[0]);
 		break;
-	case LINUX_SYS_linux_getgid:
-	case LINUX_SYS_getegid:
+#ifdef COMPAT_LINUX32
+	case LINUX32_SYS_linux_getgid16:
+	case LINUX32_SYS_linux_getegid16:
+#endif
+	case NS_SYS(linux_getgid):
+	case NS_SYS(getegid):
 		if (error == 0)
 			td->td_retval[0] = linux_ns_to_inner(ns->ln_gid,
 			    ns->ln_ngid, td->td_retval[0]);
 		break;
-	case LINUX_SYS_getresuid:
-	case LINUX_SYS_getresgid:
+	case NS_SYS(getresuid):
+	case NS_SYS(getresgid):
 		if (error != 0)
 			break;
-		isgid = sa->code == LINUX_SYS_getresgid;
+		isgid = sa->code == NS_SYS(getresgid);
 		ids[0] = isgid ? cred->cr_rgid : cred->cr_ruid;
 		ids[1] = isgid ? cred->cr_gid : cred->cr_uid;
 		ids[2] = isgid ? cred->cr_svgid : cred->cr_svuid;
@@ -2111,7 +2126,7 @@ linux_ns_syscall_exit(struct thread *td, int error)
 			    sizeof(ids[i]));
 		}
 		break;
-	case LINUX_SYS_linux_capget:
+	case NS_SYS(linux_capget):
 		if (error == 0 && sa->args[1] != 0 &&
 		    linux_ns_to_inner(ns->ln_uid, ns->ln_nuid,
 		    cred->cr_uid) == 0) {
@@ -2120,20 +2135,20 @@ linux_ns_syscall_exit(struct thread *td, int error)
 			(void)copyout(caps, (void *)sa->args[1], sizeof(caps));
 		}
 		break;
-	case LINUX_SYS_setuid:
-	case LINUX_SYS_setgid:
-	case LINUX_SYS_setreuid:
-	case LINUX_SYS_setregid:
-	case LINUX_SYS_setresuid:
-	case LINUX_SYS_setresgid:
-	case LINUX_SYS_linux_setgroups:
-	case LINUX_SYS_linux_capset:
-	case LINUX_SYS_linux_sethostname:
-	case LINUX_SYS_linux_setdomainname:
-	case LINUX_SYS_linux_chown:
-	case LINUX_SYS_linux_lchown:
-	case LINUX_SYS_fchown:
-	case LINUX_SYS_linux_fchownat:
+	case NS_SYS(setuid):
+	case NS_SYS(setgid):
+	case NS_SYS(setreuid):
+	case NS_SYS(setregid):
+	case NS_SYS(setresuid):
+	case NS_SYS(setresgid):
+	case NS_SYS(linux_setgroups):
+	case NS_SYS(linux_capset):
+	case NS_SYS(linux_sethostname):
+	case NS_SYS(linux_setdomainname):
+	case NS_SYS(linux_chown):
+	case NS_SYS(linux_lchown):
+	case NS_SYS(fchown):
+	case NS_SYS(linux_fchownat):
 		if (error == EPERM)
 			error = 0;
 		break;

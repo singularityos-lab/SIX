@@ -1276,16 +1276,18 @@ linprocfs_doprocstatus(PFS_FILL_ARGS)
 	sbuf_printf(sb, "Pid:\t%d\n",		p->p_pid);
 	sbuf_printf(sb, "PPid:\t%d\n",		kp.ki_ppid );
 	sbuf_printf(sb, "TracerPid:\t%d\n",	kp.ki_tracer );
-	sbuf_printf(sb, "Uid:\t%d\t%d\t%d\t%d\n", p->p_ucred->cr_ruid,
-						p->p_ucred->cr_uid,
-						p->p_ucred->cr_svuid,
-						/* FreeBSD doesn't have fsuid */
-						p->p_ucred->cr_uid);
-	sbuf_printf(sb, "Gid:\t%d\t%d\t%d\t%d\n", p->p_ucred->cr_rgid,
-						p->p_ucred->cr_gid,
-						p->p_ucred->cr_svgid,
-						/* FreeBSD doesn't have fsgid */
-						p->p_ucred->cr_gid);
+	sbuf_printf(sb, "Uid:\t%d\t%d\t%d\t%d\n",
+	    linux_ns_uid(p->p_ucred->cr_ruid),
+	    linux_ns_uid(p->p_ucred->cr_uid),
+	    linux_ns_uid(p->p_ucred->cr_svuid),
+	    /* FreeBSD doesn't have fsuid */
+	    linux_ns_uid(p->p_ucred->cr_uid));
+	sbuf_printf(sb, "Gid:\t%d\t%d\t%d\t%d\n",
+	    linux_ns_gid(p->p_ucred->cr_rgid),
+	    linux_ns_gid(p->p_ucred->cr_gid),
+	    linux_ns_gid(p->p_ucred->cr_svgid),
+	    /* FreeBSD doesn't have fsgid */
+	    linux_ns_gid(p->p_ucred->cr_gid));
 	sbuf_cat(sb, "Groups:\t");
 	for (i = 0; i < p->p_ucred->cr_ngroups; i++)
 		sbuf_printf(sb, "%d ",		p->p_ucred->cr_groups[i]);

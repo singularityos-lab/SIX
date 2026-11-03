@@ -548,6 +548,7 @@ linux32_fetch_syscall_args(struct thread *td)
 	error = linux_seccomp_check(td);
 	if (error != 0)
 		return (error);
+	linux_ns_syscall_enter(td);
 #ifdef SIX
 	return (six_linux32_policy_check(td));
 #else
@@ -560,6 +561,7 @@ linux32_set_syscall_retval(struct thread *td, int error)
 {
 	struct trapframe *frame = td->td_frame;
 
+	error = linux_ns_syscall_exit(td, error);
 	cpu_set_syscall_retval(td, error);
 
 	if (__predict_false(error != 0)) {

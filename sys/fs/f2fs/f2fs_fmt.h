@@ -91,6 +91,7 @@ struct f2fs_natd {
 	uint32_t	blk;
 	uint8_t		ver;
 	uint8_t		used;
+	uint8_t		born;
 };
 
 #define	F2FS_NBUF_HASH		4096
@@ -166,6 +167,7 @@ struct f2fs_sb {
 	f2fs_flush_t	*drain;
 	struct f2fs_dbuf *db[F2FS_DB_HASH];
 	uint32_t	ndb;
+	uint32_t	ftail;
 };
 
 #define	F2FS_NEXT	8
@@ -241,6 +243,7 @@ int	f2fs_wr_mount(struct f2fs_sb *sb, f2fs_write_t *wr, f2fs_flush_t *fl);
 void	f2fs_wr_unmount(struct f2fs_sb *sb);
 int	f2fs_checkpoint(struct f2fs_sb *sb);
 int	f2fs_inode_flush(struct f2fs_sb *sb, struct f2fs_inode *ip);
+int	f2fs_fsync_nodes(struct f2fs_sb *sb, struct f2fs_inode *ip);
 int	f2fs_file_write(struct f2fs_sb *sb, struct f2fs_inode *ip, uint64_t off,
 	    uint32_t len, const void *src);
 int	f2fs_truncate(struct f2fs_sb *sb, struct f2fs_inode *ip, uint64_t size);

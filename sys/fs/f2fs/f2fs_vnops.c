@@ -1865,8 +1865,13 @@ f2fs_fsync(struct vop_fsync_args *ap)
 	 * callers queued behind one share it.
 	 */
 	if (error == 0 && ap->a_waitfor == MNT_WAIT &&
-	    (vp->v_type != VREG || ip->mod_ver >= fm->fm_sb.cp_ver))
-		error = f2fs_checkpoint(&fm->fm_sb);
+	    (vp->v_type != VREG || ip->mod_ver >= fm->fm_sb.cp_ver)) {
+		error = EAGAIN;
+		if (vp->v_type == VREG && !ip->ordered)
+			error = f2fs_fsync_nodes(&fm->fm_sb, ip);
+		if (error == EAGAIN)
+			error = f2fs_checkpoint(&fm->fm_sb);
+	}
 	sx_xunlock(&fm->fm_lock);
 	return (error);
 }

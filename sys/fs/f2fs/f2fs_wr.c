@@ -257,6 +257,7 @@ nat_set(struct f2fs_sb *sb, uint32_t nid, uint32_t ino, uint32_t blk, int bump)
 		if ((error = nat_raw(sb, nid, &ov, &oi, &ob)) != 0)
 			return (error);
 		d->used = 1;
+		d->born = 0;
 		d->nid = nid;
 		d->ver = ov;
 		sb->natd_used++;
@@ -285,6 +286,31 @@ nat_ver(struct f2fs_sb *sb, uint32_t nid)
 	}
 	(void)nat_raw(sb, nid, &ov, &oi, &ob);
 	return (ov);
+}
+
+static struct f2fs_natd *
+natd_find(struct f2fs_sb *sb, uint32_t nid)
+{
+	uint32_t h;
+
+	if (sb->natd_cap == 0)
+		return (NULL);
+	h = (nid * 2654435761u) & (sb->natd_cap - 1);
+	while (sb->natd[h].used) {
+		if (sb->natd[h].nid == nid)
+			return (&sb->natd[h]);
+		h = (h + 1) & (sb->natd_cap - 1);
+	}
+	return (NULL);
+}
+
+/* A node is born when it got its nid after the last checkpoint. */
+static int
+nat_born(struct f2fs_sb *sb, uint32_t nid)
+{
+	struct f2fs_natd *d = natd_find(sb, nid);
+
+	return (d != NULL && d->born);
 }
 
 static void
@@ -350,13 +376,11 @@ sum_flush(struct f2fs_sb *sb, int log)
 	    sb->cur[log].sum));
 }
 
+/* Moves the log to the block its next allocation will take. */
 static int
-blk_alloc(struct f2fs_sb *sb, int log, uint32_t *blk, uint32_t nid, uint8_t ver,
-    uint16_t ofs)
+log_seek(struct f2fs_sb *sb, int log)
 {
 	struct f2fs_curseg *c = &sb->cur[log];
-	struct f2fs_seginfo *s;
-	uint8_t *e;
 	uint32_t segno;
 	int error;
 
@@ -381,6 +405,27 @@ blk_alloc(struct f2fs_sb *sb, int log, uint32_t *blk, uint32_t nid, uint8_t ver,
 		sb->seg[segno].type = log;
 		sit_touch(sb, segno);
 	}
+	return (0);
+}
+
+static uint32_t
+log_addr(struct f2fs_sb *sb, int log)
+{
+	return (sb->main_blkaddr + (sb->cur[log].segno << sb->log_bps) +
+	    sb->cur[log].off);
+}
+
+static int
+blk_alloc(struct f2fs_sb *sb, int log, uint32_t *blk, uint32_t nid, uint8_t ver,
+    uint16_t ofs)
+{
+	struct f2fs_curseg *c = &sb->cur[log];
+	struct f2fs_seginfo *s;
+	uint8_t *e;
+	int error;
+
+	if ((error = log_seek(sb, log)) != 0)
+		return (error);
 	s = &sb->seg[c->segno];
 	msb_set(s->map, c->off);
 	s->vblocks++;
@@ -492,6 +537,8 @@ node_new(struct f2fs_sb *sb, uint32_t nid, uint32_t ino, uint32_t nofs, int log)
 	p32(n->data + FT_OFF_INO, ino);
 	p32(n->data + FT_OFF_FLAG, nofs << 3);
 	(void)nat_set(sb, nid, ino, F2FS_NEW_ADDR, 0);
+	if (natd_find(sb, nid) != NULL)
+		natd_find(sb, nid)->born = 1;
 	sb->valid_nodes++;
 	sb->valid_blocks++;
 	return (n);
@@ -1887,6 +1934,462 @@ out:
 	return (error);
 }
 
+/*
+ * Roll forward.  Between checkpoints an fsync writes the direct nodes of the
+ * file to the warm node log with the fsync mark, chained through the footers
+ * from the position the checkpoint recorded, the way Linux does.  The mount
+ * after a crash walks that chain and puts back every file up to its last
+ * fsync mark, whichever system wrote it.
+ */
+#define	FT_COLD		0x1u
+#define	FT_FSYNC	0x2u
+#define	FT_DENT		0x4u
+#define	CP_CRC_RECOVERY	0x00000040u
+#define	F2FS_FSYNC_MAX	64
+#define	F2FS_RF_MAX	65536
+
+static uint64_t
+rf_ver(struct f2fs_sb *sb)
+{
+	uint64_t v = sb->cp_ver;
+
+	if (sb->cp_flags & CP_CRC_RECOVERY)
+		v |= (uint64_t)g32(sb->cpblk + g32(sb->cpblk + 164)) << 32;
+	return (v);
+}
+
+static uint32_t
+rf_tail(struct f2fs_sb *sb)
+{
+	struct f2fs_curseg *c = &sb->cur[LOG_WARM_NODE];
+
+	if (c->off >= sb->bps || msb_test(sb->seg[c->segno].map, c->off))
+		return (0);
+	return (log_addr(sb, LOG_WARM_NODE));
+}
+
+static int
+ofs_is_dnode(uint32_t ofs)
+{
+	const uint32_t N = F2FS_NIDS_PER_BLK;
+
+	if (ofs == 3 || ofs == 4 + N || ofs == 5 + 2 * N)
+		return (0);
+	if (ofs >= 6 + 2 * N && (ofs - (6 + 2 * N)) % (N + 1) == 0)
+		return (0);
+	return (1);
+}
+
+/*
+ * Returns EAGAIN when the file needs a checkpoint instead: not a plain file
+ * with one name, created since the checkpoint, or with dirty nodes that only
+ * a checkpoint can place.
+ */
+int
+f2fs_fsync_nodes(struct f2fs_sb *sb, struct f2fs_inode *ip)
+{
+	struct f2fs_nbuf *n, *list[F2FS_FSYNC_MAX];
+	uint32_t i, k = 0, ofs, flag, blk, old, ino, next = 0;
+	uint64_t ver;
+	int error;
+
+	if (!S_ISREG(ip->mode) || ip->nlink != 1 || ip->dying ||
+	    nat_born(sb, ip->ino) || sb->ftail == 0)
+		return (EAGAIN);
+	if ((error = f2fs_inode_flush(sb, ip)) != 0)
+		return (error);
+	for (i = 0; i < sb->natd_cap; i++)
+		if (sb->natd[i].used && sb->natd[i].ino == ip->ino &&
+		    sb->natd[i].blk == F2FS_NULL_ADDR)
+			return (EAGAIN);
+	for (i = 0; i < F2FS_NBUF_HASH; i++) {
+		for (n = sb->nb[i]; n != NULL; n = n->next) {
+			if (g32(n->data + FT_OFF_INO) != ip->ino)
+				continue;
+			ofs = g32(n->data + FT_OFF_FLAG) >> 3;
+			if (k == F2FS_FSYNC_MAX || n->nid == ip->xattr_nid ||
+			    !ofs_is_dnode(ofs))
+				return (EAGAIN);
+			if (n->nid != ip->ino && nat_born(sb, n->nid) &&
+			    ofs != 1 && ofs != 2)
+				return (EAGAIN);
+			list[k++] = n;
+		}
+	}
+	if (k == 0)
+		return (0);
+	for (i = 0; i + 1 < k; i++) {
+		if (list[i]->nid == ip->ino) {
+			n = list[i];
+			list[i] = list[k - 1];
+			list[k - 1] = n;
+			break;
+		}
+	}
+	if (sb->drain != NULL)
+		(void)sb->drain(sb->ctx);
+	if ((error = log_seek(sb, LOG_WARM_NODE)) != 0)
+		return (error);
+	if (log_addr(sb, LOG_WARM_NODE) != sb->ftail)
+		return (EAGAIN);
+	ver = rf_ver(sb);
+	for (i = 0; i < k; i++) {
+		n = list[i];
+		if ((error = f2fs_nat_lookup(sb, n->nid, &old, &ino)) != 0)
+			return (error);
+		error = blk_alloc(sb, LOG_WARM_NODE, &blk, n->nid, 0, 0);
+		if (error == 0)
+			error = log_seek(sb, LOG_WARM_NODE);
+		if (error != 0)
+			return (error);
+		next = log_addr(sb, LOG_WARM_NODE);
+		flag = (g32(n->data + FT_OFF_FLAG) & ~(FT_FSYNC | FT_DENT)) |
+		    FT_COLD;
+		if (i == k - 1)
+			flag |= FT_FSYNC;
+		p32(n->data + FT_OFF_FLAG, flag);
+		p64(n->data + FT_OFF_CPVER, ver);
+		p32(n->data + FT_OFF_NEXT, next);
+		if ((error = wr_blk(sb, blk, n->data)) != 0)
+			return (error);
+		blk_invalidate(sb, old);
+		if ((error = nat_set(sb, n->nid, g32(n->data + FT_OFF_INO), blk,
+		    0)) != 0)
+			return (error);
+		nbuf_drop(sb, n->nid);
+	}
+	sb->ftail = next;
+	ip->mod_ver = sb->cp_ver - 1;
+	return (sb->flush(sb->ctx));
+}
+
+struct rfent {
+	uint32_t	blk;
+	uint32_t	nid;
+	uint32_t	ino;
+	uint32_t	flag;
+	uint32_t	last;
+};
+
+static void
+rf_geom(struct f2fs_sb *sb, const uint8_t *r, uint32_t *base, uint32_t *count)
+{
+	uint32_t ew = 0, xw = 0;
+
+	if (r[3] & (F2FS_INL_DATA | F2FS_INL_DENTRY)) {
+		*base = 360;
+		*count = 0;
+		return;
+	}
+	if (r[3] & F2FS_INL_EXTRA)
+		ew = g16(r + 360) / 4;
+	if (r[3] & F2FS_INL_XATTR) {
+		xw = INLINE_XATTR_WORDS;
+		if ((r[3] & F2FS_INL_EXTRA) && (sb->feature & F2FS_FEAT_FLEX_INLINE))
+			xw = g16(r + 362);
+	}
+	if (ew + xw > F2FS_ADDRS_INODE) {
+		*base = 360;
+		*count = 0;
+		return;
+	}
+	*base = 360 + ew * 4;
+	*count = F2FS_ADDRS_INODE - ew - xw;
+}
+
+static int
+blk_in_main(struct f2fs_sb *sb, uint32_t blk)
+{
+	return (blk >= sb->main_blkaddr && blk != F2FS_NEW_ADDR &&
+	    blk < sb->main_blkaddr + ((uint64_t)sb->seg_count_main << sb->log_bps));
+}
+
+static int
+sum_set(struct f2fs_sb *sb, uint32_t blk, uint32_t nid, uint8_t ver,
+    uint16_t ofs)
+{
+	uint8_t *b, *e;
+	uint32_t segno = seg_of(sb, blk), off;
+	int i, error;
+
+	off = (blk - sb->main_blkaddr) & (sb->bps - 1);
+	for (i = 0; i < F2FS_NR_CURSEG; i++) {
+		if (sb->cur[i].segno == segno) {
+			e = sb->cur[i].sum + off * 7;
+			p32(e, nid);
+			e[4] = ver;
+			p16(e + 5, ofs);
+			return (0);
+		}
+	}
+	b = F2FS_ALLOC(F2FS_BLKSIZE);
+	error = rd_blk(sb, (uint64_t)sb->ssa_blkaddr + segno, b);
+	if (error == 0) {
+		e = b + off * 7;
+		p32(e, nid);
+		e[4] = ver;
+		p16(e + 5, ofs);
+		error = wr_blk(sb, (uint64_t)sb->ssa_blkaddr + segno, b);
+	}
+	F2FS_FREE(b);
+	return (error);
+}
+
+static int
+rf_take(struct f2fs_sb *sb, uint32_t blk, uint32_t nid, uint8_t ver,
+    uint16_t ofs)
+{
+	struct f2fs_seginfo *s;
+	uint32_t segno, off;
+
+	if (!blk_in_main(sb, blk))
+		return (0);
+	segno = seg_of(sb, blk);
+	off = (blk - sb->main_blkaddr) & (sb->bps - 1);
+	s = &sb->seg[segno];
+	if (!msb_test(s->map, off)) {
+		msb_set(s->map, off);
+		s->vblocks++;
+		sit_touch(sb, segno);
+		sb->valid_blocks++;
+	}
+	return (sum_set(sb, blk, nid, ver, ofs));
+}
+
+static void
+rf_drop(struct f2fs_sb *sb, uint32_t blk)
+{
+	uint32_t off;
+
+	if (!blk_in_main(sb, blk))
+		return;
+	off = (blk - sb->main_blkaddr) & (sb->bps - 1);
+	if (!msb_test(sb->seg[seg_of(sb, blk)].map, off))
+		return;
+	blk_invalidate(sb, blk);
+	if (sb->valid_blocks > 0)
+		sb->valid_blocks--;
+}
+
+static void
+rf_dentry(struct f2fs_sb *sb, const uint8_t *r, uint32_t ino)
+{
+	struct f2fs_inode *dip;
+	struct f2fs_dirent *de;
+	uint32_t pino = g32(r + 84), len = g32(r + 88);
+	int error;
+
+	if (len == 0 || len > F2FS_NAME_LEN) {
+		f2fs_orphan_add(sb, ino);
+		return;
+	}
+	dip = F2FS_ALLOC(sizeof(*dip));
+	de = F2FS_ALLOC(sizeof(*de));
+	error = f2fs_inode_read(sb, pino, dip);
+	if (error == 0 && !S_ISDIR(dip->mode))
+		error = ENOTDIR;
+	if (error == 0) {
+		if (f2fs_dir_find(sb, dip, r + 92, len, de) == 0) {
+			if (de->ino != ino)
+				error = f2fs_dir_retarget(sb, dip, r + 92, len,
+				    ino, g16(r));
+		} else {
+			error = f2fs_dir_add(sb, dip, r + 92, len, ino, g16(r));
+		}
+	}
+	if (error == 0)
+		error = f2fs_inode_flush(sb, dip);
+	if (error != 0) {
+#ifdef _KERNEL
+		printf("f2fs: inode %u kept its data but not its name: %d\n",
+		    ino, error);
+#endif
+		f2fs_orphan_add(sb, ino);
+	}
+	F2FS_FREE(de);
+	F2FS_FREE(dip);
+}
+
+static int
+rf_apply(struct f2fs_sb *sb, const struct rfent *e, uint8_t *nb, uint8_t *ob)
+{
+	uint32_t cur, cino, ib, nbase, ncnt, obase, ocnt, i, j, a, oa;
+	int live, isino = e->nid == e->ino, error;
+	uint8_t ver;
+
+	if ((error = f2fs_nat_lookup(sb, e->nid, &cur, &cino)) != 0)
+		return (error);
+	if (cur == e->blk)
+		return (0);
+	live = cur != F2FS_NULL_ADDR && cur != F2FS_NEW_ADDR;
+	if (!live && isino && !(e->flag & FT_DENT))
+		return (0);
+	if (!live && !isino) {
+		if ((error = f2fs_nat_lookup(sb, e->ino, &ib, &cino)) != 0 ||
+		    !blk_in_main(sb, ib) || (error = rd_blk(sb, ib, ob)) != 0)
+			return (error);
+		if (g32(ob + 4052) != e->nid && g32(ob + 4056) != e->nid)
+			return (0);
+	}
+	if ((error = rd_blk(sb, e->blk, nb)) != 0)
+		return (error);
+	if (live) {
+		if ((error = rd_blk(sb, cur, ob)) != 0)
+			return (error);
+	} else {
+		memset(ob, 0, F2FS_BLKSIZE);
+	}
+	if (isino) {
+		rf_geom(sb, nb, &nbase, &ncnt);
+		rf_geom(sb, ob, &obase, &ocnt);
+		if (!live)
+			ocnt = 0;
+	} else {
+		nbase = obase = 0;
+		ncnt = F2FS_ADDRS_PER_BLK;
+		ocnt = live ? F2FS_ADDRS_PER_BLK : 0;
+	}
+	ver = nat_ver(sb, e->nid);
+	for (i = 0; i < ncnt; i++) {
+		a = g32(nb + nbase + i * 4);
+		if (!blk_in_main(sb, a))
+			continue;
+		if (nbase == obase && i < ocnt && g32(ob + obase + i * 4) == a)
+			continue;
+		if ((error = rf_take(sb, a, e->nid, ver, (uint16_t)i)) != 0)
+			return (error);
+	}
+	for (j = 0; j < ocnt; j++) {
+		oa = g32(ob + obase + j * 4);
+		if (!blk_in_main(sb, oa))
+			continue;
+		for (i = 0; i < ncnt; i++)
+			if (g32(nb + nbase + i * 4) == oa)
+				break;
+		if (i == ncnt)
+			rf_drop(sb, oa);
+	}
+	if ((error = rf_take(sb, e->blk, e->nid, 0, 0)) != 0)
+		return (error);
+	if (live) {
+		rf_drop(sb, cur);
+	} else {
+		sb->valid_nodes++;
+		if (isino)
+			sb->valid_inodes++;
+	}
+	if ((error = nat_set(sb, e->nid, e->ino, e->blk, 0)) != 0)
+		return (error);
+	if (!live && isino)
+		rf_dentry(sb, nb, e->ino);
+	return (0);
+}
+
+static int
+f2fs_roll_forward(struct f2fs_sb *sb)
+{
+	struct rfent *ent = NULL;
+	uint8_t *nb, *ob;
+	uint64_t ver;
+	uint32_t blk, n = 0, cap = 0, i, j, done = 0, files = 0;
+	int error = 0, pass;
+
+	if ((blk = rf_tail(sb)) == 0)
+		return (0);
+	ver = rf_ver(sb);
+	nb = F2FS_ALLOC(F2FS_BLKSIZE);
+	ob = F2FS_ALLOC(F2FS_BLKSIZE);
+	while (blk_in_main(sb, blk) && n < F2FS_RF_MAX) {
+		if ((error = rd_blk(sb, blk, nb)) != 0)
+			goto out;
+		if (g64(nb + FT_OFF_CPVER) != ver)
+			break;
+		if (n == cap) {
+			struct rfent *t;
+
+			cap = cap ? cap * 2 : 256;
+			t = F2FS_ALLOC(cap * sizeof(*t));
+			if (ent != NULL) {
+				memcpy(t, ent, n * sizeof(*t));
+				F2FS_FREE(ent);
+			}
+			ent = t;
+		}
+		ent[n].blk = blk;
+		ent[n].nid = g32(nb + FT_OFF_NID);
+		ent[n].ino = g32(nb + FT_OFF_INO);
+		ent[n].flag = g32(nb + FT_OFF_FLAG);
+		ent[n].last = 0;
+		n++;
+		blk = g32(nb + FT_OFF_NEXT);
+	}
+	if (n == 0)
+		goto out;
+	/* A node counts only up to the last fsync mark of its file. */
+	for (i = n; i-- > 0;) {
+		if (!(ent[i].flag & FT_FSYNC))
+			continue;
+		for (j = i + 1; j < n; j++)
+			if (ent[j].ino == ent[i].ino && ent[j].last)
+				break;
+		if (j == n) {
+			ent[i].last = 1;
+			files++;
+		}
+	}
+	for (i = 0; i < n; i++) {
+		for (j = i; j < n; j++)
+			if (ent[j].ino == ent[i].ino && ent[j].last)
+				break;
+		if (j == n)
+			ent[i].flag |= 0x80000000u;
+	}
+	/* The newest copy of a node wins; inodes go first so a new direct
+	   node can be checked against the inode that points to it. */
+	for (pass = 0; pass < 2 && error == 0; pass++) {
+		for (i = 0; i < n && error == 0; i++) {
+			if ((ent[i].flag & 0x80000000u) ||
+			    (pass == 0) != (ent[i].nid == ent[i].ino))
+				continue;
+			for (j = i + 1; j < n; j++)
+				if (ent[j].nid == ent[i].nid &&
+				    !(ent[j].flag & 0x80000000u))
+					break;
+			if (j < n)
+				continue;
+			if ((error = rf_apply(sb, &ent[i], nb, ob)) == 0)
+				done++;
+		}
+	}
+	/* A log must not hold valid blocks past its write position. */
+	for (pass = 0; pass < F2FS_NR_CURSEG && error == 0; pass++) {
+		struct f2fs_curseg *c = &sb->cur[pass];
+
+		for (i = c->off; i < sb->bps; i++)
+			if (msb_test(sb->seg[c->segno].map, i))
+				break;
+		if (i < sb->bps) {
+			c->off = sb->bps;
+			error = log_seek(sb, pass);
+		}
+	}
+	if (error == 0) {
+#ifdef _KERNEL
+		if (done > 0)
+			printf("f2fs: rolled forward %u nodes of %u fsynced "
+			    "files\n", done, files);
+#endif
+		sb->dirty = 1;
+		error = f2fs_checkpoint(sb);
+	}
+out:
+	if (ent != NULL)
+		F2FS_FREE(ent);
+	F2FS_FREE(nb);
+	F2FS_FREE(ob);
+	return (error);
+}
+
 int
 f2fs_wr_mount(struct f2fs_sb *sb, f2fs_write_t *wr, f2fs_flush_t *fl)
 {
@@ -1973,6 +2476,9 @@ f2fs_wr_mount(struct f2fs_sb *sb, f2fs_write_t *wr, f2fs_flush_t *fl)
 		if (error != 0)
 			goto out;
 	}
+	if ((error = f2fs_roll_forward(sb)) != 0)
+		goto out;
+	sb->ftail = rf_tail(sb);
 	if (sb->cp_flags & CP_FASTBOOT)
 		sb->cp_flags &= ~CP_FASTBOOT;
 	sb->dirty = sb->dirty || !(sb->cp_flags & CP_UMOUNT);
@@ -2413,6 +2919,8 @@ f2fs_checkpoint(struct f2fs_sb *sb)
 		goto out;
 	if ((error = nodes_flush(sb)) != 0)
 		goto out;
+	if ((error = log_seek(sb, LOG_WARM_NODE)) != 0)
+		goto out;
 	for (i = 0; i < F2FS_NR_CURSEG; i++)
 		if ((error = sum_flush(sb, i)) != 0)
 			goto out;
@@ -2518,6 +3026,7 @@ f2fs_checkpoint(struct f2fs_sb *sb)
 		sb->natd_used = 0;
 	}
 	sb->dirty = 0;
+	sb->ftail = rf_tail(sb);
 out:
 	F2FS_FREE(s);
 	return (error);

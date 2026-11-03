@@ -98,6 +98,7 @@ struct pipemapping {
  */
 #define PIPE_TYPE_NAMED	0x001	/* Is a named pipe. */
 #define PIPE_TYPE_LINUX	0x002	/* Linux atomic write size and packet mode. */
+#define PIPE_TYPE_SIZED	0x004	/* Size fixed by F_SETPIPE_SZ. */
 #define PIPE_LINUX_BUF	4096
 
 /*
@@ -152,6 +153,7 @@ struct pipepair {
 void	pipe_dtor(struct pipe *dpipe);
 int	pipe_named_ctor(struct pipe **ppipe, struct thread *td);
 void	pipeselwakeup(struct pipe *cpipe);
+int	pipe_setsize(struct pipe *cpipe, int size);
 int	pipe_peek(struct pipe *rpipe, void *buf, size_t len, size_t *got,
 	    bool *eof);
 #endif

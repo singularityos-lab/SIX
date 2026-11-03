@@ -39,6 +39,7 @@
 #include <sys/mman.h>
 #include <sys/selinfo.h>
 #include <sys/pipe.h>
+#include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/specialfd.h>
 #include <sys/stat.h>
@@ -1776,6 +1777,34 @@ linux_ofd_lock(struct thread *td, int fd, int cmd, struct flock *lf)
 	return (error);
 }
 
+#define	LINUX_PIPE_MAX_SIZE	(1024 * 1024)
+#define	LINUX_PIPE_MAX_PRIV	(16 * 1024 * 1024)
+
+/*
+ * F_SETPIPE_SZ: a power of two number of pages, at least one.  Going past
+ * the Linux default pipe-max-size takes the same privilege as on Linux.
+ */
+static int
+linux_pipe_size(struct thread *td, struct pipe *rpipe, unsigned long arg)
+{
+	unsigned long size;
+	int error;
+
+	if (arg > LINUX_PIPE_MAX_PRIV)
+		return (EINVAL);
+	size = arg < PAGE_SIZE ? PAGE_SIZE : arg;
+	size = 1UL << flsl(size - 1);
+	if (size > LINUX_PIPE_MAX_SIZE) {
+		error = priv_check(td, PRIV_PIPEBUF);
+		if (error != 0)
+			return (EPERM);
+	}
+	error = pipe_setsize(rpipe, size);
+	if (error == ENOMEM)
+		error = EPERM;
+	return (error);
+}
+
 static int
 fcntl_common(struct thread *td, struct linux_fcntl_args *args)
 {
@@ -1930,7 +1959,6 @@ fcntl_common(struct thread *td, struct linux_fcntl_args *args)
 		    linux_to_bsd_bits(args->arg, seal_bitmap, 0)));
 
 	case LINUX_F_SETPIPE_SZ:
-		/* The pipe sizes itself; Linux also reports the size it settled on. */
 	case LINUX_F_GETPIPE_SZ:
 		error = fget(td, args->fd,
 		    &cap_fcntl_rights, &fp);
@@ -1940,8 +1968,17 @@ fcntl_common(struct thread *td, struct linux_fcntl_args *args)
 			fdrop(fp, td);
 			return (EINVAL);
 		}
-		fpipe = fp->f_data;
-		td->td_retval[0] = fpipe->pipe_buffer.size;
+		/* Both ends of a Linux pipe see the buffer of the read side. */
+		fpipe = &((struct pipe *)fp->f_data)->pipe_pair->pp_rpipe;
+		if (args->cmd == LINUX_F_SETPIPE_SZ) {
+			error = linux_pipe_size(td, fpipe, args->arg);
+			if (error != 0) {
+				fdrop(fp, td);
+				return (error);
+			}
+		}
+		td->td_retval[0] = fpipe->pipe_buffer.size != 0 ?
+		    fpipe->pipe_buffer.size : PIPE_SIZE;
 		fdrop(fp, td);
 		return (0);
 

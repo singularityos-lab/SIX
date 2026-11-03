@@ -702,6 +702,37 @@ pipespace(struct pipe *cpipe, int size)
 }
 
 /*
+ * Give the buffer of cpipe a fixed size, as Linux F_SETPIPE_SZ does.  The
+ * size then stays put: the write path no longer grows it and the read path
+ * no longer shrinks it under KVA pressure.  Data already queued must fit.
+ */
+int
+pipe_setsize(struct pipe *cpipe, int size)
+{
+	int error;
+
+	PIPE_LOCK(cpipe);
+	error = pipelock(cpipe, true);
+	if (error != 0) {
+		PIPE_UNLOCK(cpipe);
+		return (error);
+	}
+	if ((cpipe->pipe_state & PIPE_DIRECTW) != 0 ||
+	    cpipe->pipe_buffer.cnt > size)
+		error = EBUSY;
+	else if (size != cpipe->pipe_buffer.size) {
+		PIPE_UNLOCK(cpipe);
+		error = pipespace(cpipe, size);
+		PIPE_LOCK(cpipe);
+	}
+	if (error == 0)
+		cpipe->pipe_type |= PIPE_TYPE_SIZED;
+	pipeunlock(cpipe);
+	PIPE_UNLOCK(cpipe);
+	return (error);
+}
+
+/*
  * lock a pipe for I/O, blocking other access
  */
 static __inline int
@@ -857,6 +888,7 @@ pipe_read(struct file *fp, struct uio *uio, struct ucred *active_cred,
 #endif
 	if (amountpipekva > (3 * maxpipekva) / 4) {
 		if ((rpipe->pipe_state & PIPE_DIRECTW) == 0 &&
+		    (rpipe->pipe_type & PIPE_TYPE_SIZED) == 0 &&
 		    rpipe->pipe_buffer.size > SMALL_PIPE_SIZE &&
 		    rpipe->pipe_buffer.cnt <= SMALL_PIPE_SIZE &&
 		    piperesizeallowed == 1) {
@@ -1310,6 +1342,10 @@ pipe_write(struct file *fp, struct uio *uio, struct ucred *active_cred,
 	    piperesizeallowed == 1)
 		desiredsize = SMALL_PIPE_SIZE;
 
+	if ((wpipe->pipe_type & PIPE_TYPE_SIZED) != 0 &&
+	    wpipe->pipe_buffer.size != 0)
+		desiredsize = wpipe->pipe_buffer.size;
+
 	/* Resize if the above determined that a new size was necessary */
 	if (desiredsize != wpipe->pipe_buffer.size &&
 	    (wpipe->pipe_state & PIPE_DIRECTW) == 0) {
@@ -1337,8 +1373,14 @@ pipe_write(struct file *fp, struct uio *uio, struct ucred *active_cred,
 		 *
 		 * The direct write mechanism will detect the reader going
 		 * away on us.
+		 *
+		 * Linux pipes never take it: a direct write waits until the
+		 * reader has drained it, while Linux returns as soon as the
+		 * data sits in the buffer.  A program that fills its own pipe
+		 * before reading it would otherwise never come back.
 		 */
 		if (!packet && wpipe->pipe_packets == NULL &&
+		    (wpipe->pipe_type & PIPE_TYPE_LINUX) == 0 &&
 		    uio->uio_segflg == UIO_USERSPACE &&
 		    uio->uio_iov->iov_len >= pipe_mindirect &&
 		    wpipe->pipe_buffer.size >= pipe_mindirect &&

@@ -2025,9 +2025,17 @@ f2fs_getpages(struct vop_getpages_args *ap)
 	return (rv);
 }
 
+/*
+ * There is no block map to give out.  The run lengths are cleared anyway: the
+ * VM reads them after a failed bmap to size its read-ahead.
+ */
 static int
 f2fs_vbmap(struct vop_bmap_args *ap)
 {
+	if (ap->a_runp != NULL)
+		*ap->a_runp = 0;
+	if (ap->a_runb != NULL)
+		*ap->a_runb = 0;
 	return (EOPNOTSUPP);
 }
 

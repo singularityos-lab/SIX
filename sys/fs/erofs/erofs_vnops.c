@@ -291,10 +291,18 @@ erofs_readdir(struct vop_readdir_args *ap)
 	return (error);
 }
 
+/*
+ * There is no block map to give out.  The run lengths are cleared anyway: the
+ * VM reads them after a failed bmap to size its read-ahead.
+ */
 static int
 erofs_bmap(struct vop_bmap_args *ap)
 {
 
+	if (ap->a_runp != NULL)
+		*ap->a_runp = 0;
+	if (ap->a_runb != NULL)
+		*ap->a_runb = 0;
 	return (EOPNOTSUPP);
 }
 

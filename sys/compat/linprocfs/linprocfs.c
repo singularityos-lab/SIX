@@ -58,6 +58,7 @@
 #include <sys/msg.h>
 #include <sys/mutex.h>
 #include <sys/namei.h>
+#include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/ptrace.h>
 #include <sys/queue.h>
@@ -2403,6 +2404,12 @@ linprocfs_do_oom_score_adj(PFS_FILL_ARGS)
 		if (oom < LINUX_OOM_SCORE_ADJ_MIN ||
 		    oom > LINUX_OOM_SCORE_ADJ_MAX)
 			return (EINVAL);
+		if (td->td_ucred->cr_uid != p->p_ucred->cr_uid &&
+		    priv_check(td, PRIV_PROC_SETRLIMIT) != 0)
+			return (EACCES);
+		if (oom < pem->oom_score_adj &&
+		    priv_check(td, PRIV_PROC_SETRLIMIT) != 0)
+			return (EACCES);
 		pem->oom_score_adj = oom;
 	}
 	return (0);
@@ -2877,7 +2884,7 @@ linprocfs_init(PFS_INIT_ARGS)
 	pfs_create_file(dir, NULL, "limits", &linprocfs_doproclimits, NULL,
 	    NULL, NULL, PFS_RD);
 	pfs_create_file(dir, NULL, "oom_score_adj", &linprocfs_do_oom_score_adj,
-	    procfs_attr_rw, &procfs_candebug, NULL, PFS_RDWR);
+	    procfs_attr_rw, NULL, NULL, PFS_RDWR);
 	pfs_create_file(dir, NULL, "uid_map", &linprocfs_do_uid_map,
 	    procfs_attr_rw, NULL, NULL, PFS_RDWR);
 	pfs_create_file(dir, NULL, "gid_map", &linprocfs_do_gid_map,

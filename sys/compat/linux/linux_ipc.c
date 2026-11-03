@@ -227,14 +227,34 @@ linux_to_bsd_shmid_ds(struct l_shmid64_ds *lsp, struct shmid_ds *bsp)
 	bsp->shm_ctime = lsp->shm_ctime;
 }
 
+/*
+ * Pids are global, but a Linux caller in a PID namespace must get 0 for a
+ * process outside its view, as Linux reports it.
+ */
+static pid_t
+linux_ipc_vpid(pid_t pid)
+{
+	struct proc *p;
+
+	if (pid <= 0 || proc_ns_visible_hook == NULL)
+		return (pid);
+	p = pfind_any(pid);
+	if (p == NULL)
+		return (pid);
+	if (!proc_ns_visible_hook(curproc, p))
+		pid = 0;
+	PROC_UNLOCK(p);
+	return (pid);
+}
+
 static void
 bsd_to_linux_shmid_ds(struct shmid_ds *bsp, struct l_shmid64_ds *lsp)
 {
 
 	bsd_to_linux_ipc_perm(&bsp->shm_perm, &lsp->shm_perm);
 	lsp->shm_segsz = bsp->shm_segsz;
-	lsp->shm_lpid = bsp->shm_lpid;
-	lsp->shm_cpid = bsp->shm_cpid;
+	lsp->shm_lpid = linux_ipc_vpid(bsp->shm_lpid);
+	lsp->shm_cpid = linux_ipc_vpid(bsp->shm_cpid);
 	lsp->shm_nattch = bsp->shm_nattch;
 	lsp->shm_atime = bsp->shm_atime;
 	lsp->shm_dtime = bsp->shm_dtime;
@@ -264,8 +284,8 @@ bsd_to_linux_msqid_ds(struct msqid_ds *bsp, struct l_msqid64_ds *lsp)
 	lsp->msg_cbytes = bsp->msg_cbytes;
 	lsp->msg_qnum = bsp->msg_qnum;
 	lsp->msg_qbytes = bsp->msg_qbytes;
-	lsp->msg_lspid = bsp->msg_lspid;
-	lsp->msg_lrpid = bsp->msg_lrpid;
+	lsp->msg_lspid = linux_ipc_vpid(bsp->msg_lspid);
+	lsp->msg_lrpid = linux_ipc_vpid(bsp->msg_lrpid);
 	lsp->msg_stime = bsp->msg_stime;
 	lsp->msg_rtime = bsp->msg_rtime;
 	lsp->msg_ctime = bsp->msg_ctime;
@@ -553,8 +573,12 @@ linux_semctl(struct thread *td, struct linux_semctl_args *args)
 		cmd = GETNCNT;
 		break;
 	case LINUX_GETPID:
-		cmd = GETPID;
-		break;
+		error = kern_semctl(td, args->semid, args->semnum, GETPID,
+		    &semun, &rval);
+		if (error != 0)
+			return (error);
+		td->td_retval[0] = linux_ipc_vpid(rval);
+		return (0);
 	case LINUX_GETVAL:
 		cmd = GETVAL;
 		break;

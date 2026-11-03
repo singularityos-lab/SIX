@@ -2117,7 +2117,7 @@ linprocfs_netsockets(struct thread *td, struct sbuf *sb, struct inpcbinfo *info,
 		    tcp ? linprocfs_tcp_state(inp) : 7,
 		    so != NULL ? sbused(&so->so_snd) : 0,
 		    so != NULL ? sbused(&so->so_rcv) : 0,
-		    inp->inp_cred->cr_uid, inode);
+		    linux_ns_uid(inp->inp_cred->cr_uid), inode);
 	}
 	return (0);
 }

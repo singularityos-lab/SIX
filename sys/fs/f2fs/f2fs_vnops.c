@@ -1696,6 +1696,23 @@ page_run(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 }
 
 /*
+ * A block is in memory when its buffer or its whole page is.  Both lookups are
+ * lockless: the answer only steers read-ahead, which rechecks what it takes.
+ */
+static bool
+blk_resident(struct bufobj *bo, vm_object_t obj, daddr_t lbn)
+{
+	vm_page_t m;
+
+	if (gbincore_unlocked(bo, lbn) != NULL)
+		return (true);
+	if (obj == NULL)
+		return (false);
+	m = vm_page_lookup_unlocked(obj, lbn);
+	return (m != NULL && vm_page_all_valid(m));
+}
+
+/*
  * Starts reading [lbn, end) in the background, skipping what is in memory.
  * Returns where it stopped: end, or the first block it had no request slot for.
  */
@@ -1705,7 +1722,6 @@ batch_read(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 {
 	struct f2fs_inode *ip = &fn->fn_ip;
 	struct bufobj *bo = &vp->v_bufobj;
-	struct buf *bp;
 	uint32_t addr, run, n;
 	int error, got, have;
 
@@ -1713,10 +1729,7 @@ batch_read(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 	    (ip->inl & F2FS_INL_DATA))
 		return (end);
 	while (lbn < end) {
-		BO_RLOCK(bo);
-		bp = gbincore(bo, lbn);
-		BO_RUNLOCK(bo);
-		if (bp != NULL) {
+		if (blk_resident(bo, vp->v_object, lbn)) {
 			lbn++;
 			continue;
 		}
@@ -1731,10 +1744,7 @@ batch_read(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 		}
 		n = MIN(run, MIN(end - lbn, F2FS_RA_MAX));
 		for (have = 0; have < (int)n; have++) {
-			BO_RLOCK(bo);
-			bp = gbincore(bo, lbn + have);
-			BO_RUNLOCK(bo);
-			if (bp != NULL)
+			if (blk_resident(bo, vp->v_object, lbn + have))
 				break;
 		}
 		if (have > 0 && fm->fm_unmapped) {

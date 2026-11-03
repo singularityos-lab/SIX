@@ -897,6 +897,9 @@ kern_semctl(struct thread *td, int semid, int semnum, int cmd,
 			goto done2;
 		}
 		semakptr->u.__sem_base[semnum].semval = arg->val;
+		if (SV_CURPROC_ABI() == SV_ABI_LINUX)
+			semakptr->u.__sem_base[semnum].sempid =
+			    td->td_proc->p_pid;
 		SEMUNDO_LOCK();
 		semundo_clear(semidx, semnum);
 		SEMUNDO_UNLOCK();
@@ -929,6 +932,9 @@ kern_semctl(struct thread *td, int semid, int semnum, int cmd,
 				break;
 			}
 			semakptr->u.__sem_base[i].semval = usval;
+			if (SV_CURPROC_ABI() == SV_ABI_LINUX)
+				semakptr->u.__sem_base[i].sempid =
+				    td->td_proc->p_pid;
 		}
 		SEMUNDO_LOCK();
 		semundo_clear(semidx, -1);

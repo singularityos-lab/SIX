@@ -41,7 +41,6 @@
 #include "bootstrap.h"
 
 #include "loader_efi.h"
-#include "gfx_fb.h"
 
 static int	elf64_exec(struct preloaded_file *amp);
 static int	elf64_obj_exec(struct preloaded_file *amp);
@@ -77,6 +76,7 @@ static void (*trampoline)(uint64_t stack, void *copy_finish, uint64_t kernend,
     uint64_t modulep, pml4_entry_t *pagetable, uint64_t entry);
 
 extern uintptr_t amd64_tramp;
+void efi_fb_range(uint64_t *, uint64_t *);
 extern uint32_t amd64_tramp_size;
 
 /*
@@ -90,7 +90,7 @@ elf64_exec(struct preloaded_file *fp)
 	struct file_metadata	*md;
 	Elf_Ehdr 		*ehdr;
 	vm_offset_t		modulep, kernend, trampcode, trampstack;
-	uint64_t		fbpa;
+	uint64_t		fbaddr, fbpa, fbsize;
 	int			err, i;
 	bool			copy_auto, needs_pt4;
 
@@ -231,10 +231,10 @@ elf64_exec(struct preloaded_file *fp)
 		 * kernel can report its progress on screen before it builds
 		 * its own page tables.
 		 */
-		fbpa = gfx_state.tg_fb.fb_addr & ~((uint64_t)G(1) - 1);
-		if (gfx_state.tg_fb.fb_addr >= G(4) &&
-		    gfx_state.tg_fb.fb_addr + gfx_state.tg_fb.fb_size <=
-		    fbpa + G(1) && fbpa < (uint64_t)NPDPEPG * G(1)) {
+		efi_fb_range(&fbaddr, &fbsize);
+		fbpa = fbaddr & ~((uint64_t)G(1) - 1);
+		if (fbaddr >= G(4) && fbaddr + fbsize <= fbpa + G(1) &&
+		    fbpa < (uint64_t)NPDPEPG * G(1)) {
 			PT2_fb = &PT4[NPML4EPG * 9];
 			PT3_l[fbpa / G(1)] = (pdp_entry_t)PT2_fb | PG_V |
 			    PG_RW;

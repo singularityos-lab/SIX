@@ -1245,8 +1245,8 @@ dir_load(struct f2fs_sb *sb, const struct f2fs_inode *dip, uint64_t lblk,
 	return (rd_blk(sb, addr, b));
 }
 
-int
-f2fs_dir_flush(struct f2fs_sb *sb, uint32_t ino)
+static int
+dir_flush_ip(struct f2fs_sb *sb, uint32_t ino, struct f2fs_inode *dip)
 {
 	struct f2fs_dbuf **pp, *d;
 	struct f2fs_inode *ip;
@@ -1260,8 +1260,9 @@ f2fs_dir_flush(struct f2fs_sb *sb, uint32_t ino)
 				pp = &d->next;
 				continue;
 			}
-			ip = sb->ip_find != NULL ? sb->ip_find(sb->ctx, d->ino) :
-			    NULL;
+			ip = dip;
+			if (ip == NULL && sb->ip_find != NULL)
+				ip = sb->ip_find(sb->ctx, d->ino);
 			if (ip == NULL)
 				return (EIO);
 			error = data_alloc_write(sb, ip, d->lblk, d->data);
@@ -1275,6 +1276,12 @@ f2fs_dir_flush(struct f2fs_sb *sb, uint32_t ino)
 		}
 	}
 	return (0);
+}
+
+int
+f2fs_dir_flush(struct f2fs_sb *sb, uint32_t ino)
+{
+	return (dir_flush_ip(sb, ino, NULL));
 }
 
 static void
@@ -2197,6 +2204,8 @@ rf_dentry(struct f2fs_sb *sb, const uint8_t *r, uint32_t ino)
 			error = f2fs_dir_add(sb, dip, r + 92, len, ino, g16(r));
 		}
 	}
+	if (error == 0)
+		error = dir_flush_ip(sb, dip->ino, dip);
 	if (error == 0)
 		error = f2fs_inode_flush(sb, dip);
 	if (error != 0) {

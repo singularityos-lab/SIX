@@ -526,6 +526,11 @@ f2fs_mountfs(struct vnode *devvp, struct mount *mp, int rw)
 	for (i = 0; i < F2FS_INO_HASH; i++)
 		LIST_INIT(&fm->fm_ino[i]);
 	error = f2fs_mount(&fm->fm_sb, f2fs_devread, fm);
+	if (error == 0) {
+		fm->fm_sb.ip_find = f2fs_ip_find;
+		fm->fm_sb.ext_inval = f2fs_ext_inval;
+		fm->fm_sb.drain = f2fs_devdrain;
+	}
 	if (error == 0 && rw) {
 		error = f2fs_wr_mount(&fm->fm_sb, f2fs_devwrite, f2fs_devflush);
 		if (error != 0)
@@ -537,9 +542,6 @@ f2fs_mountfs(struct vnode *devvp, struct mount *mp, int rw)
 		free(fm, M_F2FS);
 		goto fail;
 	}
-	fm->fm_sb.ip_find = f2fs_ip_find;
-	fm->fm_sb.ext_inval = f2fs_ext_inval;
-	fm->fm_sb.drain = f2fs_devdrain;
 	mp->mnt_data = fm;
 	mp->mnt_stat.f_fsid.val[0] = dev2udev(dev);
 	mp->mnt_stat.f_fsid.val[1] = mp->mnt_vfc->vfc_typenum;

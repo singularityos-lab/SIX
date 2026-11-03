@@ -698,6 +698,13 @@ passin:
 	    ifp->if_carp == NULL && (dchg == 0);
 
 	/*
+	 * The whole of 127.0.0.0/8 is local, as Linux programs expect.
+	 */
+	if ((ifp->if_flags & IFF_LOOPBACK) != 0 &&
+	    IN_LOOPBACK(ntohl(ip->ip_dst.s_addr)))
+		goto ours;
+
+	/*
 	 * Check for exact addresses in the hash bucket.
 	 */
 	CK_LIST_FOREACH(ia, INADDR_HASH(ip->ip_dst.s_addr), ia_hash) {

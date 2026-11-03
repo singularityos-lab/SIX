@@ -951,6 +951,7 @@ in_pcbbind_avail(struct inpcb *inp, const struct in_addr laddr,
 		 * to any endpoint address, local or not.
 		 */
 		if ((inp->inp_flags & INP_BINDANY) == 0 &&
+		    !IN_LOOPBACK(ntohl(laddr.s_addr)) &&
 		    ifa_ifwithaddr_check((const struct sockaddr *)&sin) == 0)
 			return (EADDRNOTAVAIL);
 	}

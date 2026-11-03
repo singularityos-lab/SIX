@@ -177,6 +177,16 @@ wr_blk(struct f2fs_sb *sb, uint64_t blk, const void *d)
 	return (sb->write(sb->ctx, blk << F2FS_BLKBITS, F2FS_BLKSIZE, d));
 }
 
+/* Node blocks may take a path of their own that batches neighbours. */
+static int
+wr_node(struct f2fs_sb *sb, uint64_t blk, const void *d)
+{
+	if (sb->nwrite != NULL)
+		return (sb->nwrite(sb->ctx, blk << F2FS_BLKBITS, F2FS_BLKSIZE,
+		    d));
+	return (wr_blk(sb, blk, d));
+}
+
 struct f2fs_nbuf *f2fs_nbuf_find(struct f2fs_sb *sb, uint32_t nid);
 
 struct f2fs_nbuf *
@@ -2525,31 +2535,43 @@ f2fs_wr_unmount(struct f2fs_sb *sb)
 	sb->natd_cap = sb->natd_used = 0;
 }
 
+/*
+ * One node log at a time, so that each log's blocks leave as one run.  The
+ * last pass takes whatever is left.
+ */
 static int
 nodes_flush(struct f2fs_sb *sb)
 {
-	struct f2fs_nbuf *n;
+	struct f2fs_nbuf *n, **pp;
 	uint32_t blk, old, ino;
-	int i, error;
+	int i, pass, error;
 
-	for (i = 0; i < F2FS_NBUF_HASH; i++) {
-		while ((n = sb->nb[i]) != NULL) {
-			if ((error = f2fs_nat_lookup(sb, n->nid, &old, &ino)) != 0)
-				return (error);
-			ino = g32(n->data + FT_OFF_INO);
-			error = blk_alloc(sb, n->log, &blk, n->nid, 0, 0);
-			if (error != 0)
-				return (error);
-			p64(n->data + FT_OFF_CPVER, sb->cp_ver);
-			p32(n->data + FT_OFF_NEXT, blk + 1);
-			if ((error = wr_blk(sb, blk, n->data)) != 0)
-				return (error);
-			blk_invalidate(sb, old);
-			if ((error = nat_set(sb, n->nid, ino, blk, 0)) != 0)
-				return (error);
-			sb->nb[i] = n->next;
-			F2FS_FREE(n);
-			sb->ndirty--;
+	for (pass = LOG_HOT_NODE; pass <= F2FS_NR_CURSEG; pass++) {
+		for (i = 0; i < F2FS_NBUF_HASH; i++) {
+			pp = &sb->nb[i];
+			while ((n = *pp) != NULL) {
+				if (pass < F2FS_NR_CURSEG && n->log != pass) {
+					pp = &n->next;
+					continue;
+				}
+				error = f2fs_nat_lookup(sb, n->nid, &old, &ino);
+				if (error != 0)
+					return (error);
+				ino = g32(n->data + FT_OFF_INO);
+				error = blk_alloc(sb, n->log, &blk, n->nid, 0, 0);
+				if (error != 0)
+					return (error);
+				p64(n->data + FT_OFF_CPVER, sb->cp_ver);
+				p32(n->data + FT_OFF_NEXT, blk + 1);
+				if ((error = wr_node(sb, blk, n->data)) != 0)
+					return (error);
+				blk_invalidate(sb, old);
+				if ((error = nat_set(sb, n->nid, ino, blk, 0)) != 0)
+					return (error);
+				*pp = n->next;
+				F2FS_FREE(n);
+				sb->ndirty--;
+			}
 		}
 	}
 	return (0);

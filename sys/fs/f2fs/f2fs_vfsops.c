@@ -60,6 +60,28 @@ f2fs_bio_get(struct f2fs_mount *fm)
 	return (bp);
 }
 
+/* Copies part of a block still waiting in a plug, or on its way out. */
+static int
+plug_read(struct f2fs_mount *fm, uint64_t off, uint32_t in, uint32_t n,
+    void *dst)
+{
+	struct f2fs_plug *pl;
+	int i;
+
+	mtx_lock(&fm->fm_cmtx);
+	for (i = 0; i < F2FS_PLUGS; i++) {
+		pl = &fm->fm_plugs[i];
+		if (pl->pl_count != 0 && off >= pl->pl_start &&
+		    off - pl->pl_start < (uint64_t)pl->pl_count * F2FS_IOSIZE) {
+			memcpy(dst, pl->pl_data + (off - pl->pl_start) + in, n);
+			mtx_unlock(&fm->fm_cmtx);
+			return (1);
+		}
+	}
+	mtx_unlock(&fm->fm_cmtx);
+	return (0);
+}
+
 /*
  * Data blocks bypass the buffer cache, but a block the cleaner moved still
  * lives there, possibly dirty, until it reaches the disk.
@@ -67,9 +89,7 @@ f2fs_bio_get(struct f2fs_mount *fm)
 int
 f2fs_cache_copy(struct f2fs_mount *fm, uint64_t off, void *dst)
 {
-	struct f2fs_plug *pl;
 	struct buf *bp;
-	int i;
 
 	if (incore(&fm->fm_devvp->v_bufobj, F2FS_DEVBLK(off)) != NULL &&
 	    getblkx(fm->fm_devvp, F2FS_DEVBLK(off), F2FS_DEVBLK(off),
@@ -81,19 +101,7 @@ f2fs_cache_copy(struct f2fs_mount *fm, uint64_t off, void *dst)
 		}
 		brelse(bp);
 	}
-	mtx_lock(&fm->fm_cmtx);
-	for (i = 0; i < F2FS_PLUGS; i++) {
-		pl = &fm->fm_plugs[i];
-		if (pl->pl_count != 0 && off >= pl->pl_start &&
-		    off - pl->pl_start < (uint64_t)pl->pl_count * F2FS_IOSIZE) {
-			memcpy(dst, pl->pl_data + (off - pl->pl_start),
-			    F2FS_IOSIZE);
-			mtx_unlock(&fm->fm_cmtx);
-			return (1);
-		}
-	}
-	mtx_unlock(&fm->fm_cmtx);
-	return (0);
+	return (plug_read(fm, off, 0, F2FS_IOSIZE, dst));
 }
 
 /* How many of these blocks can only be found on the disk.  Holds fm_cmtx. */
@@ -229,12 +237,15 @@ f2fs_devread(void *ctx, uint64_t off, uint32_t len, void *dst)
 		in = off & (F2FS_IOSIZE - 1);
 		n = MIN(len, F2FS_IOSIZE - in);
 		blk = off - in;
-		error = bread(fm->fm_devvp, F2FS_DEVBLK(blk), F2FS_IOSIZE,
-		    NOCRED, &bp);
-		if (error != 0)
-			return (error);
-		memcpy(d, (uint8_t *)bp->b_data + in, n);
-		bqrelse(bp);
+		if (incore(&fm->fm_devvp->v_bufobj, F2FS_DEVBLK(blk)) != NULL ||
+		    !plug_read(fm, blk, in, n, d)) {
+			error = bread(fm->fm_devvp, F2FS_DEVBLK(blk),
+			    F2FS_IOSIZE, NOCRED, &bp);
+			if (error != 0)
+				return (error);
+			memcpy(d, (uint8_t *)bp->b_data + in, n);
+			bqrelse(bp);
+		}
 		d += n;
 		off += n;
 		len -= n;
@@ -258,6 +269,27 @@ f2fs_devwrite(void *ctx, uint64_t off, uint32_t len, const void *src)
 	memcpy(bp->b_data, src, len);
 	bp->b_flags |= B_CLUSTEROK;
 	bdwrite(bp);
+	return (0);
+}
+
+/*
+ * Node blocks leave through the plug, which joins a log's neighbours into one
+ * request; a clean copy stays in the buffer cache for the next lookup.
+ */
+static int
+f2fs_devnwrite(void *ctx, uint64_t off, uint32_t len, const void *src)
+{
+	struct f2fs_mount *fm = ctx;
+	struct buf *bp;
+
+	KASSERT(len == F2FS_IOSIZE && (off & (F2FS_IOSIZE - 1)) == 0,
+	    ("f2fs: unaligned node write"));
+	f2fs_plug_add(fm, (uint32_t)(off >> 12), src);
+	bp = getblk(fm->fm_devvp, F2FS_DEVBLK(off), F2FS_IOSIZE, 0, 0, 0);
+	memcpy(bp->b_data, src, len);
+	vfs_bio_set_valid(bp, 0, F2FS_IOSIZE);
+	bp->b_flags |= B_CACHE;
+	bqrelse(bp);
 	return (0);
 }
 
@@ -431,6 +463,8 @@ f2fs_mountfs(struct vnode *devvp, struct mount *mp, int rw)
 		error = f2fs_wr_mount(&fm->fm_sb, f2fs_devwrite, f2fs_devflush);
 		if (error != 0)
 			f2fs_unmount(&fm->fm_sb);
+		else
+			fm->fm_sb.nwrite = f2fs_devnwrite;
 	}
 	if (error != 0) {
 		f2fs_cache_fini(fm);
@@ -482,8 +516,10 @@ f2fs_vfs_mount(struct mount *mp)
 			return (error);
 		sx_xlock(&fm->fm_lock);
 		error = f2fs_wr_mount(&fm->fm_sb, f2fs_devwrite, f2fs_devflush);
-		if (error == 0)
+		if (error == 0) {
+			fm->fm_sb.nwrite = f2fs_devnwrite;
 			fm->fm_rw = 1;
+		}
 		sx_xunlock(&fm->fm_lock);
 		if (error != 0) {
 			g_topology_lock();

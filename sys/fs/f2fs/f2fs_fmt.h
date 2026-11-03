@@ -165,6 +165,7 @@ struct f2fs_sb {
 	struct f2fs_inode *(*ip_find)(void *ctx, uint32_t ino);
 	void		(*ext_inval)(void *ctx, struct f2fs_inode *ip);
 	f2fs_flush_t	*drain;
+	f2fs_write_t	*nwrite;
 	struct f2fs_dbuf *db[F2FS_DB_HASH];
 	uint32_t	ndb;
 	uint32_t	ftail;

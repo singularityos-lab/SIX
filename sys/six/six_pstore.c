@@ -17,8 +17,7 @@
 #include <sys/efi.h>
 
 #define	SIX_PSTORE_TAIL		3072
-#define	SIX_PSTORE_ATTR		(EFI_VARIABLE_NON_VOLATILE | \
-    EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS)
+#define	SIX_PSTORE_ATTR		0x00000007
 
 static efi_guid_t six_pstore_guid = {
 	0x6a1c5e1d, 0x5b8e, 0x4c2f,

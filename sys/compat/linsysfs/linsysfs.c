@@ -986,6 +986,161 @@ linsysfs_hidraw_nodes(struct pfs_node *class, struct pfs_node *devices,
 	}
 }
 
+/*
+ * /sys/devices/virtual/dmi/id: the SMBIOS strings the loader put in the
+ * environment, with the serial numbers and the UUID readable by root only.
+ */
+struct linsysfs_dmi {
+	const char	*name;
+	const char	*kenv;
+	const char	*alias;
+	bool		 priv;
+};
+
+static const struct linsysfs_dmi linsysfs_dmi_files[] = {
+	{ "bios_vendor", "smbios.bios.vendor", "bvn", false },
+	{ "bios_version", "smbios.bios.version", "bvr", false },
+	{ "bios_date", "smbios.bios.reldate", "bd", false },
+	{ "bios_release", "smbios.bios.revision", "br", false },
+	{ "sys_vendor", "smbios.system.maker", "svn", false },
+	{ "product_name", "smbios.system.product", "pn", false },
+	{ "product_version", "smbios.system.version", "pvr", false },
+	{ "board_vendor", "smbios.planar.maker", "rvn", false },
+	{ "board_name", "smbios.planar.product", "rn", false },
+	{ "board_version", "smbios.planar.version", "rvr", false },
+	{ "chassis_vendor", "smbios.chassis.maker", "cvn", false },
+	{ "chassis_type", "smbios.chassis.type", "ct", false },
+	{ "chassis_version", "smbios.chassis.version", "cvr", false },
+	{ "product_sku", "smbios.system.sku", "sku", false },
+	{ "product_family", "smbios.system.family", NULL, false },
+	{ "board_asset_tag", "smbios.planar.tag", NULL, false },
+	{ "chassis_asset_tag", "smbios.chassis.tag", NULL, false },
+	{ "product_serial", "smbios.system.serial", NULL, true },
+	{ "product_uuid", "smbios.system.uuid", NULL, true },
+	{ "board_serial", "smbios.planar.serial", NULL, true },
+	{ "chassis_serial", "smbios.chassis.serial", NULL, true },
+};
+
+static const char *linsysfs_chassis_types[] = {
+	"Other", "Unknown", "Desktop", "Low Profile Desktop", "Pizza Box",
+	"Mini Tower", "Tower", "Portable", "Laptop", "Notebook", "Hand Held",
+	"Docking Station", "All in One", "Sub Notebook", "Lunch Box",
+	"Space-saving", "Main Server Chassis", "Expansion Chassis",
+	"SubChassis", "Bus Expansion Chassis", "Peripheral Chassis",
+	"RAID Chassis", "Rack Mount Chassis", "Sealed-case PC",
+	"Multi-system chassis", "Compact PCI", "Advanced TCA", "Blade",
+	"Blade Enclosure", "Tablet", "Convertible", "Detachable",
+	"IoT Gateway", "Embedded PC", "Mini PC", "Stick PC",
+};
+
+static void
+linsysfs_dmi_print(struct sbuf *sb, const struct linsysfs_dmi *d,
+    const char *v)
+{
+	u_int i;
+
+	if (strcmp(d->name, "chassis_type") == 0) {
+		for (i = 0; i < nitems(linsysfs_chassis_types); i++)
+			if (strcmp(v, linsysfs_chassis_types[i]) == 0)
+				break;
+		sbuf_printf(sb, "%u", i < nitems(linsysfs_chassis_types) ?
+		    i + 1 : 2);
+	} else if (strcmp(d->name, "product_uuid") == 0) {
+		for (; *v != '\0'; v++)
+			sbuf_putc(sb, tolower(*v));
+	} else
+		sbuf_cat(sb, v);
+}
+
+static int
+linsysfs_dmi_fill(PFS_FILL_ARGS)
+{
+	const struct linsysfs_dmi *d;
+	char *v;
+
+	d = pn->pn_data;
+	v = kern_getenv(d->kenv);
+	if (v == NULL)
+		return (0);
+	linsysfs_dmi_print(sb, d, v);
+	sbuf_putc(sb, '\n');
+	freeenv(v);
+	return (0);
+}
+
+static int
+linsysfs_dmi_modalias(PFS_FILL_ARGS)
+{
+	const struct linsysfs_dmi *d;
+	struct sbuf *val;
+	const char *c;
+	char *v;
+	u_int i;
+
+	val = sbuf_new_auto();
+	sbuf_cat(sb, "dmi:");
+	for (i = 0; i < nitems(linsysfs_dmi_files); i++) {
+		d = &linsysfs_dmi_files[i];
+		if (d->alias == NULL || (v = kern_getenv(d->kenv)) == NULL)
+			continue;
+		sbuf_clear(val);
+		linsysfs_dmi_print(val, d, v);
+		sbuf_finish(val);
+		freeenv(v);
+		sbuf_cat(sb, d->alias);
+		for (c = sbuf_data(val); *c != '\0'; c++)
+			if (*c > ' ' && *c < 127 && *c != ':')
+				sbuf_putc(sb, *c);
+		sbuf_putc(sb, ':');
+	}
+	sbuf_putc(sb, '\n');
+	sbuf_delete(val);
+	return (0);
+}
+
+static int
+linsysfs_dmi_attr(PFS_ATTR_ARGS)
+{
+
+	vap->va_mode = 0400;
+	return (0);
+}
+
+static int
+linsysfs_dmi_link(PFS_FILL_ARGS)
+{
+
+	sbuf_cat(sb, "../../devices/virtual/dmi/id");
+	return (0);
+}
+
+static void
+linsysfs_dmi_nodes(struct pfs_node *class, struct pfs_node *devices)
+{
+	const struct linsysfs_dmi *d;
+	struct pfs_node *dir, *id, *cur;
+	char *v;
+	u_int i;
+
+	pfs_create_dir(devices, &dir, "virtual", NULL, NULL, NULL, 0);
+	pfs_create_dir(dir, &dir, "dmi", NULL, NULL, NULL, 0);
+	pfs_create_dir(dir, &id, "id", NULL, NULL, NULL, 0);
+	for (i = 0; i < nitems(linsysfs_dmi_files); i++) {
+		d = &linsysfs_dmi_files[i];
+		if ((v = kern_getenv(d->kenv)) == NULL)
+			continue;
+		freeenv(v);
+		pfs_create_file(id, &cur, d->name, &linsysfs_dmi_fill,
+		    d->priv ? &linsysfs_dmi_attr : NULL, NULL, NULL, PFS_RD);
+		cur->pn_data = __DECONST(void *, d);
+	}
+	pfs_create_file(id, NULL, "modalias", &linsysfs_dmi_modalias, NULL,
+	    NULL, NULL, PFS_RD);
+	pfs_create_dir(class, &dir, "dmi", NULL, NULL, NULL, 0);
+	pfs_create_link(dir, NULL, "id", &linsysfs_dmi_link, NULL, NULL, NULL,
+	    0);
+}
+
 static int
 linsysfs_init(PFS_INIT_ARGS)
 {
@@ -1039,6 +1194,7 @@ linsysfs_init(PFS_INIT_ARGS)
 	linsysfs_sixdrm_nodes(chardev);
 	linsysfs_input_nodes(class, chardev);
 	linsysfs_hidraw_nodes(class, dir, chardev);
+	linsysfs_dmi_nodes(class, dir);
 	linsysfs_run_bus(dev, pci, scsi, chardev, drm, "/pci0000:00", "0000");
 
 	/* /sys/devices/system */

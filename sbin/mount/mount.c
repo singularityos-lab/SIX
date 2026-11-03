@@ -669,7 +669,7 @@ prmount(struct statfs *sfp)
 		if ((pw = getpwuid(sfp->f_owner)) != NULL)
 			xo_emit("{:mounter/%hs}", pw->pw_name);
 		else
-			xo_emit("{:mounter/%hs}", sfp->f_owner);
+			xo_emit("{:mounter/%ju}", (uintmax_t)sfp->f_owner);
 	}
 	if (verbose) {
 		if (sfp->f_syncwrites != 0 || sfp->f_asyncwrites != 0) {

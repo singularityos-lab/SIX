@@ -2521,6 +2521,46 @@ linux_getsockopt_so_peergroups(struct thread *td,
 	return (error);
 }
 
+/*
+ * SO_PEERPIDFD hands back a pidfd for the process that connected the
+ * peer end, as recorded by LOCAL_PEERCRED.
+ */
+static int
+linux_getsockopt_so_peerpidfd(struct thread *td,
+    struct linux_getsockopt_args *args)
+{
+	struct linux_pidfd_open_args pa;
+	struct xucred xu;
+	socklen_t xulen;
+	register_t saved;
+	int error, fd;
+
+	if (args->optlen < sizeof(fd))
+		return (EINVAL);
+	xulen = sizeof(xu);
+	error = kern_getsockopt(td, args->s, 0,
+	    LOCAL_PEERCRED, &xu, UIO_SYSSPACE, &xulen);
+	if (error != 0)
+		return (error);
+	if (xu.cr_pid <= 0)
+		return (ENODATA);
+	bzero(&pa, sizeof(pa));
+	pa.pid = xu.cr_pid;
+	pa.flags = 0;
+	saved = td->td_retval[0];
+	error = linux_pidfd_open(td, &pa);
+	fd = td->td_retval[0];
+	td->td_retval[0] = saved;
+	if (error == ESRCH)
+		return (EINVAL);
+	if (error != 0)
+		return (error);
+	error = linux_sockopt_copyout(td, &fd, sizeof(fd), args);
+	if (error != 0)
+		kern_close(td, fd);
+	return (error);
+}
+
 static int
 linux_getsockopt_so_peersec(struct thread *td,
     struct linux_getsockopt_args *args)
@@ -2579,6 +2619,8 @@ linux_getsockopt(struct thread *td, struct linux_getsockopt_args *args)
 			return (linux_getsockopt_so_peergroups(td, args));
 		case LINUX_SO_PEERSEC:
 			return (linux_getsockopt_so_peersec(td, args));
+		case LINUX_SO_PEERPIDFD:
+			return (linux_getsockopt_so_peerpidfd(td, args));
 		default:
 			break;
 		}

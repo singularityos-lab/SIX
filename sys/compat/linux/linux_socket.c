@@ -2543,7 +2543,7 @@ linux_getsockopt_so_peerpidfd(struct thread *td,
 	if (error != 0)
 		return (error);
 	if (xu.cr_pid <= 0)
-		return (ENODATA);
+		return (ENOATTR);
 	bzero(&pa, sizeof(pa));
 	pa.pid = xu.cr_pid;
 	pa.flags = 0;

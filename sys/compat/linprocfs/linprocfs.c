@@ -2383,6 +2383,14 @@ linprocfs_doauxv(PFS_FILL_ARGS)
 	return (error);
 }
 
+static int
+linprocfs_oom_attr(PFS_ATTR_ARGS)
+{
+
+	vap->va_mode = 0644;
+	return (0);
+}
+
 /*
  * Filler function for proc/self/oom_score_adj
  */
@@ -2884,7 +2892,7 @@ linprocfs_init(PFS_INIT_ARGS)
 	pfs_create_file(dir, NULL, "limits", &linprocfs_doproclimits, NULL,
 	    NULL, NULL, PFS_RD);
 	pfs_create_file(dir, NULL, "oom_score_adj", &linprocfs_do_oom_score_adj,
-	    procfs_attr_rw, NULL, NULL, PFS_RDWR);
+	    linprocfs_oom_attr, NULL, NULL, PFS_RDWR);
 	pfs_create_file(dir, NULL, "uid_map", &linprocfs_do_uid_map,
 	    procfs_attr_rw, NULL, NULL, PFS_RDWR);
 	pfs_create_file(dir, NULL, "gid_map", &linprocfs_do_gid_map,

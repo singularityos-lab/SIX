@@ -24,7 +24,8 @@ MALLOC_DECLARE(M_F2FS);
 #define	F2FS_PLUG_BLOCKS 256
 #define	F2FS_RA_MAX	256
 #define	F2FS_RA_STEP	64
-#define	F2FS_RB	8
+#define	F2FS_RA_WIN	2048
+#define	F2FS_RB	16
 
 struct f2fs_node;
 struct f2fs_mount;
@@ -55,6 +56,7 @@ struct f2fs_rb {
 	int		rb_error;
 	uint8_t		*rb_data;
 	struct buf	*rb_bufs[F2FS_RA_MAX];
+	vm_page_t	rb_ma[F2FS_RA_MAX];
 };
 
 struct f2fs_mkey {
@@ -88,6 +90,7 @@ struct f2fs_mount {
 	uint8_t		*fm_pdata;
 	struct f2fs_rb	fm_rbs[F2FS_RB];
 	uint8_t		*fm_rdata;
+	int		fm_unmapped;
 	u_int		fm_delwri;
 	int		fm_cwrites;
 	int		fm_cerror;

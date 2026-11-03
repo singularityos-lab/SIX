@@ -1151,8 +1151,8 @@ f2fs_setattr(struct vop_setattr_args *ap)
 	return (0);
 }
 
-static void batch_read(struct f2fs_mount *, struct f2fs_node *, struct vnode *,
-    daddr_t, daddr_t);
+static daddr_t batch_read(struct f2fs_mount *, struct f2fs_node *,
+    struct vnode *, daddr_t, daddr_t);
 
 /* Copies a resident block without mapping a buffer for it. */
 static int
@@ -1208,14 +1208,13 @@ f2fs_read(struct vop_read_args *ap)
 		if (seq <= 1 || lbn > fn->fn_ra_end) {
 			fn->fn_ra_end = seq > 1 ? lbn : 0;
 		}
-		if (seq > 1 && lbn + F2FS_RA_STEP >= fn->fn_ra_end) {
+		if (seq > 1 && lbn + F2FS_RA_WIN / 2 >= fn->fn_ra_end) {
 			start = MAX(lbn, fn->fn_ra_end);
-			end = MIN(lbn + MIN(seq * 16, F2FS_RA_MAX),
+			end = MIN(lbn + MIN(seq * 32, F2FS_RA_WIN),
 			    (daddr_t)((ip->size - 1) >> F2FS_BLKBITS) + 1);
-			if (end > start) {
-				batch_read(FM_OF(vp), fn, vp, start, end);
-				fn->fn_ra_end = end;
-			}
+			if (end > start)
+				fn->fn_ra_end = batch_read(FM_OF(vp), fn, vp,
+				    start, end);
 		}
 		error = read_cached(vp, uio, lbn, in, n);
 		if (error == 0)
@@ -1416,7 +1415,7 @@ batch_task(void *arg, int pending __unused)
 	for (i = 0; i < rb->rb_count; i++) {
 		bp = rb->rb_bufs[i];
 		error = rb->rb_error;
-		if (error == 0) {
+		if (error == 0 && rb->rb_data != NULL) {
 			if (buf_mapped(bp))
 				memcpy(bp->b_data, rb->rb_data +
 				    i * F2FS_BLKSIZE, F2FS_BLKSIZE);
@@ -1424,6 +1423,8 @@ batch_task(void *arg, int pending __unused)
 				physcopyin(rb->rb_data + i * F2FS_BLKSIZE,
 				    VM_PAGE_TO_PHYS(bp->b_pages[0]),
 				    F2FS_BLKSIZE);
+		}
+		if (error == 0) {
 			if (rb->rb_fn->fn_enc) {
 				le64enc(iv, bp->b_lblkno);
 				error = crypt_run(rb->rb_fn->fn_sid, iv,
@@ -1448,12 +1449,19 @@ batch_done(struct bio *bio)
 
 	rb->rb_error = bio->bio_error;
 	g_destroy_bio(bio);
+	if (rb->rb_data == NULL && !rb->rb_fn->fn_enc) {
+		batch_task(rb, 0);
+		return;
+	}
 	TASK_INIT(&rb->rb_task, 0, batch_task, rb);
 	taskqueue_enqueue(fm->fm_tq, &rb->rb_task);
 }
 
-/* Reads uncached blocks of a contiguous run with a single device request. */
-static void
+/*
+ * Reads uncached blocks of a contiguous run with a single device request.
+ * Returns how many blocks were queued, or -1 when every request slot is busy.
+ */
+static int
 batch_run(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
     daddr_t lbn, uint32_t addr, uint32_t n)
 {
@@ -1477,7 +1485,7 @@ batch_run(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 	mtx_unlock(&fm->fm_cmtx);
 	if (rb == NULL) {
 		g_destroy_bio(bio);
-		return;
+		return (n == 0 ? 0 : -1);
 	}
 	for (i = 0; i < n; i++) {
 		bp = getblk(vp, lbn + i, F2FS_BLKSIZE, 0, 0, GB_LOCK_NOWAIT |
@@ -1504,7 +1512,7 @@ batch_run(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 			wakeup(&fm->fm_cwrites);
 		mtx_unlock(&fm->fm_cmtx);
 		g_destroy_bio(bio);
-		return;
+		return (0);
 	}
 	rb->rb_fn = fn;
 	rb->rb_count = k;
@@ -1512,14 +1520,27 @@ batch_run(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 	bio->bio_cmd = BIO_READ;
 	bio->bio_offset = (uint64_t)addr << F2FS_BLKBITS;
 	bio->bio_length = (off_t)k * F2FS_BLKSIZE;
-	bio->bio_data = rb->rb_data;
+	if (rb->rb_data == NULL) {
+		for (i = 0; i < k; i++)
+			rb->rb_ma[i] = rb->rb_bufs[i]->b_pages[0];
+		bio->bio_ma = rb->rb_ma;
+		bio->bio_ma_n = k;
+		bio->bio_ma_offset = 0;
+		bio->bio_data = unmapped_buf;
+		bio->bio_flags |= BIO_UNMAPPED;
+	} else
+		bio->bio_data = rb->rb_data;
 	bio->bio_done = batch_done;
 	bio->bio_caller2 = rb;
 	g_io_request(bio, fm->fm_cp);
+	return (k);
 }
 
-/* Starts reading [lbn, end) in the background, skipping what is in memory. */
-static void
+/*
+ * Starts reading [lbn, end) in the background, skipping what is in memory.
+ * Returns where it stopped: end, or the first block it had no request slot for.
+ */
+static daddr_t
 batch_read(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
     daddr_t lbn, daddr_t end)
 {
@@ -1531,7 +1552,7 @@ batch_read(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 
 	if (!fn->fn_ctx_loaded || (fn->fn_enc && !fn->fn_ckey) ||
 	    (ip->inl & F2FS_INL_DATA))
-		return;
+		return (end);
 	while (lbn < end) {
 		BO_RLOCK(bo);
 		bp = gbincore(bo, lbn);
@@ -1544,7 +1565,7 @@ batch_read(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 		error = f2fs_bmap_run(&fm->fm_sb, ip, lbn, &addr, &run);
 		sx_sunlock(&fm->fm_lock);
 		if (error != 0)
-			return;
+			return (end);
 		if (addr == F2FS_NULL_ADDR || addr == F2FS_NEW_ADDR) {
 			lbn += run;
 			continue;
@@ -1557,10 +1578,11 @@ batch_read(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 			if (bp != NULL)
 				break;
 		}
-		if (have > 0)
-			batch_run(fm, fn, vp, lbn, addr, have);
+		if (have > 0 && batch_run(fm, fn, vp, lbn, addr, have) < 0)
+			return (lbn);
 		lbn += MAX(have, 1);
 	}
+	return (end);
 }
 
 static void

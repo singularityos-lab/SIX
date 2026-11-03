@@ -340,12 +340,19 @@ f2fs_cache_init(struct f2fs_mount *fm)
 		fm->fm_plugs[i].pl_data = fm->fm_pdata +
 		    i * F2FS_PLUG_BLOCKS * F2FS_IOSIZE;
 	}
-	fm->fm_rdata = malloc(F2FS_RB * F2FS_RA_MAX * F2FS_IOSIZE, M_F2FS,
-	    M_WAITOK);
+	/*
+	 * Read-ahead lands straight in the pages of the file's buffers when the
+	 * device takes unmapped requests; only a device that needs a mapped
+	 * address gets a bounce area to read into.
+	 */
+	fm->fm_unmapped = (fm->fm_cp->provider->flags &
+	    G_PF_ACCEPT_UNMAPPED) != 0;
+	fm->fm_rdata = fm->fm_unmapped ? NULL :
+	    malloc(F2FS_RB * F2FS_RA_MAX * F2FS_IOSIZE, M_F2FS, M_WAITOK);
 	for (i = 0; i < F2FS_RB; i++) {
 		fm->fm_rbs[i].rb_fm = fm;
-		fm->fm_rbs[i].rb_data = fm->fm_rdata +
-		    i * F2FS_RA_MAX * F2FS_IOSIZE;
+		fm->fm_rbs[i].rb_data = fm->fm_unmapped ? NULL :
+		    fm->fm_rdata + i * F2FS_RA_MAX * F2FS_IOSIZE;
 	}
 	fm->fm_tq = taskqueue_create("f2fs", M_WAITOK,
 	    taskqueue_thread_enqueue, &fm->fm_tq);
@@ -361,7 +368,8 @@ f2fs_cache_fini(struct f2fs_mount *fm)
 		msleep(&fm->fm_cwrites, &fm->fm_cmtx, PRIBIO, "f2fscf", 0);
 	mtx_unlock(&fm->fm_cmtx);
 	taskqueue_free(fm->fm_tq);
-	free(fm->fm_rdata, M_F2FS);
+	if (fm->fm_rdata != NULL)
+		free(fm->fm_rdata, M_F2FS);
 	free(fm->fm_pdata, M_F2FS);
 	free(fm->fm_dtmp, M_F2FS);
 	free(fm->fm_dios, M_F2FS);

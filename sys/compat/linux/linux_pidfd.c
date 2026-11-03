@@ -222,6 +222,21 @@ linux_pidfd_close(struct file *fp, struct thread *td)
 	return (0);
 }
 
+/*
+ * Confined tasks hold no domain charge for a pidfd.  clone(2) asks before it
+ * creates the child, so a refused pidfd never leaves an unreported process.
+ */
+int
+linux_pidfd_permitted(struct thread *td)
+{
+
+#ifdef SIX
+	if (mac_six_cred_is_managed(td->td_ucred))
+		return (EPERM);
+#endif
+	return (0);
+}
+
 int
 linux_pidfd_open(struct thread *td, struct linux_pidfd_open_args *args)
 {
@@ -232,11 +247,9 @@ linux_pidfd_open(struct thread *td, struct linux_pidfd_open_args *args)
 
 	if ((args->flags & ~LINUX_PIDFD_NONBLOCK) != 0 || args->pid <= 0)
 		return (EINVAL);
-#ifdef SIX
-	/* Confined tasks hold no domain charge for this object. */
-	if (mac_six_cred_is_managed(td->td_ucred))
-		return (EPERM);
-#endif
+	error = linux_pidfd_permitted(td);
+	if (error != 0)
+		return (error);
 	error = falloc_noinstall(td, &fp);
 	if (error != 0)
 		return (error);

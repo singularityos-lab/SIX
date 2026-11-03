@@ -382,10 +382,40 @@ linux_clone(struct thread *td, struct linux_clone_args *args)
 		.tls = args->tls,
 	};
 
-	if (args->flags & LINUX_CLONE_THREAD)
-		return (linux_clone_thread(td, &ca));
-	else
+	struct linux_pidfd_open_args oa;
+	register_t child;
+	l_int pidfd;
+	int error;
+
+	if ((args->flags & LINUX_CLONE_PIDFD) == 0) {
+		if (args->flags & LINUX_CLONE_THREAD)
+			return (linux_clone_thread(td, &ca));
 		return (linux_clone_proc(td, &ca));
+	}
+
+	/*
+	 * The legacy clone(2) returns the pidfd through parent_tid, so it
+	 * cannot be combined with CLONE_PARENT_SETTID, and a thread or a
+	 * detached child has no process to name.
+	 */
+	if ((args->flags & (LINUX_CLONE_THREAD | LINUX_CLONE_DETACHED |
+	    LINUX_CLONE_PARENT_SETTID)) != 0 || ca.parent_tid == NULL)
+		return (EINVAL);
+	error = linux_pidfd_permitted(td);
+	if (error != 0)
+		return (error);
+	error = linux_clone_proc(td, &ca);
+	if (error != 0)
+		return (error);
+	child = td->td_retval[0];
+	oa = (struct linux_pidfd_open_args){ .pid = child };
+	error = linux_pidfd_open(td, &oa);
+	if (error == 0) {
+		pidfd = td->td_retval[0];
+		error = copyout(&pidfd, ca.parent_tid, sizeof(pidfd));
+		td->td_retval[0] = child;
+	}
+	return (error);
 }
 
 
@@ -476,6 +506,11 @@ linux_clone3(struct thread *td, struct linux_clone3_args *args)
 	ca->tls = uca->tls;
 	ca->cgroup_fd = uca->cgroup;
 
+	if ((ca->flags & LINUX_CLONE_PIDFD) != 0) {
+		error = linux_pidfd_permitted(td);
+		if (error != 0)
+			goto out_ca;
+	}
 	if ((ca->flags & LINUX_CLONE_THREAD) != 0)
 		error = linux_clone_thread(td, ca);
 	else
@@ -492,6 +527,7 @@ linux_clone3(struct thread *td, struct linux_clone3_args *args)
 			td->td_retval[0] = child;
 		}
 	}
+out_ca:
 	free(ca, M_LINUX);
 out:
 	free(uca, M_LINUX);

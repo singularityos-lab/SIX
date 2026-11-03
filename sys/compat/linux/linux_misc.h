@@ -253,5 +253,6 @@ struct syscall_info {
 #define	LINUX_KCMP_TYPES		8
 
 int linux_pidfd_to_pid(struct thread *, int, pid_t *);
+int linux_pidfd_permitted(struct thread *);
 
 #endif	/* _LINUX_MISC_H_ */

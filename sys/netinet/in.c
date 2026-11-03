@@ -992,6 +992,12 @@ ia_getrtprefix(const struct in_ifaddr *ia, struct in_addr *prefix, struct in_add
 		/* Case 3: return host route for dstaddr */
 		*prefix = ia->ia_dstaddr.sin_addr;
 		mask->s_addr = INADDR_BROADCAST;
+	} else if ((ia->ia_ifp->if_flags & IFF_LOOPBACK) &&
+	    IN_LOOPBACK(ntohl(ia->ia_addr.sin_addr.s_addr))) {
+		/* The whole of 127.0.0.0/8 is reachable on loopback */
+		*prefix = ia->ia_addr.sin_addr;
+		*mask = ia->ia_sockmask.sin_addr;
+		prefix->s_addr &= mask->s_addr;
 	} else if (ia->ia_ifp->if_flags & IFF_LOOPBACK) {
 		/* Case 4: return host route for ifaddr */
 		*prefix = ia->ia_addr.sin_addr;

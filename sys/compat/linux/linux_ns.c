@@ -54,6 +54,8 @@
 #include <sys/queue.h>
 #include <sys/refcount.h>
 #include <sys/sbuf.h>
+#include <sys/socket.h>
+#include <sys/sockio.h>
 #include <sys/stat.h>
 #include <sys/sx.h>
 #include <sys/syscallsubr.h>
@@ -62,7 +64,12 @@
 #include <sys/ucred.h>
 #include <sys/vnode.h>
 
+#include <net/if.h>
+#include <net/if_var.h>
 #include <net/vnet.h>
+
+#include <netinet/in.h>
+#include <netinet/in_var.h>
 
 #ifdef COMPAT_LINUX32
 #include <machine/../linux32/linux.h>
@@ -306,6 +313,31 @@ linux_ns_set_netns(struct proc *p, struct vnet_ns *net)
 	crfree(oldcred);
 }
 
+/*
+ * A new Linux network namespace starts with its loopback interface up and
+ * holding 127.0.0.1/8, which is what programs inside it expect to reach.
+ */
+static struct vnet_ns *
+linux_ns_netns_alloc(void)
+{
+	struct in_aliasreq ifra;
+	struct vnet_ns *net;
+
+	net = vnet_ns_alloc();
+	CURVNET_SET(net->vn_vnet);
+	if_up(V_loif);
+	memset(&ifra, 0, sizeof(ifra));
+	ifra.ifra_addr.sin_len = sizeof(struct sockaddr_in);
+	ifra.ifra_addr.sin_family = AF_INET;
+	ifra.ifra_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	ifra.ifra_mask.sin_len = sizeof(struct sockaddr_in);
+	ifra.ifra_mask.sin_family = AF_INET;
+	ifra.ifra_mask.sin_addr.s_addr = htonl(IN_CLASSA_NET);
+	(void)in_control(NULL, SIOCAIFADDR, (caddr_t)&ifra, V_loif, &thread0);
+	CURVNET_RESTORE();
+	return (net);
+}
+
 int
 linux_ns_unshare_proc(struct proc *p, int flags)
 {
@@ -315,7 +347,7 @@ linux_ns_unshare_proc(struct proc *p, int flags)
 	if ((flags & LINUX_NS_FLAGS) == 0)
 		return (0);
 	if ((flags & LINUX_CLONE_NEWNET) != 0)
-		linux_ns_set_netns(p, vnet_ns_alloc());
+		linux_ns_set_netns(p, linux_ns_netns_alloc());
 	pem = pem_find(p);
 	if (pem == NULL)
 		return (EINVAL);

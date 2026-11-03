@@ -240,10 +240,13 @@ linux_set_syscall_retval(struct thread *td, int error)
 	/*
 	 * Differently from FreeBSD native ABI, on Linux only %rcx
 	 * and %r11 values are not preserved across the syscall.
-	 * Require full context restore to get all registers except
-	 * those two restored at return to usermode.
+	 * The sysret path restores the others when asked to; a restarted
+	 * or hand-built return still needs the full context restore.
 	 */
-	set_pcb_flags(td->td_pcb, PCB_FULL_IRET);
+	if (error == ERESTART || error == EJUSTRETURN)
+		set_pcb_flags(td->td_pcb, PCB_FULL_IRET);
+	else
+		set_pcb_flags(td->td_pcb, PCB_SYSRET_ARGS);
 }
 
 static void

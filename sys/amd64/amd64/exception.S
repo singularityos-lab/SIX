@@ -547,7 +547,7 @@ fast_syscall_common:
 	SAVE_SEGS
 	call	handle_ibrs_entry
 	movq	PCPU(CURPCB),%r11
-	andl	$~PCB_FULL_IRET,PCB_FLAGS(%r11)
+	andl	$~(PCB_FULL_IRET | PCB_SYSRET_ARGS),PCB_FLAGS(%r11)
 	sti
 	movq	$KUDSEL,TF_SS(%rsp)
 	movq	$KUCSEL,TF_CS(%rsp)
@@ -577,8 +577,20 @@ fast_syscall_common:
 	movq	PCPU(CURTHREAD),%rax
 	cmpl	$0,TD_AST(%rax)
 	jne	3f
-	call	handle_ibrs_exit
+	/*
+	 * An ABI that keeps %r8-%r10 across syscall leaves no scratch
+	 * register for the page table switch, so it takes doreti then.
+	 */
+	movq	PCPU(CURPCB),%rax
+	testl	$PCB_SYSRET_ARGS,PCB_FLAGS(%rax)
+	jz	6f
+	cmpq	$~0,PCPU(UCR3)
+	jne	4f
+6:	call	handle_ibrs_exit
 	callq	*mds_handler
+	movq	PCPU(CURPCB),%rax
+	testl	$PCB_SYSRET_ARGS,PCB_FLAGS(%rax)
+	jnz	5f
 	/* Restore preserved registers. */
 	movq	TF_RDI(%rsp),%rdi	/* bonus; preserve arg 1 */
 	movq	TF_RSI(%rsp),%rsi	/* bonus: preserve arg 2 */
@@ -595,6 +607,21 @@ fast_syscall_common:
 	andq	PCPU(UCR3_LOAD_MASK),%r9
 	movq	%r9,%cr3
 2:	xorl	%r9d,%r9d
+	movq	$PMAP_UCR3_NOMASK,PCPU(UCR3_LOAD_MASK)
+	swapgs
+	sysretq
+
+5:	/* Every register but %rcx and %r11 comes back as it was. */
+	movq	TF_RDI(%rsp),%rdi
+	movq	TF_RSI(%rsp),%rsi
+	movq	TF_RDX(%rsp),%rdx
+	movq	TF_R8(%rsp),%r8
+	movq	TF_R9(%rsp),%r9
+	movq	TF_R10(%rsp),%r10
+	movq	TF_RAX(%rsp),%rax
+	movq	TF_RFLAGS(%rsp),%r11
+	movq	TF_RIP(%rsp),%rcx
+	movq	TF_RSP(%rsp),%rsp
 	movq	$PMAP_UCR3_NOMASK,PCPU(UCR3_LOAD_MASK)
 	swapgs
 	sysretq

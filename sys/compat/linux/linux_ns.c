@@ -332,7 +332,7 @@ linux_ns_netns_alloc(void)
 	ifra.ifra_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	ifra.ifra_mask.sin_len = sizeof(struct sockaddr_in);
 	ifra.ifra_mask.sin_family = AF_INET;
-	ifra.ifra_mask.sin_addr.s_addr = htonl(IN_CLASSA_NET);
+	ifra.ifra_mask.sin_addr.s_addr = htonl(0xff000000);
 	(void)in_control(NULL, SIOCAIFADDR, (caddr_t)&ifra, V_loif, &thread0);
 	CURVNET_RESTORE();
 	return (net);

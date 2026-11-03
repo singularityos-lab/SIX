@@ -74,6 +74,7 @@ static u_long uihash;		/* size of hash table - 1 */
 static void	calcru1(struct proc *p, struct rusage_ext *ruxp,
 		    struct timeval *up, struct timeval *sp);
 static int	donice(struct thread *td, struct proc *chgp, int n);
+static struct proc *prio_pfind(pid_t who);
 static struct uidinfo *uilookup(uid_t uid);
 static void	ruxagg_ext_locked(struct rusage_ext *rux, struct thread *td);
 
@@ -107,7 +108,7 @@ kern_getpriority(struct thread *td, int which, int who)
 		if (who == 0)
 			low = td->td_proc->p_nice;
 		else {
-			p = pfind(who);
+			p = prio_pfind(who);
 			if (p == NULL)
 				break;
 			if (p_cansee(td, p) == 0)
@@ -197,7 +198,7 @@ kern_setpriority(struct thread *td, int which, int who, int prio)
 			error = donice(td, curp, prio);
 			PROC_UNLOCK(curp);
 		} else {
-			p = pfind(who);
+			p = prio_pfind(who);
 			if (p == NULL)
 				break;
 			error = p_cansee(td, p);
@@ -257,6 +258,25 @@ kern_setpriority(struct thread *td, int which, int who, int prio)
 	if (found == 0 && error == 0)
 		error = ESRCH;
 	return (error);
+}
+
+/*
+ * Linux names a thread by its id in PRIO_PROCESS; nice is per process here,
+ * so a thread id resolves to the process that owns the thread.
+ */
+static struct proc *
+prio_pfind(pid_t who)
+{
+	struct thread *td1;
+	struct proc *p;
+
+	p = pfind(who);
+	if (p == NULL && SV_CURPROC_ABI() == SV_ABI_LINUX) {
+		td1 = tdfind(who, -1);
+		if (td1 != NULL)
+			p = td1->td_proc;
+	}
+	return (p);
 }
 
 /*

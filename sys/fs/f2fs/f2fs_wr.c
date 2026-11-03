@@ -2812,6 +2812,11 @@ out:
 /*
  * Called between operations, never inside one, because it checkpoints.  Dirty
  * nodes are written out early so that the checkpoint always finds room.
+ *
+ * Free space bounds the dirty nodes only through the checkpoint, which alone
+ * can release the blocks they replace.  Past the memory bound with space to
+ * spare the nodes go out on their own, the way node writeback does: they
+ * carry no fsync mark, so roll-forward never applies them.
  */
 int
 f2fs_reserve(struct f2fs_sb *sb)
@@ -2821,9 +2826,11 @@ f2fs_reserve(struct f2fs_sb *sb)
 
 	/* Writing the dirty nodes out must always find free segments. */
 	room = sb->free_segs > floor_ ? (sb->free_segs - floor_) * sb->bps / 2 : 0;
-	room = MAX(F2FS_DIRTY_MIN, MIN(F2FS_DIRTY_MAX, room));
-	if (sb->ndirty > room) {
+	if (sb->ndirty > MAX(F2FS_DIRTY_MIN, room)) {
 		if ((error = f2fs_checkpoint(sb)) != 0)
+			return (error);
+	} else if (sb->ndirty > F2FS_DIRTY_MAX) {
+		if ((error = nodes_flush(sb)) != 0)
 			return (error);
 	}
 	return (f2fs_gc(sb, 0));

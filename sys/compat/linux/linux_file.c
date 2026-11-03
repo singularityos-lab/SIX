@@ -2496,14 +2496,45 @@ done:
 }
 
 /*
+ * Room left in the pipe that a write on fp fills.  An empty pipe that has not
+ * been given a buffer yet takes PIPE_SIZE before it blocks.
+ */
+static size_t
+linux_vmsplice_room(struct file *fp)
+{
+	struct pipe *rpipe, *wpipe;
+	size_t room;
+
+	rpipe = fp->f_data;
+	PIPE_LOCK(rpipe);
+	wpipe = rpipe->pipe_peer;
+	if (wpipe->pipe_present != PIPE_ACTIVE)
+		room = PIPE_BUF;
+	else if (wpipe->pipe_buffer.size == 0)
+		room = PIPE_SIZE;
+	else
+		room = wpipe->pipe_buffer.size - wpipe->pipe_buffer.cnt;
+	PIPE_UNLOCK(rpipe);
+	return (room);
+}
+
+/*
  * vmsplice(2) copies instead of mapping the pages.  A caller that keeps
  * changing its buffer after the call therefore sees the safer behaviour.
+ *
+ * Like Linux, a write moves only what fits in the pipe and returns that
+ * count.  It goes through a kernel buffer so that a large request does not
+ * become a direct pipe write, which would wait for a reader to drain it: a
+ * program that vmsplices into its own pipe and splices out of it afterwards
+ * would then never get past the first call.
  */
 int
 linux_vmsplice(struct thread *td, struct linux_vmsplice_args *args)
 {
 	struct file *fp;
 	struct uio *auio;
+	size_t len, put;
+	void *buf;
 	int error, fflag;
 
 	if ((args->flags & ~LINUX_SPLICE_F_ALL) != 0)
@@ -2512,10 +2543,12 @@ linux_vmsplice(struct thread *td, struct linux_vmsplice_args *args)
 	if (error != 0)
 		return (error);
 	fflag = fp->f_flag;
-	error = fp->f_type == DTYPE_PIPE ? 0 : EBADF;
+	if (fp->f_type != DTYPE_PIPE) {
+		fdrop(fp, td);
+		return (EBADF);
+	}
+	len = (fflag & FWRITE) != 0 ? linux_vmsplice_room(fp) : 0;
 	fdrop(fp, td);
-	if (error != 0)
-		return (error);
 #ifdef COMPAT_LINUX32
 	error = freebsd32_copyinuio(PTRIN(args->vec), args->vlen, &auio);
 #else
@@ -2523,11 +2556,37 @@ linux_vmsplice(struct thread *td, struct linux_vmsplice_args *args)
 #endif
 	if (error != 0)
 		return (error);
-	if ((fflag & FWRITE) != 0)
-		error = kern_writev(td, args->fd, auio);
-	else
+	if ((fflag & FWRITE) == 0) {
 		error = kern_readv(td, args->fd, auio);
+		freeuio(auio);
+		return (error);
+	}
+	if (len == 0) {
+		if ((args->flags & LINUX_SPLICE_F_NONBLOCK) != 0 ||
+		    (fflag & FNONBLOCK) != 0) {
+			freeuio(auio);
+			return (EAGAIN);
+		}
+		len = PIPE_BUF;
+	}
+	len = MIN(MIN(len, (size_t)auio->uio_resid), LINUX_SPLICE_CHUNK);
+	if (len == 0) {
+		freeuio(auio);
+		td->td_retval[0] = 0;
+		return (0);
+	}
+	buf = malloc(len, M_LINUX, M_WAITOK);
+	auio->uio_rw = UIO_WRITE;
+	auio->uio_td = td;
+	error = uiomove(buf, len, auio);
 	freeuio(auio);
+	if (error == 0) {
+		error = linux_splice_io(td, args->fd, buf, len, 0, false,
+		    UIO_WRITE, &put);
+		if (error == 0)
+			td->td_retval[0] = put;
+	}
+	free(buf, M_LINUX);
 	return (error);
 }
 

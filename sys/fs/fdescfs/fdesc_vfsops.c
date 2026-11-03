@@ -98,6 +98,8 @@ fdesc_mount(struct mount *mp)
 		fmp->flags |= FMNT_LINRDLNKF;
 	if (vfs_getopt(mp->mnt_optnew, "sixpid", NULL, NULL) == 0)
 		fmp->flags |= FMNT_SIXPID;
+	if (vfs_getopt(mp->mnt_optnew, "fdinfo", NULL, NULL) == 0)
+		fmp->flags |= FMNT_FDINFO;
 	if (vfs_getopt(mp->mnt_optnew, "rdlnk", NULL, NULL) == 0)
 		fmp->flags |= FMNT_RDLNKF;
 	if (vfs_getopt(mp->mnt_optnew, "nodup", NULL, NULL) == 0)

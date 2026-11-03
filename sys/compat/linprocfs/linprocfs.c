@@ -2190,6 +2190,19 @@ linprocfs_dofdescfs(PFS_FILL_ARGS)
 	return (0);
 }
 
+#ifdef SIX
+/*
+ * Filler function for proc/pid/fdinfo
+ */
+static int
+linprocfs_dofdinfo(PFS_FILL_ARGS)
+{
+
+	sbuf_printf(sb, "../.sixfdinfo/%d", p->p_pid);
+	return (0);
+}
+#endif
+
 /*
  * Filler function for proc/pid/limits
  */
@@ -2885,6 +2898,10 @@ linprocfs_init(PFS_INIT_ARGS)
 	    NULL, NULL, PFS_RD);
 	pfs_create_link(dir, NULL, "fd", &linprocfs_dofdescfs, NULL, NULL, NULL,
 	    0);
+#ifdef SIX
+	pfs_create_link(dir, NULL, "fdinfo", &linprocfs_dofdinfo, NULL, NULL,
+	    NULL, 0);
+#endif
 	pfs_create_file(dir, NULL, "auxv", &linprocfs_doauxv, NULL,
 	    &procfs_candebug, NULL, PFS_RD | PFS_RAWRD);
 	pfs_create_file(dir, NULL, "cgroup", &linprocfs_doproccgroup, NULL, NULL,
@@ -2932,6 +2949,7 @@ linprocfs_init(PFS_INIT_ARGS)
 #ifdef SIX
 	pfs_create_dir(root, NULL, ".sixfd", NULL, NULL, NULL, 0);
 	pfs_create_dir(root, NULL, ".sixpid", NULL, NULL, NULL, 0);
+	pfs_create_dir(root, NULL, ".sixfdinfo", NULL, NULL, NULL, 0);
 #endif
 
 	/* /proc/sys/... */

@@ -41,6 +41,7 @@
 #define	FMNT_NODUP	0x04
 #define FMNT_RDLNKF	0x08
 #define FMNT_SIXPID	0x10
+#define	FMNT_FDINFO	0x20
 
 struct fdescmount {
 	struct vnode	*f_root;	/* Root node */
@@ -54,7 +55,8 @@ typedef enum {
 	Froot,
 	Fdesc,
 	Fpid,
-	Ffollow
+	Ffollow,
+	Finfo
 } fdntype;
 
 struct fdescnode {

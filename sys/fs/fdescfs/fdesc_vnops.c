@@ -41,6 +41,7 @@
 #include <sys/capsicum.h>
 #include <sys/conf.h>
 #include <sys/dirent.h>
+#include <sys/fcntl.h>
 #include <sys/filedesc.h>
 #include <sys/hash.h>
 #include <sys/kernel.h>	/* boottime */
@@ -53,6 +54,7 @@
 #include <sys/namei.h>
 #include <sys/proc.h>
 #include <sys/refcount.h>
+#include <sys/sbuf.h>
 #include <sys/stat.h>
 #include <sys/syscallsubr.h>
 #include <sys/unistd.h>
@@ -72,6 +74,7 @@ static vop_getattr_t	fdesc_getattr;
 static vop_lookup_t	fdesc_lookup;
 static vop_open_t	fdesc_open;
 static vop_pathconf_t	fdesc_pathconf;
+static vop_read_t	fdesc_read;
 static vop_readdir_t	fdesc_readdir;
 static vop_readlink_t	fdesc_readlink;
 static vop_reclaim_t	fdesc_reclaim;
@@ -85,6 +88,7 @@ static struct vop_vector fdesc_vnodeops = {
 	.vop_lookup =		fdesc_lookup,
 	.vop_open =		fdesc_open,
 	.vop_pathconf =		fdesc_pathconf,
+	.vop_read =		fdesc_read,
 	.vop_readdir =		fdesc_readdir,
 	.vop_readlink =		fdesc_readlink,
 	.vop_reclaim =		fdesc_reclaim,
@@ -193,6 +197,8 @@ loop:
 	fd->fd_pid = pid;
 	if (ftype == Fpid)
 		vp->v_type = VDIR;
+	if (ftype == Finfo)
+		vp->v_type = VREG;
 	if (ftype == Fdesc) {
 		if ((fmp->flags & FMNT_RDLNKF) != 0)
 			vp->v_type = VLNK;
@@ -362,6 +368,13 @@ fdesc_pid_lookup(struct vop_lookup_args *ap)
 		error = fdesc_pid_file(td, arg.pid, n, &fp);
 		if (error != 0)
 			return (error);
+		if ((VFSTOFDESC(dvp->v_mount)->flags & FMNT_FDINFO) != 0) {
+			fdrop(fp, td);
+			arg.ftype = Finfo;
+			arg.fd_fd = n;
+			arg.ix = FD_DESC + n;
+			goto alloc;
+		}
 		follow = (cnp->cn_flags & ISLASTCN) != 0 &&
 		    (cnp->cn_flags & FOLLOW) != 0;
 		if (fp->f_type == DTYPE_VNODE && fp->f_vnode != NULL &&
@@ -388,6 +401,7 @@ fdesc_pid_lookup(struct vop_lookup_args *ap)
 		arg.fp = fp;
 	} else
 		return (ENOTDIR);
+alloc:
 	error = vn_vget_ino_gen(dvp, fdesc_get_ino_alloc, &arg, LK_EXCLUSIVE,
 	    &fvp);
 	if (arg.fp != NULL && !arg.fdropped) {
@@ -545,6 +559,8 @@ fdesc_open(struct vop_open_args *ap)
 
 	if (VTOFDESC(vp)->fd_type == Froot || VTOFDESC(vp)->fd_type == Fpid)
 		return (0);
+	if (VTOFDESC(vp)->fd_type == Finfo)
+		return ((ap->a_mode & FWRITE) != 0 ? EACCES : 0);
 	if (VTOFDESC(vp)->fd_pid != 0)
 		return (ENXIO);
 
@@ -632,6 +648,89 @@ fdesc_pid_getattr(struct vnode *vp, struct vattr *vap)
 	return (0);
 }
 
+/*
+ * The Linux open flags of a descriptor, as /proc/<pid>/fdinfo prints them.
+ */
+static int
+fdesc_linux_flags(struct file *fp)
+{
+	int flags;
+
+	switch (fp->f_flag & (FREAD | FWRITE)) {
+	case FWRITE:
+		flags = 01;
+		break;
+	case FREAD | FWRITE:
+		flags = 02;
+		break;
+	default:
+		flags = 0;
+		break;
+	}
+	if ((fp->f_flag & FAPPEND) != 0)
+		flags |= 02000;
+	if ((fp->f_flag & FNONBLOCK) != 0)
+		flags |= 04000;
+	if ((fp->f_flag & O_DIRECT) != 0)
+		flags |= 040000;
+	if (fp->f_type == DTYPE_VNODE && fp->f_vnode != NULL &&
+	    fp->f_vnode->v_type == VDIR)
+		flags |= 0200000;
+	return (flags);
+}
+
+/*
+ * A FMNT_FDINFO mount answers /proc/<pid>/fdinfo/<fd>: the position, open
+ * flags and inode of the descriptor, then whatever the Linux ABI adds for the
+ * descriptor types it owns.
+ */
+static int
+fdesc_read(struct vop_read_args *ap)
+{
+	struct vnode *vp = ap->a_vp;
+	struct thread *td = curthread;
+	file_fdinfo_t *hook;
+	struct file *fp;
+	struct sbuf *sb;
+	struct stat st;
+	uint64_t ino;
+	int error, lockflags;
+
+	if (VTOFDESC(vp)->fd_type != Finfo)
+		return (EOPNOTSUPP);
+	lockflags = VOP_ISLOCKED(vp);
+	VOP_UNLOCK(vp);
+	sb = NULL;
+	error = fdesc_pid_file(td, VTOFDESC(vp)->fd_pid, VTOFDESC(vp)->fd_fd,
+	    &fp);
+	if (error == 0) {
+		ino = 0;
+		if (fp->f_type == DTYPE_SOCKET || fp->f_type == DTYPE_PIPE)
+			ino = hash32_buf(&fp->f_data, sizeof(fp->f_data),
+			    HASHINIT);
+		else if (fo_stat(fp, &st, td->td_ucred) == 0)
+			ino = st.st_ino;
+		sb = sbuf_new_auto();
+		sbuf_printf(sb, "pos:\t%jd\nflags:\t0%o\nmnt_id:\t%d\n"
+		    "ino:\t%ju\n", (intmax_t)foffset_get(fp),
+		    fdesc_linux_flags(fp), 0, (uintmax_t)ino);
+		hook = file_fdinfo_hook;
+		if (hook != NULL)
+			hook(fp, sb);
+		fdrop(fp, td);
+		error = sbuf_finish(sb);
+	}
+	vn_lock(vp, lockflags | LK_RETRY);
+	if (error == 0 && VN_IS_DOOMED(vp))
+		error = ENOENT;
+	if (error == 0)
+		error = uiomove_frombuf(sbuf_data(sb), sbuf_len(sb),
+		    ap->a_uio);
+	if (sb != NULL)
+		sbuf_delete(sb);
+	return (error);
+}
+
 static int
 fdesc_getattr(struct vop_getattr_args *ap)
 {
@@ -663,6 +762,14 @@ fdesc_getattr(struct vop_getattr_args *ap)
 		vap->va_type = VDIR;
 		vap->va_nlink = 2;
 		vap->va_size = DEV_BSIZE;
+		vap->va_rdev = NODEV;
+		break;
+
+	case Finfo:
+		vap->va_type = VREG;
+		vap->va_mode = S_IRUSR | S_IRGRP | S_IROTH;
+		vap->va_nlink = 1;
+		vap->va_size = 0;
 		vap->va_rdev = NODEV;
 		break;
 
@@ -815,8 +922,11 @@ fdesc_readdir(struct vop_readdir_args *ap)
 				break;
 			dp->d_namlen = sprintf(dp->d_name, "%d", fcnt);
 			dp->d_reclen = UIO_MX;
-			dp->d_type = (fmp->flags & (FMNT_RDLNKF |
-			    FMNT_LINRDLNKF)) == 0 ? DT_CHR : DT_LNK;
+			if ((fmp->flags & FMNT_FDINFO) != 0)
+				dp->d_type = DT_REG;
+			else
+				dp->d_type = (fmp->flags & (FMNT_RDLNKF |
+				    FMNT_LINRDLNKF)) == 0 ? DT_CHR : DT_LNK;
 			dp->d_fileno = i + FD_DESC;
 			dirent_terminate(dp);
 			break;

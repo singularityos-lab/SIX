@@ -84,6 +84,12 @@
 
 #ifdef SIX
 #include <security/mac_six/six_domain.h>
+
+/*
+ * The Linux ABI adds the lines /proc/<pid>/fdinfo shows for the descriptor
+ * types it owns, such as the process number behind a pidfd.
+ */
+file_fdinfo_t *volatile file_fdinfo_hook;
 #endif
 
 #include <vm/uma.h>

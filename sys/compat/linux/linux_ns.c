@@ -1305,6 +1305,11 @@ linux_ns_mount(struct thread *td, const char *fstype, const char *from,
 		ma = mount_arg(ma, "sixpid", NULL, 0);
 		(void)linux_ns_mount_one(td, ns, "fdescfs", "fdescfs", fdpath,
 		    ma, 0);
+		snprintf(fdpath, MNAMELEN, "%s/.sixfdinfo", to);
+		ma = mount_arg(NULL, "sixpid", NULL, 0);
+		ma = mount_arg(ma, "fdinfo", NULL, 0);
+		(void)linux_ns_mount_one(td, ns, "fdescfs", "fdescfs", fdpath,
+		    ma, 0);
 		free(fdpath, M_TEMP);
 	}
 #endif

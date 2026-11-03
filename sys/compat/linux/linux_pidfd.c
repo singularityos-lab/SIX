@@ -28,6 +28,7 @@
 #include <sys/proc.h>
 #include <sys/queue.h>
 #include <sys/resourcevar.h>
+#include <sys/sbuf.h>
 #include <sys/selinfo.h>
 #include <sys/signalvar.h>
 #include <sys/stat.h>
@@ -106,6 +107,25 @@ linux_pidfd_zombie(void *arg __unused, struct proc *p)
 	mtx_unlock(&linux_pidfd_lock);
 }
 
+#ifdef SIX
+/*
+ * Both Linux ABIs share this layout, so a pidfd made by either one reads
+ * the same way whichever registered the hook.
+ */
+static void
+linux_pidfd_fdinfo(struct file *fp, struct sbuf *sb)
+{
+	struct linux_pidfd *lp;
+	pid_t pid;
+
+	if (fp->f_type != DTYPE_PIDFD)
+		return;
+	lp = fp->f_data;
+	pid = atomic_load_bool(&lp->lp_exited) ? -1 : lp->lp_pid;
+	sbuf_printf(sb, "Pid:\t%d\nNSpid:\t%d\n", pid, pid);
+}
+#endif
+
 static void
 linux_pidfd_init(void *arg __unused)
 {
@@ -113,6 +133,9 @@ linux_pidfd_init(void *arg __unused)
 	mtx_init(&linux_pidfd_lock, "linux pidfd", NULL, MTX_DEF);
 	linux_pidfd_tag = EVENTHANDLER_REGISTER(process_zombie,
 	    linux_pidfd_zombie, NULL, EVENTHANDLER_PRI_ANY);
+#ifdef SIX
+	file_fdinfo_hook = linux_pidfd_fdinfo;
+#endif
 }
 SYSINIT(linux_pidfd, SI_SUB_EXEC, SI_ORDER_ANY, linux_pidfd_init, NULL);
 
@@ -120,6 +143,10 @@ static void
 linux_pidfd_uninit(void *arg __unused)
 {
 
+#ifdef SIX
+	if (file_fdinfo_hook == linux_pidfd_fdinfo)
+		file_fdinfo_hook = NULL;
+#endif
 	EVENTHANDLER_DEREGISTER(process_zombie, linux_pidfd_tag);
 	mtx_destroy(&linux_pidfd_lock);
 }

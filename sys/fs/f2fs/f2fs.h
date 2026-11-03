@@ -19,25 +19,12 @@
 MALLOC_DECLARE(M_F2FS);
 
 #define	F2FS_INO_HASH	4096
-#define	F2FS_CACHE_HASH	8192
-#define	F2FS_CACHE_BLOCKS 8192
-#define	F2FS_CACHE_MAX	65536
 #define	F2FS_DIO	256
 #define	F2FS_PLUGS	8
 #define	F2FS_PLUG_BLOCKS 256
 #define	F2FS_RA_MAX	256
 #define	F2FS_RA_STEP	64
 #define	F2FS_RB	8
-#define	F2FS_CACHE_WRITES 1024
-
-struct f2fs_cblk {
-	LIST_ENTRY(f2fs_cblk) cb_hash;
-	TAILQ_ENTRY(f2fs_cblk) cb_lru;
-	uint64_t	cb_off;
-	uint8_t		*cb_data;
-	int		cb_busy;
-	int		cb_error;
-};
 
 struct f2fs_node;
 struct f2fs_mount;
@@ -91,9 +78,6 @@ struct f2fs_mount {
 	LIST_HEAD(, f2fs_mkey) fm_keys;
 	struct f2fs_nlist fm_ino[F2FS_INO_HASH];
 	struct mtx	fm_cmtx;
-	struct f2fs_cblk *fm_cblks;
-	uint8_t		*fm_cdata;
-	u_int		fm_ccount;
 	struct f2fs_dio	*fm_dios;
 	uint8_t		*fm_dtmp;
 	SLIST_HEAD(, f2fs_dio) fm_dfree;
@@ -104,9 +88,7 @@ struct f2fs_mount {
 	uint8_t		*fm_pdata;
 	struct f2fs_rb	fm_rbs[F2FS_RB];
 	uint8_t		*fm_rdata;
-	TAILQ_HEAD(, f2fs_cblk) fm_clru;
 	u_int		fm_delwri;
-	LIST_HEAD(, f2fs_cblk) fm_chash[F2FS_CACHE_HASH];
 	int		fm_cwrites;
 	int		fm_cerror;
 };

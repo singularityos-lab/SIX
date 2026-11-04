@@ -12,7 +12,10 @@ linux = "compat/linux/"
 
 def own(info):
     ids = owners.get(info.name[len(linux):]) if info.name.startswith(linux) else None
-    info.uid, info.gid = ids if ids else (0, 0)
+    info.uid, info.gid = ids[:2] if ids else (0, 0)
+    if ids and len(ids) == 5 and info.isreg() and \
+            (info.size, int(info.mtime)) == (ids[3], ids[4]):
+        info.mode = ids[2]
     info.uname = info.gname = ""
     return info
 

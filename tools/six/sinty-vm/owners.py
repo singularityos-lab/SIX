@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 import json
 import os
+import stat
 import sys
 
 
@@ -27,6 +28,10 @@ for base, dirs, files in os.walk(root):
         full = os.path.join(base, name)
         st = os.lstat(full)
         ids = (uid(st.st_uid), gid(st.st_gid))
-        if ids != (0, 0):
+        setid = stat.S_ISREG(st.st_mode) and st.st_mode & (stat.S_ISUID | stat.S_ISGID)
+        if setid:
+            owners[os.path.relpath(full, root)] = ids + (
+                stat.S_IMODE(st.st_mode), st.st_size, int(st.st_mtime))
+        elif ids != (0, 0):
             owners[os.path.relpath(full, root)] = ids
 json.dump(owners, sys.stdout, sort_keys=True)

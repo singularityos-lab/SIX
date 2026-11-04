@@ -1449,7 +1449,7 @@ for expected in (
     "VM_OBJECT_ASSERT_WLOCKED(object)", "*iop = NULL",
     "sc->sm_domain == NULL", "malloc_size(sizeof(*io))",
     "io->effect = effect", "io->memory = memory",
-    "six_domain_charge_release(memory)", "return (ENOMEM)",
+    "six_domain_charge_release(memory)", "return (writing ? ENOMEM : 0)",
     "writing && (object->flags & (OBJ_SPLIT | OBJ_DEAD))", "return (EBUSY)",
 ):
     if expected not in swap_io_begin:

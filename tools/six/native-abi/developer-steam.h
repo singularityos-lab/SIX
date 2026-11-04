@@ -6,7 +6,9 @@
 static const char steam_strings[] =
     "sh\0-c\0"
     "set -eu\n"
-    "exec </dev/null >/dev/cuau1 2>&1\n"
+    "out=/dev/console\n"
+    "test ! -c /dev/cuau1 || out=/dev/cuau1\n"
+    "exec </dev/null >\"$out\" 2>&1\n"
     "test \"$(/usr/bin/id -u)\" = 1002\n"
     "test \"$(/usr/bin/id -g)\" = 68\n"
     "umask 077\n"

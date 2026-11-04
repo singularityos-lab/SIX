@@ -22,7 +22,8 @@ script = argv[2]
 subprocess.run(["sh", "-n"], input=script.encode("ascii"), check=True)
 
 for command in (
-    "exec </dev/null >/dev/cuau1 2>&1",
+    "test ! -c /dev/cuau1 || out=/dev/cuau1",
+    'exec </dev/null >"$out" 2>&1',
     'test "$(/usr/bin/id -u)" = 1002',
     'test "$(/usr/bin/id -g)" = 68',
     'runtime=$code/ubuntu12_32/steam-runtime',

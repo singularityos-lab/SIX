@@ -9,7 +9,9 @@
 static const char sinty_strings[] =
     "sh\0-c\0"
     "set -eu\n"
-    "exec </dev/null >/dev/cuau1 2>&1\n"
+    "out=/dev/console\n"
+    "test ! -c /dev/cuau1 || out=/dev/cuau1\n"
+    "exec </dev/null >\"$out\" 2>&1\n"
 #ifdef SIX_DEVELOPER_SYSTEM_IDENTITY
     "test \"$(/usr/bin/id -u)\" = 0\n"
     "test \"$(/usr/bin/id -g)\" = 0\n"

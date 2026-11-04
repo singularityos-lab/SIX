@@ -3102,8 +3102,7 @@ mac_six_vnode_check_exec(struct ucred *cred, struct vnode *vp __unused,
 
 	if ((cred->cr_flags & CRED_FLAG_SIX_DEVELOPER) != 0 &&
 	    (!mac_six_cred_developer(cred) || imgp == NULL ||
-	    imgp->attr == NULL ||
-	    (imgp->attr->va_mode & (S_ISUID | S_ISGID)) != 0))
+	    imgp->attr == NULL))
 		return (EAUTH);
 	if (imgp != NULL && imgp->args != NULL &&
 	    imgp->args->exec_vp_authorized)

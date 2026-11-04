@@ -292,6 +292,7 @@ mac_veriexec_fingerprint_check_image(struct image_params *imgp,
 	int error;
 	fingerprint_status_t status;
 
+	imgp->signed_image = false;
 	if (!mac_veriexec_in_state(VERIEXEC_STATE_ACTIVE))
 		return 0;
 
@@ -320,6 +321,7 @@ mac_veriexec_fingerprint_check_image(struct image_params *imgp,
 
 	case FINGERPRINT_VALID: /* is ok - report so if debug is on */
 		VERIEXEC_DEBUG(4, ("Fingerprint matches\n"));
+		imgp->signed_image = true;
 		break;
 
 	case FINGERPRINT_INDIRECT: /* fingerprint ok but need to check

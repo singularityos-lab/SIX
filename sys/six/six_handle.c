@@ -3517,6 +3517,13 @@ six_compat_image_valid(struct image_params *imgp)
 	    six_compat_image_policy_check(curthread, imgp->vp, &attr, true) == 0);
 }
 
+static bool
+six_unsigned_setid(const struct image_params *imgp)
+{
+
+	return (imgp->credential_setid && !imgp->signed_image);
+}
+
 int
 six_handle_exec_activate(struct image_params *imgp,
     const struct sysentvec *sv, bool has_interp)
@@ -3548,7 +3555,7 @@ six_handle_exec_activate(struct image_params *imgp,
 		if (mac_six_cred_managed(curthread->td_ucred))
 			return (EAUTH);
 		return (mac_six_developer_exec(curthread->td_ucred,
-		    six_compat_personality(sv), imgp->credential_setid));
+		    six_compat_personality(sv), six_unsigned_setid(imgp)));
 	}
 	transition = imgp->args->exec_data;
 	if (!six_task_transition_valid(transition) || imgp->interpreted ||
@@ -3621,7 +3628,7 @@ six_handle_exec_check(struct image_params *imgp, const struct sysentvec *sv)
 		    mac_six_cred_developer(curthread->td_ucred)) {
 			error = mac_six_developer_exec(curthread->td_ucred,
 			    six_compat_personality(curthread->td_proc->p_sysent),
-			    imgp->credential_setid);
+			    six_unsigned_setid(imgp));
 			if (error == 0)
 				error = six_developer_vnode_exec_check(curthread,
 				    imgp->vp);
@@ -3631,7 +3638,7 @@ six_handle_exec_check(struct image_params *imgp, const struct sysentvec *sv)
 			return (error);
 		}
 		return (mac_six_developer_exec(curthread->td_ucred,
-		    six_compat_personality(sv), imgp->credential_setid));
+		    six_compat_personality(sv), six_unsigned_setid(imgp)));
 	}
 	transition = imgp->args->exec_data;
 	if (!six_task_transition_valid(transition) ||

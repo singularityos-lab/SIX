@@ -1347,6 +1347,7 @@ six_mts_pager_runtime_test(void *arg __unused)
 		error = ENOMEM;
 	if (page != NULL) {
 		page->valid = VM_PAGE_BITS_ALL;
+		vm_page_activate(page);
 		vm_page_xunbusy(page);
 	}
 	VM_OBJECT_WUNLOCK(object);

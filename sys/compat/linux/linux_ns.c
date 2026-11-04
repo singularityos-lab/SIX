@@ -84,6 +84,7 @@
 #include <compat/linux/linux_file.h>
 #include <compat/linux/linux_fork.h>
 #include <compat/linux/linux_mib.h>
+#include <compat/linux/linux_misc.h>
 #include <compat/linux/linux_util.h>
 
 #define	LINUX_NS_MAX_EXTENTS	5
@@ -110,6 +111,11 @@ struct linux_ns_mount {
 	SLIST_ENTRY(linux_ns_mount) lnm_link;
 };
 
+struct linux_ns_vbind {
+	char			lnv_path[MNAMELEN];
+	SLIST_ENTRY(linux_ns_vbind) lnv_link;
+};
+
 struct linux_ns {
 	u_int		ln_refs;
 	struct linux_ns	*ln_parent;
@@ -121,9 +127,12 @@ struct linux_ns {
 	struct linux_ns_extent ln_uid[LINUX_NS_MAX_EXTENTS];
 	struct linux_ns_extent ln_gid[LINUX_NS_MAX_EXTENTS];
 	SLIST_HEAD(, linux_ns_mount) ln_mounts;
+	SLIST_HEAD(, linux_ns_vbind) ln_vbinds;
 	struct task	ln_task;
 	char		ln_oldroot[MNAMELEN];
 	char		ln_view[MNAMELEN];
+	bool		ln_uts;
+	char		ln_host[LINUX_MAX_UTSNAME];
 };
 
 #define	LINUX_NS_VIEW	"/.linux-ns-view."
@@ -195,9 +204,14 @@ linux_ns_reap(void *arg, int pending __unused)
 {
 	struct linux_ns *ns, *parent;
 	struct linux_ns_mount *m;
+	struct linux_ns_vbind *v;
 	struct mount *mp;
 
 	ns = arg;
+	while ((v = SLIST_FIRST(&ns->ln_vbinds)) != NULL) {
+		SLIST_REMOVE_HEAD(&ns->ln_vbinds, lnv_link);
+		free(v, M_LINUX_NS);
+	}
 	while ((m = SLIST_FIRST(&ns->ln_mounts)) != NULL) {
 		SLIST_REMOVE_HEAD(&ns->ln_mounts, lnm_link);
 		mtx_lock(&mountlist_mtx);
@@ -228,6 +242,96 @@ linux_ns_drop(struct linux_ns *ns)
 		taskqueue_enqueue(taskqueue_thread, &ns->ln_task);
 }
 
+static struct linux_ns *linux_ns_of(struct proc *);
+
+static void
+linux_ns_vbind_copy(struct linux_ns *ns, struct linux_ns *parent)
+{
+	struct linux_ns_vbind *v, *n;
+	u_int count, i;
+
+	mtx_lock(&parent->ln_lock);
+	count = 0;
+	SLIST_FOREACH(v, &parent->ln_vbinds, lnv_link)
+		count++;
+	mtx_unlock(&parent->ln_lock);
+	for (i = 0; i < count; i++) {
+		n = malloc(sizeof(*n), M_LINUX_NS, M_WAITOK | M_ZERO);
+		SLIST_INSERT_HEAD(&ns->ln_vbinds, n, lnv_link);
+	}
+	mtx_lock(&parent->ln_lock);
+	n = SLIST_FIRST(&ns->ln_vbinds);
+	SLIST_FOREACH(v, &parent->ln_vbinds, lnv_link) {
+		if (n == NULL)
+			break;
+		strlcpy(n->lnv_path, v->lnv_path, sizeof(n->lnv_path));
+		n = SLIST_NEXT(n, lnv_link);
+	}
+	mtx_unlock(&parent->ln_lock);
+}
+
+static void
+linux_ns_vbind_add(struct linux_ns *ns, const char *global)
+{
+	struct linux_ns_vbind *v, *n;
+
+	n = malloc(sizeof(*n), M_LINUX_NS, M_WAITOK | M_ZERO);
+	strlcpy(n->lnv_path, global, sizeof(n->lnv_path));
+	mtx_lock(&ns->ln_lock);
+	SLIST_FOREACH(v, &ns->ln_vbinds, lnv_link)
+		if (strcmp(v->lnv_path, global) == 0)
+			break;
+	if (v == NULL) {
+		SLIST_INSERT_HEAD(&ns->ln_vbinds, n, lnv_link);
+		n = NULL;
+	}
+	mtx_unlock(&ns->ln_lock);
+	free(n, M_LINUX_NS);
+}
+
+static bool
+linux_ns_vbind_remove(struct linux_ns *ns, const char *global)
+{
+	struct linux_ns_vbind *v;
+
+	mtx_lock(&ns->ln_lock);
+	SLIST_FOREACH(v, &ns->ln_vbinds, lnv_link)
+		if (strcmp(v->lnv_path, global) == 0)
+			break;
+	if (v != NULL)
+		SLIST_REMOVE(&ns->ln_vbinds, v, linux_ns_vbind, lnv_link);
+	mtx_unlock(&ns->ln_lock);
+	free(v, M_LINUX_NS);
+	return (v != NULL);
+}
+
+void
+linux_ns_mountinfo(struct thread *td, struct sbuf *sb, u_int id,
+    const char *dlep, size_t lep_len, bool chrooted)
+{
+	struct linux_ns *ns;
+	struct linux_ns_vbind *v;
+	const char *path;
+
+	ns = linux_ns_of(td->td_proc);
+	if (ns == NULL)
+		return;
+	mtx_lock(&ns->ln_lock);
+	SLIST_FOREACH(v, &ns->ln_vbinds, lnv_link) {
+		path = v->lnv_path;
+		if (strcmp(path, dlep) == 0)
+			path = "/";
+		else if (strncmp(path, dlep, lep_len) == 0 &&
+		    path[lep_len] == '/')
+			path += lep_len;
+		else if (chrooted)
+			continue;
+		sbuf_printf(sb, "%u 0 0:0 / %s rw,nosuid - nullfs %s rw\n",
+		    id++, path, path);
+	}
+	mtx_unlock(&ns->ln_lock);
+}
+
 static struct linux_ns *
 linux_ns_alloc(struct linux_ns *parent, int flags)
 {
@@ -237,6 +341,7 @@ linux_ns_alloc(struct linux_ns *parent, int flags)
 	refcount_init(&ns->ln_refs, 1);
 	mtx_init(&ns->ln_lock, "linux ns", NULL, MTX_DEF);
 	SLIST_INIT(&ns->ln_mounts);
+	SLIST_INIT(&ns->ln_vbinds);
 	TASK_INIT(&ns->ln_task, 0, linux_ns_reap, ns);
 	if (parent != NULL) {
 		refcount_acquire(&parent->ln_refs);
@@ -247,7 +352,14 @@ linux_ns_alloc(struct linux_ns *parent, int flags)
 		ns->ln_ngid = parent->ln_ngid;
 		memcpy(ns->ln_uid, parent->ln_uid, sizeof(ns->ln_uid));
 		memcpy(ns->ln_gid, parent->ln_gid, sizeof(ns->ln_gid));
+		ns->ln_uts = parent->ln_uts;
+		mtx_lock(&parent->ln_lock);
+		memcpy(ns->ln_host, parent->ln_host, sizeof(ns->ln_host));
+		mtx_unlock(&parent->ln_lock);
+		linux_ns_vbind_copy(ns, parent);
 	}
+	if ((flags & LINUX_CLONE_NEWUTS) != 0)
+		ns->ln_uts = true;
 	if ((flags & LINUX_CLONE_NEWPID) != 0)
 		ns->ln_pidroot = ns;
 	if ((flags & LINUX_CLONE_NEWUSER) != 0) {
@@ -265,6 +377,42 @@ linux_ns_of(struct proc *p)
 
 	pem = pem_find(p);
 	return (pem != NULL ? pem->pem_ns : NULL);
+}
+
+int
+linux_ns_sethostname(struct thread *td, const char *uname, int len)
+{
+	struct linux_ns *ns;
+	char host[LINUX_MAX_UTSNAME];
+	int error;
+
+	ns = linux_ns_of(td->td_proc);
+	if (ns == NULL || !ns->ln_uts)
+		return (ENOSYS);
+	if (len < 0 || len >= LINUX_MAX_UTSNAME)
+		return (EINVAL);
+	memset(host, 0, sizeof(host));
+	error = copyin(uname, host, len);
+	if (error != 0)
+		return (error);
+	mtx_lock(&ns->ln_lock);
+	memcpy(ns->ln_host, host, sizeof(ns->ln_host));
+	mtx_unlock(&ns->ln_lock);
+	return (0);
+}
+
+void
+linux_ns_hostname(struct thread *td, char *buf, size_t len)
+{
+	struct linux_ns *ns;
+
+	ns = linux_ns_of(td->td_proc);
+	if (ns == NULL || !ns->ln_uts)
+		return;
+	mtx_lock(&ns->ln_lock);
+	if (ns->ln_host[0] != '\0')
+		strlcpy(buf, ns->ln_host, len);
+	mtx_unlock(&ns->ln_lock);
 }
 
 void
@@ -964,8 +1112,16 @@ linux_ns_bind(struct thread *td, struct linux_ns *ns, const char *from,
 		vrele(fromvp);
 		return (error);
 	}
-	if (fromvp == tovp)
-		recursive = false;
+	if (fromvp == tovp) {
+		vrele(fromvp);
+		if ((tovp->v_vflag & VV_ROOT) == 0 &&
+		    vn_fullpath_global(tovp, &global, &fbuf) == 0) {
+			linux_ns_vbind_add(ns, global);
+			free(fbuf, M_TEMP);
+		}
+		vrele(tovp);
+		return (0);
+	}
 	global = alt = toglobal = NULL;
 	fbuf = abuf = tobuf = NULL;
 	if (recursive) {
@@ -1430,11 +1586,11 @@ linux_ns_umount(struct thread *td, const char *path, int flags __unused)
 	 */
 	isroot = linux_ns_path_holds(global, pwd->pwd_rdir);
 	pwd_drop(pwd);
-	if (isroot) {
+	ns = linux_ns_of(td->td_proc);
+	if (isroot || (ns != NULL && linux_ns_vbind_remove(ns, global))) {
 		free(gbuf, M_TEMP);
 		return (0);
 	}
-	ns = linux_ns_of(td->td_proc);
 	saved = linux_ns_cred_enter(td);
 	error = linux_ns_unmount_tree(ns, global);
 	if (error == ENOENT)

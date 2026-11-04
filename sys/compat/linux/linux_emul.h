@@ -115,5 +115,9 @@ void	linux_ns_map_show(struct proc *, struct proc *, struct sbuf *, bool);
 int	linux_ns_map_write(struct thread *, struct proc *, char *, bool);
 void	linux_ns_syscall_enter(struct thread *);
 int	linux_ns_syscall_exit(struct thread *, int);
+int	linux_ns_sethostname(struct thread *, const char *, int);
+void	linux_ns_hostname(struct thread *, char *, size_t);
+void	linux_ns_mountinfo(struct thread *, struct sbuf *, u_int, const char *,
+	    size_t, bool);
 
 #endif	/* !_LINUX_EMUL_H_ */

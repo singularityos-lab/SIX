@@ -728,6 +728,7 @@ linprocfs_doprocmountinfo(PFS_FILL_ARGS)
 		sbuf_printf(sb, " - %s %s %s\n", fstype, mntfrom,
 		    (sp->f_flags & MNT_RDONLY) ? "ro" : "rw");
 	}
+	linux_ns_mountinfo(td, sb, (u_int)all + 1, dlep, lep_len, chrooted);
 
 	error = 0;
 out:

@@ -84,6 +84,7 @@
 #include <compat/linux/linux_file.h>
 #include <compat/linux/linux_fork.h>
 #include <compat/linux/linux_mib.h>
+#include <compat/linux/linux_util.h>
 
 #define	LINUX_NS_MAX_EXTENTS	5
 #define	LINUX_NS_OVERFLOW_ID	65534
@@ -941,23 +942,30 @@ linux_ns_bind(struct thread *td, struct linux_ns *ns, const char *from,
 	struct linux_ns_child *c;
 	struct vnode *fromvp, *tovp, *altvp;
 	struct pwd *pwd;
-	char *global, *fbuf, *alt, *abuf, *toglobal, *tobuf, *cfrom, *cto;
-	size_t glen, alen;
+	char *global, *fbuf, *alt, *abuf, *toglobal, *tobuf, *cfrom, *cto, *real;
+	const char *base;
+	size_t glen, alen, vlen;
 	int error;
 
 	error = linux_ns_vnode(from, &fromvp);
 	if (error != 0)
 		return (error);
+	pwd = pwd_hold(td);
+	if (fromvp == pwd->pwd_rdir && pwd->pwd_adir != NULL &&
+	    pwd->pwd_adir != pwd->pwd_rdir) {
+		vrele(fromvp);
+		fromvp = pwd->pwd_adir;
+		vref(fromvp);
+		from = linux_emul_path;
+	}
+	pwd_drop(pwd);
 	error = linux_ns_vnode(to, &tovp);
 	if (error != 0) {
 		vrele(fromvp);
 		return (error);
 	}
-	if (fromvp == tovp) {
-		vrele(fromvp);
-		vrele(tovp);
-		return (0);
-	}
+	if (fromvp == tovp)
+		recursive = false;
 	global = alt = toglobal = NULL;
 	fbuf = abuf = tobuf = NULL;
 	if (recursive) {
@@ -978,20 +986,30 @@ linux_ns_bind(struct thread *td, struct linux_ns *ns, const char *from,
 	error = linux_ns_mount_one(td, ns, "nullfs", from, to, NULL, fsflags);
 	if (error != 0 || !recursive)
 		goto out;
-	TAILQ_INIT(&list);
-	linux_ns_collect(&list, global, toglobal);
-	glen = strlen(global);
-	if (glen == 1)
-		glen = 0;
-	alen = strlen(alt);
+	base = alt;
+	real = NULL;
+	vlen = strlen(ns->ln_view);
+	if (vlen != 0 && strncmp(global, ns->ln_view, vlen) == 0 &&
+	    (global[vlen] == '\0' || global[vlen] == '/')) {
+		base = linux_emul_path;
+		real = malloc(MNAMELEN, M_TEMP, M_WAITOK);
+		snprintf(real, MNAMELEN, "%s%s", base, global + vlen);
+	}
+	alen = strlen(base);
 	if (alen == 1)
 		alen = 0;
+	TAILQ_INIT(&list);
+	linux_ns_collect(&list, real != NULL ? real : global, toglobal);
+	glen = strlen(real != NULL ? real : global);
+	if (glen == 1)
+		glen = 0;
+	free(real, M_TEMP);
 	cfrom = malloc(MNAMELEN, M_TEMP, M_WAITOK);
 	cto = malloc(MNAMELEN, M_TEMP, M_WAITOK);
 	TAILQ_FOREACH(c, &list, lnc_link) {
 		if (c->lnc_path[0] == '\0')
 			break;
-		if (strncmp(c->lnc_path, alt, alen) != 0 ||
+		if (strncmp(c->lnc_path, base, alen) != 0 ||
 		    c->lnc_path[alen] != '/')
 			continue;
 		strlcpy(cfrom, c->lnc_path + alen, MNAMELEN);

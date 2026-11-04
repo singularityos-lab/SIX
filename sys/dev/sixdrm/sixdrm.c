@@ -16,6 +16,7 @@
 #include <sys/file.h>
 #include <sys/filedesc.h>
 #include <sys/event.h>
+#include <sys/fbio.h>
 #include <sys/ioccom.h>
 #include <sys/kernel.h>
 #include <sys/linker.h>
@@ -37,6 +38,8 @@
 
 #include <vm/vm.h>
 #include <vm/vm_object.h>
+
+#include <dev/vt/vt.h>
 
 #define	SIXDRM_NAME		"kms_swrast"
 #define	SIXDRM_DATE		"20261030"
@@ -513,9 +516,45 @@ sixdrm_fb_mmap(struct cdev *dev __unused, vm_ooffset_t offset,
 	return (0);
 }
 
+static struct fb_info *
+sixdrm_fb_console(void)
+{
+
+	if (vt_consdev.vd_driver == NULL ||
+	    strcmp(vt_consdev.vd_driver->vd_name, "efifb") != 0)
+		return (NULL);
+	return ((struct fb_info *)vt_consdev.vd_softc);
+}
+
+static int
+sixdrm_fb_open(struct cdev *dev __unused, int oflags __unused,
+    int devtype __unused, struct thread *td __unused)
+{
+	struct fb_info *info;
+
+	info = sixdrm_fb_console();
+	if (info != NULL)
+		atomic_set_int(&info->fb_flags, FB_FLAG_NOWRITE);
+	return (0);
+}
+
+static int
+sixdrm_fb_close(struct cdev *dev __unused, int fflag __unused,
+    int devtype __unused, struct thread *td __unused)
+{
+	struct fb_info *info;
+
+	info = sixdrm_fb_console();
+	if (info != NULL)
+		atomic_clear_int(&info->fb_flags, FB_FLAG_NOWRITE);
+	return (0);
+}
+
 static struct cdevsw sixdrm_fb_cdevsw = {
 	.d_version =	D_VERSION,
 	.d_name =	"sixfb",
+	.d_open =	sixdrm_fb_open,
+	.d_close =	sixdrm_fb_close,
 	.d_ioctl =	sixdrm_fb_ioctl,
 	.d_mmap =	sixdrm_fb_mmap,
 };

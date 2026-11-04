@@ -69,7 +69,8 @@ ptydev_fdopen(struct cdev *dev, int fflags, struct thread *td, struct file *fp)
 	strlcpy(name, devtoname(dev), sizeof(name));
 	name[0] = 't';
 
-	error = pts_alloc_external(fflags & (FREAD|FWRITE), td, fp, dev, name);
+	error = pts_alloc_external(fflags & (FREAD|FWRITE|FNONBLOCK), td, fp, dev,
+	    name);
 	if (error != 0) {
 		destroy_dev_sched(dev);
 		return (error);
@@ -129,7 +130,7 @@ ptmx_fdopen(struct cdev *dev __unused, int fflags, struct thread *td,
     struct file *fp)
 {
 
-	return (pts_alloc(fflags & (FREAD|FWRITE), td, fp));
+	return (pts_alloc(fflags & (FREAD|FWRITE|FNONBLOCK), td, fp));
 }
 
 static struct cdevsw ptmx_cdevsw = {

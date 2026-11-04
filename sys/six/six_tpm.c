@@ -50,7 +50,7 @@
  * the loader environment because the ESP is outside the signed kernel.
  */
 #ifndef SIX_TPM_SEALED_HANDLE
-#define	SIX_TPM_SEALED_HANDLE	0x81010001UL
+#define	SIX_TPM_SEALED_HANDLE	0x81005358UL
 #endif
 #define	TPM2_RC_HANDLE_FIRST	0x18b
 

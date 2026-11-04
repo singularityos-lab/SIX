@@ -29,7 +29,7 @@ if [ "${1:-}" = "--nopcr" ]; then
 	nopcr=1
 	shift
 fi
-handle=${1:-0x81010001}
+handle=${1:-0x81005358}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 

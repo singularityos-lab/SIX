@@ -33,6 +33,7 @@
 #include <sys/six_evlog.h>
 #include <sys/imgact.h>
 #include <sys/vnode.h>
+#include <sys/six_pstore.h>
 
 #include <crypto/sha2/sha256.h>
 
@@ -366,6 +367,8 @@ six_tpm_unseal(void)
 	}
 	if (rc != TPM2_RC_SUCCESS) {
 		printf("six_tpm: unseal refused, rc=0x%x\n", rc);
+		six_slog_event(SIX_SLOG_TPM_LAUNCH, 2, SIX_SLOG_TPM_REFUSED,
+		    rc, 0);
 		if (rc == TPM2_RC_HANDLE_FIRST)
 			six_tpm_no_sealed_object = true;
 		explicit_bzero(secret, sizeof(secret));
@@ -421,6 +424,8 @@ six_tpm_launch_gate(struct image_params *imgp)
 	if (error != 0 && six_tpm_unprovisioned != 0 &&
 	    six_tpm_no_sealed_object) {
 		printf("SIX_TPM_LAUNCH_UNPROVISIONED\n");
+		six_slog_event(SIX_SLOG_TPM_LAUNCH, 1,
+		    SIX_SLOG_TPM_UNPROVISIONED, 0, 0);
 		error = 0;
 	}
 	if (error != 0) {
@@ -435,6 +440,7 @@ six_tpm_launch_gate(struct image_params *imgp)
 	}
 	six_tpm_gate_ok = 1;
 	printf("SIX_TPM_LAUNCH_GATE_OK policy=7,8,9,10,11 cap=8-12\n");
+	six_slog_event(SIX_SLOG_TPM_LAUNCH, 1, SIX_SLOG_TPM_OK, 0, 0);
 
 	mtx_unlock(&six_tpm_mtx);
 	return (0);

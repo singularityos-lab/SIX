@@ -60,6 +60,9 @@
 #include <sys/sbuf.h>
 #include <sys/sched.h>
 #include <sys/sdt.h>
+#ifdef SIX
+#include <sys/six_pstore.h>
+#endif
 #include <sys/sem.h>
 #include <sys/shm.h>
 #include <sys/signalvar.h>
@@ -260,6 +263,9 @@ exit1(struct thread *td, int rval, int signo)
 	 * failing.
 	 */
 	if (p == initproc && rebooting == 0) {
+#ifdef SIX
+		six_slog_event(SIX_SLOG_INIT_EXIT, 2, signo, rval, 0);
+#endif
 		printf("init died (signal %d, exit %d)\n", signo, rval);
 		panic("Going nowhere without my init!");
 	}

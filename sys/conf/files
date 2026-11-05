@@ -3904,7 +3904,7 @@ kern/kern_syscalls.c		standard
 six/six_exec.c			optional six
 six/six_device.c		optional six
 six/six_boot.c			optional six
-six/six_pstore.c		optional six efirt
+six/six_pstore.c		optional six
 six/six_handle.c		optional six
 six/six_portal.c		optional six
 six/six_channel.c		optional six

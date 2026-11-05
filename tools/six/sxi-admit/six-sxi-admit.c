@@ -2,7 +2,8 @@
  * SPDX-License-Identifier: MPL-2.0
  *
  * Mount an extracted application read-only and admit its code on a
- * development image.
+ * development image. The tree may be mounted onto another directory, so a
+ * new release can cover the one a running copy still uses.
  */
 
 #include <sys/param.h>
@@ -25,12 +26,12 @@
 #include <unistd.h>
 
 static void
-ro_mount(char *target)
+ro_mount(char *source, char *target)
 {
 	struct iovec iov[8];
 	char fstype[] = "fstype", nullfs[] = "nullfs", fspath[] = "fspath";
 	char ftarget[] = "target", ro[] = "ro";
-	char *pairs[] = { fstype, nullfs, fspath, target, ftarget, target,
+	char *pairs[] = { fstype, nullfs, fspath, target, ftarget, source,
 	    ro, NULL };
 	int i;
 
@@ -83,16 +84,19 @@ admit(int dev, const char *path)
 int
 main(int argc, char **argv)
 {
-	char path[MAXPATHLEN];
+	char path[MAXPATHLEN], onto[MAXPATHLEN];
 	char *roots[2];
 	FTS *walk;
 	FTSENT *ent;
 	int count, dev;
 
-	if (argc != 3)
-		errx(2, "usage: six-sxi-admit mount|unmount directory");
+	if (argc != 3 && !(argc == 4 && strcmp(argv[1], "mount") == 0))
+		errx(2, "usage: six-sxi-admit mount directory [onto] | unmount directory");
 	if (snprintf(path, sizeof(path), "/compat/linux%s", argv[2]) >=
 	    (int)sizeof(path))
+		errx(1, "path too long");
+	if (snprintf(onto, sizeof(onto), "/compat/linux%s",
+	    argc == 4 ? argv[3] : argv[2]) >= (int)sizeof(onto))
 		errx(1, "path too long");
 	argv[2] = path;
 	if (strcmp(argv[1], "unmount") == 0) {
@@ -105,8 +109,8 @@ main(int argc, char **argv)
 	dev = open("/dev/veriexec", O_RDWR | O_CLOEXEC);
 	if (dev < 0)
 		err(1, "/dev/veriexec");
-	ro_mount(argv[2]);
-	roots[0] = argv[2];
+	ro_mount(path, onto);
+	roots[0] = onto;
 	roots[1] = NULL;
 	walk = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
 	if (walk == NULL)
@@ -119,6 +123,6 @@ main(int argc, char **argv)
 		count++;
 	}
 	fts_close(walk);
-	printf("admitted %d files from %s\n", count, argv[2]);
+	printf("admitted %d files from %s\n", count, onto);
 	return (0);
 }

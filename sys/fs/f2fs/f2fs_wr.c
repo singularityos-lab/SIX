@@ -159,6 +159,16 @@ msb_clear(uint8_t *m, uint32_t i)
 	m[i >> 3] &= ~(0x80 >> (i & 7));
 }
 
+static uint64_t
+sit_copy(struct f2fs_sb *sb, uint32_t bo, int second)
+{
+	uint64_t a = (uint64_t)sb->sit_blkaddr + bo;
+
+	if (second)
+		a += (uint64_t)(sb->seg_count_sit >> 1) << sb->log_bps;
+	return (a);
+}
+
 static uint32_t
 seg_of(struct f2fs_sb *sb, uint32_t blk)
 {
@@ -1770,7 +1780,7 @@ sit_load(struct f2fs_sb *sb, const uint8_t *cp)
 {
 	uint8_t *b, *j;
 	uint64_t addr, sum;
-	uint32_t bo, seg, i, s, nblk, n;
+	uint32_t bo, i, s, nblk, n;
 	int error = 0;
 
 	sb->seg = F2FS_ZALLOC(sb->seg_count_main * sizeof(*sb->seg));
@@ -1798,11 +1808,7 @@ sit_load(struct f2fs_sb *sb, const uint8_t *cp)
 	b = F2FS_ALLOC(F2FS_BLKSIZE);
 	nblk = (sb->seg_count_main + SIT_PER_BLK - 1) / SIT_PER_BLK;
 	for (bo = 0; bo < nblk; bo++) {
-		seg = bo >> sb->log_bps;
-		addr = sb->sit_blkaddr + ((uint64_t)seg << (sb->log_bps + 1)) +
-		    (bo & (sb->bps - 1));
-		if (msb_test(sb->sit_bm, bo))
-			addr += sb->bps;
+		addr = sit_copy(sb, bo, msb_test(sb->sit_bm, bo));
 		if ((error = rd_blk(sb, addr, b)) != 0)
 			goto out;
 		for (i = 0; i < SIT_PER_BLK; i++) {
@@ -2639,8 +2645,8 @@ static int
 sit_flush(struct f2fs_sb *sb)
 {
 	uint8_t *b;
-	uint64_t a, na;
-	uint32_t bo, seg, nblk, i, s;
+	uint64_t na;
+	uint32_t bo, nblk, i, s;
 	int error = 0;
 
 	b = F2FS_ZALLOC(F2FS_BLKSIZE);
@@ -2648,14 +2654,7 @@ sit_flush(struct f2fs_sb *sb)
 	for (bo = 0; bo < nblk; bo++) {
 		if (!(sb->sit_dirty[bo >> 3] & (1u << (bo & 7))))
 			continue;
-		seg = bo >> sb->log_bps;
-		a = sb->sit_blkaddr + ((uint64_t)seg << (sb->log_bps + 1)) +
-		    (bo & (sb->bps - 1));
-		na = a;
-		if (msb_test(sb->sit_bm, bo))
-			a += sb->bps;
-		else
-			na += sb->bps;
+		na = sit_copy(sb, bo, !msb_test(sb->sit_bm, bo));
 		memset(b, 0, F2FS_BLKSIZE);
 		for (i = 0; i < SIT_PER_BLK; i++) {
 			uint8_t *e = b + i * SIT_ENTRY_SIZE;

@@ -13,11 +13,13 @@
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
+#include <sys/mutex.h>
 #include <sys/module.h>
 #include <sys/mount.h>
 #include <sys/namei.h>
 #include <sys/priv.h>
 #include <sys/proc.h>
+#include <sys/smr.h>
 #include <sys/stat.h>
 #include <sys/sx.h>
 #include <sys/vnode.h>
@@ -25,12 +27,20 @@
 #include <geom/geom.h>
 #include <geom/geom_vfs.h>
 
+#include <vm/uma.h>
+
 #include <fs/erofs/erofs.h>
 
 MALLOC_DEFINE(M_EROFS, "erofs", "EROFS mount and decompression buffers");
 
 #define	EROFS_IOSIZE	4096
 
+VFS_SMR_DECLARE;
+
+static uma_zone_t erofs_node_zone;
+
+static vfs_init_t	erofs_vfs_init;
+static vfs_uninit_t	erofs_vfs_uninit;
 static vfs_mount_t	erofs_vfs_mount;
 static vfs_unmount_t	erofs_vfs_unmount;
 static vfs_root_t	erofs_vfs_root;
@@ -59,6 +69,17 @@ erofs_devread(void *ctx, uint64_t off, uint32_t len, void *dst)
 		len -= n;
 	}
 	return (0);
+}
+
+static void
+erofs_fplookup_set(struct mount *mp)
+{
+
+	mtx_assert(MNT_MTX(mp), MA_OWNED);
+	if ((mp->mnt_flag & MNT_UNION) == 0)
+		mp->mnt_kern_flag |= MNTK_FPLOOKUP;
+	else
+		mp->mnt_kern_flag &= ~MNTK_FPLOOKUP;
 }
 
 static int
@@ -101,6 +122,7 @@ erofs_mountfs(struct vnode *devvp, struct mount *mp)
 	MNT_ILOCK(mp);
 	mp->mnt_flag |= MNT_LOCAL | MNT_RDONLY;
 	mp->mnt_kern_flag |= MNTK_LOOKUP_SHARED | MNTK_EXTENDED_SHARED;
+	erofs_fplookup_set(mp);
 	MNT_IUNLOCK(mp);
 	return (0);
 fail:
@@ -121,8 +143,14 @@ erofs_vfs_mount(struct mount *mp)
 	int error;
 
 	td = curthread;
-	if (mp->mnt_flag & MNT_UPDATE)
-		return (vfs_flagopt(mp->mnt_optnew, "ro", NULL, 0) ? 0 : EROFS);
+	if (mp->mnt_flag & MNT_UPDATE) {
+		if (!vfs_flagopt(mp->mnt_optnew, "ro", NULL, 0))
+			return (EROFS);
+		MNT_ILOCK(mp);
+		erofs_fplookup_set(mp);
+		MNT_IUNLOCK(mp);
+		return (0);
+	}
 	MNT_ILOCK(mp);
 	mp->mnt_flag |= MNT_RDONLY;
 	MNT_IUNLOCK(mp);
@@ -196,6 +224,31 @@ erofs_vfs_statfs(struct mount *mp, struct statfs *sbp)
 	return (0);
 }
 
+void
+erofs_node_free(struct erofs_node *en)
+{
+
+	uma_zfree_smr(erofs_node_zone, en);
+}
+
+static int
+erofs_vfs_init(struct vfsconf *vfc)
+{
+
+	erofs_node_zone = uma_zcreate("EROFS node", sizeof(struct erofs_node),
+	    NULL, NULL, NULL, NULL, UMA_ALIGN_PTR, 0);
+	VFS_SMR_ZONE_SET(erofs_node_zone);
+	return (0);
+}
+
+static int
+erofs_vfs_uninit(struct vfsconf *vfc)
+{
+
+	uma_zdestroy(erofs_node_zone);
+	return (0);
+}
+
 int
 erofs_vget(struct mount *mp, ino_t ino, int flags, struct vnode **vpp)
 {
@@ -207,24 +260,24 @@ erofs_vget(struct mount *mp, ino_t ino, int flags, struct vnode **vpp)
 	error = vfs_hash_get(mp, (u_int)ino, flags, curthread, vpp, NULL, NULL);
 	if (error != 0 || *vpp != NULL)
 		return (error);
-	en = malloc(sizeof(*en), M_EROFS, M_WAITOK | M_ZERO);
+	en = uma_zalloc_smr(erofs_node_zone, M_WAITOK | M_ZERO);
 	sx_xlock(&em->em_lock);
 	error = erofs_inode_read(&em->em_sb, ino, &en->en_ip);
 	sx_xunlock(&em->em_lock);
 	if (error != 0) {
-		free(en, M_EROFS);
+		erofs_node_free(en);
 		return (error);
 	}
 	error = getnewvnode("erofs", mp, &erofs_vnodeops, &vp);
 	if (error != 0) {
-		free(en, M_EROFS);
+		erofs_node_free(en);
 		return (error);
 	}
 	vp->v_data = en;
 	en->en_vp = vp;
 	vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
 	if ((error = insmntque(vp, mp)) != 0) {
-		free(en, M_EROFS);
+		erofs_node_free(en);
 		return (error);
 	}
 	switch (en->en_ip.mode & S_IFMT) {
@@ -266,6 +319,8 @@ erofs_vget(struct mount *mp, ino_t ino, int flags, struct vnode **vpp)
 }
 
 static struct vfsops erofs_vfsops = {
+	.vfs_init =	erofs_vfs_init,
+	.vfs_uninit =	erofs_vfs_uninit,
 	.vfs_mount =	erofs_vfs_mount,
 	.vfs_unmount =	erofs_vfs_unmount,
 	.vfs_root =	erofs_vfs_root,

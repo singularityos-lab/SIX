@@ -16,6 +16,7 @@
 #include <sys/mount.h>
 #include <sys/namei.h>
 #include <sys/proc.h>
+#include <sys/smr.h>
 #include <sys/stat.h>
 #include <sys/sx.h>
 #include <sys/uio.h>
@@ -28,11 +29,14 @@
 
 #include <fs/erofs/erofs.h>
 
+VFS_SMR_DECLARE;
+
 #define	EROFS_XFER	(64 * 1024)
 #define	EROFS_DIR_END	ENOENT
 
 static vop_access_t	erofs_access;
 static vop_bmap_t	erofs_bmap;
+static vop_fplookup_vexec_t erofs_fplookup_vexec;
 static vop_cachedlookup_t erofs_lookup;
 static vop_getattr_t	erofs_getattr;
 static vop_open_t	erofs_open;
@@ -126,6 +130,23 @@ erofs_access(struct vop_access_args *ap)
 	}
 	return (vaccess(vp->v_type, ip->mode & ALLPERMS, ip->uid, ip->gid,
 	    ap->a_accmode, ap->a_cred));
+}
+
+static int
+erofs_fplookup_vexec(struct vop_fplookup_vexec_args *ap)
+{
+	struct erofs_node *en;
+	mode_t all_x, mode;
+
+	en = VTOEN_SMR(ap->a_vp);
+	if (__predict_false(en == NULL))
+		return (EAGAIN);
+	all_x = S_IXUSR | S_IXGRP | S_IXOTH;
+	mode = en->en_ip.mode & ALLPERMS;
+	if (__predict_true((mode & all_x) == all_x))
+		return (0);
+	return (vaccess_vexec_smr(mode, en->en_ip.uid, en->en_ip.gid,
+	    ap->a_cred));
 }
 
 static int
@@ -335,10 +356,11 @@ static int
 erofs_reclaim(struct vop_reclaim_args *ap)
 {
 	struct vnode *vp = ap->a_vp;
+	struct erofs_node *en = VTOEN(vp);
 
 	vfs_hash_remove(vp);
-	free(vp->v_data, M_EROFS);
-	vp->v_data = NULL;
+	atomic_store_ptr(&vp->v_data, NULL);
+	erofs_node_free(en);
 	return (0);
 }
 
@@ -347,6 +369,8 @@ struct vop_vector erofs_vnodeops = {
 	.vop_access =		erofs_access,
 	.vop_bmap =		erofs_bmap,
 	.vop_cachedlookup =	erofs_lookup,
+	.vop_fplookup_vexec =	erofs_fplookup_vexec,
+	.vop_fplookup_symlink =	VOP_EAGAIN,
 	.vop_getattr =		erofs_getattr,
 	.vop_lookup =		vfs_cache_lookup,
 	.vop_open =		erofs_open,
@@ -361,6 +385,8 @@ VFS_VOP_VECTOR_REGISTER(erofs_vnodeops);
 struct vop_vector erofs_fifoops = {
 	.vop_default =		&fifo_specops,
 	.vop_access =		erofs_access,
+	.vop_fplookup_vexec =	VOP_EAGAIN,
+	.vop_fplookup_symlink =	VOP_EAGAIN,
 	.vop_getattr =		erofs_getattr,
 	.vop_pathconf =		erofs_pathconf,
 	.vop_read =		VOP_PANIC,

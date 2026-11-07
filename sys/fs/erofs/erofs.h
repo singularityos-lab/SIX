@@ -27,10 +27,12 @@ struct erofs_node {
 
 #define	VFSTOEROFS(mp)	((struct erofs_mount *)((mp)->mnt_data))
 #define	VTOEN(vp)	((struct erofs_node *)((vp)->v_data))
+#define	VTOEN_SMR(vp)	((struct erofs_node *)vn_load_v_data_smr(vp))
 
 extern struct vop_vector erofs_vnodeops;
 extern struct vop_vector erofs_fifoops;
 
+void	erofs_node_free(struct erofs_node *en);
 int	erofs_vget(struct mount *mp, ino_t ino, int flags, struct vnode **vpp);
 
 #endif

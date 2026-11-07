@@ -116,10 +116,13 @@ struct f2fs_node {
 
 #define	VFSTOF2FS(mp)	((struct f2fs_mount *)((mp)->mnt_data))
 #define	VTOFN(vp)	((struct f2fs_node *)((vp)->v_data))
+#define	VTOFN_SMR(vp)	((struct f2fs_node *)vn_load_v_data_smr(vp))
 
 extern struct vop_vector f2fs_vnodeops;
 extern struct vop_vector f2fs_fifoops;
 
+struct f2fs_node *f2fs_node_alloc(void);
+void	f2fs_node_free(struct f2fs_node *fn);
 int	f2fs_vget(struct mount *mp, ino_t ino, int flags, struct vnode **vpp);
 int	f2fs_node_attach(struct mount *mp, struct f2fs_node *fn, int flags,
 	    struct vnode **vpp);

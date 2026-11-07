@@ -27,6 +27,7 @@
 #include <sys/resourcevar.h>
 #include <sys/rwlock.h>
 #include <sys/sf_buf.h>
+#include <sys/smr.h>
 #include <sys/stat.h>
 #include <sys/sx.h>
 #include <sys/time.h>
@@ -53,6 +54,8 @@
 
 #include <fs/f2fs/f2fs.h>
 #include <fs/f2fs/f2fs_ioctl.h>
+
+VFS_SMR_DECLARE;
 
 #define	FM_OF(vp)	VFSTOF2FS((vp)->v_mount)
 #define	F2FS_XATTR_USER	1
@@ -493,7 +496,7 @@ new_inode(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
 	} else {
 		gid = cnp->cn_cred->cr_gid;
 	}
-	fn = malloc(sizeof(*fn), M_F2FS, M_WAITOK | M_ZERO);
+	fn = f2fs_node_alloc();
 	dname = malloc(256, M_F2FS, M_WAITOK);
 	ip = &fn->fn_ip;
 	sx_xlock(&fm->fm_lock);
@@ -564,7 +567,7 @@ out:
 	sx_xunlock(&fm->fm_lock);
 	free(dname, M_F2FS);
 	if (error != 0) {
-		free(fn, M_F2FS);
+		f2fs_node_free(fn);
 		return (error);
 	}
 	error = f2fs_node_attach(dvp->v_mount, fn, LK_EXCLUSIVE, vpp);
@@ -792,7 +795,9 @@ f2fs_rename(struct vop_rename_args *ap)
 	uint8_t *fname, *tname;
 	uint32_t flen, tlen;
 	int error, isdir;
+	bool seqc;
 
+	seqc = false;
 	if (fvp->v_mount != tdvp->v_mount ||
 	    (tvp != NULL && fvp->v_mount != tvp->v_mount)) {
 		error = EXDEV;
@@ -852,6 +857,12 @@ f2fs_rename(struct vop_rename_args *ap)
 		if (error != 0)
 			goto out;
 	}
+	if (tvp != NULL)
+		vn_seqc_write_begin(tvp);
+	vn_seqc_write_begin(tdvp);
+	vn_seqc_write_begin(fvp);
+	vn_seqc_write_begin(fdvp);
+	seqc = true;
 	if (tn != NULL) {
 		error = f2fs_dir_retarget(&fm->fm_sb, &tdn->fn_ip, tname, tlen,
 		    fn->fn_ip.ino, fn->fn_ip.mode);
@@ -908,6 +919,13 @@ f2fs_rename(struct vop_rename_args *ap)
 	if (tvp != NULL)
 		cache_purge(tvp);
 out:
+	if (seqc) {
+		if (tvp != NULL)
+			vn_seqc_write_end(tvp);
+		vn_seqc_write_end(tdvp);
+		vn_seqc_write_end(fvp);
+		vn_seqc_write_end(fdvp);
+	}
 	sx_xunlock(&fm->fm_lock);
 	free(fname, M_F2FS);
 release:
@@ -960,6 +978,25 @@ f2fs_access(struct vop_access_args *ap)
 		return (EROFS);
 	return (vaccess(vp->v_type, ip->mode & ALLPERMS, ip->uid, ip->gid,
 	    ap->a_accmode, ap->a_cred));
+}
+
+static int
+f2fs_fplookup_vexec(struct vop_fplookup_vexec_args *ap)
+{
+	struct f2fs_node *fn;
+	mode_t all_x, mode;
+
+	fn = VTOFN_SMR(ap->a_vp);
+	if (__predict_false(fn == NULL))
+		return (EAGAIN);
+	if ((atomic_load_8(&fn->fn_ip.advise) & F2FS_ADV_ENCRYPT) != 0)
+		return (EAGAIN);
+	all_x = S_IXUSR | S_IXGRP | S_IXOTH;
+	mode = atomic_load_16(&fn->fn_ip.mode) & ALLPERMS;
+	if (__predict_true((mode & all_x) == all_x))
+		return (0);
+	return (vaccess_vexec_smr(mode, atomic_load_32(&fn->fn_ip.uid),
+	    atomic_load_32(&fn->fn_ip.gid), ap->a_cred));
 }
 
 static uint64_t f2fs_link_size(struct vnode *);
@@ -2599,8 +2636,8 @@ f2fs_reclaim(struct vop_reclaim_args *ap)
 	if (fn->fn_ckey)
 		crypto_freesession(fn->fn_sid);
 	explicit_bzero(fn->fn_namekey, sizeof(fn->fn_namekey));
-	free(fn, M_F2FS);
-	vp->v_data = NULL;
+	atomic_store_ptr(&vp->v_data, NULL);
+	f2fs_node_free(fn);
 	return (0);
 }
 
@@ -2612,6 +2649,8 @@ struct vop_vector f2fs_vnodeops = {
 	.vop_advlockpurge =	vop_stdadvlockpurge,
 	.vop_bmap =		f2fs_vbmap,
 	.vop_cachedlookup =	f2fs_lookup,
+	.vop_fplookup_vexec =	f2fs_fplookup_vexec,
+	.vop_fplookup_symlink =	VOP_EAGAIN,
 	.vop_create =		f2fs_vcreate,
 	.vop_deleteextattr =	f2fs_deleteextattr,
 	.vop_fsync =		f2fs_fsync,
@@ -2645,6 +2684,8 @@ VFS_VOP_VECTOR_REGISTER(f2fs_vnodeops);
 struct vop_vector f2fs_fifoops = {
 	.vop_default =		&fifo_specops,
 	.vop_access =		f2fs_access,
+	.vop_fplookup_vexec =	VOP_EAGAIN,
+	.vop_fplookup_symlink =	VOP_EAGAIN,
 	.vop_getattr =		f2fs_getattr,
 	.vop_inactive =		f2fs_inactive,
 	.vop_pathconf =		f2fs_pathconf,

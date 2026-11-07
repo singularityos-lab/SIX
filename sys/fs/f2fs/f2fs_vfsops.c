@@ -21,6 +21,7 @@
 #include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/smp.h>
+#include <sys/smr.h>
 #include <sys/stat.h>
 #include <sys/sx.h>
 #include <sys/taskqueue.h>
@@ -28,6 +29,7 @@
 
 #include <vm/vm.h>
 #include <vm/vm_param.h>
+#include <vm/uma.h>
 
 #include <geom/geom.h>
 #include <geom/geom_vfs.h>
@@ -35,6 +37,10 @@
 #include <fs/f2fs/f2fs.h>
 
 MALLOC_DEFINE(M_F2FS, "f2fs", "F2FS mount, node and metadata buffers");
+
+VFS_SMR_DECLARE;
+
+static uma_zone_t f2fs_node_zone;
 
 #define	F2FS_IOSIZE	4096
 
@@ -420,6 +426,17 @@ f2fs_ip_find(void *ctx, uint32_t ino)
 	return (NULL);
 }
 
+static void
+f2fs_fplookup_set(struct mount *mp)
+{
+
+	mtx_assert(MNT_MTX(mp), MA_OWNED);
+	if ((mp->mnt_flag & MNT_UNION) == 0)
+		mp->mnt_kern_flag |= MNTK_FPLOOKUP;
+	else
+		mp->mnt_kern_flag &= ~MNTK_FPLOOKUP;
+}
+
 static int
 f2fs_mountfs(struct vnode *devvp, struct mount *mp, int rw)
 {
@@ -481,6 +498,7 @@ f2fs_mountfs(struct vnode *devvp, struct mount *mp, int rw)
 	if (!rw)
 		mp->mnt_flag |= MNT_RDONLY;
 	mp->mnt_kern_flag |= MNTK_LOOKUP_SHARED | MNTK_EXTENDED_SHARED;
+	f2fs_fplookup_set(mp);
 	MNT_IUNLOCK(mp);
 	return (0);
 fail:
@@ -507,6 +525,9 @@ f2fs_vfs_mount(struct mount *mp)
 	if (mp->mnt_flag & MNT_UPDATE) {
 		struct f2fs_mount *fm = VFSTOF2FS(mp);
 
+		MNT_ILOCK(mp);
+		f2fs_fplookup_set(mp);
+		MNT_IUNLOCK(mp);
 		if (vfs_flagopt(mp->mnt_optnew, "ro", NULL, 0) || fm->fm_rw)
 			return (0);
 		g_topology_lock();
@@ -666,7 +687,7 @@ f2fs_node_attach(struct mount *mp, struct f2fs_node *fn, int flags,
 		if (fn->fn_listed)
 			LIST_REMOVE(fn, fn_link);
 		sx_xunlock(&fm->fm_lock);
-		free(fn, M_F2FS);
+		f2fs_node_free(fn);
 		return (error);
 	}
 	switch (ip->mode & S_IFMT) {
@@ -721,12 +742,12 @@ f2fs_vget(struct mount *mp, ino_t ino, int flags, struct vnode **vpp)
 	error = vfs_hash_get(mp, ino, flags, curthread, vpp, NULL, NULL);
 	if (error != 0 || *vpp != NULL)
 		return (error);
-	fn = malloc(sizeof(*fn), M_F2FS, M_WAITOK | M_ZERO);
+	fn = f2fs_node_alloc();
 	sx_xlock(&fm->fm_lock);
 	error = f2fs_inode_read(&fm->fm_sb, ino, &fn->fn_ip);
 	sx_xunlock(&fm->fm_lock);
 	if (error != 0) {
-		free(fn, M_F2FS);
+		f2fs_node_free(fn);
 		return (error);
 	}
 	error = f2fs_node_attach(mp, fn, flags, vpp);
@@ -748,7 +769,41 @@ f2fs_vget(struct mount *mp, ino_t ino, int flags, struct vnode **vpp)
 	return (error);
 }
 
+struct f2fs_node *
+f2fs_node_alloc(void)
+{
+
+	return (uma_zalloc_smr(f2fs_node_zone, M_WAITOK | M_ZERO));
+}
+
+void
+f2fs_node_free(struct f2fs_node *fn)
+{
+
+	uma_zfree_smr(f2fs_node_zone, fn);
+}
+
+static int
+f2fs_vfs_init(struct vfsconf *vfc)
+{
+
+	f2fs_node_zone = uma_zcreate("F2FS node", sizeof(struct f2fs_node),
+	    NULL, NULL, NULL, NULL, UMA_ALIGN_PTR, 0);
+	VFS_SMR_ZONE_SET(f2fs_node_zone);
+	return (0);
+}
+
+static int
+f2fs_vfs_uninit(struct vfsconf *vfc)
+{
+
+	uma_zdestroy(f2fs_node_zone);
+	return (0);
+}
+
 static struct vfsops f2fs_vfsops = {
+	.vfs_init =	f2fs_vfs_init,
+	.vfs_uninit =	f2fs_vfs_uninit,
 	.vfs_mount =	f2fs_vfs_mount,
 	.vfs_unmount =	f2fs_vfs_unmount,
 	.vfs_root =	f2fs_vfs_root,

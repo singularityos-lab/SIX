@@ -545,7 +545,7 @@ stream_main(void *arg)
 }
 
 static void
-stream_off(struct uvc_dev *d)
+stream_off(struct uvc_dev *d) __requires_exclusive(d->lock)
 {
 	uint32_t i;
 
@@ -666,6 +666,7 @@ set_format(struct uvc_dev *d, struct v4l2_format *v, int commit)
 
 static int
 request_bufs(struct uvc_dev *d, void *tok, struct v4l2_requestbuffers *r)
+    __requires_exclusive(d->lock)
 {
 	uint32_t i;
 
@@ -695,7 +696,7 @@ request_bufs(struct uvc_dev *d, void *tok, struct v4l2_requestbuffers *r)
 }
 
 static int
-dequeue(struct uvc_dev *d, int fflags, struct v4l2_buffer *v)
+dequeue(struct uvc_dev *d, int fflags, struct v4l2_buffer *v) __requires_exclusive(d->lock)
 {
 	struct uvc_buf *b;
 	struct timespec ts;
@@ -747,7 +748,7 @@ enum_interval(const struct uvc_dev *d, struct v4l2_frmivalenum *e)
 
 static int
 v4l_ioctl_locked(struct uvc_dev *d, void *tok, int fflags, unsigned long cmd,
-    void *a)
+    void *a) __requires_exclusive(d->lock)
 {
 	switch (cmd) {
 	case VIDIOC_QUERYCAP: {

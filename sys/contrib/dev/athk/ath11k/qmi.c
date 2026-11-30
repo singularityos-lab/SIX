@@ -26,10 +26,10 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #endif
-#include <linux/of_reserved_mem.h>
 #include <linux/ioport.h>
 #if defined(__linux__)
 #include <linux/firmware.h>
+#include <linux/of_reserved_mem.h>
 #endif
 #include <linux/of_irq.h>
 
@@ -3074,9 +3074,11 @@ static void ath11k_qmi_msg_mem_request_cb(struct qmi_handle *qmi_hdl,
 	ath11k_dbg(ab, ATH11K_DBG_QMI, "firmware request memory request\n");
 
 	if (msg->mem_seg_len == 0 ||
-	    msg->mem_seg_len > ATH11K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01)
+	    msg->mem_seg_len > ATH11K_QMI_WLANFW_MAX_NUM_MEM_SEG_V01) {
 		ath11k_warn(ab, "invalid memory segment length: %u\n",
 			    msg->mem_seg_len);
+		return;
+	}
 
 	ab->qmi.mem_seg_count = msg->mem_seg_len;
 
@@ -3213,23 +3215,24 @@ static int ath11k_qmi_ops_new_server(struct qmi_handle *qmi_hdl,
 	struct ath11k_qmi *qmi = container_of(qmi_hdl, struct ath11k_qmi, handle);
 	struct ath11k_base *ab = qmi->ab;
 	struct sockaddr_qrtr *sq = &qmi->sq;
-	int ret;
 
 	sq->sq_family = AF_QIPCRTR;
 	sq->sq_node = service->node;
 	sq->sq_port = service->port;
 
-	ret = kernel_connect(qmi_hdl->sock, (struct sockaddr_unsized *)sq,
+#ifndef __FreeBSD__
+	int ret = kernel_connect(qmi_hdl->sock, (struct sockaddr_unsized *)sq,
 			     sizeof(*sq), 0);
 	if (ret) {
 		ath11k_warn(ab, "failed to connect to qmi remote service: %d\n", ret);
 		return ret;
 	}
+#endif
 
 	ath11k_dbg(ab, ATH11K_DBG_QMI, "wifi fw qmi service connected\n");
 	ath11k_qmi_driver_event_post(qmi, ATH11K_QMI_EVENT_SERVER_ARRIVE, NULL);
 
-	return ret;
+	return 0;
 }
 
 static void ath11k_qmi_ops_del_server(struct qmi_handle *qmi_hdl,
@@ -3372,6 +3375,7 @@ int ath11k_qmi_init_service(struct ath11k_base *ab)
 	ab->qmi.event_wq = alloc_ordered_workqueue("ath11k_qmi_driver_event", 0);
 	if (!ab->qmi.event_wq) {
 		ath11k_err(ab, "failed to allocate workqueue\n");
+		qmi_handle_release(&ab->qmi.handle);
 		return -EFAULT;
 	}
 
@@ -3385,6 +3389,7 @@ int ath11k_qmi_init_service(struct ath11k_base *ab)
 	if (ret < 0) {
 		ath11k_warn(ab, "failed to add qmi lookup: %d\n", ret);
 		destroy_workqueue(ab->qmi.event_wq);
+		qmi_handle_release(&ab->qmi.handle);
 		return ret;
 	}
 
@@ -3393,8 +3398,14 @@ int ath11k_qmi_init_service(struct ath11k_base *ab)
 
 void ath11k_qmi_deinit_service(struct ath11k_base *ab)
 {
+#ifdef __FreeBSD__
+	linuxkpi_qmi_stop(&ab->qmi.handle);
+	cancel_work_sync(&ab->qmi.event_work);
+	qmi_handle_release(&ab->qmi.handle);
+#else
 	qmi_handle_release(&ab->qmi.handle);
 	cancel_work_sync(&ab->qmi.event_work);
+#endif
 	destroy_workqueue(ab->qmi.event_wq);
 	ath11k_qmi_m3_free(ab);
 	ath11k_qmi_free_target_mem_chunk(ab);

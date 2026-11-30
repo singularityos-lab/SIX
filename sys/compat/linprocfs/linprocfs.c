@@ -39,8 +39,10 @@
  * SUCH DAMAGE.
  */
 
+#include "opt_geom.h"
 #include "opt_inet.h"
 #include "opt_inet6.h"
+#include "opt_sched.h"
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -65,6 +67,7 @@
 #include <sys/resourcevar.h>
 #include <sys/resource.h>
 #include <sys/sbuf.h>
+#include <sys/sched.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
 #include <sys/smp.h>
@@ -128,6 +131,10 @@
 #include <compat/linux/linux_misc.h>
 #include <compat/linux/linux_util.h>
 #include <fs/pseudofs/pseudofs.h>
+
+#ifdef GEOM_VERITY
+#include <six/six_root_anchor.h>
+#endif
 #include <fs/procfs/procfs.h>
 
 /*
@@ -538,6 +545,8 @@ _mtab_helper(const struct pfs_node *pn, const struct statfs *sp,
 
 	if (strcmp(*fstype, "linsysfs") == 0) {
 		*mntfrom = *fstype = "sysfs";
+	} else if (strcmp(*fstype, "lindebugfs") == 0) {
+		*mntfrom = *fstype = "debugfs";
 	} else {
 		/* For Linux msdosfs is called vfat */
 		if (strcmp(*fstype, "msdosfs") == 0)
@@ -1089,13 +1098,37 @@ linprocfs_doprocstat(PFS_FILL_ARGS)
 	struct timeval boottime;
 	char state;
 	static int ratelimit = 0;
-	int tty_nr;
+	u_int policy;
+	int nice, tty_nr;
 	vm_offset_t startcode, startdata;
 
 	getboottime(&boottime);
 	sx_slock(&proctree_lock);
 	PROC_LOCK(p);
 	fill_kinfo_proc(p, &kp);
+	nice = kp.ki_nice;
+#ifdef SCHED_ULE
+	nice = sched_ule_get_thread_nice(FIRST_THREAD_IN_PROC(p));
+#endif
+	switch (kp.ki_pri.pri_class) {
+	case PRI_FIFO:
+		policy = LINUX_SCHED_FIFO;
+		break;
+	case PRI_REALTIME:
+		policy = LINUX_SCHED_RR;
+		break;
+	case PRI_IDLE:
+		policy = LINUX_SCHED_IDLE;
+		break;
+	default:
+		policy = LINUX_SCHED_OTHER;
+#ifdef SCHED_ULE
+		if (kp.ki_pri.pri_class == PRI_TIMESHARE &&
+		    sched_ule_is_batch(FIRST_THREAD_IN_PROC(p)))
+			policy = LINUX_SCHED_BATCH;
+#endif
+		break;
+	}
 	tty_nr = linprocfs_get_tty_nr(p);
 	sx_sunlock(&proctree_lock);
 	if (p->p_vmspace) {
@@ -1135,7 +1168,7 @@ linprocfs_doprocstat(PFS_FILL_ARGS)
 	PS_ADD("cutime",	"%ld",	TV2J(&kp.ki_rusage_ch.ru_utime));
 	PS_ADD("cstime",	"%ld",	TV2J(&kp.ki_rusage_ch.ru_stime));
 	PS_ADD("priority",	"%d",	kp.ki_pri.pri_user);
-	PS_ADD("nice",		"%d",	kp.ki_nice); /* 19 (nicest) to -19 */
+	PS_ADD("nice",		"%d",	nice);
 	PS_ADD("0",		"%d",	0); /* removed field */
 	PS_ADD("itrealvalue",	"%d",	0); /* XXX */
 	PS_ADD("starttime",	"%lu",	TV2J(&kp.ki_start) - TV2J(&boottime));
@@ -1157,7 +1190,7 @@ linprocfs_doprocstat(PFS_FILL_ARGS)
 	PS_ADD("exitsignal",	"%d",	0); /* XXX */
 	PS_ADD("processor",	"%u",	kp.ki_lastcpu);
 	PS_ADD("rt_priority",	"%u",	0); /* XXX */ /* >= 2.5.19 */
-	PS_ADD("policy",	"%u",	kp.ki_pri.pri_class); /* >= 2.5.19 */
+	PS_ADD("policy",	"%u",	policy); /* >= 2.5.19 */
 #undef PS_ADD
 	sbuf_putc(sb, '\n');
 
@@ -2003,9 +2036,22 @@ linprocfs_dodevices(PFS_FILL_ARGS)
 static int
 linprocfs_docmdline(PFS_FILL_ARGS)
 {
+#ifdef GEOM_VERITY
+	char hash[2 * SIX_ANCHOR_DIGEST_LEN + 1];
+#endif
 
-	sbuf_printf(sb, "BOOT_IMAGE=%s", kernelname);
-	sbuf_printf(sb, " ro root=302\n");
+	sbuf_printf(sb, "BOOT_IMAGE=%s ro root=302", kernelname);
+#ifdef GEOM_VERITY
+	if (six_root_anchor_configured()) {
+		/* Atom Loops takes the running identity from the verified anchor. */
+		(void)six_root_hash_string(six_root_anchor.sra_root_hash,
+		    SIX_ANCHOR_DIGEST_LEN, true, hash, sizeof(hash));
+		sbuf_printf(sb,
+		    " six.root_anchor=1 sing.roothash=%s atom.version=v%ju",
+		    hash, (uintmax_t)six_root_anchor.sra_sequence);
+	}
+#endif
+	sbuf_putc(sb, '\n');
 	return (0);
 }
 

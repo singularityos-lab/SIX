@@ -297,9 +297,11 @@ ieee80211_alloc_countryie(struct ieee80211com *ic)
 	memset(chans, 0, sizeof(chans));
 	skip = skipflags[ieee80211_chan2mode(ic->ic_bsschan)];
 	if (IEEE80211_IS_CHAN_5GHZ(ic->ic_bsschan))
-		skip |= IEEE80211_CHAN_2GHZ;
+		skip |= IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_6GHZ;
 	else if (IEEE80211_IS_CHAN_2GHZ(ic->ic_bsschan))
-		skip |= IEEE80211_CHAN_5GHZ;
+		skip |= IEEE80211_CHAN_5GHZ | IEEE80211_CHAN_6GHZ;
+	else if (IEEE80211_IS_CHAN_6GHZ(ic->ic_bsschan))
+		skip |= IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ;
 	for (i = 0; i < ic->ic_nchans; i++) {
 		const struct ieee80211_channel *c = &ic->ic_channels[i];
 

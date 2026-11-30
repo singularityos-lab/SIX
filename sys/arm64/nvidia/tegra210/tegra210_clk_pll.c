@@ -503,7 +503,7 @@ static struct clk_gate_def tegra210_pll_gates[] = {
 	GATE_PLL(0, "pllP_out1", "pllP_out1_div", PLLP_OUTA, 0),
 	GATE_PLL(0, "pllP_out3", "pllP_out3_div", PLLP_OUTB, 0),
 	GATE_PLL(TEGRA210_CLK_PLL_P_OUT4, "pllP_out4", "pllP_out4_div", PLLP_OUTB, 16),
-	GATE_PLL(0, "pllP_out5", "pllP_out5_div", PLLP_OUTC, 16),
+	GATE_PLL(TEGRA210_CLK_PLL_P_OUT5, "pllP_out5", "pllP_out5_div", PLLP_OUTC, 16),
 
 	GATE_PLL(0, "pllU_out1", "pllU_out1_div", PLLU_OUTA, 0),
 	GATE_PLL(0, "pllU_out2", "pllU_out2_div", PLLU_OUTA, 16),

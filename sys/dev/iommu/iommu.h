@@ -41,6 +41,12 @@ struct bus_dma_tag_common;
 struct iommu_map_entry;
 TAILQ_HEAD(iommu_map_entries_tailq, iommu_map_entry);
 
+/* The owner serializes operations on a reservation. */
+struct iommu_gas_reservation {
+	struct iommu_map_entry *entry;
+	struct iommu_map_entries_tailq mappings;
+};
+
 RB_HEAD(iommu_gas_entries_tree, iommu_map_entry);
 RB_PROTOTYPE(iommu_gas_entries_tree, iommu_map_entry, rb_entry,
     iommu_gas_cmp_entries);
@@ -95,6 +101,8 @@ struct iommu_domain_map_ops {
 	    vm_page_t *ma, uint64_t pflags, int flags);
 	int (*unmap)(struct iommu_domain *domain, struct iommu_map_entry *entry,
 	    int flags);
+	void (*invalidate)(struct iommu_domain *domain, iommu_gaddr_t start,
+	    iommu_gaddr_t size, bool cansleep);
 };
 
 /*
@@ -180,6 +188,15 @@ struct iommu_map_entry *iommu_gas_alloc_entry(struct iommu_domain *domain,
     u_int flags);
 void iommu_gas_free_entry(struct iommu_map_entry *entry);
 void iommu_gas_free_space(struct iommu_map_entry *entry);
+int iommu_gas_reserve_space(struct iommu_domain *domain,
+    const struct bus_dma_tag_common *common, iommu_gaddr_t size, u_int flags,
+    struct iommu_gas_reservation *reservation);
+int iommu_gas_link_space(struct iommu_gas_reservation *reservation,
+    iommu_gaddr_t offset, iommu_gaddr_t size, u_int eflags, u_int flags,
+    vm_page_t *ma);
+int iommu_gas_unlink_space(struct iommu_gas_reservation *reservation,
+    iommu_gaddr_t offset, iommu_gaddr_t size, u_int flags);
+int iommu_gas_release_space(struct iommu_gas_reservation *reservation);
 void iommu_gas_remove(struct iommu_domain *domain, iommu_gaddr_t start,
     iommu_gaddr_t size);
 int iommu_gas_map(struct iommu_domain *domain,

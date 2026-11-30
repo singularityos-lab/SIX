@@ -211,6 +211,7 @@ SYSCTL_PROC(_net_inet6_ip6, IPV6CTL_INTRDQMAXLEN, intr_direct_queue_maxlen,
 
 VNET_DEFINE(pfil_head_t, inet6_pfil_head);
 VNET_DEFINE(pfil_head_t, inet6_local_pfil_head);
+VNET_DEFINE(pfil_head_t, inet6_host_out_pfil_head);
 
 VNET_PCPUSTAT_DEFINE(struct ip6stat, ip6stat);
 VNET_PCPUSTAT_SYSINIT(ip6stat);
@@ -249,9 +250,13 @@ ip6_vnet_init(void *arg __unused)
 	args.pa_headname = PFIL_INET6_NAME;
 	V_inet6_pfil_head = pfil_head_register(&args);
 
-	args.pa_flags = PFIL_OUT;
+	args.pa_flags = PFIL_IN | PFIL_OUT;
 	args.pa_headname = PFIL_INET6_LOCAL_NAME;
 	V_inet6_local_pfil_head = pfil_head_register(&args);
+
+	args.pa_flags = PFIL_OUT;
+	args.pa_headname = PFIL_INET6_HOST_OUT_NAME;
+	V_inet6_host_out_pfil_head = pfil_head_register(&args);
 
 	if (hhook_head_register(HHOOK_TYPE_IPSEC_IN, AF_INET6,
 	    &V_ipsec_hhh_in[HHOOK_IPSEC_INET6],
@@ -359,6 +364,8 @@ ip6_destroy(void *unused __unused)
 #endif
 	netisr_unregister_vnet(&ip6_nh);
 
+	pfil_head_unregister(V_inet6_host_out_pfil_head);
+	pfil_head_unregister(V_inet6_local_pfil_head);
 	pfil_head_unregister(V_inet6_pfil_head);
 	error = hhook_head_deregister(V_ipsec_hhh_in[HHOOK_IPSEC_INET6]);
 	if (error != 0) {
@@ -472,6 +479,23 @@ out:
 	return (1);
 }
 
+static bool
+ip6_pfil_local(struct mbuf **mp, int nxt, bool *pending)
+{
+
+	/* Wait for extension processing, including fragment reassembly. */
+	switch (nxt) {
+	case IPPROTO_DSTOPTS:
+	case IPPROTO_ROUTING:
+	case IPPROTO_FRAGMENT:
+		return (true);
+	default:
+		*pending = false;
+		return (pfil_mbuf_in(V_inet6_local_pfil_head, mp,
+		    (*mp)->m_pkthdr.rcvif, NULL) == PFIL_PASS);
+	}
+}
+
 #ifdef RSS
 /*
  * IPv6 direct input routine.
@@ -486,6 +510,7 @@ ip6_direct_input(struct mbuf *m)
 	int nest;
 	struct m_tag *mtag;
 	struct ip6_direct_ctx *ip6dc;
+	bool local_filter;
 
 	mtag = m_tag_locate(m, MTAG_ABI_IPV6, IPV6_TAG_DIRECT, NULL);
 	KASSERT(mtag != NULL, ("Reinjected packet w/o direct ctx tag!"));
@@ -497,6 +522,7 @@ ip6_direct_input(struct mbuf *m)
 	nest = 0;
 
 	m_tag_delete(m, mtag);
+	local_filter = PFIL_HOOKED_IN(V_inet6_local_pfil_head);
 
 	while (nxt != IPPROTO_DONE) {
 		if (V_ip6_hdrnestlimit && (++nest > V_ip6_hdrnestlimit)) {
@@ -521,6 +547,8 @@ ip6_direct_input(struct mbuf *m)
 		}
 #endif /* IPSEC */
 
+		if (local_filter && !ip6_pfil_local(&m, nxt, &local_filter))
+			return;
 		nxt = ip6_protox[nxt](&m, &off, nxt);
 	}
 	return;
@@ -538,6 +566,7 @@ ip6_input(struct mbuf *m)
 	struct ifnet *rcvif;
 	u_int32_t plen;
 	u_int32_t rtalert = ~0;
+	bool local_filter;
 	int off = sizeof(struct ip6_hdr), nest;
 	int nxt, ours = 0;
 	int srcrt = 0;
@@ -924,6 +953,7 @@ passin:
 	IP6STAT_INC(ip6s_delivered);
 	in6_ifstat_inc(rcvif, ifs6_in_deliver);
 	nest = 0;
+	local_filter = PFIL_HOOKED_IN(V_inet6_local_pfil_head);
 
 	while (nxt != IPPROTO_DONE) {
 		if (V_ip6_hdrnestlimit && (++nest > V_ip6_hdrnestlimit)) {
@@ -948,6 +978,8 @@ passin:
 		}
 #endif /* IPSEC */
 
+		if (local_filter && !ip6_pfil_local(&m, nxt, &local_filter))
+			return;
 		nxt = ip6_protox[nxt](&m, &off, nxt);
 	}
 	return;

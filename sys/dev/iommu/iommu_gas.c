@@ -795,10 +795,10 @@ iommu_gas_remove(struct iommu_domain *domain, iommu_gaddr_t start,
 	iommu_gas_remove_cleanup(domain, &gc, &r1, &r2);
 }
 
-int
-iommu_gas_map(struct iommu_domain *domain,
+static int
+iommu_gas_alloc_space(struct iommu_domain *domain,
     const struct bus_dma_tag_common *common, iommu_gaddr_t size, int offset,
-    u_int eflags, u_int flags, vm_page_t *ma, struct iommu_map_entry **res)
+    u_int eflags, u_int flags, struct iommu_map_entry **res)
 {
 	struct iommu_gas_match_args a;
 	struct iommu_map_entry *entry;
@@ -806,6 +806,10 @@ iommu_gas_map(struct iommu_domain *domain,
 
 	KASSERT((flags & ~(IOMMU_MF_CANWAIT | IOMMU_MF_CANSPLIT)) == 0,
 	    ("invalid flags 0x%x", flags));
+
+	if (size == 0 || offset < 0 || offset >= IOMMU_PAGE_SIZE ||
+	    size > UINT64_MAX - offset - 3 * IOMMU_PAGE_SIZE)
+		return (EINVAL);
 
 	a.size = size;
 	a.offset = offset;
@@ -833,6 +837,155 @@ iommu_gas_map(struct iommu_domain *domain,
 	    (uintmax_t)entry->end, (uintmax_t)domain->end));
 	entry->flags |= eflags;
 	IOMMU_DOMAIN_UNLOCK(domain);
+
+	*res = entry;
+	return (0);
+}
+
+/*
+ * Reserve a contiguous interval without installing translations.
+ */
+int
+iommu_gas_reserve_space(struct iommu_domain *domain,
+    const struct bus_dma_tag_common *common, iommu_gaddr_t size, u_int flags,
+    struct iommu_gas_reservation *reservation)
+{
+	int error;
+
+	if ((flags & ~IOMMU_MF_CANWAIT) != 0 ||
+	    (size & IOMMU_PAGE_MASK) != 0)
+		return (EINVAL);
+	if (reservation->entry != NULL)
+		return (EBUSY);
+	if ((domain->flags & IOMMU_DOMAIN_IDMAP) != 0 ||
+	    domain->ops->invalidate == NULL)
+		return (EOPNOTSUPP);
+	error = iommu_gas_alloc_space(domain, common, size, 0,
+	    IOMMU_MAP_ENTRY_UNMAPPED, flags, &reservation->entry);
+	if (error == 0)
+		TAILQ_INIT(&reservation->mappings);
+	return (error);
+}
+
+static bool
+iommu_gas_reserved_range(struct iommu_map_entry *entry, iommu_gaddr_t offset,
+    iommu_gaddr_t size, u_int flags)
+{
+	iommu_gaddr_t length;
+
+	if (entry == NULL || (flags & ~IOMMU_MF_CANWAIT) != 0 ||
+	    ((offset | size) & IOMMU_PAGE_MASK) != 0 || size == 0)
+		return (false);
+	length = entry->end - entry->start;
+	return (offset < length && size <= length - offset);
+}
+
+int
+iommu_gas_link_space(struct iommu_gas_reservation *reservation,
+    iommu_gaddr_t offset, iommu_gaddr_t size, u_int eflags, u_int flags,
+    vm_page_t *ma)
+{
+	struct iommu_map_entry *entry, *next, *space;
+	struct iommu_domain *domain;
+	iommu_gaddr_t start, end;
+	u_int pgflags;
+	int error;
+
+	space = reservation->entry;
+	if (!iommu_gas_reserved_range(space, offset, size, flags) ||
+	    ma == NULL || eflags == 0 ||
+	    (eflags & ~(IOMMU_MAP_ENTRY_READ | IOMMU_MAP_ENTRY_WRITE)) != 0)
+		return (EINVAL);
+	start = space->start + offset;
+	end = start + size;
+	TAILQ_FOREACH(next, &reservation->mappings, dmamap_link) {
+		if (next->start >= end)
+			break;
+		if (next->end > start)
+			return (EEXIST);
+	}
+	domain = space->domain;
+	pgflags = (flags & IOMMU_MF_CANWAIT) != 0 ? IOMMU_PGF_WAITOK : 0;
+	entry = iommu_gas_alloc_entry(domain, pgflags);
+	if (entry == NULL)
+		return (ENOMEM);
+	entry->start = start;
+	entry->end = end;
+	error = domain->ops->map(domain, entry, ma, eflags, pgflags);
+	if (error != 0) {
+		domain->ops->invalidate(domain, start, size, pgflags != 0);
+		iommu_gas_free_entry(entry);
+		return (error);
+	}
+	if (next == NULL)
+		TAILQ_INSERT_TAIL(&reservation->mappings, entry, dmamap_link);
+	else
+		TAILQ_INSERT_BEFORE(next, entry, dmamap_link);
+	return (0);
+}
+
+/* Unlink a whole extent, including any superpage chosen by the backend. */
+int
+iommu_gas_unlink_space(struct iommu_gas_reservation *reservation,
+    iommu_gaddr_t offset, iommu_gaddr_t size, u_int flags)
+{
+	struct iommu_map_entry *entry, *space;
+	struct iommu_domain *domain;
+	iommu_gaddr_t start;
+	u_int pgflags;
+	int error;
+
+	space = reservation->entry;
+	if (!iommu_gas_reserved_range(space, offset, size, flags))
+		return (EINVAL);
+	start = space->start + offset;
+	TAILQ_FOREACH(entry, &reservation->mappings, dmamap_link) {
+		if (entry->start >= start)
+			break;
+	}
+	if (entry == NULL || entry->start != start ||
+	    entry->end - start != size)
+		return (ENOENT);
+
+	domain = space->domain;
+	pgflags = (flags & IOMMU_MF_CANWAIT) != 0 ? IOMMU_PGF_WAITOK : 0;
+	error = domain->ops->unmap(domain, entry, pgflags);
+	if (error != 0)
+		return (error);
+	domain->ops->invalidate(domain, start, size, pgflags != 0);
+	TAILQ_REMOVE(&reservation->mappings, entry, dmamap_link);
+	iommu_gas_free_entry(entry);
+	return (0);
+}
+
+int
+iommu_gas_release_space(struct iommu_gas_reservation *reservation)
+{
+	struct iommu_map_entry *entry;
+
+	entry = reservation->entry;
+	if (entry == NULL)
+		return (EINVAL);
+	if (!TAILQ_EMPTY(&reservation->mappings))
+		return (EBUSY);
+	iommu_gas_free_space(entry);
+	iommu_gas_free_entry(entry);
+	reservation->entry = NULL;
+	return (0);
+}
+
+int
+iommu_gas_map(struct iommu_domain *domain,
+    const struct bus_dma_tag_common *common, iommu_gaddr_t size, int offset,
+    u_int eflags, u_int flags, vm_page_t *ma, struct iommu_map_entry **res)
+{
+	struct iommu_map_entry *entry;
+	int error;
+
+	error = iommu_gas_alloc_space(domain, common, size, offset, eflags,
+	    flags, &entry);
+	if (error != 0)
+		return (error);
 
 	error = domain->ops->map(domain, entry, ma, eflags,
 	    ((flags & IOMMU_MF_CANWAIT) != 0 ? IOMMU_PGF_WAITOK : 0));

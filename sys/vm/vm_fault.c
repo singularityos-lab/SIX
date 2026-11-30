@@ -945,7 +945,8 @@ vm_fault_readahead(struct faultstate *fs)
 }
 
 static int
-vm_fault_lookup(struct faultstate *fs)
+vm_fault_lookup(struct faultstate *fs,
+    struct vm_map_invalidation *invalidation)
 {
 	int result;
 
@@ -969,6 +970,13 @@ vm_fault_lookup(struct faultstate *fs)
 	if (fs->entry->eflags & MAP_ENTRY_IN_TRANSITION &&
 	    fs->entry->wiring_thread != curthread) {
 		vm_map_unlock_read(fs->map);
+		if (invalidation->space != NULL) {
+			/* The wiring thread may need the notifier lock. */
+			vm_fault_unlock_vp(fs);
+			vm_map_invalidation_finish(invalidation);
+			*invalidation = (struct vm_map_invalidation){};
+			return (KERN_RESOURCE_SHORTAGE);
+		}
 		vm_map_lock(fs->map);
 		if (vm_map_lookup_entry(fs->map, fs->vaddr, &fs->entry) &&
 		    (fs->entry->eflags & MAP_ENTRY_IN_TRANSITION)) {
@@ -1746,8 +1754,30 @@ vm_fault_remap(vm_map_t map, vm_offset_t vaddr, void *cookie)
 }
 
 static int
-vm_fault1(vm_map_t map, vm_offset_t vaddr, vm_prot_t fault_type,
-    int fault_flags, vm_page_t *m_hold, bool remapping, void *cookie)
+vm_fault_cow_notify(vm_map_t map, struct faultstate *fs,
+    struct vm_map_invalidation *invalidation)
+{
+	vm_offset_t end, start;
+
+	start = trunc_page(fs->vaddr);
+	end = start + PAGE_SIZE;
+	if (vm_map_invalidation_covers(map, start, end))
+		return (KERN_SUCCESS);
+
+	/* Drop the fault's locks and busy pages before invoking callbacks. */
+	vm_fault_deallocate(fs);
+	fs->map = map;
+	vm_map_invalidation_start(map, start, end, VM_MAP_INVALIDATE_CLEAR,
+	    invalidation);
+	if (invalidation->error != 0)
+		return (KERN_FAILURE);
+	return (KERN_RESTART);
+}
+
+static int
+vm_fault_run(vm_map_t map, vm_offset_t vaddr, vm_prot_t fault_type,
+    int fault_flags, vm_page_t *m_hold, bool remapping, void *cookie,
+    struct vm_map_invalidation *invalidation)
 {
 	struct pctrie_iter pages;
 	struct faultstate fs;
@@ -1784,7 +1814,7 @@ RetryFault:
 	 * Find the backing store object and offset into it to begin the
 	 * search.
 	 */
-	rv = vm_fault_lookup(&fs);
+	rv = vm_fault_lookup(&fs, invalidation);
 	if (rv != KERN_SUCCESS) {
 		if (rv == KERN_RESOURCE_SHORTAGE && !fs.wire_failed)
 			goto RetryFault;
@@ -1925,6 +1955,11 @@ found:
 		 * We only really need to copy if we want to write it.
 		 */
 		if ((fs.fault_type & (VM_PROT_COPY | VM_PROT_WRITE)) != 0) {
+			rv = vm_fault_cow_notify(map, &fs, invalidation);
+			if (rv == KERN_RESTART)
+				goto RetryFault;
+			if (rv != KERN_SUCCESS)
+				return (rv);
 			vm_fault_cow(&fs);
 			/*
 			 * We only try to prefault read-only mappings to the
@@ -2066,6 +2101,19 @@ found:
 		curthread->td_ru.ru_minflt++;
 
 	return (KERN_SUCCESS);
+}
+
+static int
+vm_fault1(vm_map_t map, vm_offset_t vaddr, vm_prot_t fault_type,
+    int fault_flags, vm_page_t *m_hold, bool remapping, void *cookie)
+{
+	struct vm_map_invalidation invalidation = {};
+	int rv;
+
+	rv = vm_fault_run(map, vaddr, fault_type, fault_flags, m_hold,
+	    remapping, cookie, &invalidation);
+	vm_map_invalidation_finish(&invalidation);
+	return (rv);
 }
 
 /*

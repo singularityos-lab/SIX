@@ -163,6 +163,9 @@ struct hdac_stream {
 struct hdac_softc {
 	device_t	dev;
 	struct mtx	lock;
+	struct hdac_sof_dma *sof_dma;
+	struct hdac_sof_runtime *sof;
+	unsigned int	sof_channels;
 
 	struct intr_config_hook intrhook;
 

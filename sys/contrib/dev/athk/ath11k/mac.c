@@ -9,6 +9,7 @@
 #include <linux/etherdevice.h>
 #include <linux/bitfield.h>
 #include <linux/inetdevice.h>
+#include <linux/limits.h>
 #include <net/if_inet6.h>
 #include <net/ipv6.h>
 
@@ -1531,6 +1532,14 @@ static int ath11k_mac_set_vif_params(struct ath11k_vif *arvif,
 
 static struct ath11k_vif *ath11k_mac_get_tx_arvif(struct ath11k_vif *arvif)
 {
+#ifdef __FreeBSD__
+	struct ieee80211_vif *tx_vif;
+
+	lockdep_assert_wiphy(arvif->ar->hw->wiphy);
+
+	tx_vif = arvif->vif->mbssid_tx_vif;
+	return tx_vif ? ath11k_vif_to_arvif(tx_vif) : NULL;
+#else
 	struct ieee80211_bss_conf *link_conf, *tx_bss_conf;
 
 	lockdep_assert_wiphy(arvif->ar->hw->wiphy);
@@ -1541,6 +1550,7 @@ static struct ath11k_vif *ath11k_mac_get_tx_arvif(struct ath11k_vif *arvif)
 		return ath11k_vif_to_arvif(tx_bss_conf->vif);
 
 	return NULL;
+#endif
 }
 
 static int ath11k_mac_setup_bcn_tmpl_ema(struct ath11k_vif *arvif,
@@ -7554,6 +7564,14 @@ static void ath11k_mac_op_remove_chanctx(struct ieee80211_hw *hw,
 	mutex_unlock(&ar->conf_mutex);
 }
 
+static int ath11k_mac_vdev_stop(struct ath11k_vif *arvif);
+static int ath11k_mac_fill_reg_tpc_info(struct ath11k *ar,
+				      struct ieee80211_vif *vif,
+				      struct ieee80211_chanctx_conf *ctx);
+static void ath11k_mac_parse_tx_pwr_env(struct ath11k *ar,
+				       struct ieee80211_vif *vif,
+				       struct ieee80211_chanctx_conf *ctx);
+
 static int
 ath11k_mac_vdev_start_restart(struct ath11k_vif *arvif,
 			      struct ieee80211_chanctx_conf *ctx,
@@ -7563,10 +7581,22 @@ ath11k_mac_vdev_start_restart(struct ath11k_vif *arvif,
 	struct ath11k_base *ab = ar->ab;
 	struct wmi_vdev_start_req_arg arg = {};
 	const struct cfg80211_chan_def *chandef = &ctx->def;
-	int ret = 0;
+	int ret, stop_ret;
+	bool set_tpc;
 	unsigned int dfs_cac_time;
 
 	lockdep_assert_held(&ar->conf_mutex);
+
+	set_tpc = chandef->chan->band == NL80211_BAND_6GHZ &&
+		arvif->vdev_type == WMI_VDEV_TYPE_STA &&
+		arvif->vif->bss_conf.power_type != IEEE80211_REG_UNSET_AP;
+	if (set_tpc) {
+		if (!ath11k_mac_supports_station_tpc(ar, arvif, chandef))
+			return -EOPNOTSUPP;
+		ath11k_mac_parse_tx_pwr_env(ar, arvif->vif, ctx);
+		if (!arvif->reg_tpc_info.num_pwr_levels)
+			return -EINVAL;
+	}
 
 	reinit_completion(&ar->vdev_setup_done);
 
@@ -7638,17 +7668,22 @@ ath11k_mac_vdev_start_restart(struct ath11k_vif *arvif,
 		return ret;
 	}
 
-	/* TODO: For now we only set TPC power here. However when
-	 * channel changes, say CSA, it should be updated again.
-	 */
-	if (ath11k_mac_supports_station_tpc(ar, arvif, chandef)) {
-		ath11k_mac_fill_reg_tpc_info(ar, arvif->vif, &arvif->chanctx);
-		ath11k_wmi_send_vdev_set_tpc_power(ar, arvif->vdev_id,
-						   &arvif->reg_tpc_info);
-	}
-
 	if (!restart)
 		ar->num_started_vdevs++;
+
+	if (set_tpc) {
+		ret = ath11k_mac_fill_reg_tpc_info(ar, arvif->vif, ctx);
+		if (!ret)
+			ret = ath11k_wmi_send_vdev_set_tpc_power(ar, arvif->vdev_id,
+						      &arvif->reg_tpc_info);
+		if (ret) {
+			ath11k_warn(ab, "failed to configure TPC for vdev %d: %d\n",
+				    arvif->vdev_id, ret);
+			stop_ret = ath11k_mac_vdev_stop(arvif);
+			arvif->is_started = stop_ret != 0;
+			return ret;
+		}
+	}
 
 	ath11k_dbg(ab, ATH11K_DBG_MAC,  "vdev %pM started, vdev_id %d\n",
 		   arvif->vif->addr, arvif->vdev_id);
@@ -7990,9 +8025,10 @@ static int ath11k_mac_stop_vdev_early(struct ieee80211_hw *hw,
 	return 0;
 }
 
-static u8 ath11k_mac_get_num_pwr_levels(struct cfg80211_chan_def *chan_def)
+static u8 ath11k_mac_get_num_pwr_levels(const struct cfg80211_chan_def *chan_def,
+				        bool psd)
 {
-	if (chan_def->chan->flags & IEEE80211_CHAN_PSD) {
+	if (psd) {
 		switch (chan_def->width) {
 		case NL80211_CHAN_WIDTH_20:
 			return 1;
@@ -8079,234 +8115,94 @@ static u16 ath11k_mac_get_seg_freq(struct cfg80211_chan_def *chan_def,
 	return seg_seq + start_seq;
 }
 
-static void ath11k_mac_get_psd_channel(struct ath11k *ar,
-				       u16 step_freq,
-				       u16 *start_freq,
-				       u16 *center_freq,
-				       u8 i,
-				       struct ieee80211_channel **temp_chan,
-				       s8 *tx_power)
+static int ath11k_mac_get_psd_channel(struct ath11k *ar,
+				     const struct cfg80211_chan_def *def,
+				     u16 start_freq, u16 *center_freq, u8 idx,
+				     struct ieee80211_channel **chan, s8 *power)
 {
-	/* It is to get the center frequency for each 20 MHz.
-	 * For example, if the chan is 160 MHz and center frequency is 6025,
-	 * then it include 8 channels, they are 1/5/9/13/17/21/25/29,
-	 * channel number 1's center frequency is 5955, it is parameter start_freq.
-	 * parameter i is the step of the 8 channels. i is 0~7 for the 8 channels.
-	 * the channel 1/5/9/13/17/21/25/29 maps i=0/1/2/3/4/5/6/7,
-	 * and maps its center frequency is 5955/5975/5995/6015/6035/6055/6075/6095,
-	 * the gap is 20 for each channel, parameter step_freq means the gap.
-	 * after get the center frequency of each channel, it is easy to find the
-	 * struct ieee80211_channel of it and get the max_reg_power.
-	 */
-	*center_freq = *start_freq + i * step_freq;
-	*temp_chan = ieee80211_get_channel(ar->hw->wiphy, *center_freq);
-	*tx_power = (*temp_chan)->max_reg_power;
+	if (def->width == NL80211_CHAN_WIDTH_80P80 && idx >= 4)
+		*center_freq = def->center_freq2 - 30 + (idx - 4) * 20;
+	else
+		*center_freq = start_freq + idx * 20;
+
+	*chan = ieee80211_get_channel(ar->hw->wiphy, *center_freq);
+	if (!*chan || ((*chan)->flags & IEEE80211_CHAN_DISABLED))
+		return -EINVAL;
+	*power = (*chan)->max_reg_power;
+	return 0;
 }
 
-static void ath11k_mac_get_eirp_power(struct ath11k *ar,
-				      u16 *start_freq,
-				      u16 *center_freq,
-				      u8 i,
-				      struct ieee80211_channel **temp_chan,
-				      struct cfg80211_chan_def *def,
-				      s8 *tx_power)
+static int ath11k_mac_get_eirp_power(struct ath11k *ar,
+				    u16 start_freq, u16 *center_freq, u8 idx,
+				    struct ieee80211_channel **chan,
+				    struct cfg80211_chan_def *def, s8 *power)
 {
-	/* It is to get the center frequency for 20 MHz/40 MHz/80 MHz/
-	 * 160 MHz&80P80 bandwidth, and then plus 10 to the center frequency,
-	 * it is the center frequency of a channel number.
-	 * For example, when configured channel number is 1.
-	 * center frequency is 5965 when bandwidth=40 MHz, after plus 10, it is 5975,
-	 * then it is channel number 5.
-	 * center frequency is 5985 when bandwidth=80 MHz, after plus 10, it is 5995,
-	 * then it is channel number 9.
-	 * center frequency is 6025 when bandwidth=160 MHz, after plus 10, it is 6035,
-	 * then it is channel number 17.
-	 * after get the center frequency of each channel, it is easy to find the
-	 * struct ieee80211_channel of it and get the max_reg_power.
-	 */
-	*center_freq = ath11k_mac_get_seg_freq(def, *start_freq, i);
-
-	/* For the 20 MHz, its center frequency is same with same channel */
-	if (i != 0)
+	*center_freq = ath11k_mac_get_seg_freq(def, start_freq, idx);
+	if (idx != 0)
 		*center_freq += 10;
 
-	*temp_chan = ieee80211_get_channel(ar->hw->wiphy, *center_freq);
-	*tx_power = (*temp_chan)->max_reg_power;
+	*chan = ieee80211_get_channel(ar->hw->wiphy, *center_freq);
+	if (!*chan || ((*chan)->flags & IEEE80211_CHAN_DISABLED))
+		return -EINVAL;
+	*power = (*chan)->max_reg_power;
+	return 0;
 }
 
-void ath11k_mac_fill_reg_tpc_info(struct ath11k *ar,
-				  struct ieee80211_vif *vif,
-				  struct ieee80211_chanctx_conf *ctx)
+static int ath11k_mac_fill_reg_tpc_info(struct ath11k *ar,
+				      struct ieee80211_vif *vif,
+				      struct ieee80211_chanctx_conf *ctx)
 {
-	struct ath11k_base *ab = ar->ab;
 	struct ath11k_vif *arvif = ath11k_vif_to_arvif(vif);
-	struct ieee80211_bss_conf *bss_conf = &vif->bss_conf;
-	struct ath11k_reg_tpc_power_info *reg_tpc_info = &arvif->reg_tpc_info;
-	struct ieee80211_channel *chan, *temp_chan;
-	u8 pwr_lvl_idx, num_pwr_levels, pwr_reduction;
-	bool is_psd_power = false, is_tpe_present = false;
-	s8 max_tx_power[ATH11K_NUM_PWR_LEVELS],
-		psd_power, tx_power;
-	s8 eirp_power = 0;
-	u16 start_freq, center_freq;
+	struct ieee80211_bss_conf *conf = &vif->bss_conf;
+	struct ath11k_reg_tpc_power_info *tpc = &arvif->reg_tpc_info;
+	struct ieee80211_channel *chan;
+	u16 start_freq, freq;
+	s8 reg_power;
+	int eirp_max = S8_MAX, limit;
+	u8 count, i;
 
-	chan = ctx->def.chan;
+	count = ath11k_mac_get_num_pwr_levels(&ctx->def, tpc->is_psd_power);
+	if (count > ATH11K_NUM_PWR_LEVELS || tpc->num_pwr_levels != count)
+		return -EINVAL;
 	start_freq = ath11k_mac_get_6ghz_start_frequency(&ctx->def);
-	pwr_reduction = bss_conf->pwr_reduction;
-
-	if (arvif->reg_tpc_info.num_pwr_levels) {
-		is_tpe_present = true;
-		num_pwr_levels = arvif->reg_tpc_info.num_pwr_levels;
-	} else {
-		num_pwr_levels =
-			ath11k_mac_get_num_pwr_levels(&bss_conf->chanreq.oper);
+	for (i = 0; i < count; i++) {
+		limit = tpc->tpe[i];
+		if (tpc->is_psd_power) {
+			if (ath11k_mac_get_psd_channel(ar, &ctx->def, start_freq,
+						       &freq, i, &chan, &reg_power))
+				return -EINVAL;
+			eirp_max = min_t(int, eirp_max, reg_power);
+			if (chan->flags & IEEE80211_CHAN_PSD)
+				limit = min_t(int, limit, chan->psd);
+		} else {
+			if (ath11k_mac_get_eirp_power(ar, start_freq, &freq, i,
+						      &chan, &ctx->def, &reg_power))
+				return -EINVAL;
+			limit = min_t(int, limit, reg_power);
+			if (chan->flags & IEEE80211_CHAN_PSD)
+				limit = min_t(int, limit, chan->psd + 13 + i * 3);
+			limit = max_t(int, S8_MIN, limit - conf->pwr_reduction);
+			if (ar->max_allowed_tx_power && ar->ab->hw_params.idle_ps)
+				limit = min_t(int, limit, ar->max_allowed_tx_power);
+		}
+		tpc->chan_power_info[i].chan_cfreq = freq;
+		tpc->chan_power_info[i].tx_power = limit;
 	}
 
-	for (pwr_lvl_idx = 0; pwr_lvl_idx < num_pwr_levels; pwr_lvl_idx++) {
-		/* STA received TPE IE*/
-		if (is_tpe_present) {
-			/* local power is PSD power*/
-			if (chan->flags & IEEE80211_CHAN_PSD) {
-				/* Connecting AP is psd power */
-				if (reg_tpc_info->is_psd_power) {
-					is_psd_power = true;
-					ath11k_mac_get_psd_channel(ar, 20,
-								   &start_freq,
-								   &center_freq,
-								   pwr_lvl_idx,
-								   &temp_chan,
-								   &tx_power);
-					psd_power = temp_chan->psd;
-					eirp_power = tx_power;
-					max_tx_power[pwr_lvl_idx] =
-						min_t(s8,
-						      psd_power,
-						      reg_tpc_info->tpe[pwr_lvl_idx]);
-				/* Connecting AP is not psd power */
-				} else {
-					ath11k_mac_get_eirp_power(ar,
-								  &start_freq,
-								  &center_freq,
-								  pwr_lvl_idx,
-								  &temp_chan,
-								  &ctx->def,
-								  &tx_power);
-					psd_power = temp_chan->psd;
-					/* convert psd power to EIRP power based
-					 * on channel width
-					 */
-					tx_power =
-						min_t(s8, tx_power,
-						      psd_power + 13 + pwr_lvl_idx * 3);
-					max_tx_power[pwr_lvl_idx] =
-						min_t(s8,
-						      tx_power,
-						      reg_tpc_info->tpe[pwr_lvl_idx]);
-				}
-			/* local power is not PSD power */
-			} else {
-				/* Connecting AP is psd power */
-				if (reg_tpc_info->is_psd_power) {
-					is_psd_power = true;
-					ath11k_mac_get_psd_channel(ar, 20,
-								   &start_freq,
-								   &center_freq,
-								   pwr_lvl_idx,
-								   &temp_chan,
-								   &tx_power);
-					eirp_power = tx_power;
-					max_tx_power[pwr_lvl_idx] =
-						reg_tpc_info->tpe[pwr_lvl_idx];
-				/* Connecting AP is not psd power */
-				} else {
-					ath11k_mac_get_eirp_power(ar,
-								  &start_freq,
-								  &center_freq,
-								  pwr_lvl_idx,
-								  &temp_chan,
-								  &ctx->def,
-								  &tx_power);
-					max_tx_power[pwr_lvl_idx] =
-						min_t(s8,
-						      tx_power,
-						      reg_tpc_info->tpe[pwr_lvl_idx]);
-				}
-			}
-		/* STA not received TPE IE */
-		} else {
-			/* local power is PSD power*/
-			if (chan->flags & IEEE80211_CHAN_PSD) {
-				is_psd_power = true;
-				ath11k_mac_get_psd_channel(ar, 20,
-							   &start_freq,
-							   &center_freq,
-							   pwr_lvl_idx,
-							   &temp_chan,
-							   &tx_power);
-				psd_power = temp_chan->psd;
-				eirp_power = tx_power;
-				max_tx_power[pwr_lvl_idx] = psd_power;
-			} else {
-				ath11k_mac_get_eirp_power(ar,
-							  &start_freq,
-							  &center_freq,
-							  pwr_lvl_idx,
-							  &temp_chan,
-							  &ctx->def,
-							  &tx_power);
-				max_tx_power[pwr_lvl_idx] = tx_power;
-			}
-		}
-
-		if (is_psd_power) {
-			/* If AP local power constraint is present */
-			if (pwr_reduction)
-				eirp_power = eirp_power - pwr_reduction;
-
-			/* If firmware updated max tx power is non zero, then take
-			 * the min of firmware updated ap tx power
-			 * and max power derived from above mentioned parameters.
-			 */
-			ath11k_dbg(ab, ATH11K_DBG_MAC,
-				   "eirp power : %d firmware report power : %d\n",
-				   eirp_power, ar->max_allowed_tx_power);
-			/* Firmware reports lower max_allowed_tx_power during vdev
-			 * start response. In case of 6 GHz, firmware is not aware
-			 * of EIRP power unless driver sets EIRP power through WMI
-			 * TPC command. So radio which does not support idle power
-			 * save can set maximum calculated EIRP power directly to
-			 * firmware through TPC command without min comparison with
-			 * vdev start response's max_allowed_tx_power.
-			 */
-			if (ar->max_allowed_tx_power && ab->hw_params.idle_ps)
-				eirp_power = min_t(s8,
-						   eirp_power,
-						   ar->max_allowed_tx_power);
-		} else {
-			/* If AP local power constraint is present */
-			if (pwr_reduction)
-				max_tx_power[pwr_lvl_idx] =
-					max_tx_power[pwr_lvl_idx] - pwr_reduction;
-			/* If firmware updated max tx power is non zero, then take
-			 * the min of firmware updated ap tx power
-			 * and max power derived from above mentioned parameters.
-			 */
-			if (ar->max_allowed_tx_power && ab->hw_params.idle_ps)
-				max_tx_power[pwr_lvl_idx] =
-					min_t(s8,
-					      max_tx_power[pwr_lvl_idx],
-					      ar->max_allowed_tx_power);
-		}
-		reg_tpc_info->chan_power_info[pwr_lvl_idx].chan_cfreq = center_freq;
-		reg_tpc_info->chan_power_info[pwr_lvl_idx].tx_power =
-			max_tx_power[pwr_lvl_idx];
+	if (tpc->is_psd_power) {
+		eirp_max = max_t(int, S8_MIN, eirp_max - conf->pwr_reduction);
+		if (ar->max_allowed_tx_power && ar->ab->hw_params.idle_ps)
+			eirp_max = min_t(int, eirp_max, ar->max_allowed_tx_power);
+		tpc->eirp_power = eirp_max;
 	}
+	tpc->ap_power_type = ath11k_reg_ap_pwr_convert(conf->power_type);
+	return 0;
+}
 
-	reg_tpc_info->num_pwr_levels = num_pwr_levels;
-	reg_tpc_info->is_psd_power = is_psd_power;
-	reg_tpc_info->eirp_power = eirp_power;
-	reg_tpc_info->ap_power_type =
-		ath11k_reg_ap_pwr_convert(vif->bss_conf.power_type);
+/* TPE is in half-dBm units. Round toward the lower limit. */
+static s8 ath11k_mac_tpe_dbm(s8 power)
+{
+	return (power - (power < 0 && power % 2 != 0)) / 2;
 }
 
 static void ath11k_mac_parse_tx_pwr_env(struct ath11k *ar,
@@ -8324,8 +8220,14 @@ static void ath11k_mac_parse_tx_pwr_env(struct ath11k *ar,
 	bool use_local_tpe;
 	int i;
 
+	memset(&arvif->reg_tpc_info, 0, sizeof(arvif->reg_tpc_info));
+	if (bss_conf->power_type == IEEE80211_REG_UNSET_AP)
+		return;
+
 	reg_info = &ab->reg_info_store[ar->pdev_idx];
 	client_type = reg_info->client_type;
+	if ((unsigned int)client_type >= WMI_REG_MAX_CLIENT_TYPE)
+		return;
 
 	local_tpe_count =
 		bss_conf->tpe.max_local[client_type].valid +
@@ -8365,25 +8267,29 @@ static void ath11k_mac_parse_tx_pwr_env(struct ath11k *ar,
 		arvif->reg_tpc_info.is_psd_power = false;
 		arvif->reg_tpc_info.eirp_power = 0;
 
-		arvif->reg_tpc_info.num_pwr_levels = non_psd->count;
+		arvif->reg_tpc_info.num_pwr_levels =
+			min_t(u8, non_psd->count,
+			      ath11k_mac_get_num_pwr_levels(&ctx->def, false));
 
 		for (i = 0; i < arvif->reg_tpc_info.num_pwr_levels; i++) {
 			ath11k_dbg(ab, ATH11K_DBG_MAC,
 				   "non PSD power[%d] : %d\n",
 				   i, non_psd->power[i]);
-			arvif->reg_tpc_info.tpe[i] = non_psd->power[i] / 2;
+			arvif->reg_tpc_info.tpe[i] = ath11k_mac_tpe_dbm(non_psd->power[i]);
 		}
 	}
 
 	if (psd) {
 		arvif->reg_tpc_info.is_psd_power = true;
-		arvif->reg_tpc_info.num_pwr_levels = psd->count;
+		arvif->reg_tpc_info.num_pwr_levels =
+			min_t(u8, psd->count,
+			      ath11k_mac_get_num_pwr_levels(&ctx->def, true));
 
 		for (i = 0; i < arvif->reg_tpc_info.num_pwr_levels; i++) {
 			ath11k_dbg(ab, ATH11K_DBG_MAC,
 				   "TPE PSD power[%d] : %d\n",
 				   i, psd->power[i]);
-			arvif->reg_tpc_info.tpe[i] = psd->power[i] / 2;
+			arvif->reg_tpc_info.tpe[i] = ath11k_mac_tpe_dbm(psd->power[i]);
 		}
 	}
 }
@@ -8407,10 +8313,8 @@ ath11k_mac_op_assign_vif_chanctx(struct ieee80211_hw *hw,
 
 	if (ath11k_wmi_supports_6ghz_cc_ext(ar) &&
 	    ctx->def.chan->band == NL80211_BAND_6GHZ &&
-	    arvif->vdev_type == WMI_VDEV_TYPE_STA) {
+	    arvif->vdev_type == WMI_VDEV_TYPE_STA)
 		arvif->chanctx = *ctx;
-		ath11k_mac_parse_tx_pwr_env(ar, vif, ctx);
-	}
 
 	/* for QCA6390 bss peer must be created before vdev_start */
 	if (ab->hw_params.vdev_start_delay &&
@@ -10648,6 +10552,15 @@ static int __ath11k_mac_register(struct ath11k *ar)
 	    ab->hw_params.bios_sar_capa)
 		ar->hw->wiphy->sar_capa = ab->hw_params.bios_sar_capa;
 
+#ifdef __FreeBSD__
+	/* net80211 copies the initial regulatory limits during attach. */
+	ret = ath11k_regd_update(ar);
+	if (ret) {
+		ath11k_err(ar->ab, "ath11k regd update failed: %d\n", ret);
+		goto err_free_if_combs;
+	}
+#endif
+
 	ret = ieee80211_register_hw(ar->hw);
 	if (ret) {
 		ath11k_err(ar->ab, "ieee80211 registration failed: %d\n", ret);
@@ -10662,12 +10575,14 @@ static int __ath11k_mac_register(struct ath11k *ar)
 		 */
 		ar->hw->wiphy->interface_modes &= ~BIT(NL80211_IFTYPE_MONITOR);
 
+#ifndef __FreeBSD__
 	/* Apply the regd received during initialization */
 	ret = ath11k_regd_update(ar);
 	if (ret) {
 		ath11k_err(ar->ab, "ath11k regd update failed: %d\n", ret);
 		goto err_unregister_hw;
 	}
+#endif
 
 	if (ab->hw_params.current_cc_support && ab->new_alpha2[0]) {
 		memcpy(&ar->alpha2, ab->new_alpha2, 2);

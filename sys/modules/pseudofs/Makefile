@@ -18,6 +18,7 @@ EXPORT_SYMS=	pfs_cmount 	\
 		pfs_create_dir	\
 		pfs_create_file	\
 		pfs_create_link	\
+		pfs_find_node	\
 		pfs_destroy
 
 .if !defined(KERNBUILDDIR)

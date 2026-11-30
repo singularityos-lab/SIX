@@ -257,6 +257,15 @@ tegra210_pmc_set_powergate(struct tegra210_pmc_softc *sc,
 }
 
 int
+tegra210_gpu_unclamp(void)
+{
+
+	if (pmc_sc == NULL)
+		return (ENXIO);
+	return (tegra_powergate_remove_clamping(TEGRA_POWERGATE_3D));
+}
+
+int
 tegra_powergate_remove_clamping(enum tegra_powergate_id  id)
 {
 	struct tegra210_pmc_softc *sc;

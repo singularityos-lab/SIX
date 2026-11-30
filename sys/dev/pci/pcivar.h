@@ -52,6 +52,8 @@ struct pcicfg_bridge {
 struct pcicfg_pp {
     uint16_t	pp_cap;		/* PCI power management capabilities */
     uint8_t	pp_location;	/* Offset of power management registers */
+    bool	pp_pr3;		/* ACPI D3hot power resources available */
+    volatile unsigned int pp_power_flags;
 };
 
 struct pci_map {
@@ -692,6 +694,14 @@ int	pci_msix_device_blacklisted(device_t dev);
 void	pci_ht_map_msi(device_t dev, uint64_t addr);
 
 device_t pci_find_pcie_root_port(device_t dev);
+void	pci_set_d3cold_disabled(device_t dev, bool disabled);
+bool	pci_d3cold_allowed(device_t dev);
+void	pci_set_power_stay_d0(device_t dev, bool enabled);
+bool	pci_power_state_allowed(device_t dev, int state);
+device_t pci_get_iov_pf(device_t vf);
+device_t pci_get_iov_vf(device_t pf, unsigned int index);
+uint32_t pci_get_iov_bar_sizes(device_t pf, int bar, unsigned int count);
+int	pci_set_iov_bar_size(device_t pf, int bar, unsigned int size);
 int	pci_get_relaxed_ordering_enabled(device_t dev);
 int	pci_get_max_payload(device_t dev);
 int	pci_get_max_read_req(device_t dev);

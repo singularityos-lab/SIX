@@ -125,6 +125,7 @@ enum ieee80211_channel_flags {
 	IEEE80211_CHAN_ALLOW_6GHZ_VLP_AP	= BIT(13),
 	IEEE80211_CHAN_CAN_MONITOR		= BIT(14),
 	IEEE80211_CHAN_NO_EHT			= BIT(15),
+	IEEE80211_CHAN_NO_HE			= BIT(16),
 };
 #define	IEEE80211_CHAN_NO_HT40	(IEEE80211_CHAN_NO_HT40MINUS|IEEE80211_CHAN_NO_HT40PLUS)
 
@@ -144,6 +145,7 @@ struct linuxkpi_ieee80211_channel {
 	enum ieee80211_channel_flags		flags;
 	enum nl80211_band			band;
 	bool					beacon_found;
+	int8_t					psd;	/* dBm/MHz */
 	enum nl80211_dfs_state			dfs_state;
 	unsigned int				dfs_cac_ms;
 	int					max_antenna_gain;
@@ -726,6 +728,7 @@ struct ieee80211_reg_rule {
 		int	max_antenna_gain;
 		int	max_eirp;
 	} power_rule;
+	int8_t		psd;	/* dBm/MHz */
 };
 
 struct linuxkpi_ieee80211_regdomain {
@@ -1311,6 +1314,9 @@ void linuxkpi_wiphy_delayed_work_flush(struct wiphy *,
 
 int linuxkpi_regulatory_set_wiphy_regd_sync(struct wiphy *wiphy,
     struct linuxkpi_ieee80211_regdomain *regd);
+int linuxkpi_regulatory_set_wiphy_regd(struct wiphy *,
+    const struct linuxkpi_ieee80211_regdomain *);
+int linuxkpi_regulatory_hint(struct wiphy *, const uint8_t *);
 uint32_t linuxkpi_cfg80211_calculate_bitrate(struct rate_info *);
 uint32_t linuxkpi_ieee80211_channel_to_frequency(uint32_t, enum nl80211_band);
 uint32_t linuxkpi_ieee80211_frequency_to_channel(uint32_t, uint32_t);
@@ -1714,39 +1720,14 @@ regulatory_set_wiphy_regd(struct wiphy *wiphy,
     struct linuxkpi_ieee80211_regdomain *regd)
 {
 
-	IMPROVE();
-	if (regd == NULL)
-		return (EINVAL);
-
-	/* XXX-BZ wild guessing here based on brcmfmac. */
-	if (wiphy->regulatory_flags & REGULATORY_WIPHY_SELF_MANAGED)
-		wiphy->regd = regd;
-	else
-		return (EPERM);
-
-	/* XXX FIXME, do we have to do anything with reg_notifier? */
-	return (0);
+	return (linuxkpi_regulatory_set_wiphy_regd(wiphy, regd));
 }
 
 static __inline int
 regulatory_hint(struct wiphy *wiphy, const uint8_t *alpha2)
 {
-	struct linuxkpi_ieee80211_regdomain *regd;
 
-	if (wiphy->regd != NULL)
-		return (-EBUSY);
-
-	regd = lkpi_get_linuxkpi_ieee80211_regdomain(0);
-	if (regd == NULL)
-		return (-ENOMEM);
-
-	regd->alpha2[0] = alpha2[0];
-	regd->alpha2[1] = alpha2[1];
-	wiphy->regd = regd;
-
-	IMPROVE("are there flags who is managing? update net8011?");
-
-	return (0);
+	return (linuxkpi_regulatory_hint(wiphy, alpha2));
 }
 
 static __inline const char *
@@ -2227,8 +2208,12 @@ static inline uint16_t
 ieee80211_get_he_6ghz_capa(const struct ieee80211_supported_band *sband,
     enum nl80211_iftype iftype)
 {
-	TODO();
-	return (0);
+	const struct ieee80211_sband_iftype_data *iftd;
+
+	if (sband == NULL || sband->band != NL80211_BAND_6GHZ)
+		return (0);
+	iftd = ieee80211_get_sband_iftype_data(sband, iftype);
+	return (iftd != NULL ? iftd->he_6ghz_capa.capa : 0);
 }
 
 static __inline ssize_t

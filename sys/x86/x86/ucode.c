@@ -202,9 +202,8 @@ ucode_intel_match(const uint8_t *data, size_t *len)
 	const struct ucode_intel_extsig_table *table;
 	const struct ucode_intel_extsig *entry;
 	uint64_t platformid;
-	size_t resid;
-	uint32_t data_size, flags, regs[4], sig, total_size;
-	int i;
+	size_t resid, table_size;
+	uint32_t data_size, flags, i, regs[4], sig, total_size;
 
 	do_cpuid(1, regs);
 	sig = regs[0];
@@ -226,25 +225,34 @@ ucode_intel_match(const uint8_t *data, size_t *len)
 		if (total_size == 0)
 			total_size = UCODE_INTEL_DEFAULT_DATA_SIZE +
 			    sizeof(struct ucode_intel_header);
-		if (data_size > total_size + sizeof(struct ucode_intel_header))
-			table = (const struct ucode_intel_extsig_table *)
-			    ((const uint8_t *)(hdr + 1) + data_size);
-		else
-			table = NULL;
+		if (total_size < sizeof(*hdr) ||
+		    data_size > total_size - sizeof(*hdr)) {
+			ucode_error = VERIFICATION_FAILED;
+			break;
+		}
 
-		if (hdr->processor_signature == sig) {
-			if ((hdr->processor_flags & flags) != 0) {
+		if (hdr->processor_signature == sig &&
+		    (hdr->processor_flags & flags) != 0) {
+			*len = data_size;
+			return (hdr + 1);
+		}
+
+		table_size = total_size - sizeof(*hdr) - data_size;
+		if (table_size < sizeof(*table))
+			continue;
+		table = (const struct ucode_intel_extsig_table *)
+		    ((const uint8_t *)(hdr + 1) + data_size);
+		if (table->signature_count >
+		    (table_size - sizeof(*table)) / sizeof(*entry)) {
+			ucode_error = VERIFICATION_FAILED;
+			break;
+		}
+		for (i = 0; i < table->signature_count; i++) {
+			entry = &table->entries[i];
+			if (entry->processor_signature == sig &&
+			    (entry->processor_flags & flags) != 0) {
 				*len = data_size;
 				return (hdr + 1);
-			}
-		} else if (table != NULL) {
-			for (i = 0; i < table->signature_count; i++) {
-				entry = &table->entries[i];
-				if (entry->processor_signature == sig &&
-				    (entry->processor_flags & flags) != 0) {
-					*len = data_size;
-					return (hdr + 1);
-				}
 			}
 		}
 	}

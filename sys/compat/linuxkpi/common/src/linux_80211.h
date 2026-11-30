@@ -349,6 +349,8 @@ struct lkpi_wiphy {
 	struct work_struct		wwk;
 	struct list_head		wwk_list;
 	struct mtx			wwk_mtx;
+	struct wiphy_work		regd_work;
+	struct lkpi_regdomain		*regd_pending;
 
 	/* Must be last! */
 	struct wiphy			wiphy __aligned(CACHE_LINE_SIZE);

@@ -512,13 +512,16 @@ pfs_uninit(struct pfs_info *pi, struct vfsconf *vfc)
 {
 	int error;
 
+	error = (pi->pi_uninit)(pi, vfc);
+	if (error != 0)
+		return (error);
+
 	pfs_destroy(pi->pi_root);
 	pi->pi_root = NULL;
 	pfs_fileno_uninit(pi);
 	if (bootverbose)
 		printf("%s unregistered\n", pi->pi_name);
-	error = (pi->pi_uninit)(pi, vfc);
-	return (error);
+	return (0);
 }
 
 /*

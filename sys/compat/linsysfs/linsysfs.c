@@ -43,6 +43,8 @@
 #include <sys/eventhandler.h>
 #include <sys/pciio.h>
 
+#include <machine/atomic.h>
+
 #include <sys/conf.h>
 #include <fs/devfs/devfs_int.h>
 
@@ -225,6 +227,34 @@ linsysfs_display_driver(device_t dev)
 	return (NULL);
 }
 
+static u_int
+linsysfs_pci_class(device_t dev)
+{
+
+	return ((pci_get_class(dev) << 16) | (pci_get_subclass(dev) << 8) |
+	    pci_get_progif(dev));
+}
+
+static int
+linsysfs_fill_class_pci(PFS_FILL_ARGS)
+{
+
+	sbuf_printf(sb, "0x%06x\n", linsysfs_pci_class(pn->pn_data));
+	return (0);
+}
+
+static int
+linsysfs_fill_subsystem_pci(PFS_FILL_ARGS)
+{
+	struct pfs_node *dir;
+
+	for (dir = pn->pn_parent; dir->pn_parent != NULL;
+	    dir = dir->pn_parent)
+		sbuf_cat(sb, "../");
+	sbuf_cat(sb, "bus/pci");
+	return (0);
+}
+
 static int
 linsysfs_fill_uevent_pci(PFS_FILL_ARGS)
 {
@@ -234,9 +264,9 @@ linsysfs_fill_uevent_pci(PFS_FILL_ARGS)
 	dev = (device_t)pn->pn_data;
 	drv = linsysfs_display_driver(dev);
 	sbuf_printf(sb, "DRIVER=%s\nPCI_CLASS=%X\nPCI_ID=%04X:%04X\n"
-	    "PCI_SUBSYS_ID=%04X:%04X\nPCI_SLOT_NAME=%04d:%02x:%02x.%x\n",
+	    "PCI_SUBSYS_ID=%04X:%04X\nPCI_SLOT_NAME=%04x:%02x:%02x.%x\n",
 	    drv != NULL ? drv : linux_driver_get_name_dev(dev),
-	    pci_get_class(dev),
+	    linsysfs_pci_class(dev),
 	    pci_get_vendor(dev), pci_get_device(dev), pci_get_subvendor(dev),
 	    pci_get_subdevice(dev), pci_get_domain(dev), pci_get_bus(dev),
 	    pci_get_slot(dev), pci_get_function(dev));
@@ -259,6 +289,21 @@ static struct {
 	struct pfs_node *dir;
 } linsysfs_display[8];
 static eventhandler_tag linsysfs_attach_tag;
+static eventhandler_tag linsysfs_drm_tag;
+static struct sx linsysfs_drm_lock;
+SX_SYSINIT(linsysfs_drm, &linsysfs_drm_lock, "linsysfs drm");
+struct linsysfs_drm_minor {
+	LIST_ENTRY(linsysfs_drm_minor) link;
+	device_t parent;
+	u_int number;
+	char name[32];
+	char *path;
+	struct pfs_node *node;
+	struct pfs_node *by_dev;
+	struct pfs_node *by_class;
+};
+static LIST_HEAD(, linsysfs_drm_minor) linsysfs_drm_minors =
+    LIST_HEAD_INITIALIZER(linsysfs_drm_minors);
 
 static void
 linsysfs_sixdrm_nodes(struct pfs_node *chardev)
@@ -365,10 +410,10 @@ get_full_pfs_path(struct pfs_node *cur)
 }
 
 /*
- * Filler function for symlink from drm char device to PCI device
+ * Link from a three-level sysfs directory to a device under /sys/devices.
  */
 static int
-linsysfs_fill_vgapci(PFS_FILL_ARGS)
+linsysfs_fill_device_link(PFS_FILL_ARGS)
 {
 	char *path;
 
@@ -376,6 +421,171 @@ linsysfs_fill_vgapci(PFS_FILL_ARGS)
 	sbuf_printf(sb, "../../../%s", path);
 	free(path, M_TEMP);
 	return (0);
+}
+
+static int
+linsysfs_drm_uevent(PFS_FILL_ARGS)
+{
+	struct linsysfs_drm_minor *minor;
+
+	minor = (void *)atomic_load_acq_ptr((uintptr_t *)&pn->pn_data);
+	if (minor == NULL)
+		return (ENOENT);
+	sbuf_printf(sb, "MAJOR=226\nMINOR=%u\nDEVNAME=dri/%s\n"
+	    "DEVTYPE=drm_minor\n", minor->number, minor->name);
+	return (0);
+}
+
+static int
+linsysfs_drm_dev(PFS_FILL_ARGS)
+{
+	struct linsysfs_drm_minor *minor;
+
+	minor = (void *)atomic_load_acq_ptr((uintptr_t *)&pn->pn_data);
+	if (minor == NULL)
+		return (ENOENT);
+	sbuf_printf(sb, "226:%u\n", minor->number);
+	return (0);
+}
+
+static int
+linsysfs_drm_link(PFS_FILL_ARGS)
+{
+	struct linsysfs_drm_minor *minor;
+
+	minor = (void *)atomic_load_acq_ptr((uintptr_t *)&pn->pn_data);
+	if (minor == NULL)
+		return (ENOENT);
+	sbuf_printf(sb, "../../%s", minor->path);
+	return (0);
+}
+
+static int
+linsysfs_drm_subsystem(PFS_FILL_ARGS)
+{
+	struct linsysfs_drm_minor *minor;
+	const char *cp;
+
+	minor = (void *)atomic_load_acq_ptr((uintptr_t *)&pn->pn_data);
+	if (minor == NULL)
+		return (ENOENT);
+	for (cp = minor->path; *cp != '\0'; cp++) {
+		if (*cp == '/')
+			sbuf_cat(sb, "../");
+	}
+	sbuf_cat(sb, "../class/drm");
+	return (0);
+}
+
+static void
+linsysfs_drm_remove(struct linsysfs_drm_minor *minor)
+{
+
+	if (minor->by_class != NULL)
+		pfs_destroy(minor->by_class);
+	if (minor->by_dev != NULL)
+		pfs_destroy(minor->by_dev);
+	if (minor->node != NULL)
+		pfs_destroy(minor->node);
+	free(minor->path, M_TEMP);
+	free(minor, M_LINSYSFS);
+}
+
+static void
+linsysfs_publish_drm(device_t parent, const char *name, u_int number, bool add)
+{
+	struct linsysfs_drm_minor *minor;
+	struct pfs_node *dir, *drm, *node;
+	device_t dev;
+	char devname[16];
+	u_int i;
+
+	LIST_FOREACH(minor, &linsysfs_drm_minors, link) {
+		if (minor->number != number)
+			continue;
+		if (!add && minor->parent == parent) {
+			LIST_REMOVE(minor, link);
+			linsysfs_drm_remove(minor);
+		}
+		return;
+	}
+	if (!add)
+		return;
+
+	dir = NULL;
+	for (dev = parent; dev != NULL; dev = device_get_parent(dev)) {
+		for (i = 0; i < nitems(linsysfs_display); i++) {
+			if (linsysfs_display[i].dev == dev) {
+				dir = linsysfs_display[i].dir;
+				break;
+			}
+		}
+		if (dir != NULL)
+			break;
+	}
+	if (dir == NULL || pfs_find_node(linsysfs_drm, name) != NULL)
+		return;
+	snprintf(devname, sizeof(devname), "226:%u", number);
+	if (number == 128 && linsysfs_sixdrm_node != NULL) {
+		pfs_destroy(linsysfs_sixdrm_node);
+		linsysfs_sixdrm_node = NULL;
+	}
+	if (pfs_find_node(linsysfs_chardev, devname) != NULL)
+		return;
+	drm = pfs_find_node(dir, "drm");
+	if (drm == NULL &&
+	    pfs_create_dir(dir, &drm, "drm", NULL, NULL, NULL, 0) != 0)
+		return;
+
+	minor = malloc(sizeof(*minor), M_LINSYSFS, M_WAITOK | M_ZERO);
+	minor->parent = parent;
+	minor->number = number;
+	strlcpy(minor->name, name, sizeof(minor->name));
+	if (pfs_create_dir(drm, &minor->node, name, NULL, NULL, NULL, 0) != 0)
+		goto fail;
+	minor->path = get_full_pfs_path(minor->node);
+	if (pfs_create_file(minor->node, &node, "uevent", linsysfs_drm_uevent,
+	    NULL, NULL, NULL, PFS_RD) != 0)
+		goto fail;
+	atomic_store_rel_ptr((uintptr_t *)&node->pn_data, (uintptr_t)minor);
+	if (pfs_create_file(minor->node, &node, "dev", linsysfs_drm_dev,
+	    NULL, NULL, NULL, PFS_RD) != 0)
+		goto fail;
+	atomic_store_rel_ptr((uintptr_t *)&node->pn_data, (uintptr_t)minor);
+	if (pfs_create_link(minor->node, &node, "device", linsysfs_fill_data,
+	    NULL, NULL, NULL, 0) != 0)
+		goto fail;
+	node->pn_data = "../..";
+	if (pfs_create_link(minor->node, &node, "subsystem",
+	    linsysfs_drm_subsystem, NULL, NULL, NULL, 0) != 0)
+		goto fail;
+	atomic_store_rel_ptr((uintptr_t *)&node->pn_data, (uintptr_t)minor);
+
+	if (pfs_create_link(linsysfs_chardev, &minor->by_dev, devname,
+	    linsysfs_drm_link, NULL, NULL, NULL, 0) != 0)
+		goto fail;
+	atomic_store_rel_ptr((uintptr_t *)&minor->by_dev->pn_data,
+	    (uintptr_t)minor);
+	if (pfs_create_link(linsysfs_drm, &minor->by_class, name,
+	    linsysfs_drm_link, NULL, NULL, NULL, 0) != 0)
+		goto fail;
+	atomic_store_rel_ptr((uintptr_t *)&minor->by_class->pn_data,
+	    (uintptr_t)minor);
+	LIST_INSERT_HEAD(&linsysfs_drm_minors, minor, link);
+	return;
+
+fail:
+	linsysfs_drm_remove(minor);
+}
+
+static void
+linsysfs_drm_minor_event(void *arg __unused, device_t parent, const char *name,
+    u_int number, bool add)
+{
+
+	sx_xlock(&linsysfs_drm_lock);
+	linsysfs_publish_drm(parent, name, number, add);
+	sx_xunlock(&linsysfs_drm_lock);
 }
 
 #undef PCI_DEV
@@ -400,7 +610,7 @@ linsysfs_add_drm_minor(device_t dev, struct pfs_node *dir,
 	devno = render ? &linsysfs_fill_dev_render : &linsysfs_fill_dev_card;
 	snprintf(devname, sizeof(devname), "226:%d", render ? 128 + unit : unit);
 	pfs_create_dir(chardev, &sub_dir, devname, NULL, NULL, NULL, 0);
-	pfs_create_link(sub_dir, &cur_file, "device", &linsysfs_fill_vgapci,
+	pfs_create_link(sub_dir, &cur_file, "device", &linsysfs_fill_device_link,
 	    NULL, NULL, NULL, PFS_RD);
 	cur_file->pn_data = (void *)dir;
 	pfs_create_file(sub_dir, &cur_file, "uevent", uevent, NULL, NULL, NULL,
@@ -418,7 +628,7 @@ linsysfs_add_drm_minor(device_t dev, struct pfs_node *dir,
 		snprintf(devname, sizeof(devname), "card%d", unit);
 	pfs_create_dir(minors, NULL, devname, NULL, NULL, NULL, 0);
 	pfs_create_dir(drm, &sub_dir, devname, NULL, NULL, NULL, 0);
-	pfs_create_link(sub_dir, &cur_file, "device", &linsysfs_fill_vgapci,
+	pfs_create_link(sub_dir, &cur_file, "device", &linsysfs_fill_device_link,
 	    NULL, NULL, NULL, PFS_RD);
 	cur_file->pn_data = (void *)dir;
 	pfs_create_file(sub_dir, &cur_file, "uevent", uevent, NULL, NULL, NULL,
@@ -455,9 +665,11 @@ linsysfs_device_attach(void *arg __unused, device_t dev)
 	device_t parent;
 	u_int i;
 
-	if (strcmp(device_get_name(dev), DRMN_DEV) != 0)
+	if (device_get_name(dev) == NULL ||
+	    strcmp(device_get_name(dev), DRMN_DEV) != 0)
 		return;
 	parent = device_get_parent(dev);
+	sx_xlock(&linsysfs_drm_lock);
 	for (i = 0; i < nitems(linsysfs_display); i++) {
 		if (linsysfs_display[i].dev != parent)
 			continue;
@@ -465,15 +677,18 @@ linsysfs_device_attach(void *arg __unused, device_t dev)
 			pfs_destroy(linsysfs_sixdrm_node);
 			linsysfs_sixdrm_node = NULL;
 		}
-		linsysfs_add_drm(dev, linsysfs_display[i].dir,
-		    linsysfs_chardev, linsysfs_drm);
-		return;
+		if (pfs_find_node(linsysfs_display[i].dir, "drm") == NULL)
+			linsysfs_add_drm(dev, linsysfs_display[i].dir,
+			    linsysfs_chardev, linsysfs_drm);
+		break;
 	}
+	sx_xunlock(&linsysfs_drm_lock);
 }
 
 static int
 linsysfs_run_bus(device_t dev, struct pfs_node *dir, struct pfs_node *scsi,
-    struct pfs_node *chardev, struct pfs_node *drm, char *path, char *prefix)
+    struct pfs_node *chardev, struct pfs_node *drm,
+    struct pfs_node *pci_devices, char *path)
 {
 	struct scsi_host_queue *scsi_host;
 	struct pfs_node *sub_dir, *cur_file;
@@ -504,8 +719,8 @@ linsysfs_run_bus(device_t dev, struct pfs_node *dir, struct pfs_node *scsi,
 				strcpy(new_path, path);
 				host = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
 				device[0] = '\000';
-				sprintf(device, "%s:%02x:%02x.%x",
-				    prefix,
+				sprintf(device, "%04x:%02x:%02x.%x",
+				    pci_get_domain(dev),
 				    dinfo->cfg.bus,
 				    dinfo->cfg.slot,
 				    dinfo->cfg.func);
@@ -515,8 +730,14 @@ linsysfs_run_bus(device_t dev, struct pfs_node *dir, struct pfs_node *scsi,
 				    NULL, NULL, NULL, 0);
 				if (error != 0)
 					goto out;
-				pfs_create_dir(dir, &dir, device, NULL, NULL,
-				    NULL, 0);
+				error = pfs_create_link(pci_devices, &cur_file, device,
+				    linsysfs_fill_device_link, NULL, NULL, NULL, 0);
+				if (error != 0)
+					goto out;
+				cur_file->pn_data = dir;
+				pfs_create_file(dir, &cur_file, "class",
+				    linsysfs_fill_class_pci, NULL, NULL, NULL, PFS_RD);
+				cur_file->pn_data = dev;
 				pfs_create_file(dir, &cur_file, "vendor",
 				    &linsysfs_fill_vendor, NULL, NULL, NULL,
 				    PFS_RD);
@@ -547,10 +768,8 @@ linsysfs_run_bus(device_t dev, struct pfs_node *dir, struct pfs_node *scsi,
 				    &linsysfs_fill_uevent_pci, NULL, NULL, NULL,
 				    PFS_RD);
 				cur_file->pn_data = (void*)dev;
-				pfs_create_link(dir, &cur_file, "subsystem",
-				    &linsysfs_fill_data, NULL, NULL, NULL, 0);
-				/* libdrm just checks that the link ends in "/pci" */
-				cur_file->pn_data = "/sys/bus/pci";
+				pfs_create_link(dir, NULL, "subsystem",
+				    linsysfs_fill_subsystem_pci, NULL, NULL, NULL, 0);
 
 				if (dinfo->cfg.baseclass == PCIC_DISPLAY) {
 					u_int slot;
@@ -621,7 +840,7 @@ linsysfs_run_bus(device_t dev, struct pfs_node *dir, struct pfs_node *scsi,
 		for (i = 0; i < nchildren; i++) {
 			if (children[i]) {
 				error = linsysfs_run_bus(children[i], dir, scsi,
-				    chardev, drm, new_path, prefix);
+				    chardev, drm, pci_devices, new_path);
 				if (error != 0) {
 					printf(
 					    "linsysfs_run_bus: %s omitted from sysfs tree, error %d\n",
@@ -1149,19 +1368,28 @@ linsysfs_init(PFS_INIT_ARGS)
 	struct pfs_node *class;
 	struct pfs_node *dir, *sys, *cpu;
 	struct pfs_node *drm;
+	struct pfs_node *bus, *pci_bus, *pci_devices;
 	struct pfs_node *pci;
 	struct pfs_node *scsi;
 	struct pfs_node *devdir, *chardev;
 	struct pfs_node *kernel;
 	devclass_t devclass;
+	int error;
 	device_t dev;
 
 	TAILQ_INIT(&scsi_host_q);
 
 	root = pi->pi_root;
 
-	/* /sys/bus/... */
-	pfs_create_dir(root, &dir, "bus", NULL, NULL, NULL, 0);
+	/* /sys/bus/pci/devices */
+	error = pfs_create_dir(root, &bus, "bus", NULL, NULL, NULL, 0);
+	if (error == 0)
+		error = pfs_create_dir(bus, &pci_bus, "pci", NULL, NULL, NULL, 0);
+	if (error == 0)
+		error = pfs_create_dir(pci_bus, &pci_devices, "devices", NULL,
+		    NULL, NULL, 0);
+	if (error != 0)
+		return (error);
 
 	/* /sys/class/... */
 	pfs_create_dir(root, &class, "class", NULL, NULL, NULL, 0);
@@ -1196,7 +1424,7 @@ linsysfs_init(PFS_INIT_ARGS)
 	linsysfs_input_nodes(class, chardev);
 	linsysfs_hidraw_nodes(class, dir, chardev);
 	linsysfs_dmi_nodes(class, dir);
-	linsysfs_run_bus(dev, pci, scsi, chardev, drm, "/pci0000:00", "0000");
+	linsysfs_run_bus(dev, pci, scsi, chardev, drm, pci_devices, "/pci0000:00");
 
 	/* /sys/devices/system */
 	pfs_create_dir(dir, &sys, "system", NULL, NULL, NULL, 0);
@@ -1257,6 +1485,8 @@ linsysfs_init(PFS_INIT_ARGS)
 	linsysfs_net_init();
 	linsysfs_attach_tag = EVENTHANDLER_REGISTER(device_attach,
 	    linsysfs_device_attach, NULL, EVENTHANDLER_PRI_ANY);
+	linsysfs_drm_tag = EVENTHANDLER_REGISTER(linux_drm_minor,
+	    linsysfs_drm_minor_event, NULL, EVENTHANDLER_PRI_ANY);
 
 	return (0);
 }
@@ -1268,9 +1498,18 @@ static int
 linsysfs_uninit(PFS_INIT_ARGS)
 {
 	struct scsi_host_queue *scsi_host, *scsi_host_tmp;
+	struct linsysfs_drm_minor *minor;
 
+	if (linsysfs_drm_tag != NULL)
+		EVENTHANDLER_DEREGISTER(linux_drm_minor, linsysfs_drm_tag);
 	if (linsysfs_attach_tag != NULL)
 		EVENTHANDLER_DEREGISTER(device_attach, linsysfs_attach_tag);
+	linsysfs_drm_tag = linsysfs_attach_tag = NULL;
+	while ((minor = LIST_FIRST(&linsysfs_drm_minors)) != NULL) {
+		LIST_REMOVE(minor, link);
+		linsysfs_drm_remove(minor);
+	}
+	memset(linsysfs_display, 0, sizeof(linsysfs_display));
 	TAILQ_FOREACH_SAFE(scsi_host, &scsi_host_q, scsi_host_next,
 	    scsi_host_tmp) {
 		TAILQ_REMOVE(&scsi_host_q, scsi_host, scsi_host_next);

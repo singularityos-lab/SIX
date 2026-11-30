@@ -1229,6 +1229,7 @@ f2fs_read(struct vop_read_args *ap)
 	off_t left;
 	uint32_t in, n;
 	int error = 0, seq;
+	bool direct;
 
 	if (vp->v_type == VDIR)
 		return (EISDIR);
@@ -1236,6 +1237,7 @@ f2fs_read(struct vop_read_args *ap)
 		return (EOPNOTSUPP);
 	if (uio->uio_offset < 0)
 		return (EINVAL);
+	direct = (ap->a_ioflag & IO_DIRECT) != 0;
 	while (uio->uio_resid > 0) {
 		left = (off_t)ip->size - uio->uio_offset;
 		if (left <= 0)
@@ -1243,28 +1245,30 @@ f2fs_read(struct vop_read_args *ap)
 		in = uio->uio_offset & (F2FS_BLKSIZE - 1);
 		n = MIN(F2FS_BLKSIZE - in, MIN(uio->uio_resid, left));
 		lbn = uio->uio_offset >> F2FS_BLKBITS;
-		seq = ap->a_ioflag >> IO_SEQSHIFT;
-		if (seq <= 1 || lbn > fn->fn_ra_end) {
-			fn->fn_ra_end = seq > 1 ? lbn : 0;
+		if (!direct) {
+			seq = ap->a_ioflag >> IO_SEQSHIFT;
+			if (seq <= 1 || lbn > fn->fn_ra_end) {
+				fn->fn_ra_end = seq > 1 ? lbn : 0;
+			}
+			if (seq > 1 && lbn + F2FS_RA_WIN / 2 >= fn->fn_ra_end) {
+				start = MAX(lbn, fn->fn_ra_end);
+				end = MIN(lbn + MIN(seq * 32, F2FS_RA_WIN),
+				    (daddr_t)((ip->size - 1) >> F2FS_BLKBITS) + 1);
+				if (end > start)
+					fn->fn_ra_end = batch_read(FM_OF(vp), fn, vp,
+					    start, end);
+			}
+			error = read_cached(vp, uio, lbn, in, n);
+			if (error == 0)
+				continue;
+			if (error != EJUSTRETURN)
+				break;
 		}
-		if (seq > 1 && lbn + F2FS_RA_WIN / 2 >= fn->fn_ra_end) {
-			start = MAX(lbn, fn->fn_ra_end);
-			end = MIN(lbn + MIN(seq * 32, F2FS_RA_WIN),
-			    (daddr_t)((ip->size - 1) >> F2FS_BLKBITS) + 1);
-			if (end > start)
-				fn->fn_ra_end = batch_read(FM_OF(vp), fn, vp,
-				    start, end);
-		}
-		error = read_cached(vp, uio, lbn, in, n);
-		if (error == 0)
-			continue;
-		if (error != EJUSTRETURN)
-			break;
 		error = bread(vp, lbn, F2FS_BLKSIZE, NOCRED, &bp);
 		if (error != 0)
 			break;
 		error = uiomove((char *)bp->b_data + in, n, uio);
-		if (ap->a_ioflag & (IO_VMIO | IO_DIRECT))
+		if ((ap->a_ioflag & IO_VMIO) != 0 || direct)
 			bp->b_flags |= B_RELBUF;
 		brelse(bp);
 		if (error != 0)
@@ -1281,8 +1285,10 @@ f2fs_write(struct vop_write_args *ap)
 	struct f2fs_mount *fm = FM_OF(vp);
 	struct f2fs_node *fn = VTOFN(vp);
 	struct f2fs_inode *ip = &fn->fn_ip;
+	struct f2fs_sb *sb = &fm->fm_sb;
 	struct buf *bp;
 	off_t osize;
+	uint64_t blocks, limit, used;
 	uint32_t in, n;
 	int error = 0, full;
 
@@ -1298,8 +1304,14 @@ f2fs_write(struct vop_write_args *ap)
 		return (0);
 	if ((error = vn_rlimit_fsize(vp, uio, uio->uio_td)) != 0)
 		return (error);
-	if (fm->fm_sb.valid_blocks + atomic_load_int(&fm->fm_delwri) +
-	    (uio->uio_resid >> F2FS_BLKBITS) + 32768 > fm->fm_sb.user_blocks)
+	in = uio->uio_offset & (F2FS_BLKSIZE - 1);
+	blocks = howmany((uint64_t)uio->uio_resid + in, F2FS_BLKSIZE);
+	sx_xlock(&fm->fm_lock);
+	/* Keep writeback headroom without consuming a small volume. */
+	limit = sb->user_blocks - MIN(32768, sb->user_blocks / 8);
+	used = sb->valid_blocks + atomic_load_int(&fm->fm_delwri);
+	sx_xunlock(&fm->fm_lock);
+	if (used >= limit || blocks > limit - used)
 		return (ENOSPC);
 	error = inline_fit(fm, ip, uio->uio_offset + uio->uio_resid);
 	if (error != 0)
@@ -1346,6 +1358,14 @@ f2fs_write(struct vop_write_args *ap)
 		}
 		sx_xunlock(&fm->fm_lock);
 		if ((bp->b_flags & B_DELWRI) == 0 && bp->b_fsprivate1 == NULL) {
+			struct g_io_tag tag;
+
+			/* Attribute a delayed buffer to its first dirtier. */
+			if (g_disk_sched_enabled() || g_disk_sched_weighted()) {
+				g_io_capture(&tag, BIO_WRITE,
+				    (ap->a_ioflag & IO_SYNC) != 0);
+				g_io_buf_tag(bp, &tag);
+			}
 			bp->b_fsprivate1 = fm;
 			atomic_add_int(&fm->fm_delwri, 1);
 		}
@@ -1959,6 +1979,8 @@ strategy_write(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 	    (void *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS(bp->b_pages[0]));
 	uint64_t lbn = bp->b_lblkno;
 	uint8_t iv[AES_XTS_IV_LEN];
+	struct g_io_tag tag;
+	uintptr_t attribution;
 	uint32_t blk, max;
 	int error = 0;
 
@@ -2005,12 +2027,19 @@ strategy_write(struct f2fs_mount *fm, struct f2fs_node *fn, struct vnode *vp,
 	if (error == 0)
 		error = f2fs_data_alloc(&fm->fm_sb, ip, lbn, &blk);
 	if (error == 0) {
-		f2fs_plug_add(fm, blk, src);
+		attribution = (uintptr_t)bp->b_fsprivate3;
+		tag.group = bp->b_fsprivate2;
+		tag.weight = (uint16_t)attribution;
+		tag.ioclass = (uint8_t)(attribution >> 16);
+		tag.priority = (uint8_t)(attribution >> 24);
+		f2fs_plug_add(fm, blk, src, &tag);
 		size_commit(vp, ip, lbn);
 		error = f2fs_inode_flush(&fm->fm_sb, ip);
 	}
 	sx_xunlock(&fm->fm_lock);
 fail:
+	if (error == 0)
+		g_io_buf_untag(bp);
 	if (di != NULL)
 		dio_put(di);
 	io_finish(fm, bp, error, 0);

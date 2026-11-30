@@ -1530,7 +1530,23 @@ linux_mount(struct thread *td, struct linux_mount_args *args)
 		    data, args->rwflag);
 		goto out;
 	}
-	if (strcmp(fstypename, "ext2") == 0) {
+	if (strcmp(fstypename, "debugfs") == 0) {
+		error = priv_check(td, PRIV_VFS_MOUNT_NONUSER);
+		if (error != 0)
+			goto out;
+		if (args->data != NULL) {
+			char option;
+
+			error = copyin(args->data, &option, sizeof(option));
+			if (error != 0)
+				goto out;
+			if (option != '\0') {
+				error = EOPNOTSUPP;
+				goto out;
+			}
+		}
+		strcpy(fstypename, "lindebugfs");
+	} else if (strcmp(fstypename, "ext2") == 0) {
 		strcpy(fstypename, "ext2fs");
 	} else if (strcmp(fstypename, "vfat") == 0) {
 		strcpy(fstypename, "msdosfs");

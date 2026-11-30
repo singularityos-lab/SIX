@@ -98,9 +98,6 @@ struct sta_entry {
 #define	STA_HASH(addr)	\
 	(((const uint8_t *)(addr))[IEEE80211_ADDR_LEN - 1] % STA_HASHSIZE)
 
-#define	MAX_IEEE_CHAN	256			/* max acceptable IEEE chan # */
-CTASSERT(MAX_IEEE_CHAN >= 256);
-
 struct sta_table {
 	ieee80211_scan_table_lock_t st_lock;	/* on scan table */
 	TAILQ_HEAD(, sta_entry) st_entry;	/* all entries */
@@ -110,7 +107,7 @@ struct sta_table {
 	u_int		st_scangen;		/* scan generation # */
 	int		st_newscan;
 	/* ap-related state */
-	int		st_maxrssi[MAX_IEEE_CHAN];
+	int		st_maxrssi[IEEE80211_CHAN_MAX];
 };
 
 static void sta_flush_table(struct sta_table *);
@@ -403,8 +400,10 @@ found:
 	se->se_notseen = 0;
 
 	KASSERT(sizeof(sp->bchan) == 1, ("bchan size"));
-	if (rssi > st->st_maxrssi[sp->bchan])
-		st->st_maxrssi[sp->bchan] = rssi;
+	unsigned int bit = IEEE80211_IS_CHAN_6GHZ(ise->se_chan) ?
+	    ieee80211_chan2bit(ise->se_chan) : sp->bchan;
+	if (rssi > st->st_maxrssi[bit])
+		st->st_maxrssi[bit] = rssi;
 
 	IEEE80211_SCAN_TABLE_UNLOCK(st);
 
@@ -426,7 +425,7 @@ found:
 static int
 isexcluded(struct ieee80211vap *vap, const struct ieee80211_channel *c)
 {
-	return (isclr(vap->iv_ic->ic_chan_active, c->ic_ieee) ||
+	return (isclr(vap->iv_ic->ic_chan_active, ieee80211_chan2bit(c)) ||
 	    (vap->iv_des_chan != IEEE80211_CHAN_ANYC &&
 	     c->ic_freq != vap->iv_des_chan->ic_freq));
 }
@@ -1020,7 +1019,8 @@ match_bss(struct ieee80211vap *vap,
         int fail;
 
 	fail = 0;
-	if (isclr(ic->ic_chan_active, ieee80211_chan2ieee(ic, se->se_chan)))
+	if (IEEE80211_IS_CHAN_6GHZ(se->se_chan) ||
+	    isclr(ic->ic_chan_active, ieee80211_chan2bit(se->se_chan)))
 		fail |= MATCH_CHANNEL;
 	/*
 	 * NB: normally the desired mode is used to construct
@@ -1814,13 +1814,15 @@ ap_pick_channel(struct ieee80211_scan_state *ss, int flags)
 		if (flags != 0 && (chan->ic_flags & flags) != flags)
 			continue;
 		KASSERT(sizeof(chan->ic_ieee) == 1, ("ic_chan size"));
+		unsigned int bit = ieee80211_chan2bit(chan);
 		/* XXX channel have interference */
-		if (st->st_maxrssi[chan->ic_ieee] == 0) {
+		if (st->st_maxrssi[bit] == 0) {
 			/* XXX use other considerations */
 			return chan;
 		}
 		if (bestchan == NULL ||
-		    st->st_maxrssi[chan->ic_ieee] < st->st_maxrssi[bestchan->ic_ieee])
+		    st->st_maxrssi[bit] <
+		    st->st_maxrssi[ieee80211_chan2bit(bestchan)])
 			bestchan = chan;
 	}
 	return bestchan;

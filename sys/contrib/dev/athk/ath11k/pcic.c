@@ -189,6 +189,10 @@ void ath11k_pcic_write32(struct ath11k_base *ab, u32 offset, u32 value)
 	if (wakeup_required && ab->pci.ops->wakeup)
 		ret = ab->pci.ops->wakeup(ab);
 
+#ifdef __FreeBSD__
+	if (ret)
+		return;
+#endif
 	__ath11k_pcic_write32(ab, offset, value);
 
 	if (wakeup_required && !ret && ab->pci.ops->release)
@@ -226,6 +230,10 @@ u32 ath11k_pcic_read32(struct ath11k_base *ab, u32 offset)
 	if (wakeup_required && ab->pci.ops->wakeup)
 		ret = ab->pci.ops->wakeup(ab);
 
+#ifdef __FreeBSD__
+	if (ret)
+		return U32_MAX;
+#endif
 	val = __ath11k_pcic_read32(ab, offset);
 
 	if (wakeup_required && !ret && ab->pci.ops->release)
@@ -266,7 +274,7 @@ int ath11k_pcic_read(struct ath11k_base *ab, void *buf, u32 start, u32 end)
 	for (i = start; i < end + 1; i += 4)
 		*data++ = __ath11k_pcic_read32(ab, i);
 
-	if (wakeup_required && ab->pci.ops->release)
+	if (wakeup_required && !ret && ab->pci.ops->wakeup && ab->pci.ops->release)
 		ab->pci.ops->release(ab);
 
 	return 0;

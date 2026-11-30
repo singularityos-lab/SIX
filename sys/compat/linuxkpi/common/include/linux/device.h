@@ -299,6 +299,8 @@ void *lkpi_devres_find(struct device *, void(*release)(struct device *, void *),
     int (*match)(struct device *, void *, void *), void *);
 int lkpi_devres_destroy(struct device *, void(*release)(struct device *, void *),
     int (*match)(struct device *, void *, void *), void *);
+int lkpi_devres_release(struct device *, void(*release)(struct device *, void *),
+    int (*match)(struct device *, void *, void *), void *);
 #define	devres_alloc(_r, _s, _g)	lkpi_devres_alloc(_r, _s, _g)
 #define	devres_add(_d, _p)		lkpi_devres_add(_d, _p)
 #define	devres_free(_p)			lkpi_devres_free(_p)
@@ -306,8 +308,14 @@ int lkpi_devres_destroy(struct device *, void(*release)(struct device *, void *)
 					lkpi_devres_find(_d, _rfn, _mfn, _mp)
 #define	devres_destroy(_d, _rfn, _mfn, _mp) \
 					lkpi_devres_destroy(_d, _rfn, _mfn, _mp)
+#define	devres_release(_d, _rfn, _mfn, _mp) \
+					lkpi_devres_release(_d, _rfn, _mfn, _mp)
 void lkpi_devres_release_free_list(struct device *);
 void lkpi_devres_unlink(struct device *, void *);
+void *devres_open_group(struct device *, void *, gfp_t);
+void devres_close_group(struct device *, void *);
+void devres_remove_group(struct device *, void *);
+int devres_release_group(struct device *, void *);
 void lkpi_devm_kmalloc_release(struct device *, void *);
 void lkpi_devm_kfree(struct device *, const void *);
 #define	devm_kfree(_d, _p)		lkpi_devm_kfree(_d, _p)
@@ -740,7 +748,7 @@ devm_kmemdup_array(struct device *dev, const void *src, size_t n, size_t len,
 
 int lkpi_devm_add_action(struct device *dev, void (*action)(void *), void *data);
 #define	devm_add_action(dev, action, data)	\
-	lkpi_devm_add_action(dev, action, data);
+	lkpi_devm_add_action(dev, action, data)
 int lkpi_devm_add_action_or_reset(struct device *dev, void (*action)(void *), void *data);
 #define	devm_add_action_or_reset(dev, action, data)	\
 	lkpi_devm_add_action_or_reset(dev, action, data)

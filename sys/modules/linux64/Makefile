@@ -38,6 +38,7 @@ SRCS=	linux_dummy_machdep.c \
 	opt_ktrace.h \
 	opt_inet6.h \
 	opt_posix.h \
+	opt_sched.h \
 	opt_six.h \
 	opt_usb.h \
 	bus_if.h \

@@ -212,12 +212,12 @@ static inline void ath11k_pci_select_static_window(struct ath11k_pci *ab_pci)
 static void ath11k_pci_restore_window(struct ath11k_base *ab)
 {
 	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
+	u8 __iomem *reg = (u8 __iomem *)ab->mem + ATH11K_PCI_WINDOW_REG_ADDRESS;
 
 	spin_lock_bh(&ab_pci->window_lock);
 
-	iowrite32(ATH11K_PCI_WINDOW_ENABLE_BIT | ab_pci->register_window,
-		  ab->mem + ATH11K_PCI_WINDOW_REG_ADDRESS);
-	ioread32(ab->mem + ATH11K_PCI_WINDOW_REG_ADDRESS);
+	iowrite32(ATH11K_PCI_WINDOW_ENABLE_BIT | ab_pci->register_window, reg);
+	ioread32(reg);
 
 	spin_unlock_bh(&ab_pci->window_lock);
 }
@@ -401,7 +401,12 @@ static void ath11k_pci_set_wlaon_pwr_ctrl(struct ath11k_base *ab)
 
 static void ath11k_pci_force_wake(struct ath11k_base *ab)
 {
+#ifdef __FreeBSD__
+	/* The PCI local wake register is available while MHI is in error. */
+	iowrite32(1, (char *)ab->mem + PCIE_SOC_WAKE_PCIE_LOCAL_REG);
+#else
 	ath11k_pcic_write32(ab, PCIE_SOC_WAKE_PCIE_LOCAL_REG, 1);
+#endif
 	mdelay(5);
 }
 
@@ -463,12 +468,37 @@ static void ath11k_pci_msi_disable(struct ath11k_pci *ab_pci)
 	ath11k_pci_msi_config(ab_pci, false);
 }
 
+static int ath11k_pci_config_msi_data(struct ath11k_pci *ab_pci)
+{
+	struct ath11k_base *ab = ab_pci->ab;
+	struct pci_dev *pdev = ab_pci->pdev;
+	struct msi_desc *msi_desc;
+
+	msi_desc = irq_get_msi_desc(pdev->irq);
+	if (!msi_desc) {
+		ath11k_err(ab, "msi_desc is NULL!\n");
+		return -EINVAL;
+	}
+
+	ab->pci.msi.ep_base_data = msi_desc->msg.data;
+	pci_read_config_dword(pdev, pdev->msi_cap + PCI_MSI_ADDRESS_LO,
+			      &ab->pci.msi.addr_lo);
+	ab->pci.msi.addr_hi = 0;
+	if (msi_desc->pci.msi_attrib.is_64)
+		pci_read_config_dword(pdev, pdev->msi_cap + PCI_MSI_ADDRESS_HI,
+				      &ab->pci.msi.addr_hi);
+
+	ath11k_dbg(ab, ATH11K_DBG_PCI, "msi base data is %d\n",
+		   ab->pci.msi.ep_base_data);
+
+	return 0;
+}
+
 static int ath11k_pci_alloc_msi(struct ath11k_pci *ab_pci)
 {
 	struct ath11k_base *ab = ab_pci->ab;
 	const struct ath11k_msi_config *msi_config = ab->pci.msi.config;
 	struct pci_dev *pci_dev = ab_pci->pdev;
-	struct msi_desc *msi_desc;
 	int num_vectors;
 	int ret;
 
@@ -495,26 +525,9 @@ static int ath11k_pci_alloc_msi(struct ath11k_pci *ab_pci)
 
 	ath11k_pci_msi_disable(ab_pci);
 
-	msi_desc = irq_get_msi_desc(ab_pci->pdev->irq);
-	if (!msi_desc) {
-		ath11k_err(ab, "msi_desc is NULL!\n");
-		ret = -EINVAL;
+	ret = ath11k_pci_config_msi_data(ab_pci);
+	if (ret)
 		goto free_msi_vector;
-	}
-
-	ab->pci.msi.ep_base_data = msi_desc->msg.data;
-
-	pci_read_config_dword(pci_dev, pci_dev->msi_cap + PCI_MSI_ADDRESS_LO,
-			      &ab->pci.msi.addr_lo);
-
-	if (msi_desc->pci.msi_attrib.is_64) {
-		pci_read_config_dword(pci_dev, pci_dev->msi_cap + PCI_MSI_ADDRESS_HI,
-				      &ab->pci.msi.addr_hi);
-	} else {
-		ab->pci.msi.addr_hi = 0;
-	}
-
-	ath11k_dbg(ab, ATH11K_DBG_PCI, "msi base data is %d\n", ab->pci.msi.ep_base_data);
 
 	return 0;
 
@@ -528,25 +541,6 @@ reset_msi_config:
 static void ath11k_pci_free_msi(struct ath11k_pci *ab_pci)
 {
 	pci_free_irq_vectors(ab_pci->pdev);
-}
-
-static int ath11k_pci_config_msi_data(struct ath11k_pci *ab_pci)
-{
-	struct msi_desc *msi_desc;
-
-	msi_desc = irq_get_msi_desc(ab_pci->pdev->irq);
-	if (!msi_desc) {
-		ath11k_err(ab_pci->ab, "msi_desc is NULL!\n");
-		pci_free_irq_vectors(ab_pci->pdev);
-		return -EINVAL;
-	}
-
-	ab_pci->ab->pci.msi.ep_base_data = msi_desc->msg.data;
-
-	ath11k_dbg(ab_pci->ab, ATH11K_DBG_PCI, "after request_irq msi_ep_base_data %d\n",
-		   ab_pci->ab->pci.msi.ep_base_data);
-
-	return 0;
 }
 
 static int ath11k_pci_claim(struct ath11k_pci *ab_pci, struct pci_dev *pdev)
@@ -862,11 +856,24 @@ static int ath11k_pci_power_up(struct ath11k_base *ab)
 	ret = ath11k_mhi_start(ab_pci);
 	if (ret) {
 		ath11k_err(ab, "failed to start mhi: %d\n", ret);
+		ath11k_pci_msi_disable(ab_pci);
+		ath11k_pci_aspm_restore(ab_pci);
 		return ret;
 	}
 
 	if (ab->hw_params.static_window_map)
 		ath11k_pci_select_static_window(ab_pci);
+
+#ifdef __FreeBSD__
+	ret = linuxkpi_qmi_start(&ab->qmi.handle, ab_pci->mhi_ctrl);
+	if (ret) {
+		ath11k_err(ab, "failed to start qmi transport: %d\n", ret);
+		ath11k_mhi_stop(ab_pci, false);
+		ath11k_pci_msi_disable(ab_pci);
+		ath11k_pci_aspm_restore(ab_pci);
+		return ret;
+	}
+#endif
 
 	return 0;
 }
@@ -875,6 +882,9 @@ static void ath11k_pci_power_down(struct ath11k_base *ab, bool is_suspend)
 {
 	struct ath11k_pci *ab_pci = ath11k_pci_priv(ab);
 
+#ifdef __FreeBSD__
+	linuxkpi_qmi_stop(&ab->qmi.handle);
+#endif
 	/* restore aspm in case firmware bootup fails */
 	ath11k_pci_aspm_restore(ab_pci);
 
@@ -975,7 +985,11 @@ static int ath11k_pci_set_irq_affinity_hint(struct ath11k_pci *ab_pci,
 	if (test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, &ab_pci->ab->dev_flags))
 		return 0;
 
+#if defined(__linux__)
 	return irq_set_affinity_and_hint(ab_pci->pdev->irq, m);
+#elif defined(__FreeBSD__)
+	return irq_set_affinity_hint(ab_pci->pdev->irq, m);
+#endif
 }
 
 static int ath11k_pci_probe(struct pci_dev *pdev,
@@ -984,7 +998,6 @@ static int ath11k_pci_probe(struct pci_dev *pdev,
 	struct ath11k_base *ab;
 	struct ath11k_pci *ab_pci;
 	u32 soc_hw_version_major, soc_hw_version_minor;
-	const struct ath11k_pci_ops *pci_ops;
 	int ret;
 	u32 sub_version;
 
@@ -1131,11 +1144,13 @@ unsupported_wcn6855_soc:
 	if (ret)
 		goto err_pci_disable_msi;
 
+#if defined(__linux__)
 	ret = ath11k_pci_set_irq_affinity_hint(ab_pci, cpumask_of(0));
 	if (ret) {
 		ath11k_err(ab, "failed to set irq affinity %d\n", ret);
 		goto err_pci_disable_msi;
 	}
+#endif
 
 	ret = ath11k_mhi_register(ab_pci);
 	if (ret) {
@@ -1160,6 +1175,15 @@ unsupported_wcn6855_soc:
 		ath11k_err(ab, "failed to config irq: %d\n", ret);
 		goto err_ce_free;
 	}
+
+#if defined(__FreeBSD__)
+	/* The IRQ event must exist before LinuxKPI can bind it. */
+	ret = ath11k_pci_set_irq_affinity_hint(ab_pci, cpumask_of(0));
+	if (ret) {
+		ath11k_err(ab, "failed to set irq affinity %d\n", ret);
+		goto err_free_irq;
+	}
+#endif
 
 	/* kernel may allocate a dummy vector before request_irq and
 	 * then allocate a real vector when request_irq is called.

@@ -105,6 +105,10 @@ enum tegra_powerrail_id {
 	TEGRA_IO_RAIL_SYS_DDC	= 58,
 };
 
+#ifdef __aarch64__
+int tegra210_gpu_unclamp(void);
+#endif
+
 int tegra_powergate_is_powered(enum tegra_powergate_id id);
 int tegra_powergate_power_on(enum tegra_powergate_id id);
 int tegra_powergate_power_off(enum tegra_powergate_id id);

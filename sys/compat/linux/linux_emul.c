@@ -145,6 +145,9 @@ linux_proc_init(struct thread *td, struct thread *newtd, bool init_thread)
 
 		/* non-exec call */
 		em = malloc(sizeof(*em), M_LINUX, M_WAITOK | M_ZERO);
+		if (td != NULL && td != newtd &&
+		    SV_PROC_ABI(td->td_proc) == SV_ABI_LINUX && em_find(td) != NULL)
+			em->em_ioprio = atomic_load_int(&em_find(td)->em_ioprio);
 		if (init_thread) {
 			LINUX_CTR1(proc_init, "thread newtd(%d)",
 			    newtd->td_tid);
@@ -164,7 +167,7 @@ linux_proc_init(struct thread *td, struct thread *newtd, bool init_thread)
 				linux_cgroup_inherit(pem_find(td->td_proc), pem);
 				linux_ns_inherit(pem_find(td->td_proc), pem);
 			}
-			p->p_emuldata = pem;
+			linux_cgroup_publish(p, pem);
 		}
 		newtd->td_emuldata = em;
 
@@ -209,12 +212,8 @@ linux_on_exit(struct proc *p)
 		return;
 	(p->p_sysent->sv_thread_detach)(td);
 
-	PROC_LOCK(p);
-	p->p_emuldata = NULL;
-	PROC_UNLOCK(p);
-
+	linux_cgroup_release(p, pem);
 	linux_seccomp_release(pem);
-	linux_cgroup_release(pem);
 	linux_ns_release(pem);
 	sx_destroy(&pem->pem_sx);
 	free(pem, M_LINUX);
@@ -256,9 +255,9 @@ linux_common_execve(struct thread *td, struct image_args *eargs)
 
 		pem = pem_find(p);
 		KASSERT(pem != NULL, ("proc_exec: proc pemuldata not found.\n"));
-		p->p_emuldata = NULL;
 		PROC_UNLOCK(p);
 
+		linux_cgroup_release(p, pem);
 		free(em, M_LINUX);
 		free(pem, M_LINUX);
 	}

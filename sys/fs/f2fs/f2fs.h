@@ -11,6 +11,7 @@
 #include <sys/mutex.h>
 #include <sys/queue.h>
 #include <sys/taskqueue.h>
+#include <geom/geom_disk_sched.h>
 #include <opencrypto/cryptodev.h>
 
 #include <fs/f2fs/f2fs_fmt.h>
@@ -45,6 +46,7 @@ struct f2fs_plug {
 	uint32_t	pl_count;
 	int		pl_busy;
 	uint8_t		*pl_data;
+	struct g_io_tag	pl_tag;
 };
 
 struct f2fs_rb {
@@ -132,6 +134,7 @@ struct bio *f2fs_bio_get(struct f2fs_mount *fm);
 int	f2fs_cache_copy(struct f2fs_mount *fm, uint64_t off, void *dst);
 void	f2fs_cache_forget(struct f2fs_mount *fm, uint64_t off);
 uint32_t	f2fs_cache_clear_run(struct f2fs_mount *fm, uint64_t off, uint32_t n);
-void	f2fs_plug_add(struct f2fs_mount *fm, uint32_t blk, const void *src);
+void	f2fs_plug_add(struct f2fs_mount *fm, uint32_t blk, const void *src,
+	    const struct g_io_tag *tag);
 
 #endif

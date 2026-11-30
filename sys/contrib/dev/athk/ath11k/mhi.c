@@ -453,6 +453,7 @@ int ath11k_mhi_start(struct ath11k_pci *ab_pci)
 	ret = mhi_sync_power_up(ab_pci->mhi_ctrl);
 	if (ret) {
 		ath11k_warn(ab, "failed to power up mhi: %d", ret);
+		mhi_unprepare_after_power_down(ab_pci->mhi_ctrl);
 		return ret;
 	}
 
@@ -461,6 +462,7 @@ int ath11k_mhi_start(struct ath11k_pci *ab_pci)
 
 void ath11k_mhi_stop(struct ath11k_pci *ab_pci, bool is_suspend)
 {
+#if defined(__linux__)
 	/* During suspend we need to use mhi_power_down_keep_dev()
 	 * workaround, otherwise ath11k_core_resume() will timeout
 	 * during resume.
@@ -469,6 +471,10 @@ void ath11k_mhi_stop(struct ath11k_pci *ab_pci, bool is_suspend)
 		mhi_power_down_keep_dev(ab_pci->mhi_ctrl, true);
 	else
 		mhi_power_down(ab_pci->mhi_ctrl, true);
+#elif defined(__FreeBSD__)
+	if (!is_suspend)
+		mhi_power_down(ab_pci->mhi_ctrl, true);
+#endif
 
 	mhi_unprepare_after_power_down(ab_pci->mhi_ctrl);
 }
@@ -505,7 +511,9 @@ int ath11k_mhi_resume(struct ath11k_pci *ab_pci)
 	return 0;
 }
 
+#ifdef CONFIG_DEV_COREDUMP
 void ath11k_mhi_coredump(struct mhi_controller *mhi_ctrl, bool in_panic)
 {
 	mhi_download_rddm_image(mhi_ctrl, in_panic);
 }
+#endif

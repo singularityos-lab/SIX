@@ -31,6 +31,8 @@
 #ifndef __X86_IOMMU_BUSDMA_DMAR_H
 #define __X86_IOMMU_BUSDMA_DMAR_H
 
+#include <sys/memdesc.h>
+
 #include <dev/iommu/iommu.h>
 #include <dev/iommu/iommu_gas.h>
 
@@ -68,5 +70,19 @@ struct bus_dmamap_iommu {
 #define	BUS_DMAMAP_IOMMU_KMEM_ALLOC 0x0002
 
 extern struct bus_dma_impl bus_dma_iommu_impl;
+
+struct bus_dma_iova;
+
+/* The caller serializes operations on the IOVA and tag. */
+int bus_dma_iova_reserve(bus_dma_tag_t dmat, bus_size_t size,
+    struct bus_dma_iova **iovap, bus_addr_t *addr);
+int bus_dma_iova_link(struct bus_dma_iova *iova, vm_paddr_t phys,
+    bus_size_t offset, bus_size_t size, u_int permissions);
+int bus_dma_iova_unlink(struct bus_dma_iova *iova, bus_size_t offset,
+    bus_size_t size);
+int bus_dma_iova_sync(struct bus_dma_iova *iova, bus_size_t offset,
+    bus_size_t size);
+int bus_dma_iova_release(struct bus_dma_iova *iova);
+int bus_dma_iova_destroy(struct bus_dma_iova *iova);
 
 #endif

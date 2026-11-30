@@ -70,7 +70,10 @@ SRCS+=	coredump.c
 
 # Other
 SRCS+=	${LINUXKPI_GENSRCS}
-SRCS+=	opt_wlan.h opt_inet6.h opt_inet.h opt_acpi.h
+SRCS+=	opt_wlan.h opt_inet6.h opt_inet.h opt_acpi.h opt_platform.h
+.if ${KERN_OPTS:MFDT}
+SRCS+=	ofw_bus_if.h
+.endif
 
 CFLAGS+=	-I${DEVATH11KDIR}
 CFLAGS+=	-I${DEVATH11KDIR}/..

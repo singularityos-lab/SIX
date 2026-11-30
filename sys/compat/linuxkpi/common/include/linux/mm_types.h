@@ -38,6 +38,7 @@ typedef int vm_fault_t;
 
 struct vm_area_struct;
 struct task_struct;
+struct vmspace;
 
 struct mm_struct {
 	struct vm_area_struct *mmap;
@@ -46,6 +47,8 @@ struct mm_struct {
 	size_t pinned_vm;
 	/* Renamed to mmap_lock in v5.8 */
 	struct rw_semaphore mmap_sem;
+	struct vmspace *vmspace;
+	uint64_t vmspace_identity;
 };
 
 extern void linux_mm_dtor(struct mm_struct *mm);
@@ -78,6 +81,7 @@ mmgrab(struct mm_struct *mm)
 
 extern struct mm_struct *linux_get_task_mm(struct task_struct *);
 #define	get_task_mm(task) linux_get_task_mm(task)
+struct vmspace *linux_mm_acquire_vmspace(const struct mm_struct *);
 
 struct folio {
 	/*

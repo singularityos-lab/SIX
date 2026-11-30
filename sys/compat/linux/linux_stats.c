@@ -308,6 +308,7 @@ struct l_statfs {
 #define	LINUX_DEVFS_SUPER_MAGIC	0x1373L
 #define	LINUX_SHMFS_MAGIC	0x01021994
 #define	LINUX_SYSFS_MAGIC	0x62656572
+#define	LINUX_DEBUGFS_MAGIC	0x64626720
 
 static long
 bsd_to_linux_ftype(const char *fstypename)
@@ -330,6 +331,7 @@ bsd_to_linux_ftype(const char *fstypename)
 		{"devfs",    LINUX_DEVFS_SUPER_MAGIC},
 		{"tmpfs",    LINUX_SHMFS_MAGIC},
 		{"linsysfs", LINUX_SYSFS_MAGIC},
+		{"lindebugfs", LINUX_DEBUGFS_MAGIC},
 		{NULL,       0L}};
 
 	for (i = 0; b2l_tbl[i].bsd_name != NULL; i++)
@@ -659,23 +661,35 @@ linux_syncfs(struct thread *td, struct linux_syncfs_args *args)
 		 */
 		return (error);
 
-	mp = vp->v_mount;
-	mtx_lock(&mountlist_mtx);
-	error = vfs_busy(mp, MBF_MNTLSTLOCK);
-	if (error != 0) {
-		/* See comment above. */
-		mtx_unlock(&mountlist_mtx);
+	/* A stacked mount may delegate writeback to another filesystem. */
+	mp = NULL;
+	error = VOP_GETWRITEMOUNT(vp, &mp);
+	if (error != 0)
+		goto out;
+	if (mp == NULL) {
+		error = ENOENT;
 		goto out;
 	}
-	if ((mp->mnt_flag & MNT_RDONLY) == 0 &&
-	    vn_start_write(NULL, &mp, V_NOWAIT) == 0) {
-		save = curthread_pflags_set(TDP_SYNCIO);
-		vfs_periodic(mp, MNT_NOWAIT);
-		VFS_SYNC(mp, MNT_NOWAIT);
-		curthread_pflags_restore(save);
-		vn_finished_write(mp);
-	}
+
+	error = vfs_busy(mp, MBF_NOWAIT);
+	if (error != 0)
+		goto rel;
+	if ((mp->mnt_flag & MNT_RDONLY) != 0)
+		goto unbusy;
+	error = vn_start_write(NULL, &mp, V_NOWAIT);
+	if (error != 0)
+		goto unbusy;
+
+	save = curthread_pflags_set(TDP_SYNCIO);
+	vfs_periodic(mp, MNT_WAIT);
+	error = VFS_SYNC(mp, MNT_WAIT);
+	curthread_pflags_restore(save);
+	vn_finished_write(mp);
+
+ unbusy:
 	vfs_unbusy(mp);
+ rel:
+	vfs_rel(mp);
 
  out:
 	vrele(vp);

@@ -555,6 +555,7 @@ g_verity_destroy(struct g_verity_softc *sc, boolean_t force)
 {
 	struct g_geom *gp;
 	struct g_provider *pp;
+	bool opened;
 
 	g_topology_assert();
 	if (sc == NULL)
@@ -562,7 +563,8 @@ g_verity_destroy(struct g_verity_softc *sc, boolean_t force)
 
 	gp = sc->sc_geom;
 	pp = sc->sc_provider;
-	if (pp != NULL && (pp->acr != 0 || pp->acw != 0 || pp->ace != 0)) {
+	opened = pp != NULL && (pp->acr != 0 || pp->acw != 0 || pp->ace != 0);
+	if (opened) {
 		if (!force)
 			return (EBUSY);
 		G_VERITY_DEBUG(0, "device %s is still open, destroying anyway",
@@ -570,7 +572,10 @@ g_verity_destroy(struct g_verity_softc *sc, boolean_t force)
 	}
 
 	gp->softc = NULL;
-	g_wither_geom(gp, ENXIO);
+	if (opened)
+		g_wither_geom(gp, ENXIO);
+	else
+		g_wither_geom_close(gp, ENXIO);
 	g_verity_softc_free(sc);
 	return (0);
 }

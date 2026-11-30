@@ -106,7 +106,7 @@ static void	ip_mloopback(struct ifnet *, const struct mbuf *, int);
 extern int in_mcast_loop;
 
 static inline int
-ip_output_pfil(struct mbuf **mp, struct ifnet *ifp, int flags,
+ip_output_pfil(pfil_head_t head, struct mbuf **mp, struct ifnet *ifp, int flags,
     struct inpcb *inp, struct sockaddr_in *dst, int *fibnum, int *error)
 {
 	struct m_tag *fwd_tag = NULL;
@@ -121,9 +121,9 @@ ip_output_pfil(struct mbuf **mp, struct ifnet *ifp, int flags,
 	/* Run through list of hooks for output packets. */
 	odst.s_addr = ip->ip_dst.s_addr;
 	if (flags & IP_FORWARDING)
-		ret = pfil_mbuf_fwd(V_inet_pfil_head, mp, ifp, inp);
+		ret = pfil_mbuf_fwd(head, mp, ifp, inp);
 	else
-		ret = pfil_mbuf_out(V_inet_pfil_head, mp, ifp, inp);
+		ret = pfil_mbuf_out(head, mp, ifp, inp);
 
 	switch (ret) {
 	case PFIL_DROPPED:
@@ -326,11 +326,14 @@ ip_output(struct mbuf *m, struct mbuf *opt, struct route *ro, int flags,
 	int mtu = 0;
 	int error = 0;
 	int vlan_pcp = -1;
+	int pfil_result;
 	struct sockaddr_in *dst;
 	const struct sockaddr *gw;
 	struct in_ifaddr *ia = NULL;
 	struct in_addr src;
 	bool isbroadcast;
+	bool host_filtered = false;
+	bool host_hook;
 	uint16_t ip_len, ip_off;
 	struct route iproute;
 	uint32_t fibnum;
@@ -703,10 +706,20 @@ sendit:
 	}
 #endif /* IPSEC */
 
-	/* Jump over all PFIL processing if hooks are not active. */
-	if (PFIL_HOOKED_OUT(V_inet_pfil_head)) {
-		switch (ip_output_pfil(&m, ifp, flags, inp, dst, &fibnum,
-		    &error)) {
+	/* Filter host traffic before interface rules can translate its tuple. */
+	host_hook = !host_filtered && (flags & IP_FORWARDING) == 0 &&
+	    PFIL_HOOKED_OUT(V_inet_host_out_pfil_head);
+	if (host_hook || PFIL_HOOKED_OUT(V_inet_pfil_head)) {
+		pfil_result = 0;
+		if (host_hook) {
+			host_filtered = true;
+			pfil_result = ip_output_pfil(V_inet_host_out_pfil_head,
+			    &m, ifp, flags, inp, dst, &fibnum, &error);
+		}
+		if (pfil_result == 0 && PFIL_HOOKED_OUT(V_inet_pfil_head))
+			pfil_result = ip_output_pfil(V_inet_pfil_head, &m, ifp,
+			    flags, inp, dst, &fibnum, &error);
+		switch (pfil_result) {
 		case 1: /* Finished */
 			goto done;
 

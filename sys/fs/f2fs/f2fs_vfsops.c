@@ -139,8 +139,11 @@ f2fs_plug_done(struct bio *bio)
 {
 	struct f2fs_plug *pl = bio->bio_caller2;
 	struct f2fs_mount *fm = pl->pl_fm;
+	struct g_io_group *group;
 
 	mtx_lock(&fm->fm_cmtx);
+	group = pl->pl_tag.group;
+	pl->pl_tag.group = NULL;
 	if (bio->bio_error != 0 && fm->fm_cerror == 0)
 		fm->fm_cerror = bio->bio_error;
 	pl->pl_count = 0;
@@ -149,6 +152,7 @@ f2fs_plug_done(struct bio *bio)
 	if (--fm->fm_dio == 0)
 		wakeup(&fm->fm_cwrites);
 	mtx_unlock(&fm->fm_cmtx);
+	g_io_group_release(group);
 	g_destroy_bio(bio);
 }
 
@@ -173,18 +177,28 @@ f2fs_plug_submit(struct f2fs_mount *fm)
 	bio->bio_data = pl->pl_data;
 	bio->bio_done = f2fs_plug_done;
 	bio->bio_caller2 = pl;
-	g_io_request(bio, fm->fm_cp);
+	g_io_request_tagged(bio, fm->fm_cp,
+	    pl->pl_tag.weight == 0 && pl->pl_tag.priority == 0 ?
+	    NULL : &pl->pl_tag);
 }
 
 void
-f2fs_plug_add(struct f2fs_mount *fm, uint32_t blk, const void *src)
+f2fs_plug_add(struct f2fs_mount *fm, uint32_t blk, const void *src,
+    const struct g_io_tag *tag)
 {
 	struct f2fs_plug *pl = fm->fm_plug;
+	const struct g_io_tag untagged = {0};
 	uint64_t off = (uint64_t)blk << 12;
 	int i;
 
+	if (tag == NULL || (tag->weight == 0 && tag->priority == 0))
+		tag = &untagged;
 	if (pl != NULL && (pl->pl_count >= F2FS_PLUG_BLOCKS ||
-	    pl->pl_start + (uint64_t)pl->pl_count * F2FS_IOSIZE != off)) {
+	    pl->pl_start + (uint64_t)pl->pl_count * F2FS_IOSIZE != off ||
+	    pl->pl_tag.group != tag->group ||
+	    pl->pl_tag.weight != tag->weight ||
+	    pl->pl_tag.priority != tag->priority ||
+	    pl->pl_tag.ioclass != tag->ioclass)) {
 		f2fs_plug_submit(fm);
 		pl = NULL;
 	}
@@ -196,6 +210,8 @@ f2fs_plug_add(struct f2fs_mount *fm, uint32_t blk, const void *src)
 				pl = &fm->fm_plugs[i];
 				pl->pl_start = off;
 				pl->pl_count = 0;
+				pl->pl_tag = *tag;
+				pl->pl_tag.group = g_io_group_hold(tag->group);
 				fm->fm_plug = pl;
 				break;
 			}
@@ -290,7 +306,7 @@ f2fs_devnwrite(void *ctx, uint64_t off, uint32_t len, const void *src)
 
 	KASSERT(len == F2FS_IOSIZE && (off & (F2FS_IOSIZE - 1)) == 0,
 	    ("f2fs: unaligned node write"));
-	f2fs_plug_add(fm, (uint32_t)(off >> 12), src);
+	f2fs_plug_add(fm, (uint32_t)(off >> 12), src, NULL);
 	bp = getblk(fm->fm_devvp, F2FS_DEVBLK(off), F2FS_IOSIZE, 0, 0, 0);
 	memcpy(bp->b_data, src, len);
 	vfs_bio_set_valid(bp, 0, F2FS_IOSIZE);

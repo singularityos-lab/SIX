@@ -3,16 +3,26 @@
 #ifndef _LINUXKPI_LINUX_RATELIMIT_H
 #define _LINUXKPI_LINUX_RATELIMIT_H
 
-struct ratelimit_state {
-};
+#include <machine/atomic.h>
 
-#define DEFINE_RATELIMIT_STATE(name, interval, burst) \
-	int name __used = 1;
+#include <linux/ratelimit_types.h>
 
-#define __ratelimit(x)	(1)
+static inline void
+ratelimit_state_init(struct ratelimit_state *state, int interval, int burst)
+{
+	*state = (struct ratelimit_state){
+		.interval = interval,
+		.burst = burst,
+	};
+}
 
-#define ratelimit_state_init(x, y, z)
-#define ratelimit_set_flags(x, y)
+static inline void
+ratelimit_set_flags(struct ratelimit_state *state, unsigned int flags)
+{
+	atomic_store_rel_int(&state->flags, flags);
+}
+
+void ratelimit_state_exit(struct ratelimit_state *);
 
 #define	WARN_RATELIMIT(condition, ...) ({		\
 	bool __ret_warn_on = (condition);		\

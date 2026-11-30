@@ -267,8 +267,6 @@ g_disk_done(struct bio *bp)
 	if (bp2->bio_children == bp2->bio_inbed) {
 		mtx_unlock(&sc->done_mtx);
 		bp2->bio_resid = bp2->bio_bcount - bp2->bio_completed;
-		if (sc->sched != NULL && bp2->bio_sched_t0 != 0)
-			g_disk_sched_done(sc->sched, bp2);
 		g_io_deliver(bp2, bp2->bio_error);
 	} else
 		mtx_unlock(&sc->done_mtx);
@@ -592,6 +590,17 @@ g_disk_start(struct bio *bp)
 	if (error != EJUSTRETURN)
 		g_io_deliver(bp, error);
 	return;
+}
+
+void
+g_disk_sched_bio_done(struct bio *bp, int error)
+{
+	struct g_disk_softc *sc;
+
+	KASSERT(bp->bio_to->geom->start == g_disk_start,
+	    ("scheduled BIO completed by non-disk provider"));
+	sc = bp->bio_to->private;
+	g_disk_sched_done(sc->sched, bp, error);
 }
 
 static void

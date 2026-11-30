@@ -470,6 +470,19 @@ dmar_map_buf_locked(struct dmar_domain *domain, iommu_gaddr_t base,
 	return (0);
 }
 
+static void
+dmar_invalidate_range(struct iommu_domain *iodom, iommu_gaddr_t base,
+    iommu_gaddr_t size, bool cansleep)
+{
+	struct dmar_domain *domain;
+
+	domain = IODOM2DOM(iodom);
+	if (domain->dmar->qi_enabled)
+		iommu_qi_invalidate_sync(iodom, base, size, cansleep);
+	else
+		dmar_flush_iotlb_sync(domain, base, size);
+}
+
 static int
 dmar_map_buf(struct iommu_domain *iodom, struct iommu_map_entry *entry,
     vm_page_t *ma, uint64_t eflags, int flags)
@@ -532,9 +545,10 @@ dmar_map_buf(struct iommu_domain *iodom, struct iommu_map_entry *entry,
 	if (error != 0)
 		return (error);
 
-	if ((unit->hw_cap & DMAR_CAP_CM) != 0)
-		dmar_flush_iotlb_sync(domain, base, size);
-	else if ((unit->hw_cap & DMAR_CAP_RWBF) != 0) {
+	if ((unit->hw_cap & DMAR_CAP_CM) != 0) {
+		dmar_invalidate_range(iodom, base, size,
+		    (flags & IOMMU_PGF_WAITOK) != 0);
+	} else if ((unit->hw_cap & DMAR_CAP_RWBF) != 0) {
 		/* See 11.1 Write Buffer Flushing. */
 		DMAR_LOCK(unit);
 		dmar_flush_write_bufs(unit);
@@ -805,4 +819,5 @@ dmar_flush_iotlb_sync(struct dmar_domain *domain, iommu_gaddr_t base,
 const struct iommu_domain_map_ops dmar_domain_map_ops = {
 	.map = dmar_map_buf,
 	.unmap = dmar_unmap_buf,
+	.invalidate = dmar_invalidate_range,
 };

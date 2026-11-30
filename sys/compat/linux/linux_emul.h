@@ -44,6 +44,7 @@ struct linux_emuldata {
 	int	em_tid;			/* thread id */
 
 	struct	linux_robust_list_head	*robust_futexes;
+	u_int	em_ioprio;
 };
 
 struct linux_emuldata	*em_find(struct thread *);
@@ -61,6 +62,11 @@ int	linux_common_execve(struct thread *, struct image_args *);
 #define	LINUX_XUNSUP_EPOLL	0x00000002	/* unsupported epoll events */
 #define	LINUX_XUNSUP_FUTEXPIOP	0x00000004	/* uses unsupported pi futex */
 
+struct linux_cgroup_cpu {
+	uint64_t	user_usec;
+	uint64_t	system_usec;
+};
+
 struct linux_pemuldata {
 	uint32_t	flags;		/* process emuldata flags */
 	struct sx	pem_sx;		/* lock for this struct */
@@ -74,6 +80,9 @@ struct linux_pemuldata {
 	void	*pem_pidroot;		/* root of the PID namespace, compared only */
 	struct linux_landlock *pem_landlock; /* filesystem restrictions */
 	struct lcg	*pem_cgroup;	/* cgroup, NULL for the root */
+	struct linux_cgroup_cpu pem_cgroup_cpu;
+	struct linux_cgroup_cpu pem_cgroup_cpu_base;
+	u_int	pem_cgroup_runnable;
 };
 
 #define	LINUX_PEM_XLOCK(p)	sx_xlock(&(p)->pem_sx)
@@ -87,7 +96,8 @@ int	linux_landlock_check(struct thread *);
 void	linux_seccomp_inherit(struct linux_pemuldata *, struct linux_pemuldata *);
 void	linux_seccomp_release(struct linux_pemuldata *);
 void	linux_cgroup_inherit(struct linux_pemuldata *, struct linux_pemuldata *);
-void	linux_cgroup_release(struct linux_pemuldata *);
+void	linux_cgroup_publish(struct proc *, struct linux_pemuldata *);
+void	linux_cgroup_release(struct proc *, struct linux_pemuldata *);
 struct lcg;
 int	linux_cgroup_fd_hold(struct thread *, int, struct lcg **);
 void	linux_cgroup_fd_drop(struct lcg *);

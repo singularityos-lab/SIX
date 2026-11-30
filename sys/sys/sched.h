@@ -95,6 +95,10 @@ void	sched_fork(struct thread *td, struct thread *childtd);
 void	sched_fork_exit(struct thread *td);
 void	sched_class(struct thread *td, int class);
 void	sched_nice(struct proc *p, int nice);
+bool	sched_ule_is_batch(struct thread *td);
+int	sched_ule_set_batch(struct thread *td, bool batch);
+int	sched_ule_get_thread_nice(struct thread *td);
+void	sched_ule_set_thread_nice(struct thread *td, int nice);
 
 /*
  * Threads are switched in and out, block on resources, have temporary

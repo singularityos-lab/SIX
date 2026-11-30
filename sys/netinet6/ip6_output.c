@@ -424,6 +424,8 @@ ip6_output(struct mbuf *m0, struct ip6_pktopts *opt,
 	struct in6_addr src0, dst0;
 	u_int32_t zone;
 	bool hdrsplit;
+	bool host_filtered = false;
+	pfil_head_t output_head;
 	int sw_csum, tso;
 	int needfiblookup;
 	uint32_t fibnum;
@@ -1010,13 +1012,20 @@ nonh6lookup:
 		m->m_pkthdr.rcvif = NULL;
 	}
 
-	/* Jump over all PFIL processing if hooks are not active. */
-	if (!PFIL_HOOKED_OUT(V_inet6_pfil_head))
+	/* Filter host traffic before interface rules can translate its tuple. */
+	output_head = V_inet6_pfil_head;
+	if (!host_filtered && (flags & IPV6_FORWARDING) == 0 &&
+	    PFIL_HOOKED_OUT(V_inet6_host_out_pfil_head)) {
+		host_filtered = true;
+		output_head = V_inet6_host_out_pfil_head;
+	}
+filter_output:
+	if (!PFIL_HOOKED_OUT(output_head))
 		goto passout;
 
 	odst = ip6->ip6_dst;
 	/* Run through list of hooks for output packets. */
-	switch (pfil_mbuf_out(V_inet6_pfil_head, &m, ifp, inp)) {
+	switch (pfil_mbuf_out(output_head, &m, ifp, inp)) {
 	case PFIL_PASS:
 		ip6 = mtod(m, struct ip6_hdr *);
 		break;
@@ -1092,6 +1101,10 @@ nonh6lookup:
 		m->m_flags &= ~M_IP6_NEXTHOP;
 		m_tag_delete(m, fwd_tag);
 		goto again;
+	}
+	if (output_head != V_inet6_pfil_head) {
+		output_head = V_inet6_pfil_head;
+		goto filter_output;
 	}
 
 passout:

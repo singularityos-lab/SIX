@@ -556,15 +556,25 @@ iicbb_read(device_t dev, char *buf, int len, int *read, int last, int delay)
 static int
 iicbb_transfer(device_t dev, struct iic_msg *msgs, uint32_t nmsgs)
 {
+	struct iicbb_softc *sc;
+	device_t parent;
+	u_int delay, saved_delay;
 	int error;
 
-	error = IICBB_PRE_XFER(device_get_parent(dev));
+	sc = device_get_softc(dev);
+	parent = device_get_parent(dev);
+	error = IICBB_PRE_XFER(parent);
 	if (error)
 		return (error);
 
+	saved_delay = sc->udelay;
+	delay = IICBB_GET_UDELAY(parent);
+	if (delay != 0)
+		sc->udelay = delay;
 	error = iicbus_transfer_gen(dev, msgs, nmsgs);
+	sc->udelay = saved_delay;
 
-	IICBB_POST_XFER(device_get_parent(dev));
+	IICBB_POST_XFER(parent);
 	return (error);
 }
 

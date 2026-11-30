@@ -71,6 +71,7 @@
 #ifdef _KERNEL
 
 #define        PF_PFIL_NOREFRAGMENT    0x80000000
+#define        PF_PFIL_HOST            0x40000000
 
 #if defined(__arm__)
 #define PF_WANT_32_TO_64_COUNTER
@@ -993,13 +994,19 @@ struct pf_udp_mapping {
 	u_int refs;
 };
 
+enum pf_state_scope {
+	PF_STATE_SCOPE_INTERFACE,
+	PF_STATE_SCOPE_HOST,
+};
+
 /* Keep synced with struct pf_state_key. */
 struct pf_state_key_cmp {
 	struct pf_addr	 addr[2];
 	u_int16_t	 port[2];
 	sa_family_t	 af;
 	u_int8_t	 proto;
-	u_int8_t	 pad[2];
+	u_int8_t	 scope;
+	u_int8_t	 pad;
 };
 
 struct pf_state_key {
@@ -1007,7 +1014,8 @@ struct pf_state_key {
 	u_int16_t	 port[2];
 	sa_family_t	 af;
 	u_int8_t	 proto;
-	u_int8_t	 pad[2];
+	u_int8_t	 scope;
+	u_int8_t	 pad;
 
 	LIST_ENTRY(pf_state_key) entry;
 	TAILQ_HEAD(, pf_kstate)	 states[2];
@@ -1714,6 +1722,7 @@ struct pf_pdesc {
 	u_int8_t	 dir;		/* direction */
 	u_int8_t	 sidx;		/* key index for source */
 	u_int8_t	 didx;		/* key index for destination */
+	u_int8_t	 state_scope;
 #define PFDESC_SCTP_INIT	0x0001
 #define PFDESC_SCTP_INIT_ACK	0x0002
 #define PFDESC_SCTP_COOKIE	0x0004

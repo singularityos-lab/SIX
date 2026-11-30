@@ -48,6 +48,16 @@
 MALLOC_DECLARE(M_KMALLOC);
 
 #define	kvzalloc(size, flags)		kvmalloc(size, (flags) | __GFP_ZERO)
+#define	kvmalloc_obj(_p, ...)						\
+    kvmalloc(sizeof(typeof(_p)), default_gfp(__VA_ARGS__))
+#define	kvzalloc_obj(_p, ...)						\
+    kvzalloc(sizeof(typeof(_p)), default_gfp(__VA_ARGS__))
+#define	kvzalloc_objs(_p, _n, ...)					\
+({									\
+	size_t __size;							\
+	check_mul_overflow((size_t)(_n), sizeof(typeof(_p)), &__size) ?	\
+	    NULL : kvzalloc(__size, default_gfp(__VA_ARGS__));		\
+})
 #define	kvcalloc(n, size, flags)	kvmalloc_array(n, size, (flags) | __GFP_ZERO)
 #define	kzalloc(size, flags)		kmalloc(size, (flags) | __GFP_ZERO)
 #define	kzalloc_node(size, flags, node)	kmalloc_node(size, (flags) | __GFP_ZERO, node)

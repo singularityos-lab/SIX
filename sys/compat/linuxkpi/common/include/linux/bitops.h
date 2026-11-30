@@ -37,11 +37,6 @@
 
 #include <linux/bits.h>
 
-#define	BIT(nr)			(1UL << (nr))
-#define	BIT_ULL(nr)		(1ULL << (nr))
-#define	BITS_PER_LONG		(__SIZEOF_LONG__ * __CHAR_BIT__)
-#define	BITS_PER_LONG_LONG	(__SIZEOF_LONG_LONG__ * __CHAR_BIT__)
-
 #define	BITMAP_FIRST_WORD_MASK(start)	(~0UL << ((start) % BITS_PER_LONG))
 #define	BITMAP_LAST_WORD_MASK(n)	(~0UL >> (BITS_PER_LONG - (n)))
 #define	BITS_TO_LONGS(n)	howmany((n), BITS_PER_LONG)

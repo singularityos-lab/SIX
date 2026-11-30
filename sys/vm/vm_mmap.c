@@ -588,6 +588,7 @@ sys_munmap(struct thread *td, struct munmap_args *uap)
 int
 kern_munmap(struct thread *td, uintptr_t addr0, size_t size)
 {
+	struct vm_map_invalidation invalidation;
 #ifdef HWPMC_HOOKS
 	struct pmckern_map_out pkm;
 	vm_map_entry_t entry;
@@ -611,6 +612,12 @@ kern_munmap(struct thread *td, uintptr_t addr0, size_t size)
 	if (!vm_map_range_valid(map, addr, end))
 		return (EINVAL);
 
+	vm_map_invalidation_start(map, addr, end, VM_MAP_INVALIDATE_UNMAP,
+	    &invalidation);
+	if (invalidation.error != 0) {
+		vm_map_invalidation_finish(&invalidation);
+		return (EAGAIN);
+	}
 	vm_map_lock(map);
 #ifdef HWPMC_HOOKS
 	pmc_handled = false;
@@ -658,6 +665,7 @@ kern_munmap(struct thread *td, uintptr_t addr0, size_t size)
 #endif
 		vm_map_unlock(map);
 
+	vm_map_invalidation_finish(&invalidation);
 	return (vm_mmap_to_errno(rv));
 }
 
@@ -1682,6 +1690,7 @@ vm_mmap_object_impl(vm_map_t map, vm_offset_t *addr, vm_size_t size,
     boolean_t writecounted, struct thread *td,
     struct six_resource_grant *resource_grant)
 {
+	struct vm_map_invalidation invalidation;
 	vm_offset_t default_addr, end, max_addr, start;
 	int docow, error, findspace, rv;
 	bool curmap, fitit;
@@ -1750,6 +1759,17 @@ vm_mmap_object_impl(vm_map_t map, vm_offset_t *addr, vm_size_t size,
 	if ((flags & MAP_GUARD) != 0)
 		docow |= MAP_CREATE_GUARD;
 
+	invalidation = (struct vm_map_invalidation){};
+	if (!fitit && (docow & MAP_CHECK_EXCL) == 0) {
+		start = MAX(*addr, vm_map_min(map));
+		end = MIN(*addr + size, vm_map_max(map));
+		vm_map_invalidation_start(map, start, end,
+		    VM_MAP_INVALIDATE_CLEAR, &invalidation);
+		if (invalidation.error != 0) {
+			vm_map_invalidation_finish(&invalidation);
+			return (EAGAIN);
+		}
+	}
 	vm_map_lock(map);
 	vm_map_wait_busy(map);
 	if (curmap) {
@@ -1844,6 +1864,7 @@ out:
 	if (curmap)
 		kern_mmap_racct_reset(td, map);
 	vm_map_unlock(map);
+	vm_map_invalidation_finish(&invalidation);
 	return (error);
 }
 

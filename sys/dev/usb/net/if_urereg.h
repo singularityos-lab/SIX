@@ -178,6 +178,7 @@
 #define	URE_OCP_EEE_ABLE	0xa5c4
 #define	URE_OCP_EEE_ADV		0xa5d0
 #define	URE_OCP_EEE_LPABLE	0xa5d2
+#define	URE_OCP_10GBT_CTRL	0xa5d4
 #define	URE_OCP_PHY_STATE	0xa708
 #define	URE_OCP_PHY_PATCH_STAT	0xb800
 #define	URE_OCP_PHY_PATCH_CMD	0xb820
@@ -611,6 +612,7 @@ struct ure_softc {
 #define	URE_CHIP_VER_7030	0x0200
 #define	URE_CHIP_VER_7400	0x0400
 #define	URE_CHIP_VER_7410	0x0800
+#define	URE_CHIP_VER_7420	0x1000
 };
 
 #define	URE_LOCK(_sc)		mtx_lock(&(_sc)->sc_mtx)

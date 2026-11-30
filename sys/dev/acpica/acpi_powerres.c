@@ -288,6 +288,21 @@ acpi_pwr_deregister_consumer(ACPI_HANDLE consumer)
 }
 #endif /* notyet */
 
+int
+acpi_pwr_consumer_state(ACPI_HANDLE consumer)
+{
+    struct acpi_powerconsumer *pc;
+    int state;
+
+    if (consumer == NULL)
+	return (ACPI_STATE_UNKNOWN);
+    ACPI_SERIAL_BEGIN(powerres);
+    pc = acpi_pwr_find_consumer(consumer);
+    state = pc == NULL ? ACPI_STATE_UNKNOWN : pc->ac_state;
+    ACPI_SERIAL_END(powerres);
+    return (state);
+}
+
 /*
  * Set a power consumer to a particular power state.
  */

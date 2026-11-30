@@ -36,9 +36,11 @@
 #define	___PASTE(a,b) a##b
 #define	__PASTE(a,b) ___PASTE(a,b)
 
-#define	__diag_push()
-#define	__diag_pop()
-#define	__diag_ignore_all(...)
+#define	__lkpi_diag_pragma(_op)	_Pragma(#_op)
+#define	__diag_push()		__lkpi_diag_pragma(GCC diagnostic push)
+#define	__diag_pop()		__lkpi_diag_pragma(GCC diagnostic pop)
+#define	__diag_ignore_all(_warning, _reason)				\
+	__lkpi_diag_pragma(GCC diagnostic ignored _warning)
 
 #define	__same_type(a, b)	__builtin_types_compatible_p(typeof(a), typeof(b))
 

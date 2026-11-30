@@ -390,7 +390,7 @@ static void		 pf_print_state_parts(struct pf_kstate *,
 static int		 pf_patch_8(struct pf_pdesc *, u_int8_t *, u_int8_t,
 			    bool);
 static int		 pf_find_state(struct pf_pdesc *,
-			    const struct pf_state_key_cmp *, struct pf_kstate **);
+			    struct pf_state_key_cmp *, struct pf_kstate **);
 static bool		 pf_src_connlimit(struct pf_kstate *);
 static int		 pf_match_rcvif(struct mbuf *, struct pf_krule *);
 static void		 pf_counters_inc(int, struct pf_pdesc *,
@@ -714,6 +714,12 @@ pf_packet_rework_nat(struct pf_pdesc *pd, int off, struct pf_state_key *nk)
 		break;
 	}
 }
+
+CTASSERT(sizeof(struct pf_state_key_cmp) ==
+    offsetof(struct pf_state_key, entry));
+CTASSERT(offsetof(struct pf_state_key_cmp, scope) ==
+    offsetof(struct pf_state_key, scope));
+CTASSERT(sizeof(struct pf_state_key_cmp) % sizeof(uint32_t) == 0);
 
 static __inline uint32_t
 pf_hashkey(const struct pf_state_key *sk)
@@ -1741,6 +1747,7 @@ pf_state_key_setup(struct pf_pdesc *pd, u_int16_t sport, u_int16_t dport,
 	(*sk)->port[pd->didx] = dport;
 	(*sk)->proto = pd->proto;
 	(*sk)->af = pd->af;
+	(*sk)->scope = pd->state_scope;
 
 	*nk = pf_state_key_clone(*sk);
 	if (*nk == NULL) {
@@ -1821,9 +1828,12 @@ pf_state_insert(struct pfi_kkif *kif, struct pfi_kkif *orig_kif,
 	KASSERT(TAILQ_EMPTY(&skw->states[0]) && TAILQ_EMPTY(&skw->states[1]),
 	    ("%s: skw not pristine", __func__));
 	KASSERT(s->refs == 0, ("%s: state not pristine", __func__));
+	KASSERT(skw->scope == sks->scope, ("%s: state scopes differ", __func__));
 
 	s->kif = kif;
 	s->orig_kif = orig_kif;
+	if (skw->scope != PF_STATE_SCOPE_INTERFACE)
+		s->state_flags |= PFSTATE_NOSYNC;
 
 	if (s->id == 0 && s->creatorid == 0) {
 		s->id = alloc_unr64(&V_pf_stateid);
@@ -1895,7 +1905,7 @@ pf_find_state_byid(uint64_t id, uint32_t creatorid)
  * Returns with ID hash slot locked on success.
  */
 static int
-pf_find_state(struct pf_pdesc *pd, const struct pf_state_key_cmp *key,
+pf_find_state(struct pf_pdesc *pd, struct pf_state_key_cmp *key,
     struct pf_kstate **state)
 {
 	struct pf_keyhash	*kh;
@@ -1907,6 +1917,7 @@ pf_find_state(struct pf_pdesc *pd, const struct pf_state_key_cmp *key,
 
 	pf_counter_u64_add(&V_pf_status.fcounters[FCNT_STATE_SEARCH], 1);
 
+	key->scope = pd->state_scope;
 	kh = &V_pf_keyhash[pf_hashkey((const struct pf_state_key *)key)];
 
 	PF_HASHROW_LOCK(kh);
@@ -1983,7 +1994,7 @@ out:
 			return (PF_DROP);
 		}
 	}
-	if (PACKET_LOOPED(pd)) {
+	if (pd->state_scope == PF_STATE_SCOPE_INTERFACE && PACKET_LOOPED(pd)) {
 		PF_STATE_UNLOCK(s);
 		return (PF_PASS);
 	}
@@ -5595,6 +5606,9 @@ pf_rule_apply_nat(struct pf_test_ctx *ctx, struct pf_krule *r)
 	u_short		 transerror;
 	u_int8_t	 nat_action;
 
+	if (pd->state_scope == PF_STATE_SCOPE_HOST)
+		return (PFRES_MAX);
+
 	if (r->rule_flag & PFRULE_AFTO) {
 		/* Don't translate if there was an old style NAT rule */
 		if (ctx->nr != NULL)
@@ -5839,6 +5853,18 @@ pf_match_rule(struct pf_test_ctx *ctx, struct pf_kruleset *ruleset)
 	return (ctx->test_status);
 }
 
+static struct pf_kruleset *
+pf_host_ruleset(void)
+{
+	struct pf_kruleset *rs;
+
+	PF_RULES_RASSERT();
+	rs = pf_find_kruleset("sinty/firewall");
+	if (rs == NULL || TAILQ_EMPTY(rs->rules[PF_RULESET_FILTER].active.ptr))
+		return (NULL);
+	return (rs);
+}
+
 static int
 pf_test_rule(struct pf_krule **rm, struct pf_kstate **sm,
     struct pf_pdesc *pd, struct pf_krule **am,
@@ -5934,7 +5960,8 @@ pf_test_rule(struct pf_krule **rm, struct pf_kstate **sm,
 	pd->odport = pd->ndport;
 
 	/* check packet for BINAT/NAT/RDR */
-	transerror = pf_get_translation(&ctx);
+	transerror = pd->state_scope == PF_STATE_SCOPE_HOST ? PFRES_MAX :
+	    pf_get_translation(&ctx);
 	switch (transerror) {
 	default:
 		/* A translation error occurred. */
@@ -5960,7 +5987,10 @@ pf_test_rule(struct pf_krule **rm, struct pf_kstate **sm,
 		r = ctx.nr;
 		ruleset = *ctx.rsm;
 	} else {
-		ruleset = &pf_main_ruleset;
+		ruleset = pd->state_scope == PF_STATE_SCOPE_HOST ?
+		    pf_host_ruleset() : &pf_main_ruleset;
+		if (ruleset == NULL)
+			return (PF_PASS);
 		rv = pf_match_rule(&ctx, ruleset);
 		if (rv == PF_TEST_FAIL) {
 			/*
@@ -8078,6 +8108,7 @@ pf_test_state_icmp(struct pf_kstate **state, struct pf_pdesc *pd,
 
 		pd2.af = pd->af;
 		pd2.dir = pd->dir;
+		pd2.state_scope = pd->state_scope;
 		/* Payload packet is from the opposite direction. */
 		pd2.sidx = (pd->dir == PF_IN) ? 1 : 0;
 		pd2.didx = (pd->dir == PF_IN) ? 0 : 1;
@@ -10895,6 +10926,7 @@ pf_test(sa_family_t af, int dir, int pflags, struct ifnet *ifp, struct mbuf **m0
 	struct pf_pdesc		 pd;
 	int			 use_2nd_queue = 0;
 	uint16_t		 tag;
+	bool			 host;
 
 	PF_RULES_RLOCK_TRACKER;
 	KASSERT(dir == PF_IN || dir == PF_OUT, ("%s: bad direction %d\n", __func__, dir));
@@ -10903,6 +10935,7 @@ pf_test(sa_family_t af, int dir, int pflags, struct ifnet *ifp, struct mbuf **m0
 
 	if (!V_pf_status.running)
 		return (PF_PASS);
+	host = (pflags & PF_PFIL_HOST) != 0;
 
 	kif = (struct pfi_kkif *)ifp->if_pf_kif;
 
@@ -10912,25 +10945,37 @@ pf_test(sa_family_t af, int dir, int pflags, struct ifnet *ifp, struct mbuf **m0
 		    __func__, ifp->if_xname);
 		return (PF_DROP);
 	}
-	if (kif->pfik_flags & PFI_IFLAG_SKIP) {
+	if (!host && (kif->pfik_flags & PFI_IFLAG_SKIP)) {
 		return (PF_PASS);
 	}
 
-	if ((*m0)->m_flags & M_SKIP_FIREWALL) {
+	if (!host && ((*m0)->m_flags & M_SKIP_FIREWALL)) {
 		return (PF_PASS);
 	}
 
+	if (host) {
+		PF_RULES_RLOCK();
+		if (pf_host_ruleset() == NULL) {
+			PF_RULES_RUNLOCK();
+			return (PF_PASS);
+		}
+	}
 	if (__predict_false(! M_WRITABLE(*m0))) {
 		*m0 = m_unshare(*m0, M_NOWAIT);
 		if (*m0 == NULL) {
+			if (host)
+				PF_RULES_RUNLOCK();
 			return (PF_DROP);
 		}
 	}
 
 	pf_init_pdesc(&pd, *m0);
+	if (host)
+		pd.state_scope = PF_STATE_SCOPE_HOST;
 	SLIST_INIT(&match_rules);
 
-	if (pd.pf_mtag != NULL && (pd.pf_mtag->flags & PF_MTAG_FLAG_ROUTE_TO)) {
+	if (!host && pd.pf_mtag != NULL &&
+	    (pd.pf_mtag->flags & PF_MTAG_FLAG_ROUTE_TO)) {
 		pd.pf_mtag->flags &= ~PF_MTAG_FLAG_ROUTE_TO;
 
 		ifp = ifnet_byindexgen(pd.pf_mtag->if_index,
@@ -10945,7 +10990,7 @@ pf_test(sa_family_t af, int dir, int pflags, struct ifnet *ifp, struct mbuf **m0
 		return (PF_PASS);
 	}
 
-	if (ip_dn_io_ptr != NULL && pd.pf_mtag != NULL &&
+	if (!host && ip_dn_io_ptr != NULL && pd.pf_mtag != NULL &&
 	    pd.pf_mtag->flags & PF_MTAG_FLAG_DUMMYNET) {
 		/* Dummynet re-injects packets after they've
 		 * completed their delay. We've already
@@ -10958,7 +11003,8 @@ pf_test(sa_family_t af, int dir, int pflags, struct ifnet *ifp, struct mbuf **m0
 		return (PF_PASS);
 	}
 
-	PF_RULES_RLOCK();
+	if (!host)
+		PF_RULES_RLOCK();
 
 	if (pf_setup_pdesc(af, dir, &pd, m0, &action, &reason,
 		kif, default_actions) != PF_PASS) {
@@ -10992,7 +11038,7 @@ pf_test(sa_family_t af, int dir, int pflags, struct ifnet *ifp, struct mbuf **m0
 	}
 #endif /* INET6 */
 
-	if (__predict_false(ip_divert_ptr != NULL) &&
+	if (!host && __predict_false(ip_divert_ptr != NULL) &&
 	    ((mtag = m_tag_locate(pd.m, MTAG_PF_DIVERT, 0, NULL)) != NULL)) {
 		struct pf_divert_mtag *dt = (struct pf_divert_mtag *)(mtag+1);
 		if ((dt->idir == PF_DIVERT_MTAG_DIR_IN && dir == PF_IN) ||
@@ -11032,7 +11078,8 @@ pf_test(sa_family_t af, int dir, int pflags, struct ifnet *ifp, struct mbuf **m0
 
 	case IPPROTO_TCP: {
 		/* Respond to SYN with a syncookie. */
-		if ((tcp_get_flags(&pd.hdr.tcp) & (TH_SYN|TH_ACK|TH_RST)) == TH_SYN &&
+		if (!host &&
+		    (tcp_get_flags(&pd.hdr.tcp) & (TH_SYN|TH_ACK|TH_RST)) == TH_SYN &&
 		    pd.dir == PF_IN && pf_synflood_check(&pd)) {
 			pf_syncookie_send(&pd);
 			action = PF_DROP;
@@ -11055,7 +11102,8 @@ pf_test(sa_family_t af, int dir, int pflags, struct ifnet *ifp, struct mbuf **m0
 		} else if (s == NULL) {
 			/* Validate remote SYN|ACK, re-create original SYN if
 			 * valid. */
-			if ((tcp_get_flags(&pd.hdr.tcp) & (TH_SYN|TH_ACK|TH_RST)) ==
+			if (!host &&
+			    (tcp_get_flags(&pd.hdr.tcp) & (TH_SYN|TH_ACK|TH_RST)) ==
 			    TH_ACK && pf_syncookie_validate(&pd) &&
 			    pd.dir == PF_IN) {
 				struct mbuf *msyn;
@@ -11287,7 +11335,7 @@ done:
 	}
 
 	/* this flag will need revising if the pkt is forwarded */
-	if (pd.pf_mtag)
+	if (!host && pd.pf_mtag)
 		pd.pf_mtag->flags &= ~PF_MTAG_FLAG_PACKET_LOOPED;
 
 	if (pd.act.log) {

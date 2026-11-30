@@ -185,6 +185,7 @@ MODULE_PNP_INFO("U32:vendor;U32:device;V32:subvendor;V32:subdevice",	\
 #define PCI_EXP_DEVSTA_TRPND	0x0020
 
 #define	IORESOURCE_MEM	(1 << SYS_RES_MEMORY)
+#define	IORESOURCE_MEM_64	0x00100000
 #define	IORESOURCE_IO	(1 << SYS_RES_IOPORT)
 #define	IORESOURCE_IRQ	(1 << SYS_RES_IRQ)
 
@@ -350,6 +351,7 @@ struct pci_dev {
 	uint8_t			msi_cap;
 	uint8_t			msix_cap;
 	bool			managed;	/* devres "pcim_*(). */
+	bool			iov_managed;
 	bool			want_iomap_res;
 	bool			msi_enabled;
 	bool			msix_enabled;
@@ -424,18 +426,19 @@ pci_resource_type(struct pci_dev *pdev, int bar)
 		return (SYS_RES_MEMORY);
 }
 
-/*
- * All drivers just seem to want to inspect the type not flags.
- */
 static inline int
 pci_resource_flags(struct pci_dev *pdev, int bar)
 {
-	int type;
+	struct pci_map *pm;
 
-	type = pci_resource_type(pdev, bar);
-	if (type < 0)
+	pm = pci_find_bar(pdev->dev.bsddev, PCIR_BAR(bar));
+	if (pm == NULL)
 		return (0);
-	return (1 << type);
+	if (PCI_BAR_IO(pm->pm_value))
+		return (IORESOURCE_IO);
+	if ((pm->pm_value & PCIM_BAR_MEM_TYPE) == PCIM_BAR_MEM_64)
+		return (IORESOURCE_MEM | IORESOURCE_MEM_64);
+	return (IORESOURCE_MEM);
 }
 
 static inline const char *
@@ -502,9 +505,13 @@ pci_set_master(struct pci_dev *pdev)
 static inline int
 pci_set_power_state(struct pci_dev *pdev, int state)
 {
+	int error;
 
-	pci_set_powerstate(pdev->dev.bsddev, state);
-	return (0);
+	error = pci_set_powerstate(pdev->dev.bsddev, state);
+	if (error == EOPNOTSUPP && state == PCI_D0 &&
+	    pci_get_powerstate(pdev->dev.bsddev) == PCI_POWERSTATE_D0)
+		return (0);
+	return (-error);
 }
 
 static inline int
@@ -660,27 +667,8 @@ pci_find_ext_capability(struct pci_dev *pdev, int capid)
 	return (reg);
 }
 
-#define	PCIM_PCAP_PME_SHIFT	11
-static __inline bool
-pci_pme_capable(struct pci_dev *pdev, uint32_t flag)
-{
-	struct pci_devinfo *dinfo;
-	pcicfgregs *cfg;
-
-	if (flag > (PCIM_PCAP_D3PME_COLD >> PCIM_PCAP_PME_SHIFT))
-		return (false);
-
-	dinfo = device_get_ivars(pdev->dev.bsddev);
-	cfg = &dinfo->cfg;
-
-	if (cfg->pp.pp_cap == 0)
-		return (false);
-
-	if ((cfg->pp.pp_cap & (1 << (PCIM_PCAP_PME_SHIFT + flag))) != 0)
-		return (true);
-
-	return (false);
-}
+bool pci_pme_capable(struct pci_dev *pdev, uint32_t state);
+bool pci_pr3_present(struct pci_dev *pdev);
 
 static inline int
 pci_disable_link_state(struct pci_dev *pdev, uint32_t flags)
@@ -741,6 +729,19 @@ pci_write_config_dword(const struct pci_dev *pdev, int where, u32 val)
 }
 
 int	linux_pci_register_driver(struct pci_driver *pdrv);
+struct pci_iov_managed_ops;
+int lkpi_pci_iov_attach(struct pci_dev *, const struct pci_iov_managed_ops *);
+void	*pci_iov_get_pf_drvdata(struct pci_dev *, struct pci_driver *);
+struct pci_dev *lkpi_pci_get_iov_vf(struct pci_dev *, unsigned int);
+u32 pci_iov_vf_bar_get_sizes(struct pci_dev *, int, int);
+int pci_iov_vf_bar_set_size(struct pci_dev *, int, int);
+
+static inline u64
+pci_rebar_size_to_bytes(int size)
+{
+	return (size >= 0 && size < 32 ?
+	    UINT64_C(1) << (size + PCI_REBAR_MIN_SHIFT) : 0);
+}
 int	linux_pci_register_drm_driver(struct pci_driver *pdrv);
 void	linux_pci_unregister_driver(struct pci_driver *pdrv);
 void	linux_pci_unregister_drm_driver(struct pci_driver *pdrv);
@@ -1121,9 +1122,32 @@ static inline int pcie_get_minimum_link(struct pci_dev *dev,
 }
 
 static inline int
+pci_sriov_get_totalvfs(struct pci_dev *dev)
+{
+	int pos;
+	u16 total;
+
+	pos = pci_find_ext_capability(dev, PCIZ_SRIOV);
+	if (pos == 0)
+		return (0);
+	pci_read_config_word(dev, pos + PCIR_SRIOV_TOTAL_VFS, &total);
+	return (total != UINT16_MAX ? total : 0);
+}
+
+static inline int
 pci_num_vf(struct pci_dev *dev)
 {
-	return (0);
+	int pos;
+	u16 control, count;
+
+	pos = pci_find_ext_capability(dev, PCIZ_SRIOV);
+	if (pos == 0)
+		return (0);
+	pci_read_config_word(dev, pos + PCIR_SRIOV_CTL, &control);
+	if (control == UINT16_MAX || (control & PCIM_SRIOV_VF_EN) == 0)
+		return (0);
+	pci_read_config_word(dev, pos + PCIR_SRIOV_NUM_VFS, &count);
+	return (count != UINT16_MAX ? count : 0);
 }
 
 static inline enum pci_bus_speed
@@ -1255,21 +1279,11 @@ pcie_aspm_enabled(struct pci_dev *pdev)
 	return (false);
 }
 
-static inline struct pci_dev *
-pcie_find_root_port(struct pci_dev *pdev)
-{
-	device_t root;
+void pci_d3cold_disable(struct pci_dev *pdev);
+void lkpi_pci_set_power_stay_d0(struct pci_dev *pdev, bool enabled);
+void pci_d3cold_enable(struct pci_dev *pdev);
 
-	if (pdev->root != NULL)
-		return (pdev->root);
-
-	root = pci_find_pcie_root_port(pdev->dev.bsddev);
-	if (root == NULL)
-		return (NULL);
-
-	pdev->root = lkpinew_pci_dev(root);
-	return (pdev->root);
-}
+struct pci_dev *pcie_find_root_port(struct pci_dev *pdev);
 
 /* This is needed when people rip out the device "HotPlug". */
 static inline void

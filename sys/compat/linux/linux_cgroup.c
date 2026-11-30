@@ -48,6 +48,7 @@
 #include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/resourcevar.h>
+#include <sys/runq.h>
 #include <sys/sbuf.h>
 #include <sys/bio.h>
 #include <sys/signalvar.h>
@@ -63,10 +64,16 @@
 
 #include <geom/geom_disk_sched.h>
 
+#include <compat/linux/linux_cgroup_sched.h>
 #include <compat/linux/linux_emul.h>
+#include <compat/linux/linux_misc.h>
 
 #define	LCG_MAXWRITE	4096
 #define	LCG_MAXDEPTH	32
+#define	LCG_WEIGHT_DEFAULT	100
+#define	LCG_WEIGHT_MAX	10000
+#define	LCG_IO_CLASS_MASK	0x0f
+#define	LCG_IO_FSYNC_HEAVY	0x10
 #define	LCG_DIRIDX	(-1)
 #define	LCG_CONTROLLERS	"cpuset cpu io memory pids"
 #define	LCG_NOPRESSURE							\
@@ -86,6 +93,8 @@ enum lcg_kind {
 	LCGK_VALUE,
 	LCGK_MEMCUR,
 	LCGK_CPUSTAT,
+	LCGK_CPUWEIGHT,
+	LCGK_IOWEIGHT,
 	LCGK_PIDSCUR,
 };
 
@@ -108,12 +117,12 @@ static const struct lcg_file {
 	{ "cgroup.max.depth", 0644, LCGK_VALUE, "max\n" },
 	{ "cgroup.max.descendants", 0644, LCGK_VALUE, "max\n" },
 	{ "cpu.stat", 0444, LCGK_CPUSTAT, NULL },
-	{ "cpu.weight", 0644, LCGK_VALUE, "100\n" },
+	{ "cpu.weight", 0644, LCGK_CPUWEIGHT, NULL },
 	{ "cpu.weight.nice", 0644, LCGK_VALUE, "0\n" },
 	{ "cpu.max", 0644, LCGK_VALUE, "max 100000\n" },
 	{ "cpu.idle", 0644, LCGK_VALUE, "0\n" },
 	{ "cpu.pressure", 0644, LCGK_VALUE, LCG_NOPRESSURE },
-	{ "io.weight", 0644, LCGK_VALUE, "default 100\n" },
+	{ "io.weight", 0644, LCGK_IOWEIGHT, NULL },
 	{ "io.bfq.weight", 0644, LCGK_VALUE, "default 100\n" },
 	{ "io.max", 0644, LCGK_VALUE, "" },
 	{ "io.latency", 0644, LCGK_VALUE, "" },
@@ -156,6 +165,20 @@ struct lcg {
 	u_int			members;
 	bool			dead;
 	bool			frozen;
+	struct linux_cgroup_cpu	cpu;
+	u_int			cpu_weight;
+	u_int			io_weight;
+	struct g_io_group	*io_group;
+	u_int			sched_depth;
+	uint64_t		sched_runtime;
+	uint64_t		sched_self;
+	uint64_t		sched_floor;
+	u_int			sched_runnable;
+	u_int			sched_self_runnable;
+	LIST_HEAD(, lcg)	sched_children;
+	LIST_ENTRY(lcg)		sched_sibling;
+	LIST_ENTRY(lcg)		sched_retired;
+	u_int			sched_pins;
 	int			ioclass;
 	uid_t			uid;
 	gid_t			gid;
@@ -173,7 +196,19 @@ struct lcg_vn {
 
 static struct sx lcg_lock;
 SX_SYSINIT(linux_cgroup, &lcg_lock, "lcglk");
+/*
+ * ULE holds a run queue lock during dispatch.  Keep membership publication
+ * and scheduler runtime under a separate spin lock, with no sx acquisition
+ * from that path.  A dispatched slice pins its group until the switch.
+ */
+static struct mtx lcg_sched_lock;
+MTX_SYSINIT(lcg_sched, &lcg_sched_lock, "cgroup dispatch", MTX_SPIN);
+static uint64_t lcg_sched_root;
+static u_int lcg_sched_root_runnable;
+int linux_cgroup_sched_enabled;
 static struct lcg *lcg_root;
+static LIST_HEAD(, lcg) lcg_retired = LIST_HEAD_INITIALIZER(lcg_retired);
+static struct linux_cgroup_cpu lcg_root_cpu;
 static uint64_t lcg_nextid = 2;
 static struct vop_vector lcg_vnodeops;
 
@@ -187,9 +222,12 @@ lcg_alloc(struct lcg *parent, const char *name, size_t namelen, uid_t uid,
 	sx_assert(&lcg_lock, SA_XLOCKED);
 	cg = malloc(sizeof(*cg), M_LINUX_CG, M_WAITOK | M_ZERO);
 	LIST_INIT(&cg->children);
+	LIST_INIT(&cg->sched_children);
 	memcpy(cg->name, name, namelen);
 	cg->id = lcg_nextid++;
 	cg->refs = 1;
+	cg->cpu_weight = LCG_WEIGHT_DEFAULT;
+	cg->io_weight = LCG_WEIGHT_DEFAULT;
 	cg->uid = uid;
 	cg->gid = gid;
 	cg->mode = mode;
@@ -199,32 +237,86 @@ lcg_alloc(struct lcg *parent, const char *name, size_t namelen, uid_t uid,
 		cg->owners[i].gid = gid;
 	}
 	cg->parent = parent;
-	if (parent != NULL)
+	if (parent != NULL) {
+		if (cg->id <= UINTPTR_MAX)
+			cg->io_group = g_io_group_alloc(parent->io_group, cg->id);
+		parent->refs++;
+		cg->sched_depth = parent->sched_depth + 1;
 		LIST_INSERT_HEAD(&parent->children, cg, sibling);
+	}
 	return (cg);
+}
+
+static bool
+lcg_sched_pinned(struct lcg *cg)
+{
+	bool pinned;
+
+	mtx_lock_spin(&lcg_sched_lock);
+	pinned = cg->sched_pins != 0;
+	mtx_unlock_spin(&lcg_sched_lock);
+	return (pinned);
+}
+
+static struct lcg *
+lcg_free(struct lcg *cg)
+{
+	struct lcg *parent;
+	u_int i;
+
+	parent = cg->parent;
+	for (i = 0; i < LCG_NFILES; i++)
+		free(cg->values[i], M_LINUX_CG);
+	free(cg->subtree, M_LINUX_CG);
+	g_io_group_release(cg->io_group);
+	free(cg, M_LINUX_CG);
+	return (parent);
+}
+
+static void
+lcg_drop(struct lcg *cg)
+{
+
+	for (; cg != NULL && --cg->refs == 0; cg = lcg_free(cg)) {
+		if (lcg_sched_pinned(cg)) {
+			LIST_INSERT_HEAD(&lcg_retired, cg, sched_retired);
+			break;
+		}
+	}
 }
 
 static void
 lcg_rele(struct lcg *cg)
 {
-	u_int i;
+	struct lcg *retired, *next;
 
 	sx_assert(&lcg_lock, SA_XLOCKED);
-	if (--cg->refs != 0)
-		return;
-	for (i = 0; i < LCG_NFILES; i++)
-		free(cg->values[i], M_LINUX_CG);
-	free(cg->subtree, M_LINUX_CG);
-	free(cg, M_LINUX_CG);
+	lcg_drop(cg);
+	/*
+	 * Scheduler unpin only updates the count.  Reap here so a switch
+	 * never frees a group or takes the sleep lock.
+	 */
+	LIST_FOREACH_SAFE(retired, &lcg_retired, sched_retired, next) {
+		if (lcg_sched_pinned(retired))
+			continue;
+		LIST_REMOVE(retired, sched_retired);
+		lcg_drop(lcg_free(retired));
+	}
 }
 
 static struct lcg *
 lcg_rootnode(void)
 {
+	struct lcg *cg;
 
 	sx_assert(&lcg_lock, SA_XLOCKED);
-	if (lcg_root == NULL)
-		lcg_root = lcg_alloc(NULL, "", 0, 0, 0, 0755);
+	if (lcg_root == NULL) {
+		cg = lcg_alloc(NULL, "", 0, 0, 0, 0755);
+		mtx_lock_spin(&lcg_sched_lock);
+		cg->sched_floor = lcg_sched_root;
+		lcg_root = cg;
+		mtx_unlock_spin(&lcg_sched_lock);
+	}
 	return (lcg_root);
 }
 
@@ -252,34 +344,200 @@ lcg_within(const struct lcg *cg, const struct lcg *top)
 	return (false);
 }
 
+static void
+lcg_cpu_sample(struct proc *p, struct linux_cgroup_cpu *cpu)
+{
+	struct timeval st, ut;
+
+	PROC_LOCK_ASSERT(p, MA_OWNED);
+	PROC_STATLOCK(p);
+	calcru(p, &ut, &st);
+	PROC_STATUNLOCK(p);
+	cpu->user_usec = MAX(cpu->user_usec,
+	    ut.tv_sec * 1000000ULL + ut.tv_usec);
+	cpu->system_usec = MAX(cpu->system_usec,
+	    st.tv_sec * 1000000ULL + st.tv_usec);
+}
+
+static void
+lcg_cpu_add(struct linux_cgroup_cpu *total, const struct linux_cgroup_cpu *cpu,
+    const struct linux_cgroup_cpu *base)
+{
+
+	total->user_usec += cpu->user_usec - base->user_usec;
+	total->system_usec += cpu->system_usec - base->system_usec;
+}
+
+/* Settle the old membership before changing or dropping it. */
+static void
+lcg_cpu_settle(struct proc *p, struct linux_pemuldata *pem)
+{
+	struct linux_cgroup_cpu *base, *cpu;
+	struct lcg *cg;
+
+	sx_assert(&lcg_lock, SA_XLOCKED);
+	base = &pem->pem_cgroup_cpu_base;
+	cpu = &pem->pem_cgroup_cpu;
+	lcg_cpu_sample(p, cpu);
+	lcg_cpu_add(&lcg_root_cpu, cpu, base);
+	for (cg = pem->pem_cgroup; cg != NULL && cg != lcg_root;
+	    cg = cg->parent)
+		lcg_cpu_add(&cg->cpu, cpu, base);
+	*base = *cpu;
+}
+
 void
 linux_cgroup_inherit(struct linux_pemuldata *parent,
     struct linux_pemuldata *child)
 {
 	struct lcg *cg;
 
-	if (parent == NULL || parent->pem_cgroup == NULL)
+	if (parent == NULL)
 		return;
 	sx_xlock(&lcg_lock);
 	cg = parent->pem_cgroup;
-	cg->refs++;
-	cg->members++;
-	child->pem_cgroup = cg;
+	if (cg != NULL) {
+		cg->refs++;
+		cg->members++;
+		child->pem_cgroup = cg;
+	}
 	sx_xunlock(&lcg_lock);
 }
 
+static uint64_t
+lcg_sched_floor(struct lcg *cg)
+{
+	struct lcg *child;
+	uint64_t minimum;
+	u_int self;
+
+	mtx_assert(&lcg_sched_lock, MA_OWNED);
+	if (cg == NULL)
+		return (lcg_sched_root);
+	self = cg == lcg_root ? lcg_sched_root_runnable :
+	    cg->sched_self_runnable;
+	minimum = self == 0 ? UINT64_MAX :
+	    (cg == lcg_root ? lcg_sched_root : cg->sched_self);
+	LIST_FOREACH(child, &cg->sched_children, sched_sibling)
+		minimum = MIN(minimum, child->sched_runtime);
+	if (minimum != UINT64_MAX)
+		cg->sched_floor = MAX(cg->sched_floor, minimum);
+	return (cg->sched_floor);
+}
+
+static void
+lcg_sched_adjust(struct lcg *cg, const struct lcg *stop, int count)
+{
+	struct lcg *parent;
+	uint64_t *runtime;
+	u_int *self;
+
+	mtx_assert(&lcg_sched_lock, MA_OWNED);
+	self = cg == NULL ? &lcg_sched_root_runnable :
+	    &cg->sched_self_runnable;
+	runtime = cg == NULL ? &lcg_sched_root : &cg->sched_self;
+	if (count > 0 && *self == 0)
+		*runtime = MAX(*runtime, lcg_sched_floor(cg == NULL ?
+		    lcg_root : cg));
+	if (count < 0) {
+		KASSERT(*self >= (u_int)-count, ("cgroup self load underflow"));
+		if (*self == (u_int)-count)
+			lcg_sched_floor(cg == NULL ? lcg_root : cg);
+	}
+	*self += count;
+
+	for (; cg != NULL && cg != lcg_root && cg != stop; cg = parent) {
+		parent = cg->parent;
+		if (count > 0 && cg->sched_runnable == 0) {
+			cg->sched_runtime = MAX(cg->sched_runtime,
+			    lcg_sched_floor(parent));
+			LIST_INSERT_HEAD(&parent->sched_children, cg,
+			    sched_sibling);
+		}
+		if (count < 0) {
+			KASSERT(cg->sched_runnable >= (u_int)-count,
+			    ("cgroup subtree load underflow"));
+			if (cg->sched_runnable == (u_int)-count) {
+				lcg_sched_floor(parent);
+				LIST_REMOVE(cg, sched_sibling);
+			}
+		}
+		cg->sched_runnable += count;
+	}
+}
+
+static void
+lcg_sched_move(struct linux_pemuldata *pem, struct lcg *cg)
+{
+	struct lcg *a, *b, *common;
+	int count;
+
+	mtx_assert(&lcg_sched_lock, MA_OWNED);
+	a = pem->pem_cgroup;
+	count = pem->pem_cgroup_runnable;
+	if (count != 0 && a != cg) {
+		b = cg;
+		common = lcg_root;
+		if (a != NULL && b != NULL) {
+			while (a->sched_depth > b->sched_depth)
+				a = a->parent;
+			while (b->sched_depth > a->sched_depth)
+				b = b->parent;
+			while (a != b) {
+				a = a->parent;
+				b = b->parent;
+			}
+			common = a;
+		}
+		lcg_sched_adjust(pem->pem_cgroup, common, -count);
+		lcg_sched_adjust(cg, common, count);
+	}
+	pem->pem_cgroup = cg;
+}
+
 void
-linux_cgroup_release(struct linux_pemuldata *pem)
+linux_cgroup_publish(struct proc *p, struct linux_pemuldata *pem)
+{
+
+	PROC_LOCK(p);
+	mtx_lock_spin(&lcg_sched_lock);
+	/* A native exec carries the current thread's existing root load. */
+	if (linux_cgroup_sched_enabled != 0 && p == curproc &&
+	    PRI_BASE(curthread->td_pri_class) == PRI_TIMESHARE)
+		pem->pem_cgroup_runnable = 1;
+	p->p_emuldata = pem;
+	mtx_unlock_spin(&lcg_sched_lock);
+	PROC_UNLOCK(p);
+}
+
+static void
+lcg_sched_setgroup(struct linux_pemuldata *pem, struct lcg *cg)
+{
+
+	mtx_lock_spin(&lcg_sched_lock);
+	lcg_sched_move(pem, cg);
+	mtx_unlock_spin(&lcg_sched_lock);
+}
+
+void
+linux_cgroup_release(struct proc *p, struct linux_pemuldata *pem)
 {
 	struct lcg *cg;
 
-	if (pem->pem_cgroup == NULL)
-		return;
 	sx_xlock(&lcg_lock);
+	PROC_LOCK(p);
+	KASSERT(p->p_emuldata == pem, ("cgroup emuldata mismatch"));
+	lcg_cpu_settle(p, pem);
 	cg = pem->pem_cgroup;
-	pem->pem_cgroup = NULL;
-	cg->members--;
-	lcg_rele(cg);
+	mtx_lock_spin(&lcg_sched_lock);
+	lcg_sched_move(pem, NULL);
+	p->p_emuldata = NULL;
+	mtx_unlock_spin(&lcg_sched_lock);
+	PROC_UNLOCK(p);
+	if (cg != NULL) {
+		cg->members--;
+		lcg_rele(cg);
+	}
 	sx_xunlock(&lcg_lock);
 }
 
@@ -375,15 +633,16 @@ lcg_attach(struct lcg *cg, pid_t pid, struct thread *td)
 		PROC_UNLOCK(p);
 		return (error != 0 ? error : EINVAL);
 	}
+	lcg_cpu_settle(p, pem);
 	old = pem->pem_cgroup;
 	wasfrozen = old != NULL && lcg_isfrozen(old);
 	frozen = lcg_isfrozen(cg);
 	if (cg == lcg_root) {
-		pem->pem_cgroup = NULL;
+		lcg_sched_setgroup(pem, NULL);
 	} else {
 		cg->refs++;
 		cg->members++;
-		pem->pem_cgroup = cg;
+		lcg_sched_setgroup(pem, cg);
 	}
 	if (wasfrozen != frozen)
 		kern_psignal(p, frozen ? SIGSTOP : SIGCONT);
@@ -465,22 +724,220 @@ linux_cgroup_proc_under(struct proc *p, struct lcg *cg)
 	return (under);
 }
 
-static int
-lcg_io_class(struct bio *bp)
+static bool
+lcg_sched_ordinary(const struct thread *td)
 {
+
+	return (PRI_BASE(td->td_pri_class) == PRI_TIMESHARE &&
+	    td->td_priority >= PRI_MIN_TIMESHARE &&
+	    td->td_priority >= td->td_base_pri);
+}
+
+static struct lcg *
+lcg_sched_group(const struct thread *td)
+{
+	const struct linux_pemuldata *pem;
+
+	mtx_assert(&lcg_sched_lock, MA_OWNED);
+	pem = td->td_proc->p_emuldata;
+	return (pem == NULL ? NULL : pem->pem_cgroup);
+}
+
+void
+linux_cgroup_sched_runnable(struct thread *td, bool runnable)
+{
+	struct linux_pemuldata *pem;
+	int count;
+
+	count = runnable ? 1 : -1;
+	mtx_lock_spin(&lcg_sched_lock);
+	pem = td->td_proc->p_emuldata;
+	if (pem != NULL) {
+		KASSERT(runnable || pem->pem_cgroup_runnable != 0,
+		    ("cgroup process load underflow"));
+		pem->pem_cgroup_runnable += count;
+	}
+	lcg_sched_adjust(pem == NULL ? NULL : pem->pem_cgroup, NULL, count);
+	mtx_unlock_spin(&lcg_sched_lock);
+}
+
+static struct lcg *
+lcg_sched_parent(struct lcg *cg)
+{
+
+	return (cg->sched_depth > 1 ? cg->parent : NULL);
+}
+
+static uint64_t
+lcg_sched_self(const struct lcg *cg)
+{
+
+	return (cg == NULL ? lcg_sched_root : cg->sched_self);
+}
+
+/* Compare the first branches where the two runnable paths differ. */
+static bool
+lcg_sched_precedes(struct lcg *a, struct lcg *b)
+{
+	struct lcg *branch_a, *branch_b;
+	u_int depth_a, depth_b;
+	uint64_t runtime_a, runtime_b;
+
+	if (a == b)
+		return (false);
+	branch_a = branch_b = NULL;
+	depth_a = a == NULL ? 0 : a->sched_depth;
+	depth_b = b == NULL ? 0 : b->sched_depth;
+	while (depth_a > depth_b) {
+		branch_a = a;
+		a = lcg_sched_parent(a);
+		depth_a--;
+	}
+	while (depth_b > depth_a) {
+		branch_b = b;
+		b = lcg_sched_parent(b);
+		depth_b--;
+	}
+	if (a == b) {
+		runtime_a = branch_a == NULL ? lcg_sched_self(a) :
+		    branch_a->sched_runtime;
+		runtime_b = branch_b == NULL ? lcg_sched_self(b) :
+		    branch_b->sched_runtime;
+		return (runtime_a < runtime_b);
+	}
+	while (lcg_sched_parent(a) != lcg_sched_parent(b)) {
+		a = lcg_sched_parent(a);
+		b = lcg_sched_parent(b);
+	}
+	return (a->sched_runtime < b->sched_runtime);
+}
+
+struct lcg_sched_pick {
+	struct thread	*td;
+	struct lcg	*cg;
+};
+
+static bool
+lcg_sched_pickq(int idx __unused, struct rq_queue *q, void *arg)
+{
+	struct lcg_sched_pick *pick;
+	struct thread *td;
+	struct lcg *cg;
+
+	pick = arg;
+	TAILQ_FOREACH(td, q, td_runq) {
+		if (!lcg_sched_ordinary(td))
+			continue;
+		cg = lcg_sched_group(td);
+		if (lcg_sched_precedes(cg, pick->cg)) {
+			pick->td = td;
+			pick->cg = cg;
+		}
+	}
+	return (false);
+}
+
+struct thread *
+linux_cgroup_sched_choose(struct runq *rq, struct thread *fallback,
+    int batch_first, int batch_offset, int batch_last)
+{
+	struct lcg_sched_pick pick;
+	int minimum;
+
+	if (fallback == NULL || !lcg_sched_ordinary(fallback))
+		return (fallback);
+	minimum = RQ_PRI_TO_QUEUE_IDX(PRI_MIN_TIMESHARE);
+	mtx_lock_spin(&lcg_sched_lock);
+	if (lcg_root == NULL || LIST_EMPTY(&lcg_root->sched_children)) {
+		mtx_unlock_spin(&lcg_sched_lock);
+		return (fallback);
+	}
+	pick.td = fallback;
+	pick.cg = lcg_sched_group(fallback);
+	runq_findq(rq, minimum, batch_first - 1, lcg_sched_pickq, &pick);
+	runq_findq(rq, batch_first + batch_offset, batch_last,
+	    lcg_sched_pickq, &pick);
+	if (batch_offset != 0)
+		runq_findq(rq, batch_first, batch_first + batch_offset - 1,
+		    lcg_sched_pickq, &pick);
+	mtx_unlock_spin(&lcg_sched_lock);
+	return (pick.td);
+}
+
+bool
+linux_cgroup_sched_start(const struct thread *td, struct lcg **cgp)
+{
+	struct lcg *cg;
+
+	if (!lcg_sched_ordinary(td))
+		return (false);
+	mtx_lock_spin(&lcg_sched_lock);
+	cg = lcg_sched_group(td);
+	if (cg != NULL)
+		cg->sched_pins++;
+	*cgp = cg;
+	mtx_unlock_spin(&lcg_sched_lock);
+	return (true);
+}
+
+void
+linux_cgroup_sched_charge(struct lcg *cg, uint64_t runtime)
+{
+	u_int weight;
+
+	mtx_lock_spin(&lcg_sched_lock);
+	if (cg == NULL) {
+		lcg_sched_root += runtime;
+	} else {
+		KASSERT(cg->sched_pins != 0, ("cgroup slice not pinned"));
+		cg->sched_pins--;
+		cg->sched_self += runtime;
+		for (; cg != NULL; cg = lcg_sched_parent(cg)) {
+			weight = atomic_load_int(&cg->cpu_weight);
+			cg->sched_runtime += runtime * LCG_WEIGHT_DEFAULT /
+			    weight;
+		}
+	}
+	mtx_unlock_spin(&lcg_sched_lock);
+}
+
+static int
+lcg_io_class(struct g_io_tag *tag, uint16_t cmd, bool sync)
+{
+	struct linux_emuldata *em;
 	struct proc *p;
 	struct lcg *cg;
-	int class;
+	u_int ioprio;
+	int class, ioclass;
 
 	p = curproc;
 	if ((p->p_flag & P_SYSTEM) != 0)
-		return (bp->bio_cmd == BIO_READ ? G_IO_INTERACTIVE :
+		return (cmd == BIO_READ ? G_IO_INTERACTIVE :
 		    G_IO_BACKGROUND);
 	class = 0;
+	ioprio = 0;
 	PROC_LOCK(p);
-	for (cg = lcg_of_locked(p); cg != NULL && class == 0; cg = cg->parent)
+	if (SV_PROC_ABI(p) == SV_ABI_LINUX && (em = em_find(curthread)) != NULL)
+		ioprio = atomic_load_int(&em->em_ioprio);
+	cg = lcg_of_locked(p);
+	if (cg != NULL && cg->id <= UINTPTR_MAX) {
+		if (g_disk_sched_weighted())
+			tag->group = g_io_group_hold(cg->io_group);
+		tag->weight = atomic_load_int(&cg->io_weight);
+	}
+	for (; cg != NULL && class == 0; cg = cg->parent)
 		class = atomic_load_int(&cg->ioclass);
 	PROC_UNLOCK(p);
+	ioclass = LINUX_IOPRIO_PRIO_CLASS(ioprio);
+	if (ioclass == LINUX_IOPRIO_CLASS_IDLE)
+		return (G_IO_BACKGROUND);
+	if (ioclass == LINUX_IOPRIO_CLASS_RT)
+		return (G_IO_INTERACTIVE);
+	if (ioclass == LINUX_IOPRIO_CLASS_BE)
+		tag->priority = LINUX_IOPRIO_PRIO_DATA(ioprio) + 1;
+	if (cmd == BIO_WRITE && sync && (class & LCG_IO_FSYNC_HEAVY) != 0)
+		return (G_IO_BACKGROUND);
+	class &= LCG_IO_CLASS_MASK;
 	return (class != 0 ? class - 1 : G_IO_NORMAL);
 }
 
@@ -497,20 +954,20 @@ lcg_class_clear(struct lcg *cg)
 {
 	struct lcg *child;
 
-	cg->ioclass = 0;
+	atomic_store_int(&cg->ioclass, 0);
 	LIST_FOREACH(child, &cg->children, sibling)
 		lcg_class_clear(child);
 }
 
-/* Accepts "<class> <path>" or "clear". */
+/* Accepts "<class>[,fsync] <path>" or "clear". */
 int
 linux_cgroup_class_store(char *line)
 {
 	static const char *const names[] = { "interactive", "normal",
 	    "background" };
 	struct lcg *cg, *child;
-	char *path, *part;
-	int class, error;
+	char *flag, *path, *part;
+	int class, error, mode;
 
 	line[strcspn(line, "\n")] = '\0';
 	sx_xlock(&lcg_lock);
@@ -524,6 +981,12 @@ linux_cgroup_class_store(char *line)
 	if (path == NULL)
 		goto out;
 	*path++ = '\0';
+	flag = strchr(line, ',');
+	if (flag != NULL) {
+		*flag++ = '\0';
+		if (strcmp(flag, "fsync") != 0)
+			goto out;
+	}
 	for (class = 0; class < nitems(names); class++)
 		if (strcmp(line, names[class]) == 0)
 			break;
@@ -542,7 +1005,10 @@ linux_cgroup_class_store(char *line)
 		}
 		cg = child;
 	}
-	atomic_store_int(&cg->ioclass, class + 1);
+	mode = class + 1;
+	if (flag != NULL)
+		mode |= LCG_IO_FSYNC_HEAVY;
+	atomic_store_int(&cg->ioclass, mode);
 	error = 0;
 out:
 	sx_xunlock(&lcg_lock);
@@ -563,16 +1029,19 @@ linux_cgroup_enter(struct proc *p, struct lcg *cg)
 	struct linux_pemuldata *pem;
 	struct lcg *old;
 
-	pem = pem_find(p);
 	sx_xlock(&lcg_lock);
+	PROC_LOCK(p);
+	pem = pem_find(p);
+	lcg_cpu_settle(p, pem);
 	old = pem->pem_cgroup;
 	if (cg->parent == NULL) {
-		pem->pem_cgroup = NULL;
+		lcg_sched_setgroup(pem, NULL);
 		lcg_rele(cg);
 	} else {
 		cg->members++;
-		pem->pem_cgroup = cg;
+		lcg_sched_setgroup(pem, cg);
 	}
+	PROC_UNLOCK(p);
 	if (old != NULL) {
 		old->members--;
 		lcg_rele(old);
@@ -609,27 +1078,32 @@ lcg_list_members(struct sbuf *sb, const struct lcg *top, bool threads)
 }
 
 static void
-lcg_tally(const struct lcg *top, uint64_t *rss, uint64_t *usec, uint64_t *pids)
+lcg_tally(const struct lcg *top, uint64_t *rss, uint64_t *pids,
+    struct linux_cgroup_cpu *total)
 {
+	struct linux_pemuldata *pem;
 	struct proc *p;
-	struct timeval ut, st;
 	const struct lcg *cg;
 
-	*rss = *usec = *pids = 0;
+	*rss = *pids = 0;
+	if (total != NULL)
+		*total = top == lcg_root ? lcg_root_cpu : top->cpu;
 	sx_slock(&allproc_lock);
 	FOREACH_PROC_IN_SYSTEM(p) {
 		PROC_LOCK(p);
 		cg = lcg_of_locked(p);
-		if (cg != NULL && lcg_within(cg, top) &&
-		    (p->p_flag & P_INEXEC) == 0) {
-			(*pids) += p->p_numthreads;
-			*rss += ptoa((uint64_t)
-			    vmspace_resident_count(p->p_vmspace));
-			PROC_STATLOCK(p);
-			calcru(p, &ut, &st);
-			PROC_STATUNLOCK(p);
-			*usec += ut.tv_sec * 1000000ULL + ut.tv_usec +
-			    st.tv_sec * 1000000ULL + st.tv_usec;
+		if (cg != NULL && lcg_within(cg, top)) {
+			if ((p->p_flag & P_INEXEC) == 0) {
+				(*pids) += p->p_numthreads;
+				*rss += ptoa((uint64_t)
+				    vmspace_resident_count(p->p_vmspace));
+			}
+			if (total != NULL) {
+				pem = pem_find(p);
+				lcg_cpu_sample(p, &pem->pem_cgroup_cpu);
+				lcg_cpu_add(total, &pem->pem_cgroup_cpu,
+				    &pem->pem_cgroup_cpu_base);
+			}
 		}
 		PROC_UNLOCK(p);
 	}
@@ -655,7 +1129,8 @@ static void
 lcg_render(struct sbuf *sb, struct lcg *cg, int idx)
 {
 	const struct lcg_file *f;
-	uint64_t rss, usec, pids;
+	struct linux_cgroup_cpu cpu;
+	uint64_t rss, pids;
 
 	f = &lcg_files[idx];
 	switch (f->kind) {
@@ -681,17 +1156,25 @@ lcg_render(struct sbuf *sb, struct lcg *cg, int idx)
 		sbuf_putc(sb, '\n');
 		break;
 	case LCGK_MEMCUR:
-		lcg_tally(cg, &rss, &usec, &pids);
+		lcg_tally(cg, &rss, &pids, NULL);
 		sbuf_printf(sb, "%ju\n", (uintmax_t)rss);
 		break;
 	case LCGK_CPUSTAT:
-		lcg_tally(cg, &rss, &usec, &pids);
+		lcg_tally(cg, &rss, &pids, &cpu);
 		sbuf_printf(sb, "usage_usec %ju\nuser_usec %ju\n"
-		    "system_usec 0\nnr_periods 0\nnr_throttled 0\n"
-		    "throttled_usec 0\n", (uintmax_t)usec, (uintmax_t)usec);
+		    "system_usec %ju\nnr_periods 0\nnr_throttled 0\n"
+		    "throttled_usec 0\n",
+		    (uintmax_t)(cpu.user_usec + cpu.system_usec),
+		    (uintmax_t)cpu.user_usec, (uintmax_t)cpu.system_usec);
+		break;
+	case LCGK_CPUWEIGHT:
+		sbuf_printf(sb, "%u\n", atomic_load_int(&cg->cpu_weight));
+		break;
+	case LCGK_IOWEIGHT:
+		sbuf_printf(sb, "default %u\n", atomic_load_int(&cg->io_weight));
 		break;
 	case LCGK_PIDSCUR:
-		lcg_tally(cg, &rss, &usec, &pids);
+		lcg_tally(cg, &rss, &pids, NULL);
 		sbuf_printf(sb, "%ju\n", (uintmax_t)pids);
 		break;
 	case LCGK_KILL:
@@ -758,6 +1241,30 @@ lcg_subtree_apply(struct lcg *cg, char *input)
 }
 
 static int
+lcg_weight_store(u_int *value, const char *buf, size_t len, bool io)
+{
+	static const char space[] = " \t\n\r\v\f";
+	unsigned long weight;
+	char *end;
+
+	if (memchr(buf, '\0', len) != NULL)
+		return (EINVAL);
+	buf += strspn(buf, space);
+	if (io && strncmp(buf, "default", 7) == 0 &&
+	    strchr(space, buf[7]) != NULL && buf[7] != '\0')
+		buf += 7 + strspn(buf + 7, space);
+	if (*buf == '-')
+		return (EINVAL);
+	weight = strtoul(buf, &end, 0);
+	if (end == buf || end[strspn(end, space)] != '\0')
+		return (EINVAL);
+	if (weight == 0 || weight > LCG_WEIGHT_MAX)
+		return (ERANGE);
+	atomic_store_int(value, (u_int)weight);
+	return (0);
+}
+
+static int
 lcg_store(struct lcg *cg, int idx, char *buf, size_t len, struct thread *td)
 {
 	const struct lcg_file *f;
@@ -794,12 +1301,21 @@ lcg_store(struct lcg *cg, int idx, char *buf, size_t len, struct thread *td)
 		return (lcg_subtree_apply(cg, buf));
 	case LCGK_MEMCUR:
 		return (0);
+	case LCGK_CPUWEIGHT:
+		return (lcg_weight_store(&cg->cpu_weight, buf, len, false));
+	case LCGK_IOWEIGHT:
+		error = lcg_weight_store(&cg->io_weight, buf, len, true);
+		if (error == 0)
+			g_io_group_set_weight(cg->io_group,
+			    atomic_load_int(&cg->io_weight));
+		return (error);
 	case LCGK_VALUE:
 		if ((f->mode & S_IWUSR) == 0)
 			return (EACCES);
 		if (strcmp(f->name, "memory.reclaim") == 0)
 			return (0);
 		free(cg->values[idx], M_LINUX_CG);
+		len = strlen(buf);
 		if (len == 0 || buf[len - 1] != '\n') {
 			cg->values[idx] = malloc(len + 2, M_LINUX_CG, M_WAITOK);
 			memcpy(cg->values[idx], buf, len);
@@ -1129,7 +1645,7 @@ lcg_write(struct vop_write_args *ap)
 		buf[len] = '\0';
 		sx_xlock(&lcg_lock);
 		error = vn->cg->dead ? ENOENT :
-		    lcg_store(vn->cg, vn->idx, buf, strlen(buf), curthread);
+		    lcg_store(vn->cg, vn->idx, buf, len, curthread);
 		sx_xunlock(&lcg_lock);
 		if (error == 0 && lcg_files[vn->idx].kind == LCGK_FREEZE)
 			lcg_events_changed(ap->a_vp->v_mount, vn->cg);

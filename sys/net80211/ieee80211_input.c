@@ -681,6 +681,12 @@ ieee80211_parse_beacon(struct ieee80211_node *ni, struct mbuf *m,
 		}
 		frm += frm[1] + 2;
 	}
+	if (scan->rates == NULL && rxchan != NULL &&
+	    rxchan != IEEE80211_CHAN_ANYC && IEEE80211_IS_CHAN_6GHZ(rxchan)) {
+		static uint8_t empty_rates[] = { IEEE80211_ELEMID_RATES, 0 };
+
+		scan->rates = empty_rates;
+	}
 	IEEE80211_VERIFY_ELEMENT(scan->rates, IEEE80211_RATE_MAXSIZE,
 	    scan->status |= IEEE80211_BPARSE_RATES_INVALID);
 	if (scan->rates != NULL && scan->xrates != NULL) {

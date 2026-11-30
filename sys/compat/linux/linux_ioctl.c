@@ -2082,6 +2082,17 @@ linux_ioctl_console(struct thread *td, struct linux_ioctl_args *args)
 		error = (sys_ioctl(td, (struct ioctl_args *)args));
 		break;
 
+	case LINUX_KDGKBTYPE: {
+		const unsigned char linux_type = LINUX_KB_101;
+		int type = 0;
+
+		error = kern_ioctl(td, args->fd, KDGKBTYPE, (caddr_t)&type);
+		if (error == 0)
+			error = copyout(&linux_type, (void *)args->arg,
+			    sizeof(linux_type));
+		break;
+	}
+
 	case LINUX_KDSETMODE:
 		args->cmd = KDSETMODE;
 		error = (sys_ioctl(td, (struct ioctl_args *)args));

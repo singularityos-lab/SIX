@@ -39,6 +39,12 @@ CODE {
 		return 0;
 	}
 
+	static u_int
+	null_get_udelay(device_t dev)
+	{
+		return (0);
+	}
+
 	static void
 	null_post_xfer(device_t dev)
 	{
@@ -66,6 +72,14 @@ METHOD int callback {
 METHOD int pre_xfer {
 	device_t dev;
 } DEFAULT null_pre_xfer;
+
+#
+# Optional half-period for the current transfer, in microseconds.
+# Zero keeps the configured bus timing.
+#
+METHOD u_int get_udelay {
+	device_t dev;
+} DEFAULT null_get_udelay;
 
 #
 # Cleanup device after I2C transfer

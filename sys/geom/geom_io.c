@@ -44,6 +44,7 @@
 #include <sys/kernel.h>
 #include <sys/malloc.h>
 #include <sys/bio.h>
+#include <sys/buf.h>
 #include <sys/ktr.h>
 #include <sys/proc.h>
 #include <sys/sbuf.h>
@@ -189,6 +190,7 @@ g_destroy_bio(struct bio *bp)
 		CTRSTACK(KTR_GEOM, &st, 3);
 	}
 #endif
+	g_io_group_release(bp->bio_iogroup);
 	uma_zfree(biozone, bp);
 }
 
@@ -200,6 +202,9 @@ g_clone_bio(struct bio *bp)
 	bp2 = uma_zalloc(biozone, M_NOWAIT | M_ZERO);
 	if (bp2 != NULL) {
 		bp2->bio_ioclass = bp->bio_ioclass;
+		bp2->bio_iogroup = g_io_group_hold(bp->bio_iogroup);
+		bp2->bio_ioweight = bp->bio_ioweight;
+		bp2->bio_iopriority = bp->bio_iopriority;
 		bp2->bio_parent = bp;
 		bp2->bio_cmd = bp->bio_cmd;
 		/*
@@ -246,6 +251,9 @@ g_duplicate_bio(struct bio *bp)
 	bp2 = uma_zalloc(biozone, M_WAITOK | M_ZERO);
 	bp2->bio_flags = bp->bio_flags & (BIO_UNMAPPED | BIO_VLIST | BIO_SWAP);
 	bp2->bio_ioclass = bp->bio_ioclass;
+	bp2->bio_iogroup = g_io_group_hold(bp->bio_iogroup);
+	bp2->bio_ioweight = bp->bio_ioweight;
+	bp2->bio_iopriority = bp->bio_iopriority;
 		bp2->bio_parent = bp;
 	bp2->bio_cmd = bp->bio_cmd;
 	bp2->bio_length = bp->bio_length;
@@ -494,15 +502,13 @@ g_io_check(struct bio *bp)
 	return (EJUSTRETURN);
 }
 
-void
-g_io_request(struct bio *bp, struct g_consumer *cp)
+static void
+g_io_request_impl(struct bio *bp, struct g_consumer *cp)
 {
 	struct g_provider *pp;
 	int direct, error, first;
 	uint8_t cmd;
 
-	if (bp->bio_parent == NULL && g_io_class_hook != NULL)
-		bp->bio_ioclass = g_io_class_hook(bp);
 	biotrack(bp, __func__);
 
 	KASSERT(cp != NULL, ("NULL cp in g_io_request"));
@@ -607,6 +613,72 @@ g_io_request(struct bio *bp, struct g_consumer *cp)
 }
 
 void
+g_io_capture(struct g_io_tag *tag, uint16_t cmd, bool sync)
+{
+
+	*tag = (struct g_io_tag){ .ioclass = G_IO_NORMAL };
+	if (g_io_class_hook != NULL)
+		tag->ioclass = g_io_class_hook(tag, cmd, sync);
+}
+
+void
+g_io_buf_untag(struct buf *bp)
+{
+	struct g_io_group *group;
+
+	if ((bp->b_xflags & BX_IO_GROUP) == 0)
+		return;
+	group = bp->b_fsprivate2;
+	bp->b_xflags &= ~BX_IO_GROUP;
+	bp->b_fsprivate2 = NULL;
+	bp->b_fsprivate3 = NULL;
+	g_io_group_release(group);
+}
+
+void
+g_io_buf_tag(struct buf *bp, struct g_io_tag *tag)
+{
+
+	g_io_buf_untag(bp);
+	bp->b_fsprivate2 = tag->group;
+	tag->group = NULL;
+	bp->b_fsprivate3 = (void *)(((uintptr_t)tag->priority << 24) |
+	    ((uintptr_t)tag->ioclass << 16) | tag->weight);
+	bp->b_xflags |= BX_IO_GROUP;
+}
+
+void
+g_io_request_tagged(struct bio *bp, struct g_consumer *cp,
+    const struct g_io_tag *tag)
+{
+	struct g_io_tag submitter;
+	struct g_io_group *group;
+
+	if (bp->bio_parent == NULL || tag != NULL) {
+		if (tag == NULL) {
+			g_io_capture(&submitter, bp->bio_cmd, false);
+			tag = &submitter;
+			group = submitter.group;
+		} else {
+			group = g_io_group_hold(tag->group);
+		}
+		g_io_group_release(bp->bio_iogroup);
+		bp->bio_ioclass = tag->ioclass;
+		bp->bio_iogroup = group;
+		bp->bio_ioweight = tag->weight;
+		bp->bio_iopriority = tag->priority;
+	}
+	g_io_request_impl(bp, cp);
+}
+
+void
+g_io_request(struct bio *bp, struct g_consumer *cp)
+{
+
+	g_io_request_tagged(bp, cp, NULL);
+}
+
+void
 g_io_deliver(struct bio *bp, int error)
 {
 	struct bintime now;
@@ -621,6 +693,9 @@ g_io_deliver(struct bio *bp, int error)
 	pp = bp->bio_to;
 	KASSERT(pp != NULL, ("NULL bio_to in g_io_deliver"));
 	cp = bp->bio_from;
+	/* Keep the disk admission until GEOM completes any ENOMEM retry. */
+	if (bp->bio_sched_t0 != 0 && (error != ENOMEM || cp == NULL))
+		g_disk_sched_bio_done(bp, error);
 	if (cp == NULL) {
 		bp->bio_error = error;
 		bp->bio_done(bp);
@@ -716,8 +791,8 @@ g_io_deliver(struct bio *bp, int error)
 	bp->bio_driver1 = NULL;
 	bp->bio_driver2 = NULL;
 	bp->bio_pflags = 0;
-	g_io_request(bp, cp);
 	pace = 1;
+	g_io_request_impl(bp, cp);
 	return;
 }
 

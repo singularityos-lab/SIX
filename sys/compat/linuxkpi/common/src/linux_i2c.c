@@ -44,6 +44,7 @@
 
 static int lkpi_i2c_transfer(device_t dev, struct iic_msg *msgs, uint32_t nmsgs);
 static int lkpi_i2c_reset(device_t dev, u_char speed, u_char addr, u_char *oldaddr);
+static void lkpi_i2c_remove_clients(struct i2c_adapter *adapter);
 
 struct lkpi_iic_softc {
 	device_t		iicbus;
@@ -51,18 +52,23 @@ struct lkpi_iic_softc {
 };
 
 static struct sx lkpi_sx_i2c;
+static struct sx lkpi_sx_i2c_clients;
+static LINUX_LIST_HEAD(lkpi_i2c_drivers);
+static LINUX_LIST_HEAD(lkpi_i2c_clients);
 
 static void
 lkpi_sysinit_i2c(void *arg __unused)
 {
 
 	sx_init(&lkpi_sx_i2c, "lkpi-i2c");
+	sx_init_flags(&lkpi_sx_i2c_clients, "lkpi-i2c-clients", SX_RECURSE);
 }
 
 static void
 lkpi_sysuninit_i2c(void *arg __unused)
 {
 
+	sx_destroy(&lkpi_sx_i2c_clients);
 	sx_destroy(&lkpi_sx_i2c);
 }
 
@@ -336,6 +342,7 @@ lkpi_i2c_add_adapter(struct i2c_adapter *adapter)
 	bus_topo_unlock();
 	LKPI_IIC_ADD_ADAPTER(lkpi_iic, adapter);
 	sx_xunlock(&lkpi_sx_i2c);
+	lkpi_i2c_adapter_attached(adapter);
 	return (0);
 }
 
@@ -347,6 +354,7 @@ lkpi_i2c_del_adapter(struct i2c_adapter *adapter)
 
 	if (adapter == NULL)
 		return (-EINVAL);
+	lkpi_i2c_remove_clients(adapter);
 	if (bootverbose)
 		device_printf(adapter->dev.parent->bsddev,
 		    "Removing i2c adapter %s\n", adapter->name);
@@ -378,4 +386,253 @@ lkpi_i2c_del_adapter(struct i2c_adapter *adapter)
 out:
 	sx_xunlock(&lkpi_sx_i2c);
 	return (rv);
+}
+
+
+static bool
+lkpi_i2c_matches(const struct i2c_driver *driver, const char *name)
+{
+	const struct i2c_device_id *id;
+
+	id = driver->id_table;
+	if (id == NULL)
+		return (strcmp(driver->driver.name, name) == 0);
+	for (; id->name[0] != '\0'; id++) {
+		if (strcmp(id->name, name) == 0)
+			return (true);
+	}
+	return (false);
+}
+
+static void
+lkpi_i2c_bind(struct i2c_client *client, struct i2c_driver *driver)
+{
+	int error;
+
+	sx_assert(&lkpi_sx_i2c_clients, SA_XLOCKED);
+	if (client->in_callback || client->dev.driver != NULL ||
+	    !lkpi_i2c_matches(driver, client->name))
+		return;
+	client->in_callback = true;
+	WRITE_ONCE(client->dev.driver, &driver->driver);
+	error = driver->probe != NULL ? driver->probe(client) : 0;
+	if (error != 0) {
+		lkpi_devres_release_free_list(&client->dev);
+		WRITE_ONCE(client->dev.driver, NULL);
+		dev_set_drvdata(&client->dev, NULL);
+	}
+	client->in_callback = false;
+}
+
+static void
+lkpi_i2c_unbind(struct i2c_client *client)
+{
+	struct i2c_driver *driver;
+
+	sx_assert(&lkpi_sx_i2c_clients, SA_XLOCKED);
+	if (client->dev.driver == NULL)
+		return;
+	driver = to_i2c_driver(client->dev.driver);
+	client->in_callback = true;
+	if (driver->remove != NULL)
+		driver->remove(client);
+	lkpi_devres_release_free_list(&client->dev);
+	WRITE_ONCE(client->dev.driver, NULL);
+	dev_set_drvdata(&client->dev, NULL);
+	client->in_callback = false;
+}
+
+int
+i2c_add_driver(struct i2c_driver *driver)
+{
+	struct i2c_client *client;
+	struct i2c_driver *other;
+
+	if (driver == NULL || driver->driver.name == NULL)
+		return (-EINVAL);
+	sx_xlock(&lkpi_sx_i2c_clients);
+	list_for_each_entry(other, &lkpi_i2c_drivers, link) {
+		if (strcmp(other->driver.name, driver->driver.name) == 0) {
+			sx_xunlock(&lkpi_sx_i2c_clients);
+			return (-EEXIST);
+		}
+	}
+	list_add_tail(&driver->link, &lkpi_i2c_drivers);
+	list_for_each_entry(client, &lkpi_i2c_clients, link)
+		lkpi_i2c_bind(client, driver);
+	sx_xunlock(&lkpi_sx_i2c_clients);
+	return (0);
+}
+
+void
+i2c_del_driver(struct i2c_driver *driver)
+{
+	struct i2c_client *client;
+	struct i2c_driver *other;
+
+	if (driver == NULL)
+		return;
+	sx_xlock(&lkpi_sx_i2c_clients);
+	list_for_each_entry(client, &lkpi_i2c_clients, link) {
+		if (client->in_callback && client->dev.driver == &driver->driver) {
+			sx_xunlock(&lkpi_sx_i2c_clients);
+			return;
+		}
+	}
+	list_for_each_entry(other, &lkpi_i2c_drivers, link) {
+		if (other == driver) {
+			list_del_init(&driver->link);
+			list_for_each_entry(client, &lkpi_i2c_clients, link) {
+				if (!client->in_callback &&
+				    client->dev.driver == &driver->driver)
+					lkpi_i2c_unbind(client);
+			}
+			break;
+		}
+	}
+	sx_xunlock(&lkpi_sx_i2c_clients);
+}
+
+static void
+lkpi_i2c_client_release(struct device *dev)
+{
+
+	free(to_i2c_client(dev), M_KMALLOC);
+}
+
+struct i2c_client *
+i2c_new_client_device(struct i2c_adapter *adapter,
+    const struct i2c_board_info *info)
+{
+	struct i2c_client *client, *other;
+	struct i2c_driver *driver;
+	int error;
+
+	if (adapter == NULL || info == NULL || info->type[0] == '\0' ||
+	    strnlen(info->type, sizeof(info->type)) == sizeof(info->type))
+		return (ERR_PTR(-EINVAL));
+	if ((info->flags & I2C_CLIENT_TEN) != 0)
+		return (ERR_PTR(-EOPNOTSUPP));
+	if (info->addr == 0 || info->addr > 0x7f)
+		return (ERR_PTR(-EINVAL));
+	client = malloc(sizeof(*client), M_KMALLOC, M_WAITOK | M_ZERO);
+	client->adapter = adapter;
+	client->addr = info->addr;
+	client->flags = info->flags;
+	client->platform_data = info->platform_data;
+	strlcpy(client->name, info->type, sizeof(client->name));
+	client->dev.parent = &adapter->dev;
+	client->dev.bsddev = adapter->dev.bsddev;
+	if (client->dev.bsddev == NULL && adapter->dev.parent != NULL)
+		client->dev.bsddev = adapter->dev.parent->bsddev;
+	client->dev.release = lkpi_i2c_client_release;
+	kobject_init(&client->dev.kobj, &linux_dev_ktype);
+	spin_lock_init(&client->dev.devres_lock);
+	INIT_LIST_HEAD(&client->dev.devres_head);
+	error = dev_set_name(&client->dev, "%s-%04x", client->name, client->addr);
+	if (error != 0) {
+		put_device(&client->dev);
+		return (ERR_PTR(error));
+	}
+
+	sx_xlock(&lkpi_sx_i2c_clients);
+	if (adapter->clients_detaching) {
+		sx_xunlock(&lkpi_sx_i2c_clients);
+		put_device(&client->dev);
+		return (ERR_PTR(-ENODEV));
+	}
+	list_for_each_entry(other, &lkpi_i2c_clients, link) {
+		if (other->adapter == adapter && other->addr == client->addr) {
+			sx_xunlock(&lkpi_sx_i2c_clients);
+			put_device(&client->dev);
+			return (ERR_PTR(-EBUSY));
+		}
+	}
+	list_add_tail(&client->link, &lkpi_i2c_clients);
+	list_for_each_entry(driver, &lkpi_i2c_drivers, link) {
+		lkpi_i2c_bind(client, driver);
+		if (client->dev.driver != NULL)
+			break;
+	}
+	sx_xunlock(&lkpi_sx_i2c_clients);
+	return (client);
+}
+
+void
+i2c_unregister_device(struct i2c_client *client)
+{
+
+	if (IS_ERR_OR_NULL(client))
+		return;
+	sx_xlock(&lkpi_sx_i2c_clients);
+	if (client->in_callback || list_empty(&client->link)) {
+		sx_xunlock(&lkpi_sx_i2c_clients);
+		return;
+	}
+	list_del_init(&client->link);
+	lkpi_i2c_unbind(client);
+	sx_xunlock(&lkpi_sx_i2c_clients);
+	put_device(&client->dev);
+}
+
+void
+lkpi_i2c_adapter_attached(struct i2c_adapter *adapter)
+{
+
+	sx_xlock(&lkpi_sx_i2c_clients);
+	adapter->clients_detaching = false;
+	sx_xunlock(&lkpi_sx_i2c_clients);
+}
+
+static void
+lkpi_i2c_remove_clients(struct i2c_adapter *adapter)
+{
+	struct i2c_client *client;
+	struct list_head *node;
+
+	sx_xlock(&lkpi_sx_i2c_clients);
+	adapter->clients_detaching = true;
+	node = lkpi_i2c_clients.next;
+	while (node != &lkpi_i2c_clients) {
+		client = list_entry(node, struct i2c_client, link);
+		if (client->adapter == adapter && !client->in_callback) {
+			i2c_unregister_device(client);
+			node = lkpi_i2c_clients.next;
+		} else
+			node = node->next;
+	}
+	sx_xunlock(&lkpi_sx_i2c_clients);
+}
+
+static int
+lkpi_i2c_master_transfer(const struct i2c_client *client, uint8_t *buf,
+    int len, uint16_t flags)
+{
+	struct i2c_msg msg;
+	int error;
+
+	if (len < 0 || len > UINT16_MAX)
+		return (-EINVAL);
+	msg.addr = client->addr;
+	msg.flags = flags;
+	msg.len = len;
+	msg.buf = buf;
+	error = i2c_transfer(client->adapter, &msg, 1);
+	return (error == 1 ? len : error);
+}
+
+int
+i2c_master_send(const struct i2c_client *client, const char *buf, int len)
+{
+
+	return (lkpi_i2c_master_transfer(client, __DECONST(uint8_t *, buf),
+	    len, 0));
+}
+
+int
+i2c_master_recv(const struct i2c_client *client, char *buf, int len)
+{
+
+	return (lkpi_i2c_master_transfer(client, (uint8_t *)buf, len,
+	    I2C_M_RD));
 }

@@ -214,8 +214,19 @@ lkpi_bind_irq_to_cpu(unsigned int irq, int cpu_id)
 	return (-bus_bind_intr(dev->bsddev, irqe->res, cpu_id));
 }
 
+static struct irq_ent *
+lkpi_irq_ent_by_arg(struct device *dev, unsigned int irq, void *arg)
+{
+	struct irq_ent *irqe;
+
+	list_for_each_entry(irqe, &dev->irqents, links)
+		if (irqe->irq == irq && irqe->arg == arg)
+			return (irqe);
+	return (NULL);
+}
+
 void
-lkpi_free_irq(unsigned int irq, void *device __unused)
+lkpi_free_irq(unsigned int irq, void *device)
 {
 	struct irq_ent *irqe;
 	struct device *dev;
@@ -223,7 +234,7 @@ lkpi_free_irq(unsigned int irq, void *device __unused)
 	dev = lkpi_pci_find_irq_dev(irq);
 	if (dev == NULL)
 		return;
-	irqe = lkpi_irq_ent(dev, irq);
+	irqe = lkpi_irq_ent_by_arg(dev, irq, device);
 	if (irqe == NULL)
 		return;
 	lkpi_irq_release(dev, irqe);
@@ -231,7 +242,7 @@ lkpi_free_irq(unsigned int irq, void *device __unused)
 }
 
 void
-lkpi_devm_free_irq(struct device *xdev, unsigned int irq, void *p __unused)
+lkpi_devm_free_irq(struct device *xdev, unsigned int irq, void *p)
 {
 	struct device *dev;
 	struct irq_ent *irqe;
@@ -241,7 +252,7 @@ lkpi_devm_free_irq(struct device *xdev, unsigned int irq, void *p __unused)
 		return;
 	if (xdev != dev)
 		return;
-	irqe = lkpi_irq_ent(dev, irq);
+	irqe = lkpi_irq_ent_by_arg(dev, irq, p);
 	if (irqe == NULL)
 		return;
 	lkpi_irq_release(dev, irqe);

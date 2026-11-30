@@ -235,13 +235,16 @@ acpi_pci_get_domain(device_t dev, device_t child, int *domain)
 static int
 acpi_pci_set_powerstate_method(device_t dev, device_t child, int state)
 {
-	ACPI_HANDLE h;
+	ACPI_HANDLE h, pr3;
 	ACPI_STATUS status;
-	int old_state, error;
+	int old_state, pci_state, error;
+	bool force_hot;
 
 	error = 0;
 	if (state < ACPI_STATE_D0 || state > ACPI_STATE_D3)
 		return (EINVAL);
+	if (!pci_power_state_allowed(child, state))
+		return (EOPNOTSUPP);
 
 	/*
 	 * We set the state using PCI Power Management outside of setting
@@ -253,13 +256,33 @@ acpi_pci_set_powerstate_method(device_t dev, device_t child, int state)
 	 * power state.
 	 */
 	ACPI_SERIAL_BEGIN(pci_powerstate);
-	old_state = pci_get_powerstate(child);
-	if (old_state < state && pci_do_power_suspend) {
-		error = pci_set_powerstate_method(dev, child, state);
+	force_hot = state >= ACPI_STATE_D3_HOT && !pci_d3cold_allowed(child);
+	if (force_hot)
+		state = ACPI_STATE_D3_HOT;
+	h = acpi_get_handle(child);
+	old_state = acpi_pwr_consumer_state(h);
+	if (old_state != ACPI_STATE_D3_COLD) {
+		old_state = pci_get_powerstate(child);
+		if (old_state == PCI_POWERSTATE_D3)
+			old_state = ACPI_STATE_D3_HOT;
+	}
+	pci_state = state == ACPI_STATE_D3_COLD ? PCI_POWERSTATE_D3_HOT :
+	    state;
+	if (old_state < pci_state && pci_do_power_suspend) {
+		error = pci_set_powerstate_method(dev, child, pci_state);
 		if (error)
 			goto out;
 	}
-	h = acpi_get_handle(child);
+	/*
+	 * Without _PR3 the ACPI fallback can drop the power resources
+	 * required to keep the PCI function accessible in D3hot.
+	 */
+	if (force_hot && (h == NULL ||
+	    ACPI_FAILURE(AcpiGetHandle(h, "_PR3", &pr3)))) {
+		if (old_state == ACPI_STATE_D3_COLD)
+			error = EOPNOTSUPP;
+		goto out;
+	}
 	status = acpi_pwr_switch_consumer(h, state);
 	if (ACPI_SUCCESS(status)) {
 		if (bootverbose)
@@ -270,8 +293,11 @@ acpi_pci_set_powerstate_method(device_t dev, device_t child, int state)
 		    "failed to set ACPI power state %s on %s: %s\n",
 		    acpi_d_state_to_str(state), acpi_name(h),
 		    AcpiFormatException(status));
-	if (old_state > state && pci_do_power_resume)
-		error = pci_set_powerstate_method(dev, child, state);
+	if (old_state == ACPI_STATE_D3_COLD && state != ACPI_STATE_D3_COLD &&
+	    ACPI_FAILURE(status))
+		error = EIO;
+	else if (old_state > state && pci_do_power_resume)
+		error = pci_set_powerstate_method(dev, child, pci_state);
 
 out:
 	ACPI_SERIAL_END(pci_powerstate);
@@ -309,6 +335,42 @@ acpi_pci_update_device(ACPI_HANDLE handle, device_t pci_child)
 		    acpi_name(handle), AcpiFormatException(status));
 }
 
+static bool
+acpi_pci_has_pr3(ACPI_HANDLE handle)
+{
+	ACPI_BUFFER resources = { ACPI_ALLOCATE_BUFFER, NULL };
+	ACPI_HANDLE resource;
+	ACPI_OBJECT *package;
+	ACPI_OBJECT_TYPE type;
+	bool present;
+	UINT32 i;
+
+	/*
+	 * Some firmware supplies _PR3 without usable power resources.
+	 * Require a D0 power resource before advertising _PR3.
+	 */
+	if (ACPI_FAILURE(AcpiGetHandle(handle, "_PR3", &resource)))
+		return (false);
+	present = false;
+	if (ACPI_SUCCESS(AcpiEvaluateObjectTyped(handle, "_PR0", NULL,
+	    &resources, ACPI_TYPE_PACKAGE))) {
+		package = resources.Pointer;
+		for (i = 0; i < package->Package.Count; i++) {
+			resource = acpi_GetReference(NULL,
+			    &package->Package.Elements[i]);
+			if (resource != NULL &&
+			    ACPI_SUCCESS(AcpiGetType(resource, &type)) &&
+			    type == ACPI_TYPE_POWER) {
+				present = true;
+				break;
+			}
+		}
+	}
+	if (resources.Pointer != NULL)
+		AcpiOsFree(resources.Pointer);
+	return (present);
+}
+
 static ACPI_STATUS
 acpi_pci_save_handle(ACPI_HANDLE handle, UINT32 level, void *context,
     void **status)
@@ -329,6 +391,7 @@ acpi_pci_save_handle(ACPI_HANDLE handle, UINT32 level, void *context,
 	if (dinfo->ap_dinfo.cfg.func == func &&
 	    dinfo->ap_dinfo.cfg.slot == slot) {
 		dinfo->ap_handle = handle;
+		dinfo->ap_dinfo.cfg.pp.pp_pr3 = acpi_pci_has_pr3(handle);
 		acpi_pci_update_device(handle, child);
 		return_ACPI_STATUS (AE_CTRL_TERMINATE);
 	}

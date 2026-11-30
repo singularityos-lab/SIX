@@ -86,6 +86,8 @@
 #include <sys/vnode.h>
 #include <sys/watchdog.h>
 
+#include <geom/geom_disk_sched.h>
+
 #include <security/mac/mac_framework.h>
 #ifdef SIX
 #include <sys/six_abi.h>
@@ -2913,6 +2915,8 @@ brelvp(struct buf *bp)
 	bp->b_vp = NULL;
 	bp->b_bufobj = NULL;
 	BO_UNLOCK(bo);
+	if ((bp->b_xflags & BX_IO_GROUP) != 0)
+		g_io_buf_untag(bp);
 	vdrop(vp);
 }
 

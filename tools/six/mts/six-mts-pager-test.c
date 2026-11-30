@@ -39,6 +39,8 @@ SIX_MTS_RACED(six_mts_charged, "P1b mixed phase concurrent reader");
 SIX_MTS_RACED(six_mts_page_reserve, "P1b insert phase and mixed phase");
 SIX_MTS_RACED(six_mts_page_transfer, "P2e bidirectional charge transfer");
 SIX_MTS_RACED(six_mts_page_abort, "P2i concurrent reserve and cancellation");
+SIX_MTS_RACE_WAIVED(six_mts_pager_runtime_test,
+    "Boot-time VM fixture outside the host harness");
 
 #define	N_THREADS	8
 #define	N_OPS		2000

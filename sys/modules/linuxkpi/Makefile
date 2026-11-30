@@ -19,10 +19,13 @@ SRCS=	linux_compat.c \
 	linux_kobject.c \
 	linux_kthread.c \
 	linux_lock.c \
+	linux_memremap.c \
+	linux_mmu_notifier.c \
 	linux_netdev.c \
 	linux_page.c \
 	linux_pci.c \
 	linux_radix.c \
+	linux_ratelimit.c \
 	linux_rcu.c \
 	linux_schedule.c \
 	linux_seq_buf.c \
@@ -41,6 +44,10 @@ SRCS=	linux_compat.c \
 .if ${MACHINE_CPUARCH} == "aarch64" || ${MACHINE_CPUARCH} == "amd64" || \
     ${MACHINE_CPUARCH} == "i386"
 SRCS+=	opt_acpi.h acpi_if.h linux_acpi.c
+.endif
+
+.if ${MACHINE_CPUARCH} == "amd64" || ${MACHINE_CPUARCH} == "i386"
+SRCS+=	opt_iommu.h
 .endif
 
 .if ${MACHINE_CPUARCH} == "i386"

@@ -1332,7 +1332,8 @@ exec_new_vmspace(struct image_params *imgp, struct sysentvec *sv)
 	if (refcount_load(&vmspace->vm_refcnt) == 1 &&
 	    vm_map_min(map) == sv_minuser &&
 	    vm_map_max(map) == sv->sv_maxuser &&
-	    cpu_exec_vmspace_reuse(p, map)) {
+	    cpu_exec_vmspace_reuse(p, map) &&
+	    vmspace_recycle_begin(vmspace)) {
 		exec_free_abi_mappings(p);
 		shmexit(vmspace);
 		pmap_remove_pages(vmspace_pmap(vmspace));
@@ -1345,6 +1346,7 @@ exec_new_vmspace(struct image_params *imgp, struct sysentvec *sv)
 		vm_map_modflags(map, 0, MAP_WIREFUTURE | MAP_ASLR |
 		    MAP_ASLR_IGNSTART | MAP_ASLR_STACK | MAP_WXORX);
 		vm_map_unlock(map);
+		vmspace_recycle_end(vmspace);
 	} else {
 		error = vmspace_exec(p, sv_minuser, sv->sv_maxuser);
 		if (error)
@@ -1353,6 +1355,7 @@ exec_new_vmspace(struct image_params *imgp, struct sysentvec *sv)
 		map = &vmspace->vm_map;
 	}
 	map->flags |= imgp->map_flags;
+	EVENTHANDLER_INVOKE(process_vmspace, p);
 
 	error = sv->sv_onexec != NULL ? sv->sv_onexec(p, imgp) : 0;
 #ifdef SIX

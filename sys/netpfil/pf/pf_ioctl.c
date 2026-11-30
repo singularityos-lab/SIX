@@ -2582,6 +2582,7 @@ relock_DIOCKILLSTATES:
 
 			match_key.af = s->key[idx]->af;
 			match_key.proto = s->key[idx]->proto;
+			match_key.scope = s->key[idx]->scope;
 			pf_addrcpy(&match_key.addr[0],
 			    &s->key[idx]->addr[1], match_key.af);
 			match_key.port[0] = s->key[idx]->port[1];
@@ -6427,6 +6428,7 @@ relock_DIOCCLRSTATES:
 
 				match_key.af = s->key[idx]->af;
 				match_key.proto = s->key[idx]->proto;
+				match_key.scope = s->key[idx]->scope;
 				pf_addrcpy(&match_key.addr[0],
 				    &s->key[idx]->addr[1], match_key.af);
 				match_key.port[0] = s->key[idx]->port[1];
@@ -6891,6 +6893,52 @@ pf_check6_out(struct mbuf **m, struct ifnet *ifp, int flags,
 }
 #endif /* INET6 */
 
+#if defined(INET) || defined(INET6)
+static pfil_return_t
+pf_check_host(struct mbuf **m, struct ifnet *ifp, int flags,
+    void *family, struct inpcb *inp)
+{
+	int chk;
+
+	CURVNET_ASSERT_SET();
+	MPASS(PFIL_DIR(flags) == PFIL_IN || PFIL_DIR(flags) == PFIL_OUT);
+	chk = pf_test((sa_family_t)(uintptr_t)family,
+	    (flags & PFIL_IN) ? PF_IN : PF_OUT,
+	    flags | PF_PFIL_HOST | PF_PFIL_NOREFRAGMENT, ifp, m, inp, NULL);
+	return (pf_check_return(chk, m));
+}
+
+static pfil_hook_t
+hook_pf_host(enum pfil_types type, sa_family_t family, const char *name,
+    pfil_head_t input, pfil_head_t output)
+{
+	int error __diagused;
+	struct pfil_hook_args pha = {
+		.pa_version = PFIL_VERSION,
+		.pa_flags = PFIL_IN | PFIL_OUT,
+		.pa_type = type,
+		.pa_mbuf_chk = pf_check_host,
+		.pa_ruleset = (void *)(uintptr_t)family,
+		.pa_modname = "pf",
+		.pa_rulname = name,
+	};
+	struct pfil_link_args pla = {
+		.pa_version = PFIL_VERSION,
+		.pa_flags = PFIL_IN | PFIL_HEADPTR | PFIL_HOOKPTR,
+		.pa_head = input,
+		.pa_hook = pfil_add_hook(&pha),
+	};
+
+	error = pfil_link(&pla);
+	MPASS(error == 0);
+	pla.pa_flags = PFIL_OUT | PFIL_HEADPTR | PFIL_HOOKPTR;
+	pla.pa_head = output;
+	error = pfil_link(&pla);
+	MPASS(error == 0);
+	return (pla.pa_hook);
+}
+#endif
+
 VNET_DEFINE_STATIC(pfil_hook_t, pf_eth_in_hook);
 VNET_DEFINE_STATIC(pfil_hook_t, pf_eth_out_hook);
 #define	V_pf_eth_in_hook	VNET(pf_eth_in_hook)
@@ -6899,14 +6947,18 @@ VNET_DEFINE_STATIC(pfil_hook_t, pf_eth_out_hook);
 #ifdef INET
 VNET_DEFINE_STATIC(pfil_hook_t, pf_ip4_in_hook);
 VNET_DEFINE_STATIC(pfil_hook_t, pf_ip4_out_hook);
+VNET_DEFINE_STATIC(pfil_hook_t, pf_ip4_host_hook);
 #define	V_pf_ip4_in_hook	VNET(pf_ip4_in_hook)
 #define	V_pf_ip4_out_hook	VNET(pf_ip4_out_hook)
+#define	V_pf_ip4_host_hook	VNET(pf_ip4_host_hook)
 #endif
 #ifdef INET6
 VNET_DEFINE_STATIC(pfil_hook_t, pf_ip6_in_hook);
 VNET_DEFINE_STATIC(pfil_hook_t, pf_ip6_out_hook);
+VNET_DEFINE_STATIC(pfil_hook_t, pf_ip6_host_hook);
 #define	V_pf_ip6_in_hook	VNET(pf_ip6_in_hook)
 #define	V_pf_ip6_out_hook	VNET(pf_ip6_out_hook)
+#define	V_pf_ip6_host_hook	VNET(pf_ip6_host_hook)
 #endif
 
 static void
@@ -6989,6 +7041,8 @@ hook_pf(void)
 		ret = pfil_link(&pla);
 		MPASS(ret == 0);
 	}
+	V_pf_ip4_host_hook = hook_pf_host(PFIL_TYPE_IP4, AF_INET, "sinty-host4",
+	    V_inet_local_pfil_head, V_inet_host_out_pfil_head);
 #endif
 #ifdef INET6
 	pha.pa_type = PFIL_TYPE_IP6;
@@ -7017,6 +7071,8 @@ hook_pf(void)
 		ret = pfil_link(&pla);
 		MPASS(ret == 0);
 	}
+	V_pf_ip6_host_hook = hook_pf_host(PFIL_TYPE_IP6, AF_INET6, "sinty-host6",
+	    V_inet6_local_pfil_head, V_inet6_host_out_pfil_head);
 #endif
 
 	atomic_store_bool(&V_pf_pfil_hooked, true);
@@ -7043,10 +7099,12 @@ dehook_pf(void)
 		return;
 
 #ifdef INET
+	pfil_remove_hook(V_pf_ip4_host_hook);
 	pfil_remove_hook(V_pf_ip4_in_hook);
 	pfil_remove_hook(V_pf_ip4_out_hook);
 #endif
 #ifdef INET6
+	pfil_remove_hook(V_pf_ip6_host_hook);
 	pfil_remove_hook(V_pf_ip6_in_hook);
 	pfil_remove_hook(V_pf_ip6_out_hook);
 #endif

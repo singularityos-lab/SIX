@@ -173,7 +173,7 @@ ieee80211_chan_init(struct ieee80211com *ic)
 		/* default max tx power to max regulatory */
 		if (c->ic_maxpower == 0)
 			c->ic_maxpower = 2*c->ic_maxregpower;
-		setbit(ic->ic_chan_avail, c->ic_ieee);
+		setbit(ic->ic_chan_avail, ieee80211_chan2bit(c));
 		/*
 		 * Identify mode capabilities.
 		 */
@@ -1054,6 +1054,16 @@ int
 ieee80211_mhz2ieee(u_int freq, u_int flags)
 {
 #define	IS_FREQ_IN_PSB(_freq) ((_freq) > 4940 && (_freq) < 4990)
+	if ((flags & IEEE80211_CHAN_6GHZ) != 0 ||
+	    ((flags & (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ |
+	    IEEE80211_CHAN_GSM)) == 0 && freq >= 5935 && freq <= 7115)) {
+		if (freq == 5935)
+			return (2);
+		if (freq < 5955 || freq > 7115 || freq == 5960 ||
+		    (freq - 5950) % 5 != 0)
+			return (0);
+		return ((freq - 5950) / 5);
+	}
 	if (flags & IEEE80211_CHAN_GSM)
 		return mapgsm(freq, flags);
 	if (flags & IEEE80211_CHAN_2GHZ) {	/* 2GHz band */
@@ -1111,6 +1121,13 @@ ieee80211_chan2ieee(struct ieee80211com *ic, const struct ieee80211_channel *c)
 u_int
 ieee80211_ieee2mhz(u_int chan, u_int flags)
 {
+	if (flags & IEEE80211_CHAN_6GHZ) {
+		if (chan == 2)
+			return (5935);
+		if (chan == 0 || chan > 233)
+			return (0);
+		return (5950 + chan * 5);
+	}
 	if (flags & IEEE80211_CHAN_GSM)
 		return 907 + 5 * (chan / 10);
 	if (flags & IEEE80211_CHAN_2GHZ) {	/* 2GHz band */

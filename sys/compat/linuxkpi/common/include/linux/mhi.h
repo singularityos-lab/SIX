@@ -29,11 +29,12 @@
 #define	_LINUXKPI_LINUX_MHI_H
 
 #include <linux/types.h>
+#include <linux/mutex.h>
 
 /* Modem Host Interface (MHI) */
 
-/* XXX FIXME */
-#define	MHI_DB_BRST_DISABLE	0
+#define	MHI_DB_BRST_DISABLE	2
+#define	MHI_DB_BRST_ENABLE	3
 #define	MHI_ER_CTRL		0
 
 enum mhi_callback {
@@ -58,7 +59,12 @@ struct mhi_event_config {
 };
 
 struct mhi_device {
+	struct mhi_controller *controller;
 };
+
+struct lkpi_mhi_image;
+struct lkpi_mhi_contexts;
+struct lkpi_mhi_wake;
 
 struct mhi_controller_config {
 	const struct mhi_channel_config	*ch_cfg;
@@ -72,6 +78,7 @@ struct mhi_controller_config {
 struct mhi_controller {
 	struct device			*cntrl_dev;
 	struct mhi_device		*mhi_dev;
+	struct lkpi_mhi_wake		*wake;
 	void				*regs;
 	int				*irq;
 	const char			*fw_image;
@@ -86,6 +93,16 @@ struct mhi_controller {
 	int				nr_irqs;
 	unsigned long			irq_flags;
 	uint32_t			timeout_ms;
+	bool				prepared;
+	bool				dma_exposed;
+	struct mutex			ipcr_lock;
+	bool				ipcr_live;
+	void				(*ipcr_notify)(void *);
+	void				*ipcr_notify_arg;
+	int				ipcr_irq;
+	struct lkpi_mhi_image		*image;
+	struct lkpi_mhi_contexts		*contexts;
+	const struct mhi_controller_config *config;
 
 	dma_addr_t			iova_start;
 	dma_addr_t			iova_stop;
@@ -104,6 +121,19 @@ void linuxkpi_mhi_free_controller(struct mhi_controller *);
 int linuxkpi_mhi_register_controller(struct mhi_controller *,
     const struct mhi_controller_config *);
 void linuxkpi_mhi_unregister_controller(struct mhi_controller *);
+int linuxkpi_mhi_prepare_for_power_up(struct mhi_controller *);
+int linuxkpi_mhi_sync_power_up(struct mhi_controller *);
+/* EMSGSIZE leaves the packet queued and returns the required buffer size. */
+int linuxkpi_mhi_recv_ipcr(struct mhi_controller *, void *, size_t, size_t *);
+/* Successful sends have been queued and may still be in flight. */
+int linuxkpi_mhi_send_ipcr(struct mhi_controller *, const void *, size_t);
+int linuxkpi_mhi_start_ipcr_irq(struct mhi_controller *, void (*)(void *),
+    void *);
+void linuxkpi_mhi_stop_ipcr_irq(struct mhi_controller *);
+void linuxkpi_mhi_power_down(struct mhi_controller *);
+void linuxkpi_mhi_unprepare(struct mhi_controller *);
+int linuxkpi_mhi_device_get(struct mhi_device *);
+void linuxkpi_mhi_device_put(struct mhi_device *);
 
 /* -------------------------------------------------------------------------- */
 
@@ -142,14 +172,13 @@ mhi_unregister_controller(struct mhi_controller *mhi_ctrl)
 static __inline int
 mhi_device_get_sync(struct mhi_device *mhi_dev)
 {
-	/* XXX TODO */
-	return (-1);
+	return (linuxkpi_mhi_device_get(mhi_dev));
 }
 
 static __inline void
 mhi_device_put(struct mhi_device *mhi_dev)
 {
-	/* XXX TODO */
+	linuxkpi_mhi_device_put(mhi_dev);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -157,34 +186,31 @@ mhi_device_put(struct mhi_device *mhi_dev)
 static __inline int
 mhi_prepare_for_power_up(struct mhi_controller *mhi_ctrl)
 {
-	/* XXX TODO */
-	return (0);
+	return (linuxkpi_mhi_prepare_for_power_up(mhi_ctrl));
 }
 
 static __inline int
 mhi_sync_power_up(struct mhi_controller *mhi_ctrl)
 {
-	/* XXX TODO */
-	return (0);
+	return (linuxkpi_mhi_sync_power_up(mhi_ctrl));
 }
 
 static __inline int
 mhi_async_power_up(struct mhi_controller *mhi_ctrl)
 {
-	/* XXX TODO */
-	return (0);
+	return (-EOPNOTSUPP);
 }
 
 static __inline void
 mhi_power_down(struct mhi_controller *mhi_ctrl, bool x)
 {
-	/* XXX TODO */
+	linuxkpi_mhi_power_down(mhi_ctrl);
 }
 
 static __inline void
 mhi_unprepare_after_power_down(struct mhi_controller *mhi_ctrl)
 {
-	/* XXX TODO */
+	linuxkpi_mhi_unprepare(mhi_ctrl);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -192,22 +218,19 @@ mhi_unprepare_after_power_down(struct mhi_controller *mhi_ctrl)
 static __inline int
 mhi_pm_suspend(struct mhi_controller *mhi_ctrl)
 {
-	/* XXX TODO */
-	return (0);
+	return (-EOPNOTSUPP);
 }
 
 static __inline int
 mhi_pm_resume(struct mhi_controller *mhi_ctrl)
 {
-	/* XXX TODO */
-	return (0);
+	return (-EOPNOTSUPP);
 }
 
 static __inline int
 mhi_pm_resume_force(struct mhi_controller *mhi_ctrl)
 {
-	/* XXX TODO */
-	return (0);
+	return (-EOPNOTSUPP);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -215,8 +238,7 @@ mhi_pm_resume_force(struct mhi_controller *mhi_ctrl)
 static __inline int
 mhi_force_rddm_mode(struct mhi_controller *mhi_ctrl)
 {
-	/* XXX TODO */
-	return (0);
+	return (-EOPNOTSUPP);
 }
 
 #endif	/* _LINUXKPI_LINUX_MHI_H */

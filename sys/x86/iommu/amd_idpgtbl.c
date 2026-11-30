@@ -396,4 +396,5 @@ amdiommu_unmap_buf(struct iommu_domain *iodom, struct iommu_map_entry *entry,
 const struct iommu_domain_map_ops amdiommu_domain_map_ops = {
 	.map = amdiommu_map_buf,
 	.unmap = amdiommu_unmap_buf,
+	.invalidate = iommu_qi_invalidate_sync,
 };

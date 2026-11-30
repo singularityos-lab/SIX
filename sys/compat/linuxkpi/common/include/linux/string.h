@@ -73,6 +73,23 @@ memdup_user(const void *ptr, size_t len)
 }
 
 static inline void *
+vmemdup_user(const void __user *src, size_t len)
+{
+	void *dst;
+	int error;
+
+	dst = kvmalloc(len, GFP_USER);
+	if (dst == NULL)
+		return (ERR_PTR(-ENOMEM));
+	error = linux_copyin(src, dst, len);
+	if (error != 0) {
+		kvfree(dst);
+		return (ERR_PTR(error));
+	}
+	return (dst);
+}
+
+static inline void *
 memdup_user_nul(const void *ptr, size_t len)
 {
 	char *retval;

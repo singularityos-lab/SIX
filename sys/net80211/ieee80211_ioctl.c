@@ -1727,7 +1727,8 @@ ieee80211_ioctl_setchanlist(struct ieee80211vap *vap, struct ieee80211req *ireq)
 {
 	struct ieee80211com *ic = vap->iv_ic;
 	uint8_t *chanlist, *list;
-	int i, nchan, maxchan, error;
+	unsigned int maxchan;
+	int i, nchan, error;
 
 	if (ireq->i_len > sizeof(ic->ic_chan_active))
 		ireq->i_len = sizeof(ic->ic_chan_active);
@@ -1745,13 +1746,11 @@ ieee80211_ioctl_setchanlist(struct ieee80211vap *vap, struct ieee80211req *ireq)
 	maxchan = ireq->i_len * NBBY;
 	for (i = 0; i < ic->ic_nchans; i++) {
 		const struct ieee80211_channel *c = &ic->ic_channels[i];
-		/*
-		 * Calculate the intersection of the user list and the
-		 * available channels so users can do things like specify
-		 * 1-255 to get all available channels.
-		 */
-		if (c->ic_ieee < maxchan && isset(list, c->ic_ieee)) {
-			setbit(chanlist, c->ic_ieee);
+		unsigned int bit = ieee80211_chan2bit(c);
+
+		/* Retain only requested channels available on this radio. */
+		if (bit < maxchan && isset(list, bit)) {
+			setbit(chanlist, bit);
 			nchan++;
 		}
 	}
@@ -1760,7 +1759,7 @@ ieee80211_ioctl_setchanlist(struct ieee80211vap *vap, struct ieee80211req *ireq)
 		return EINVAL;
 	}
 	if (ic->ic_bsschan != IEEE80211_CHAN_ANYC &&	/* XXX */
-	    isclr(chanlist, ic->ic_bsschan->ic_ieee))
+	    isclr(chanlist, ieee80211_chan2bit(ic->ic_bsschan)))
 		ic->ic_bsschan = IEEE80211_CHAN_ANYC;
 	memcpy(ic->ic_chan_active, chanlist, IEEE80211_CHAN_BYTES);
 	ieee80211_scan_flush(vap);

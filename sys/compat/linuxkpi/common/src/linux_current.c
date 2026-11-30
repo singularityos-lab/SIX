@@ -41,6 +41,8 @@
 #include <sys/eventhandler.h>
 #include <sys/malloc.h>
 #include <sys/sysctl.h>
+#include <vm/vm_extern.h>
+#include <vm/vm_map.h>
 #include <vm/uma.h>
 
 #ifdef DEV_APIC
@@ -48,6 +50,7 @@ extern u_int first_msi_irq, num_msi_irqs;
 #endif
 
 static eventhandler_tag linuxkpi_thread_dtor_tag;
+static eventhandler_tag linuxkpi_vmspace_tag;
 
 static uma_zone_t linux_current_zone;
 static uma_zone_t linux_mm_zone;
@@ -59,14 +62,19 @@ find_other_mm(struct proc *p)
 	struct thread *td;
 	struct task_struct *ts;
 	struct mm_struct *mm;
+	struct vmspace *vm;
+	uint64_t identity;
 
 	PROC_LOCK_ASSERT(p, MA_OWNED);
+	vm = p->p_vmspace;
+	identity = vm != NULL ? vmspace_get_identity(vm) : 0;
 	FOREACH_THREAD_IN_PROC(p, td) {
 		ts = td->td_lkpi_task;
 		if (ts == NULL)
 			continue;
 		mm = ts->mm;
-		if (mm == NULL)
+		if (mm == NULL || mm->vmspace != vm ||
+		    mm->vmspace_identity != identity)
 			continue;
 		/* try to share other mm_struct */
 		if (atomic_inc_not_zero(&mm->mm_users))
@@ -126,6 +134,9 @@ linux_alloc_current(struct thread *td, int flags)
 			init_rwsem(&mm->mmap_sem);
 			atomic_set(&mm->mm_count, 1);
 			atomic_set(&mm->mm_users, 1);
+			mm->vmspace = proc->p_vmspace;
+			mm->vmspace_identity = mm->vmspace != NULL ?
+			    vmspace_get_identity(mm->vmspace) : 0;
 			/* set mm_struct pointer */
 			ts->mm = mm;
 			/* clear pointer to not free memory */
@@ -160,6 +171,15 @@ linux_get_task_mm(struct task_struct *task)
 	return (NULL);
 }
 
+struct vmspace *
+linux_mm_acquire_vmspace(const struct mm_struct *mm)
+{
+
+	if (mm == NULL)
+		return (NULL);
+	return (vmspace_acquire_identity(mm->vmspace, mm->vmspace_identity));
+}
+
 void
 linux_mm_dtor(struct mm_struct *mm)
 {
@@ -184,6 +204,28 @@ linuxkpi_thread_dtor(void *arg __unused, struct thread *td)
 
 	td->td_lkpi_task = NULL;
 	put_task_struct(ts);
+}
+
+static void
+linuxkpi_vmspace_changed(void *arg __unused, struct proc *p)
+{
+	struct task_struct *ts;
+	struct thread *td;
+
+	/*
+	 * Exec and unshare quiesce the process. Drop the cached task so future
+	 * LinuxKPI calls use the new address space. Existing task references
+	 * keep the old mm and its weak identity.
+	 */
+	PROC_LOCK(p);
+	FOREACH_THREAD_IN_PROC(p, td) {
+		ts = td->td_lkpi_task;
+		if (ts != NULL) {
+			td->td_lkpi_task = NULL;
+			put_task_struct(ts);
+		}
+	}
+	PROC_UNLOCK(p);
 }
 
 static struct task_struct *
@@ -297,6 +339,8 @@ linux_current_init(void *arg __unused)
 
 	linuxkpi_thread_dtor_tag = EVENTHANDLER_REGISTER(thread_dtor,
 	    linuxkpi_thread_dtor, NULL, EVENTHANDLER_PRI_ANY);
+	linuxkpi_vmspace_tag = EVENTHANDLER_REGISTER(process_vmspace,
+	    linuxkpi_vmspace_changed, NULL, EVENTHANDLER_PRI_ANY);
 	lkpi_alloc_current = linux_alloc_current;
 }
 SYSINIT(linux_current, SI_SUB_EVENTHANDLER + 1, SI_ORDER_SECOND,
@@ -312,6 +356,7 @@ linux_current_uninit(void *arg __unused)
 	lkpi_alloc_current = linux_alloc_current_noop;
 
 	atomic_thread_fence_seq_cst();
+	EVENTHANDLER_DEREGISTER(process_vmspace, linuxkpi_vmspace_tag);
 
 	sx_slock(&allproc_lock);
 	FOREACH_PROC_IN_SYSTEM(p) {

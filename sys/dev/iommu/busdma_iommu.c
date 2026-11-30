@@ -517,6 +517,149 @@ iommu_bus_dmamap_destroy(bus_dma_tag_t dmat, bus_dmamap_t map1)
 }
 
 
+struct bus_dma_iova {
+	bus_dma_tag_t tag;
+	bus_dmamap_t map;
+	struct iommu_gas_reservation reservation;
+};
+
+int
+bus_dma_iova_reserve(bus_dma_tag_t dmat, bus_size_t size,
+    struct bus_dma_iova **iovap, bus_addr_t *addr)
+{
+	struct bus_dma_tag_iommu *tag;
+	struct bus_dma_iova *iova;
+	struct bus_dma_tag_common *common;
+	int error;
+
+	common = (struct bus_dma_tag_common *)dmat;
+	if (common == NULL || common->impl != &bus_dma_iommu_impl)
+		return (EOPNOTSUPP);
+	tag = (struct bus_dma_tag_iommu *)dmat;
+	if (size > common->maxsize || size > common->maxsegsz)
+		return (EFBIG);
+	iova = malloc(sizeof(*iova), M_IOMMU_DMAMAP, M_NOWAIT | M_ZERO);
+	if (iova == NULL)
+		return (ENOMEM);
+
+	iova->tag = dmat;
+	error = iommu_bus_dmamap_create(dmat, 0, &iova->map);
+	if (error != 0)
+		goto fail;
+	error = iommu_gas_reserve_space(tag->ctx->domain, common, size, 0,
+	    &iova->reservation);
+	if (error != 0) {
+		iommu_bus_dmamap_destroy(dmat, iova->map);
+		goto fail;
+	}
+	*addr = iova->reservation.entry->start;
+	*iovap = iova;
+	return (0);
+
+fail:
+	free(iova, M_IOMMU_DMAMAP);
+	return (error);
+}
+
+int
+bus_dma_iova_link(struct bus_dma_iova *iova, vm_paddr_t phys,
+    bus_size_t offset, bus_size_t size, u_int permissions)
+{
+	vm_page_t *pages, page;
+	vm_paddr_t addr;
+	vm_size_t count, i;
+	bus_size_t length;
+	int error;
+
+	length = iova->reservation.entry->end - iova->reservation.entry->start;
+	if (size == 0 || ((offset | size | phys) & PAGE_MASK) != 0 ||
+	    size > (vm_paddr_t)-1 - phys || offset >= length ||
+	    size > length - offset)
+		return (EINVAL);
+	count = atop(size);
+	pages = mallocarray(count, sizeof(*pages), M_IOMMU_DMAMAP, M_NOWAIT);
+	if (pages == NULL)
+		return (ENOMEM);
+	for (i = 0, addr = phys; i < count; i++, addr += PAGE_SIZE) {
+		page = PHYS_TO_VM_PAGE(addr);
+		if (page == NULL || VM_PAGE_TO_PHYS(page) != addr) {
+			free(pages, M_IOMMU_DMAMAP);
+			return (EOPNOTSUPP);
+		}
+		pages[i] = page;
+	}
+	error = iommu_gas_link_space(&iova->reservation, offset, size,
+	    permissions, 0, pages);
+	free(pages, M_IOMMU_DMAMAP);
+	return (error);
+}
+
+int
+bus_dma_iova_unlink(struct bus_dma_iova *iova, bus_size_t offset,
+    bus_size_t size)
+{
+
+	return (iommu_gas_unlink_space(&iova->reservation, offset, size, 0));
+}
+
+int
+bus_dma_iova_release(struct bus_dma_iova *iova)
+{
+	int error;
+
+	error = iommu_gas_release_space(&iova->reservation);
+	if (error != 0)
+		return (error);
+	iommu_bus_dmamap_destroy(iova->tag, iova->map);
+	free(iova, M_IOMMU_DMAMAP);
+	return (0);
+}
+
+int
+bus_dma_iova_sync(struct bus_dma_iova *iova, bus_size_t offset, bus_size_t size)
+{
+	const struct iommu_map_entry *entry, *space;
+	iommu_gaddr_t start, end, length;
+
+	space = iova->reservation.entry;
+	length = space->end - space->start;
+	if (offset > length || size > length - offset)
+		return (EINVAL);
+	if (size == 0)
+		return (0);
+	start = space->start + offset;
+	end = start + size;
+	TAILQ_FOREACH(entry, &iova->reservation.mappings, dmamap_link) {
+		if (entry->end <= start)
+			continue;
+		if (entry->start > start)
+			break;
+		start = entry->end;
+		if (start >= end) {
+			/* The coherent backend publishes each extent at link. */
+			atomic_thread_fence_seq_cst();
+			return (0);
+		}
+	}
+	return (ENOENT);
+}
+
+int
+bus_dma_iova_destroy(struct bus_dma_iova *iova)
+{
+	struct iommu_map_entry *entry, *space;
+	int error;
+
+	space = iova->reservation.entry;
+	while ((entry = TAILQ_FIRST(&iova->reservation.mappings)) != NULL) {
+		error = bus_dma_iova_unlink(iova, entry->start - space->start,
+		    entry->end - entry->start);
+		if (error != 0)
+			return (error);
+	}
+	return (bus_dma_iova_release(iova));
+}
+
 static int
 iommu_bus_dmamem_alloc(bus_dma_tag_t dmat, void** vaddr, int flags,
     bus_dmamap_t *mapp)

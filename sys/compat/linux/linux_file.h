@@ -42,6 +42,8 @@
 		 * have such facility (automount), we can simply ignore this flag.
 		 */
 #define	LINUX_AT_EMPTY_PATH		0x1000
+#define	LINUX_AT_STATX_SYNC_TYPE	0x6000
+#define	LINUX_RESOLVE_BENEATH		0x08
 
 /*
  * posix_fadvise advice
@@ -61,11 +63,20 @@
 #define	LINUX_MS_NODEV		0x0004
 #define	LINUX_MS_NOEXEC		0x0008
 #define	LINUX_MS_REMOUNT	0x0020
+#define	LINUX_MS_BIND		0x1000
+#define	LINUX_MS_REC		0x4000
+#define	LINUX_MS_UNBINDABLE	0x20000
+#define	LINUX_MS_PRIVATE	0x40000
+#define	LINUX_MS_SLAVE		0x80000
+#define	LINUX_MS_SHARED		0x100000
+#define	LINUX_MS_PROPAGATION	(LINUX_MS_UNBINDABLE | LINUX_MS_PRIVATE | \
+    LINUX_MS_SLAVE | LINUX_MS_SHARED)
 
 /*
  * umount2 flags
  */
 #define	LINUX_MNT_FORCE		0x0001
+#define	LINUX_MNT_DETACH	0x0002
 
 /*
  * common open/fcntl flags
@@ -128,6 +139,9 @@
 #define	LINUX_F_SETLEASE	(LINUX_F_SPECIFIC_BASE + 0)
 #define	LINUX_F_GETLEASE	(LINUX_F_SPECIFIC_BASE + 1)
 #define	LINUX_F_DUPFD_QUERY	(LINUX_F_SPECIFIC_BASE + 3)
+#define	LINUX_F_OFD_GETLK	36
+#define	LINUX_F_OFD_SETLK	37
+#define	LINUX_F_OFD_SETLKW	38
 #define	LINUX_F_CANCELLK	(LINUX_F_SPECIFIC_BASE + 5)
 #define	LINUX_F_DUPFD_CLOEXEC	(LINUX_F_SPECIFIC_BASE + 6)
 #define	LINUX_F_NOTIFY		(LINUX_F_SPECIFIC_BASE + 2)
@@ -239,5 +253,11 @@ int	linux_common_openflags(int);
  * #define	LINUX_CLOSE_RANGE_UNSHARE	(1U << 1)
  */
 #define	LINUX_CLOSE_RANGE_CLOEXEC	(1U << 2)
+
+#define	LINUX_RWF_HIPRI		0x00000001
+#define	LINUX_RWF_DSYNC		0x00000002
+#define	LINUX_RWF_SYNC		0x00000004
+#define	LINUX_RWF_NOWAIT	0x00000008
+#define	LINUX_RWF_APPEND	0x00000010
 
 #endif	/* !_LINUX_FILE_H_ */

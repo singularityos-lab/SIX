@@ -85,6 +85,9 @@ typedef void bio_task_t(void *);
 /*
  * The bio structure describes an I/O operation in the kernel.
  */
+struct gds_flow;
+struct g_io_group;
+
 struct bio {
 	uint16_t bio_cmd;		/* I/O operation. */
 	uint16_t bio_flags;		/* General flags. */
@@ -120,8 +123,14 @@ struct bio {
 	bio_task_t *bio_task;		/* Task_queue handler */
 	void	*bio_task_arg;		/* Argument to above */
 
-	void	*bio_spare1;
-	void	*bio_spare2;
+	union {
+		void		*bio_spare1;
+		struct g_io_group *bio_iogroup;
+	};
+	union {
+		void		*bio_spare2;
+		struct gds_flow	*bio_ioflow;
+	};
 
 #ifdef DIAGNOSTIC
 	void	*_bio_caller1;
@@ -135,6 +144,10 @@ struct bio {
 	/* XXX: these go away when bio chaining is introduced */
 	daddr_t bio_pblkno;               /* physical block number */
 	struct kexterr bio_exterr;
+	sbintime_t bio_sched_t0;		/* Disk class dispatch time. */
+	uint8_t	bio_ioclass;			/* Disk class. */
+	uint8_t	bio_iopriority;			/* Best-effort level plus one. */
+	uint16_t bio_ioweight;			/* Submitter's disk weight. */
 };
 
 /* Errno for BIO_ERROR. */

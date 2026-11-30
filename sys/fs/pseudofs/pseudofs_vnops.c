@@ -388,10 +388,8 @@ pfs_vptocnp(struct vop_vptocnp_args *ap)
 	pfs_lock(pd);
 
 	if (vp->v_type == VDIR && pd->pn_type == pfstype_root) {
-		*dvp = vp;
-		vhold(*dvp);
 		pfs_unlock(pd);
-		PFS_RETURN (0);
+		PFS_RETURN (ENOENT);
 	} else if (vp->v_type == VDIR && pd->pn_type == pfstype_procdir) {
 		len = snprintf(pidbuf, sizeof(pidbuf), "%d", pid);
 		i -= len;

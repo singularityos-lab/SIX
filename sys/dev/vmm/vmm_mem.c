@@ -216,6 +216,30 @@ vm_alloc_memseg(struct vm *vm, int ident, size_t len, bool sysmem,
 	return (0);
 }
 
+/*
+ * Make an existing VM object the backing store of a segment.  The segment takes
+ * over the caller's object reference.
+ */
+int
+vm_adopt_memseg(struct vm *vm, int ident, size_t len, vm_object_t obj)
+{
+	struct vm_mem_seg *seg;
+
+	vm_assert_memseg_xlocked(vm);
+
+	if (ident < 0 || ident >= VM_MAX_MEMSEGS)
+		return (EINVAL);
+	if (len == 0 || (len & PAGE_MASK))
+		return (EINVAL);
+	seg = &vm_mem(vm)->mem_segs[ident];
+	if (seg->object != NULL)
+		return (EEXIST);
+	seg->len = len;
+	seg->object = obj;
+	seg->sysmem = true;
+	return (0);
+}
+
 int
 vm_get_memseg(struct vm *vm, int ident, size_t *len, bool *sysmem,
     vm_object_t *objptr)

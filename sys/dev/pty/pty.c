@@ -69,7 +69,8 @@ ptydev_fdopen(struct cdev *dev, int fflags, struct thread *td, struct file *fp)
 	strlcpy(name, devtoname(dev), sizeof(name));
 	name[0] = 't';
 
-	error = pts_alloc_external(fflags & (FREAD|FWRITE), td, fp, dev, name);
+	error = pts_alloc_external(fflags & (FREAD|FWRITE|FNONBLOCK), td, fp, dev,
+	    name);
 	if (error != 0) {
 		destroy_dev_sched(dev);
 		return (error);
@@ -129,7 +130,7 @@ ptmx_fdopen(struct cdev *dev __unused, int fflags, struct thread *td,
     struct file *fp)
 {
 
-	return (pts_alloc(fflags & (FREAD|FWRITE), td, fp));
+	return (pts_alloc(fflags & (FREAD|FWRITE|FNONBLOCK), td, fp));
 }
 
 static struct cdevsw ptmx_cdevsw = {
@@ -147,6 +148,10 @@ pty_modevent(module_t mod, int type, void *data)
 		EVENTHANDLER_REGISTER(dev_clone, pty_clone, 0, 1000);
 		make_dev_credf(MAKEDEV_ETERNAL_KLD, &ptmx_cdevsw, 0, NULL,
 		    UID_ROOT, GID_WHEEL, 0666, "ptmx");
+#ifdef SIX
+		make_dev_credf(MAKEDEV_ETERNAL_KLD, &ptmx_cdevsw, 0, NULL,
+		    UID_ROOT, GID_WHEEL, 0666, "pts/ptmx");
+#endif
 		break;
 	case MOD_SHUTDOWN:
 		break;

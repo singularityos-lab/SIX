@@ -46,6 +46,10 @@
 #include <sys/taskqueue.h>
 #include <sys/unistd.h>
 
+#ifdef __amd64__
+#include <machine/pcb.h>
+#endif
+
 static MALLOC_DEFINE(M_TASKQUEUE, "taskqueue", "Task Queues");
 static void	*taskqueue_giant_ih;
 static void	*taskqueue_ih;
@@ -515,6 +519,10 @@ taskqueue_run_locked(struct taskqueue *queue)
 			in_net_epoch = false;
 		}
 		task->ta_func(task->ta_context, pending);
+#ifdef __amd64__
+		if ((curthread->td_pcb->pcb_flags & PCB_FPUNOSAVE) != 0)
+			panic("task %p left the FPU entered", task->ta_func);
+#endif
 
 		TQ_LOCK(queue);
 		wakeup(task);

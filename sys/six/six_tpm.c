@@ -33,6 +33,7 @@
 #include <sys/six_evlog.h>
 #include <sys/imgact.h>
 #include <sys/vnode.h>
+#include <sys/six_pstore.h>
 
 #include <crypto/sha2/sha256.h>
 
@@ -50,9 +51,19 @@
  * the loader environment because the ESP is outside the signed kernel.
  */
 #ifndef SIX_TPM_SEALED_HANDLE
-#define	SIX_TPM_SEALED_HANDLE	0x81010001UL
+#define	SIX_TPM_SEALED_HANDLE	0x81005358UL
 #endif
+#define	TPM2_RC_HANDLE_FIRST	0x18b
+
 static u_long six_tpm_sealed_handle = SIX_TPM_SEALED_HANDLE;
+/*
+ * A machine that came from an existing install has no sealed object yet.  Set
+ * from the signed loader configuration, this admits that one state; a sealed
+ * object that refuses the current PCRs is still fatal.
+ */
+static int six_tpm_unprovisioned;
+TUNABLE_INT("vfs.six.launch_unprovisioned", &six_tpm_unprovisioned);
+static bool six_tpm_no_sealed_object;
 
 /* PCR set the SIX secret is sealed against. */
 static const uint32_t six_tpm_policy_pcrs[] = {
@@ -356,6 +367,10 @@ six_tpm_unseal(void)
 	}
 	if (rc != TPM2_RC_SUCCESS) {
 		printf("six_tpm: unseal refused, rc=0x%x\n", rc);
+		six_slog_event(SIX_SLOG_TPM_LAUNCH, 2, SIX_SLOG_TPM_REFUSED,
+		    rc, 0);
+		if (rc == TPM2_RC_HANDLE_FIRST)
+			six_tpm_no_sealed_object = true;
 		explicit_bzero(secret, sizeof(secret));
 		return (EAUTH);
 	}
@@ -389,7 +404,7 @@ six_tpm_launch_gate(struct image_params *imgp)
 		return (EAUTH);
 	}
 	error = six_tpm_verify_event_log();
-	if (error != 0) {
+	if (error != 0 && six_tpm_unprovisioned == 0) {
 		mtx_unlock(&six_tpm_mtx);
 		return (error);
 	}
@@ -406,6 +421,13 @@ six_tpm_launch_gate(struct image_params *imgp)
 
 	/* unseal (the verifier) */
 	error = six_tpm_unseal();
+	if (error != 0 && six_tpm_unprovisioned != 0 &&
+	    six_tpm_no_sealed_object) {
+		printf("SIX_TPM_LAUNCH_UNPROVISIONED\n");
+		six_slog_event(SIX_SLOG_TPM_LAUNCH, 1,
+		    SIX_SLOG_TPM_UNPROVISIONED, 0, 0);
+		error = 0;
+	}
 	if (error != 0) {
 		mtx_unlock(&six_tpm_mtx);
 		return (error);
@@ -418,6 +440,7 @@ six_tpm_launch_gate(struct image_params *imgp)
 	}
 	six_tpm_gate_ok = 1;
 	printf("SIX_TPM_LAUNCH_GATE_OK policy=7,8,9,10,11 cap=8-12\n");
+	six_slog_event(SIX_SLOG_TPM_LAUNCH, 1, SIX_SLOG_TPM_OK, 0, 0);
 
 	mtx_unlock(&six_tpm_mtx);
 	return (0);

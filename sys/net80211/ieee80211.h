@@ -1313,6 +1313,16 @@ struct ieee80211_he_mcs_nss_supp {
 
 #define	IEEE80211_HE_CAP_PPE_THRES_MAX		25
 
+static __inline unsigned int
+ieee80211_he_ppe_size(uint8_t ppe)
+{
+	unsigned int nss, ru;
+
+	nss = (ppe & 7) + 1;
+	ru = __builtin_popcount((ppe >> 3) & 15);
+	return ((7 + 6 * nss * ru + 7) / 8);
+}
+
 /* XXX this should only be internal. */
 struct net80211_he_cap {
 	bool					has_he;
@@ -1322,14 +1332,26 @@ struct net80211_he_cap {
 };
 
 /* 802.11ax-2021, 9.4.2.249 HE Operation element. */
+#define	IEEE80211_HE_OPERATION_VHT_OPER_INFO		(1U<<14)
+#define	IEEE80211_HE_OPERATION_CO_HOSTED_BSS		(1U<<15)
 #define	IEEE80211_HE_OPERATION_ER_SU_DISABLE		(1<<16)
+#define	IEEE80211_HE_OPERATION_6GHZ_OP_INFO		(1U<<17)
+#define	IEEE80211_HE_OPERATION_BSS_COLOR_MASK		0x3f000000
 #define	IEEE80211_HE_OPERATION_BSS_COLOR_OFFSET		24
-#define	IEEE80211_HE_OPERATION_BSS_COLOR_DISABLED	(1<<31)
+#define	IEEE80211_HE_OPERATION_BSS_COLOR_DISABLED	(1U<<31)
 
 struct ieee80211_he_operation {
 	uint32_t				he_oper_params;	/* (3) params | (1) bss color info */
 	uint16_t				he_mcs_nss_set;
 	uint8_t					optional[0];
+} __packed;
+
+struct net80211_he_6ghz_oper {
+	uint8_t	primary;
+	uint8_t	control;
+	uint8_t	ccfs0;
+	uint8_t	ccfs1;
+	uint8_t	minrate;
 } __packed;
 
 /* 802.11ax-2021, 9.4.2.251 MU EDCA Parameter Set element. */

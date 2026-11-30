@@ -41,9 +41,17 @@
 struct devres {
 	struct list_head	entry;
 	void			(*release)(struct device *, void *);
+	struct devres_group	*group;
 
 	/* Must come last. */
 	uint8_t			__drdata[0] __aligned(CACHE_LINE_SIZE);
+};
+
+struct devres_group {
+	struct devres	open;
+	struct devres	close;
+	void		*id;
+	bool		close_in_range;
 };
 
 void *
@@ -64,6 +72,7 @@ lkpi_devres_alloc(void(*release)(struct device *, void *),
 
 	INIT_LIST_HEAD(&dr->entry);
 	dr->release = release;
+	dr->group = NULL;
 	p = (void *)(dr+1);
 
 	return (p);
@@ -119,7 +128,7 @@ lkpi_devres_find_dr(struct device *dev, void(*release)(struct device *, void *),
 	assert_spin_locked(&dev->devres_lock);
 
 	list_for_each_entry_safe(dr, next, &dev->devres_head, entry) {
-		if (dr->release != release)
+		if (dr->group != NULL || dr->release != release)
 			continue;
 		p = (void *)(dr+1);
 		if (match != NULL && match(dev, p, mp) == false)
@@ -172,27 +181,145 @@ lkpi_devres_unlink(struct device *dev, void *p)
 	spin_unlock(&dev->devres_lock);
 }
 
-/* This is called on device free. */
-void
-lkpi_devres_release_free_list(struct device *dev)
+static void
+lkpi_devres_release_list(struct device *dev, struct list_head *list)
 {
 	struct devres *dr, *next;
-	void *p;
 
-	/* Free any resources allocated on the device. */
-	/* No need to lock anymore. */
-	list_for_each_entry_safe(dr, next, &dev->devres_head, entry) {
-		p = (void *)(dr+1);
-		if (dr->release != NULL)
-			dr->release(dev, p);
-		/* This should probably be a function of some kind. */
+	list_for_each_entry_safe(dr, next, list, entry) {
 		list_del_init(&dr->entry);
-		lkpi_devres_free(p);
+		if (dr->group != NULL) {
+			if (dr == &dr->group->open)
+				kfree(dr->group);
+			continue;
+		}
+		if (dr->release != NULL)
+			dr->release(dev, dr + 1);
+		lkpi_devres_free_dr(dr);
 	}
 }
 
+void
+lkpi_devres_release_free_list(struct device *dev)
+{
+	LIST_HEAD(list);
+
+	spin_lock(&dev->devres_lock);
+	list_splice_init(&dev->devres_head, &list);
+	spin_unlock(&dev->devres_lock);
+	lkpi_devres_release_list(dev, &list);
+}
+
+static struct devres_group *
+lkpi_devres_find_group(struct device *dev, void *id)
+{
+	struct devres *dr;
+	struct devres_group *group;
+
+	assert_spin_locked(&dev->devres_lock);
+	list_for_each_entry(dr, &dev->devres_head, entry) {
+		group = dr->group;
+		if (group == NULL || dr != &group->open)
+			continue;
+		if (id != NULL ? group->id == id : list_empty(&group->close.entry))
+			return (group);
+	}
+	return (NULL);
+}
+
+void *
+devres_open_group(struct device *dev, void *id, gfp_t gfp)
+{
+	struct devres_group *group;
+
+	group = kzalloc(sizeof(*group), gfp);
+	if (group == NULL)
+		return (NULL);
+	group->id = id != NULL ? id : group;
+	group->open.group = group;
+	group->close.group = group;
+	INIT_LIST_HEAD(&group->open.entry);
+	INIT_LIST_HEAD(&group->close.entry);
+	id = group->id;
+	spin_lock(&dev->devres_lock);
+	list_add(&group->open.entry, &dev->devres_head);
+	spin_unlock(&dev->devres_lock);
+	return (id);
+}
+
+void
+devres_close_group(struct device *dev, void *id)
+{
+	struct devres_group *group;
+
+	spin_lock(&dev->devres_lock);
+	group = lkpi_devres_find_group(dev, id);
+	if (group != NULL && list_empty(&group->close.entry))
+		list_add(&group->close.entry, &dev->devres_head);
+	spin_unlock(&dev->devres_lock);
+}
+
+void
+devres_remove_group(struct device *dev, void *id)
+{
+	struct devres_group *group;
+
+	spin_lock(&dev->devres_lock);
+	group = lkpi_devres_find_group(dev, id);
+	if (group != NULL) {
+		list_del_init(&group->open.entry);
+		list_del_init(&group->close.entry);
+	}
+	spin_unlock(&dev->devres_lock);
+	kfree(group);
+}
+
 int
-lkpi_devres_destroy(struct device *dev, void(*release)(struct device *, void *),
+devres_release_group(struct device *dev, void *id)
+{
+	struct list_head *first, *stop, *entry, *next;
+	struct devres_group *group;
+	struct devres *dr;
+	int count;
+	LIST_HEAD(list);
+
+	count = 0;
+	spin_lock(&dev->devres_lock);
+	group = lkpi_devres_find_group(dev, id);
+	if (group == NULL) {
+		spin_unlock(&dev->devres_lock);
+		return (0);
+	}
+	first = list_empty(&group->close.entry) ? dev->devres_head.next :
+	    &group->close.entry;
+	stop = group->open.entry.next;
+	for (entry = first; entry != stop; entry = entry->next) {
+		dr = list_entry(entry, struct devres, entry);
+		if (dr->group != NULL)
+			dr->group->close_in_range = false;
+	}
+	/* The newest-first list visits each closing marker before its opener. */
+	for (entry = first; entry != stop; entry = next) {
+		next = entry->next;
+		dr = list_entry(entry, struct devres, entry);
+		group = dr->group;
+		if (group == NULL) {
+			list_move_tail(entry, &list);
+			count++;
+		} else if (dr == &group->close) {
+			group->close_in_range = true;
+		} else if (group->close_in_range || list_empty(&group->close.entry)) {
+			list_del_init(&group->close.entry);
+			list_move_tail(entry, &list);
+		}
+	}
+	spin_unlock(&dev->devres_lock);
+	lkpi_devres_release_list(dev, &list);
+	return (count);
+}
+
+static struct devres *
+lkpi_devres_take(struct device *dev, void(*release)(struct device *, void *),
     int (*match)(struct device *, void *, void *), void *mp)
 {
 	struct devres *dr;
@@ -203,10 +330,35 @@ lkpi_devres_destroy(struct device *dev, void(*release)(struct device *, void *),
 		lkpi_devres_unlink_locked(dev, dr);
 	spin_unlock(&dev->devres_lock);
 
+	return (dr);
+}
+
+int
+lkpi_devres_destroy(struct device *dev, void(*release)(struct device *, void *),
+    int (*match)(struct device *, void *, void *), void *mp)
+{
+	struct devres *dr;
+
+	dr = lkpi_devres_take(dev, release, match, mp);
 	if (dr == NULL)
 		return (-ENOENT);
 	lkpi_devres_free_dr(dr);
 
+	return (0);
+}
+
+int
+lkpi_devres_release(struct device *dev, void(*release)(struct device *, void *),
+    int (*match)(struct device *, void *, void *), void *mp)
+{
+	struct devres *dr;
+
+	dr = lkpi_devres_take(dev, release, match, mp);
+	if (dr == NULL)
+		return (-ENOENT);
+	if (release != NULL)
+		release(dev, (void *)(dr + 1));
+	lkpi_devres_free_dr(dr);
 	return (0);
 }
 

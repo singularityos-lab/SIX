@@ -82,6 +82,8 @@ SUBDIR=	\
 	${_ccp} \
 	cd9660 \
 	cd9660_iconv \
+	erofs \
+	f2fs \
 	${_cfi} \
 	${_chromebook_platform} \
 	${_ciss} \
@@ -185,6 +187,7 @@ SUBDIR=	\
 	${_ipfw_nat64} \
 	${_ipfw_nptv6} \
 	${_ipfw_pmod} \
+	${_intel_dptf} \
 	${_ipmi} \
 	ip6_mroute_mod \
 	ip_mroute_mod \
@@ -349,11 +352,16 @@ SUBDIR=	\
 	${_rdrand_rng} \
 	${_rdseed_rng} \
 	re \
+	rge \
 	rl \
 	${_rockchip} \
 	rtsx \
 	${_rtw88} \
 	${_rtw89} \
+	${_athk_common} \
+	${_ath10k} \
+	${_mt76} \
+	${_brcm80211} \
 	rtwn \
 	rtwn_pci \
 	${_rtwn_usb} \
@@ -397,6 +405,7 @@ SUBDIR=	\
 	sysvipc \
 	tarfs \
 	tcp \
+	${_thunderbolt} \
 	${_ti} \
 	tmpfs \
 	${_toecore} \
@@ -419,6 +428,7 @@ SUBDIR=	\
 	vkbd \
 	${_vmd} \
 	${_vmm} \
+	${_linuxkvm} \
 	${_vmware} \
 	vr \
 	vte \
@@ -553,6 +563,10 @@ SUBDIR+=	linux_common
     ${MACHINE_CPUARCH} == "i386" || ${MACHINE_CPUARCH} == "riscv"
 _iwlwifi=	iwlwifi
 _rtw88=		rtw88
+_athk_common=	athk_common
+_ath10k=	ath10k
+_mt76=		mt76
+_brcm80211=	brcm80211
 # rtw89 currently cannot be compiled without ACPI (seems also broken in Linux).
 .if ${KERN_OPTS:MDEV_ACPI}
 _rtw89=		rtw89
@@ -802,6 +816,7 @@ _chvgpio=	chvgpio
 _ciss=		ciss
 _chromebook_platform=	chromebook_platform
 _coretemp=	coretemp
+_intel_dptf=	intel_dptf
 .if ${MK_SOURCELESS_HOST} != "no" && empty(KCSAN_ENABLED)
 _hpt27xx=	hpt27xx
 .endif
@@ -890,6 +905,7 @@ _hwt=		hwt
 .if ${MK_BHYVE} != "no" || defined(ALL_MODULES)
 .if ${KERN_OPTS:MSMP}
 _vmm=		vmm
+_linuxkvm=	linuxkvm
 .endif
 .endif
 .endif

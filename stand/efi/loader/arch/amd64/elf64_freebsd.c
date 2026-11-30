@@ -70,11 +70,13 @@ static pdp_entry_t *PT3;
 static pdp_entry_t *PT3_l, *PT3_u;
 static pd_entry_t *PT2;
 static pd_entry_t *PT2_l0, *PT2_l1, *PT2_l2, *PT2_l3, *PT2_u0, *PT2_u1;
+static pd_entry_t *PT2_fb;
 
 static void (*trampoline)(uint64_t stack, void *copy_finish, uint64_t kernend,
     uint64_t modulep, pml4_entry_t *pagetable, uint64_t entry);
 
 extern uintptr_t amd64_tramp;
+void efi_fb_range(uint64_t *, uint64_t *);
 extern uint32_t amd64_tramp_size;
 
 /*
@@ -88,6 +90,7 @@ elf64_exec(struct preloaded_file *fp)
 	struct file_metadata	*md;
 	Elf_Ehdr 		*ehdr;
 	vm_offset_t		modulep, kernend, trampcode, trampstack;
+	uint64_t		fbaddr, fbpa, fbsize;
 	int			err, i;
 	bool			copy_auto, needs_pt4;
 
@@ -159,11 +162,11 @@ elf64_exec(struct preloaded_file *fp)
 		needs_pt4 = false;
 	} else {
 		PT4 = (pml4_entry_t *)G(4);
-		err = BS->AllocatePages(AllocateMaxAddress, EfiLoaderData, 9,
+		err = BS->AllocatePages(AllocateMaxAddress, EfiLoaderData, 10,
 		    (EFI_PHYSICAL_ADDRESS *)&PT4);
 		if (EFI_ERROR(err)) {
 			printf("Unable to allocate trampoline page table\n");
-			BS->FreePages(trampcode, 9);
+			BS->FreePages(trampcode, 10);
 			if (copy_auto)
 				copy_staging = COPY_STAGING_AUTO;
 			return (ENOMEM);
@@ -197,7 +200,7 @@ elf64_exec(struct preloaded_file *fp)
 	 * PT4 with the correct value.
 	 */
 	if (needs_pt4) {
-		bzero(PT4, 9 * EFI_PAGE_SIZE);
+		bzero(PT4, 10 * EFI_PAGE_SIZE);
 
 		PT3_l = &PT4[NPML4EPG * 1];
 		PT3_u = &PT4[NPML4EPG * 2];
@@ -223,6 +226,24 @@ elf64_exec(struct preloaded_file *fp)
 		PT4[NPML4EPG - 1] = (pml4_entry_t)PT3_u | PG_V | PG_RW;
 		PT3_u[NPDPEPG - 2] = (pdp_entry_t)PT2_u0 | PG_V | PG_RW;
 		PT3_u[NPDPEPG - 1] = (pdp_entry_t)PT2_u1 | PG_V | PG_RW;
+		/*
+		 * Identity map a framebuffer that sits above 4G so that the
+		 * kernel can report its progress on screen before it builds
+		 * its own page tables.
+		 */
+		efi_fb_range(&fbaddr, &fbsize);
+		fbpa = fbaddr & ~((uint64_t)G(1) - 1);
+		if (fbaddr >= G(4) && fbaddr + fbsize <= fbpa + G(1) &&
+		    fbpa < (uint64_t)NPDPEPG * G(1)) {
+			PT2_fb = &PT4[NPML4EPG * 9];
+			PT3_l[fbpa / G(1)] = (pdp_entry_t)PT2_fb | PG_V |
+			    PG_RW;
+			for (i = 0; i < NPDEPG; i++) {
+				PT2_fb[i] = (fbpa + (pd_entry_t)i * NBPDR) |
+				    PG_V | PG_RW | PG_PS;
+			}
+		}
+
 		/* compat mapping of phys @0 */
 		PT2_u0[0] = PG_PS | PG_V | PG_RW;
 		/* this maps past staging area */

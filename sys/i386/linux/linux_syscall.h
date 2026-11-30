@@ -132,7 +132,7 @@
 #define	LINUX_SYS_linux_llseek	140
 #define	LINUX_SYS_linux_getdents	141
 #define	LINUX_SYS_linux_select	142
-#define	LINUX_SYS_flock	143
+#define	LINUX_SYS_linux_flock	143
 #define	LINUX_SYS_linux_msync	144
 #define	LINUX_SYS_readv	145
 #define	LINUX_SYS_linux_writev	146

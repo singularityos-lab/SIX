@@ -632,6 +632,15 @@ find_currdev(bool do_bootmgr, bool is_last,
 				if (try_as_currdev(dp, pp))
 					return (0);
 			}
+		} else {
+			/*
+			 * A chained loader can hand us the whole disk: look
+			 * for the bootable partition on it.
+			 */
+			STAILQ_FOREACH(pp, &dp->pd_part, pd_link) {
+				if (try_as_currdev(dp, pp))
+					return (0);
+			}
 		}
 	}
 

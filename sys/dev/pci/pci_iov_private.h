@@ -38,10 +38,14 @@ struct pcicfg_iov {
 	device_t iov_pf;
 	struct cdev *iov_cdev;
 	nvlist_t *iov_schema;
+	const struct pci_iov_managed_ops *iov_ops;
+	void *iov_arg;
 
 	struct resource *iov_bus_res;
 
 	struct pci_iov_bar iov_bar[PCIR_MAX_BAR_0 + 1];
+	uint8_t iov_rebar_baseline[PCIR_MAX_BAR_0 + 1];
+	uint8_t iov_rebar_baseline_valid;
 	struct rman rman;
 	char rman_name[64];
 

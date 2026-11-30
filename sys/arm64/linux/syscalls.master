@@ -202,8 +202,8 @@
 		    l_int who
 		);
 	}
-32	AUE_FLOCK	NOPROTO	{
-		int flock(
+32	AUE_FLOCK	STD	{
+		int linux_flock(
 		    int fd,
 		    int how
 		);
@@ -486,7 +486,12 @@
 		);
 	}
 75	AUE_NULL	STD	{
-		int linux_vmsplice(void);
+		int linux_vmsplice(
+		    int fd,
+		    const struct iovec *vec,
+		    l_ulong vlen,
+		    l_uint flags
+		);
 	}
 76	AUE_NULL	STD	{
 		int linux_splice(
@@ -499,7 +504,12 @@
 		);
 	}
 77	AUE_NULL	STD	{
-		int linux_tee(void);
+		int linux_tee(
+		    int fd_in,
+		    int fd_out,
+		    l_size_t len,
+		    l_uint flags
+		);
 	}
 78	AUE_READLINKAT	STD	{
 		int linux_readlinkat(
@@ -1784,7 +1794,10 @@
 	}
 ; Linux 5.3:
 434    AUE_NULL		STD {
-		int linux_pidfd_open(void);
+		int linux_pidfd_open(
+		    l_pid_t pid,
+		    l_uint flags
+		);
 	}
 435    AUE_NULL		STD {
 		int linux_clone3(
@@ -1802,10 +1815,19 @@
 	}
 ; Linux 5.6:
 437    AUE_NULL		STD {
-		int linux_openat2(void);
+		int linux_openat2(
+		    l_int dfd,
+		    const char *filename,
+		    void *how,
+		    l_size_t usize
+		);
 	}
 438    AUE_NULL		STD {
-		int linux_pidfd_getfd(void);
+		int linux_pidfd_getfd(
+		    l_int pidfd,
+		    l_int fd,
+		    l_uint flags
+		);
 	}
 ; Linux 5.8:
 439    AUE_NULL		STD {
@@ -1859,7 +1881,13 @@
 	}
 ; Linux 5.16:
 449	AUE_NULL		STD {
-		int linux_futex_waitv(void);
+		int linux_futex_waitv(
+		    void *waiters,
+		    l_uint nr_futexes,
+		    l_uint flags,
+		    struct l_timespec *timeout,
+		    l_int clockid
+		);
 	}
 ; Linux 5.17:
 450	AUE_NULL		STD {
@@ -1871,7 +1899,12 @@
 	}
 ; Linux 6.6:
 452	AUE_NULL		STD {
-		int linux_fchmodat2(void);
+		int linux_fchmodat2(
+		    l_int dfd,
+		    const char *filename,
+		    l_mode_t mode,
+		    l_uint flags
+		);
 	}
 
  ; vim: syntax=off

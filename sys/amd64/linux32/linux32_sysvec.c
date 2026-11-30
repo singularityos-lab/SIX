@@ -518,6 +518,7 @@ linux_rt_sigreturn(struct thread *td, struct linux_rt_sigreturn_args *args)
 static int
 linux32_fetch_syscall_args(struct thread *td)
 {
+	int error;
 	struct proc *p;
 	struct trapframe *frame;
 	struct syscall_args *sa;
@@ -544,6 +545,10 @@ linux32_fetch_syscall_args(struct thread *td)
 	td->td_retval[0] = 0;
 	td->td_retval[1] = frame->tf_rdx;
 
+	error = linux_seccomp_check(td);
+	if (error != 0)
+		return (error);
+	linux_ns_syscall_enter(td);
 #ifdef SIX
 	return (six_linux32_policy_check(td));
 #else
@@ -556,6 +561,7 @@ linux32_set_syscall_retval(struct thread *td, int error)
 {
 	struct trapframe *frame = td->td_frame;
 
+	error = linux_ns_syscall_exit(td, error);
 	cpu_set_syscall_retval(td, error);
 
 	if (__predict_false(error != 0)) {

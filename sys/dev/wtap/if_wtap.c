@@ -295,6 +295,7 @@ wtap_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 		ieee80211_free_node(ni);
 		ni = ieee80211_ref_node(vap->iv_bss);
 		switch (vap->iv_opmode) {
+		case IEEE80211_M_HOSTAP:
 		case IEEE80211_M_IBSS:
 		case IEEE80211_M_MBSS:
 			/*
@@ -590,7 +591,14 @@ wtap_transmit(struct ieee80211com *ic, struct mbuf *m)
 	    (struct ieee80211_node *) m->m_pkthdr.rcvif;
 	struct ieee80211vap *vap = ni->ni_vap;
 	struct wtap_vap *avp = WTAP_VAP(vap);
+	struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
 
+	if (IEEE80211_IS_PROTECTED(wh) &&
+	    ieee80211_crypto_encap(ni, m) == NULL) {
+		ieee80211_free_node(ni);
+		m_freem(m);
+		return (ENOBUFS);
+	}
 	if(ni == NULL){
 		printf("m->m_pkthdr.rcvif is NULL we can't radiotap_tx\n");
 	}else{
@@ -646,7 +654,8 @@ wtap_attach(struct wtap_softc *sc, const uint8_t *macaddr)
 	ic->ic_name = sc->name;
 	ic->ic_phytype = IEEE80211_T_DS;
 	ic->ic_opmode = IEEE80211_M_MBSS;
-	ic->ic_caps = IEEE80211_C_MBSS | IEEE80211_C_IBSS;
+	ic->ic_caps = IEEE80211_C_MBSS | IEEE80211_C_IBSS | IEEE80211_C_STA |
+	    IEEE80211_C_HOSTAP | IEEE80211_C_WPA;
 
 	ic->ic_max_keyix = 128; /* A value read from Atheros ATH_KEYMAX */
 

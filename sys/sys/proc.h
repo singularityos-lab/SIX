@@ -911,6 +911,7 @@ struct proc {
 						   list */
 #define	P_TREE_REAPER		0x00000004	/* Reaper of subtree */
 #define	P_TREE_GRPEXITED	0x00000008	/* exit1() done with job ctl */
+#define	P_TREE_SIX_INIT_CHILD	0x00000010	/* Spawned by init itself */
 
 /*
  * These were process status values (p_stat), now they are only used in
@@ -1191,6 +1192,7 @@ int	leavepgrp(struct proc *p);
 void	maybe_yield(void);
 void	mi_switch(int flags);
 int	p_candebug(struct thread *td, struct proc *p);
+extern bool (*proc_ns_visible_hook)(struct proc *, struct proc *);
 int	p_cansee(struct thread *td, struct proc *p);
 int	p_cansched(struct thread *td, struct proc *p);
 int	p_cansignal(struct thread *td, struct proc *p, int signum);

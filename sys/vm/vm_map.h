@@ -235,7 +235,15 @@ struct vm_map {
 	/* Keep vmspace layout independent of optional SIX headers. */
 	struct six_domain *six_domain;	/* (c) native memory owner */
 	uint64_t six_domain_generation;	/* (c) owner generation */
+	void *sc_contexts;		/* range tracking contexts */
+	struct vmspace *owner;		/* (c) enclosing user vmspace */
 };
+
+extern void (*vm_map_range_changed)(vm_map_t, vm_offset_t, vm_offset_t);
+#define	VM_MAP_RANGE_CHANGED(map, start, end) do {			\
+	if ((map)->sc_contexts != NULL && vm_map_range_changed != NULL)	\
+		vm_map_range_changed((map), (start), (end));		\
+} while (0)
 
 /*
  * vm_map flags values
@@ -315,6 +323,8 @@ vm_map_is_system(vm_map_t map)
  */
 struct vmspace {
 	struct vm_map vm_map;	/* VM address map */
+	struct sx vm_notifier_lock;
+	struct vm_map_invalidation *vm_invalidation;
 	struct shmmap_state *vm_shm;	/* SYS5 shared memory private data XXX */
 	segsz_t vm_swrss;	/* resident set size before last swap */
 	segsz_t vm_tsize;	/* text size (pages) XXX */
@@ -326,6 +336,7 @@ struct vmspace {
 	vm_offset_t vm_stacktop; /* top of the stack, may not be page-aligned */
 	vm_offset_t vm_shp_base; /* shared page address */
 	u_int vm_refcnt;	/* number of references */
+	uint64_t vm_identity;	/* protected by vmspace_identity_lock */
 	TAILQ_ENTRY(vmspace) vm_six_link;
 	u_int vm_six_scan_refs;
 	u_char vm_six_registered;
@@ -336,6 +347,30 @@ struct vmspace {
 	 */
 	struct pmap vm_pmap;	/* private physical map */
 };
+
+enum vm_map_invalidation_type {
+	VM_MAP_INVALIDATE_UNMAP,
+	VM_MAP_INVALIDATE_PROTECTION,
+	VM_MAP_INVALIDATE_CLEAR,
+};
+
+struct vm_map_invalidation {
+	struct vmspace *space;
+	uint64_t identity;
+	vm_offset_t start;
+	vm_offset_t end;
+	enum vm_map_invalidation_type type;
+	void *provider_cookie;
+	int error;
+};
+
+#ifdef _KERNEL
+void vm_map_set_notifier_enabled(bool);
+bool vm_map_invalidation_covers(vm_map_t, vm_offset_t, vm_offset_t);
+void vm_map_invalidation_start(vm_map_t, vm_offset_t, vm_offset_t,
+    enum vm_map_invalidation_type, struct vm_map_invalidation *);
+void vm_map_invalidation_finish(struct vm_map_invalidation *);
+#endif
 
 #ifdef	_KERNEL
 static __inline pmap_t

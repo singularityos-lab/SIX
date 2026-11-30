@@ -510,3 +510,14 @@ bi_load(char *args, vm_offset_t *modulep, vm_offset_t *kernendp, bool exit_bs)
 
 	return (0);
 }
+
+#ifdef EFI
+void efi_fb_range(uint64_t *, uint64_t *);
+
+void
+efi_fb_range(uint64_t *addr, uint64_t *size)
+{
+	*addr = gfx_state.tg_fb.fb_addr;
+	*size = gfx_state.tg_fb.fb_size;
+}
+#endif

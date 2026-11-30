@@ -61,10 +61,17 @@ if [ "$data_size" -eq 0 ] || [ $((data_size % 4096)) -ne 0 ]; then
 	exit 1
 fi
 available_kb=$(df -Pk "$(dirname "$output_dir")" | awk 'NR == 2 { print $4 }')
-minimum_kb=$((20 * 1024 * 1024))
+free_floor_gib=${SIX_FREE_FLOOR_GIB:-20}
+case "$free_floor_gib" in
+	''|*[!0-9]*)
+		echo "invalid free-space floor: $free_floor_gib" >&2
+		exit 2
+		;;
+esac
+minimum_kb=$((free_floor_gib * 1024 * 1024))
 payload_budget_kb=$((data_size / 1024 + 128 * 1024))
 if [ "$available_kb" -lt $((minimum_kb + payload_budget_kb)) ]; then
-	echo "insufficient space to preserve the 20 GiB SIX reserve" >&2
+	echo "insufficient space to preserve the ${free_floor_gib} GiB SIX reserve" >&2
 	exit 1
 fi
 
@@ -144,6 +151,6 @@ manifest=$output_dir/root-trust.manifest
 )
 available_kb=$(df -Pk "$output_dir" | awk 'NR == 2 { print $4 }')
 if [ "$available_kb" -lt "$minimum_kb" ]; then
-	echo "the root trust build crossed the 20 GiB free-space floor" >&2
+	echo "the root trust build crossed the ${free_floor_gib} GiB free-space floor" >&2
 	exit 1
 fi

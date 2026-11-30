@@ -55,6 +55,7 @@
 #include <sys/stdarg.h>
 #include <sys/sysctl.h>
 #include <geom/geom.h>
+#include <geom/geom_disk_sched.h>
 #include <geom/geom_int.h>
 
 struct g_dev_softc {
@@ -760,6 +761,7 @@ g_dev_done(struct bio *bp2)
 static void
 g_dev_strategy(struct bio *bp)
 {
+	struct g_io_tag tag;
 	struct g_consumer *cp;
 	struct bio *bp2;
 	struct cdev *dev;
@@ -804,7 +806,10 @@ g_dev_strategy(struct bio *bp)
 	    "g_dev_strategy(%p/%p) offset %jd length %jd data %p cmd %d",
 	    bp, bp2, (intmax_t)bp->bio_offset, (intmax_t)bp2->bio_length,
 	    bp2->bio_data, bp2->bio_cmd);
-	g_io_request(bp2, cp);
+	/* The devfs clone is the first BIO submitted to GEOM. */
+	g_io_capture(&tag, bp2->bio_cmd, false);
+	g_io_request_tagged(bp2, cp, &tag);
+	g_io_group_release(tag.group);
 	KASSERT(cp->acr || cp->acw,
 	    ("g_dev_strategy raced with g_dev_close and lost"));
 

@@ -45,6 +45,8 @@
 #include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/queue.h>
+#include <sys/stat.h>
+#include <sys/ucred.h>
 #include <sys/vnode.h>
 
 #include <security/mac_veriexec/mac_veriexec.h>
@@ -60,6 +62,17 @@ extern struct mtx ve_mutex;
 /*
  * Handle the ioctl for the device
  */
+/*
+ * Development images may admit Linux applications that a system service has
+ * already verified. The boot manifest authenticates this tunable.
+ */
+static bool
+development_sxi_admit(void)
+{
+
+	return (getenv_is_true("vfs.six.development_sxi_admit"));
+}
+
 static int
 verifiedexecioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
     int flags, struct thread *td)
@@ -68,6 +81,7 @@ verifiedexecioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 	struct vattr vattr;
 	struct verified_exec_label_params *lparams;
 	struct verified_exec_params *params, params_;
+	bool sxi_admit;
 	int error = 0;
 
 	/*
@@ -97,9 +111,15 @@ verifiedexecioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 	 *
 	 * MAC/veriexec will grant kmem write privs to "trusted" processes.
 	 */
-	error = priv_check(td, PRIV_VERIEXEC_CONTROL);
-	if (error)
-		return (error);
+	sxi_admit = cmd == VERIEXEC_LOAD &&
+	    mac_veriexec_in_state(VERIEXEC_STATE_LOCKED) &&
+	    development_sxi_admit() && td->td_ucred->cr_uid == 0 &&
+	    (td->td_ucred->cr_flags & CRED_FLAG_SIX_SYSTEM) != 0;
+	if (!sxi_admit) {
+		error = priv_check(td, PRIV_VERIEXEC_CONTROL);
+		if (error)
+			return (error);
+	}
 
 	lparams = (struct verified_exec_label_params *)data;
 	switch (cmd) {
@@ -186,7 +206,7 @@ verifiedexecioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 			 */
 			return (EPERM);
 		}
-		if (mac_veriexec_in_state(VERIEXEC_STATE_LOCKED))
+		if (mac_veriexec_in_state(VERIEXEC_STATE_LOCKED) && !sxi_admit)
 			error = EPERM;
 		else {
 			size_t labellen = 0;
@@ -222,6 +242,14 @@ verifiedexecioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 				    td);
 				return (error);
 			}
+			if (sxi_admit &&
+			    ((nid.ni_vp->v_mount->mnt_flag & MNT_RDONLY) == 0 ||
+			    (vattr.va_mode & (S_ISUID | S_ISGID)) != 0)) {
+				VOP_UNLOCK(nid.ni_vp);
+				(void) vn_close(nid.ni_vp, FREAD, td->td_ucred,
+				    td);
+				return (EPERM);
+			}
 			if (override) {
 				/*
 				 * If the file is on a "verified" filesystem
@@ -249,9 +277,11 @@ verifiedexecioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
 			    params->fingerprint,
 			    (params->flags & VERIEXEC_LABEL) ?
 			    lparams->label : NULL, labellen,
+			    sxi_admit ? VERIEXEC_SIX_DEVELOPER_IMAGE :
 			    params->flags, params->fp_type, override);
 
-			mac_veriexec_set_state(VERIEXEC_STATE_LOADED);
+			if (!sxi_admit)
+				mac_veriexec_set_state(VERIEXEC_STATE_LOADED);
 			mtx_unlock(&ve_mutex);
 		}
 		break;

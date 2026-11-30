@@ -54,6 +54,7 @@
 #include <sys/lock.h>
 #include <sys/mutex.h>
 #include <geom/geom.h>
+#include <geom/geom_disk_sched.h>
 #include <geom/geom_disk.h>
 #include <geom/geom_int.h>
 
@@ -70,6 +71,7 @@ struct g_disk_softc {
 	uint32_t		state;
 	struct mtx		 done_mtx;
 	bool                    flush_notsup_succeed;
+	struct g_disk_sched	*sched;
 };
 
 static g_access_t g_disk_access;
@@ -441,6 +443,8 @@ g_disk_start(struct bio *bp)
 	dp = sc->dp;
 	KASSERT(dp != NULL && !dp->d_destroyed,
 	    ("g_disk_start(%p) on destroyed disk %s", bp, bp->bio_to->name));
+	if (sc->sched != NULL && g_disk_sched_enqueue(sc->sched, bp))
+		return;
 	error = EJUSTRETURN;
 	switch(bp->bio_cmd) {
 	case BIO_DELETE:
@@ -588,6 +592,17 @@ g_disk_start(struct bio *bp)
 	return;
 }
 
+void
+g_disk_sched_bio_done(struct bio *bp, int error)
+{
+	struct g_disk_softc *sc;
+
+	KASSERT(bp->bio_to->geom->start == g_disk_start,
+	    ("scheduled BIO completed by non-disk provider"));
+	sc = bp->bio_to->private;
+	g_disk_sched_done(sc->sched, bp, error);
+}
+
 static void
 g_disk_dumpconf(struct sbuf *sb, const char *indent, struct g_geom *gp, struct g_consumer *cp, struct g_provider *pp)
 {
@@ -725,6 +740,7 @@ g_disk_create(void *arg, int flag)
 
 	sc = g_malloc(sizeof(*sc), M_WAITOK | M_ZERO);
 	mtx_init(&sc->done_mtx, "g_disk_done", NULL, MTX_DEF);
+	sc->sched = g_disk_sched_alloc(g_disk_start);
 	sc->dp = dp;
 	if (dp->d_devstat == NULL) {
 		dp->d_devstat = devstat_new_entry(dp->d_name, dp->d_unit,
@@ -816,6 +832,8 @@ g_disk_providergone(struct g_provider *pp)
 	}
 	pp->private = NULL;
 	pp->geom->softc = NULL;
+	if (sc->sched != NULL)
+		g_disk_sched_free(sc->sched);
 	mtx_destroy(&sc->done_mtx);
 	g_free(sc);
 }
@@ -880,6 +898,18 @@ disk_alloc(void)
 	dp->d_cevent = g_alloc_event(M_WAITOK);
 	dp->d_devent = g_alloc_event(M_WAITOK);
 	return (dp);
+}
+
+struct devstat *
+g_disk_provider_stat(struct g_provider *pp)
+{
+	struct g_disk_softc *sc;
+
+	g_topology_assert();
+	sc = pp->geom->softc;
+	if (sc == NULL || sc->dp == NULL)
+		return (NULL);
+	return (sc->dp->d_devstat);
 }
 
 void

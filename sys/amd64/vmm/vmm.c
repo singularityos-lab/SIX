@@ -336,6 +336,20 @@ vm_init(struct vm *vm, bool create)
 	}
 }
 
+void
+vm_set_kvm_flags(struct vm *vm, int flags)
+{
+
+	vm->kvm_flags = flags;
+}
+
+int
+vm_kvm_flags(struct vm *vm)
+{
+
+	return (vm->kvm_flags);
+}
+
 struct vcpu *
 vm_alloc_vcpu(struct vm *vm, int vcpuid)
 {
@@ -1184,6 +1198,10 @@ restart:
 			error = vm_handle_rendezvous(vcpu);
 			break;
 		case VM_EXITCODE_HLT:
+			if ((vm->kvm_flags & VM_KVM_USER_HLT) != 0) {
+				retu = true;
+				break;
+			}
 			intr_disabled = ((vme->u.hlt.rflags & PSL_I) == 0);
 			error = vm_handle_hlt(vcpu, intr_disabled, &retu);
 			break;

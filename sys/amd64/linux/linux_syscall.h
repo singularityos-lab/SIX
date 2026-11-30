@@ -77,7 +77,7 @@
 #define	LINUX_SYS_linux_msgrcv	70
 #define	LINUX_SYS_linux_msgctl	71
 #define	LINUX_SYS_linux_fcntl	72
-#define	LINUX_SYS_flock	73
+#define	LINUX_SYS_linux_flock	73
 #define	LINUX_SYS_fsync	74
 #define	LINUX_SYS_linux_fdatasync	75
 #define	LINUX_SYS_linux_truncate	76

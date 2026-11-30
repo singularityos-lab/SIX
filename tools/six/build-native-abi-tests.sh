@@ -186,6 +186,7 @@ build_machine()
 	compat_launch_source=$root/tools/six/native-abi/compat-launch.c
 	compat_target_source=$root/tools/six/native-abi/compat-freebsd.S
 	sxi_entry_source=$root/tools/six/native-abi/sxi-entry.c
+	sxi_update_source=$root/tools/six/native-abi/sxi-update.c
 
 	for artifact in "$source" "$authority_source" "$context_fault_source" \
 	    "$resources_source" "$developer_source" "$developer_target" \
@@ -193,7 +194,8 @@ build_machine()
 	    "$linux_manifest" \
 	    "$task_source" "$atom_source" "$state_source" "$state_header" \
 	    "$compat_launch_source" \
-	    "$compat_target_source" "$sxi_entry_source" "$sdk_source" \
+	    "$compat_target_source" "$sxi_entry_source" "$sxi_update_source" \
+	    "$sdk_source" \
 	    "$sdk_internal" \
 	    "$sdk_syscall_source" "$sdk_include/six/six.h" \
 	    "$linker"; do
@@ -326,6 +328,15 @@ build_machine()
 	    -DSIX_DEVELOPER_STEAM -DSIX_DEVELOPER_BOOT_LINUX \
 	    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
 	    "$developer_source"
+	build_native native-developer-sinty -DSIX_AUTHORITY_START \
+	    -DSIX_DEVELOPER_SINTY -DSIX_DEVELOPER_BOOT_LINUX \
+	    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
+	    "$developer_source"
+	build_native native-developer-sinty-system -DSIX_AUTHORITY_START \
+	    -DSIX_DEVELOPER_SINTY -DSIX_DEVELOPER_SYSTEM_IDENTITY \
+	    -DSIX_DEVELOPER_BOOT_LINUX \
+	    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
+	    "$developer_source"
 	build_native native-developer-linux-spawn -DSIX_AUTHORITY_START \
 	    -DSIX_DEVELOPER_LINUX -DSIX_DEVELOPER_BOOT_LINUX \
 	    -ffreestanding -fno-stack-protector -Wall -Wextra -Werror \
@@ -377,11 +388,13 @@ build_machine()
 		if (name == "prctl_seccomp") name = "prctl"
 		if (name == "ioctl_offlist" || name == "ioctl_tcgets")
 			name = "ioctl"
+		if (name == "socket_inet" || name == "socket_unix")
+			name = "socket"
 		printf "\t.quad\tLINUX_SYS_linux_%s, %s, %s, %s, %s, %s\n", \
 		    name, $3, $4, $5, $7, $8
 		count++
 	}
-	END { if (count != 17) exit 1 }
+	END { if (count != 19) exit 1 }
 	' "$linux_manifest" > "$out/linux-matrix.inc"
 	"$cc" --target="$target" --sysroot="$toolsysroot" -B"$toolbin" \
 	    --ld-path="$linker" -I"$root/sys" -I"$kernel_obj" -I"$out" \
@@ -447,6 +460,14 @@ build_machine()
 	build_native native-sxi-entry -DSIX_AUTHORITY_START -ffreestanding \
 	    -fno-stack-protector -Wall -Wextra -Werror "$sxi_entry_source" \
 	    "$state_source"
+	for release in 1 2; do
+		build_native native-sxi-entry-$release -DSIX_AUTHORITY_START \
+		    -DSIX_SXI_RELEASE=$release -ffreestanding \
+		    -fno-stack-protector -Wall -Wextra -Werror \
+		    "$sxi_entry_source" "$state_source"
+	done
+	build_native native-sxi-update -DSIX_AUTHORITY_START -ffreestanding \
+	    -fno-stack-protector -Wall -Wextra -Werror "$sxi_update_source"
 	"$cc" --target="$target" --sysroot="$toolsysroot" -B"$toolbin" \
 	    --ld-path="$linker" -nostdlib -static -Wl,--build-id=none -Wl,-e,_start \
 	    "$compat_target_source" -o "$out/compat-freebsd-target"
@@ -586,8 +607,9 @@ build_machine()
 	for sdk_binary in native-authority native-resources native-context-fault \
 	    native-developer-spawn native-developer-linux-spawn \
 	    native-developer-boot-linux native-developer-dynamic-linux \
-	    native-developer-steam \
-	    developer-boot-target native-sxi-entry; do
+	    native-developer-steam native-developer-sinty \
+	    developer-boot-target native-sxi-entry native-sxi-entry-1 \
+	    native-sxi-entry-2 native-sxi-update; do
 		if "$readelf" -l "$out/$sdk_binary" | grep -q ' INTERP '; then
 			echo "$arch $sdk_binary contains an ELF interpreter" >&2
 			exit 1
@@ -661,6 +683,8 @@ build_machine()
 		    "$(sha256sum "$out/native-developer-boot-linux" | awk '{ print $1 }')"
 		printf 'native_developer_steam_sha256=%s\n' \
 		    "$(sha256sum "$out/native-developer-steam" | awk '{ print $1 }')"
+		printf 'native_developer_sinty_sha256=%s\n' \
+		    "$(sha256sum "$out/native-developer-sinty" | awk '{ print $1 }')"
 		printf 'native_developer_dynamic_linux_sha256=%s\n' \
 		    "$(sha256sum "$out/native-developer-dynamic-linux" | awk '{ print $1 }')"
 		printf 'developer_boot_target_sha256=%s\n' \
@@ -695,6 +719,11 @@ build_machine()
 		fi
 		printf 'native_sxi_entry_sha256=%s\n' \
 		    "$(sha256sum "$out/native-sxi-entry" | awk '{ print $1 }')"
+		for sxi_binary in native-sxi-entry-1 native-sxi-entry-2 \
+		    native-sxi-update; do
+			printf '%s_sha256=%s\n' "$(printf '%s' "$sxi_binary" | tr '-' '_')" \
+			    "$(sha256sum "$out/$sxi_binary" | awk '{ print $1 }')"
+		done
 		printf 'compat_freebsd_target_sha256=%s\n' \
 		    "$(sha256sum "$out/compat-freebsd-target" | awk '{ print $1 }')"
 		printf 'native_context_fault_sha256=%s\n' \

@@ -444,6 +444,9 @@ static struct pagerlst	swap_pager_object_list[NOBJLISTS];
 static uma_zone_t swwbuf_zone;
 static uma_zone_t swrbuf_zone;
 static uma_zone_t swblk_zone;
+#if defined(SIX) && defined(SIX_DEVELOPMENT_NATIVE)
+static int swap_pager_mts_initialized;
+#endif
 static uma_zone_t swpctrie_zone;
 
 /*
@@ -816,6 +819,9 @@ swap_pager_swap_init(void)
 	if (!uma_zone_reserve_kva(swpctrie_zone, n))
 		printf("Cannot reserve swap pctrie zone, "
 		    "reduce kern.maxswzone.\n");
+#if defined(SIX) && defined(SIX_DEVELOPMENT_NATIVE)
+	atomic_store_rel_int(&swap_pager_mts_initialized, 1);
+#endif
 }
 
 bool
@@ -1498,6 +1504,7 @@ swap_pager_getpages_locked(struct pctrie_iter *blks, vm_object_t object,
 #ifdef SIX
 	error = swp_pager_mts_io_begin(object, false, &io);
 	if (error != 0) {
+		printf("swap_pager: MTS read refused: error %d\n", error);
 		if (errorp != NULL)
 			*errorp = error;
 		VM_OBJECT_WUNLOCK(object);
@@ -1604,8 +1611,13 @@ swap_pager_getpages_locked(struct pctrie_iter *blks, vm_object_t object,
 	 * If we had an unrecoverable read error pages will not be valid.
 	 */
 	for (i = 0; i < count; i++) {
-		if (ma[i] != bogus_page && ma[i]->valid != VM_PAGE_BITS_ALL)
+		if (ma[i] != bogus_page && ma[i]->valid != VM_PAGE_BITS_ALL) {
+			printf("swap_pager: page %ju invalid after read: "
+			    "valid %#x of %d object flags %#x\n",
+			    (uintmax_t)ma[i]->pindex, ma[i]->valid, count,
+			    object->flags);
 			return (VM_PAGER_ERROR);
+		}
 	}
 
 	return (VM_PAGER_OK);
@@ -2377,13 +2389,14 @@ swp_pager_mts_io_begin(vm_object_t object, bool writing,
 	    sc->sm_generation, &memory);
 	if (error != 0) {
 		six_domain_effect_exit(&effect);
-		return (error);
+		/* The page is already paid for: a full domain cannot lose it. */
+		return (writing ? error : 0);
 	}
 	io = malloc(sizeof(*io), M_VMPGDATA, M_NOWAIT);
 	if (io == NULL) {
 		six_domain_charge_release(memory);
 		six_domain_effect_exit(&effect);
-		return (ENOMEM);
+		return (writing ? ENOMEM : 0);
 	}
 	io->effect = effect;
 	io->memory = memory;
@@ -2842,6 +2855,13 @@ swp_pager_mts_identity_test(vm_object_t object)
 	return (error);
 }
 
+bool
+swap_pager_mts_ready(void)
+{
+
+	return (atomic_load_acq_int(&swap_pager_mts_initialized) != 0);
+}
+
 /* No swap I/O: metadata lifetime, reserve denial and I/O guard admission. */
 int
 swap_pager_mts_metadata_test(vm_object_t object,
@@ -2890,9 +2910,10 @@ swap_pager_mts_metadata_test(vm_object_t object,
 		error = EIO;
 		goto out;
 	}
+	/* A read at the limit proceeds without a guard: the page is paid for. */
 	error = swp_pager_mts_io_begin(object, false, &io);
 	six_domain_snapshot(sc->sm_domain, &status);
-	if (error != EDQUOT || io != NULL ||
+	if (error != 0 || io != NULL ||
 	    status.sds_used[SIX_DOMAIN_CHARGE_MEMORY] != before ||
 	    status.sds_active_effects != 0) {
 		error = EIO;
@@ -3713,6 +3734,48 @@ swaponsomething(struct vnode *vp, void *id, u_long nblks,
 	EVENTHANDLER_INVOKE(swapon, sp);
 
 	return (0);
+}
+
+/*
+ * Swap backed by a provider that does its own I/O.  id names the device in
+ * swapoff_provider() and is what the strategy finds in sw_id.
+ */
+int
+swapon_provider(void *id, struct vnode *vp, u_long nblks,
+    sw_strategy_t *strategy, sw_close_t *close)
+{
+	struct swdevt *sp;
+	int error;
+
+	sx_xlock(&swdev_syscall_lock);
+	error = swblk_zone == NULL ? ENOMEM : 0;
+	mtx_lock(&sw_dev_mtx);
+	TAILQ_FOREACH(sp, &swtailq, sw_list)
+		if (sp->sw_id == id)
+			error = EBUSY;
+	mtx_unlock(&sw_dev_mtx);
+	if (error == 0)
+		error = swaponsomething(vp, id, nblks, strategy, close, NODEV,
+		    0);
+	sx_xunlock(&swdev_syscall_lock);
+	return (error);
+}
+
+int
+swapoff_provider(void *id, struct ucred *cred)
+{
+	struct swdevt *sp;
+	int error;
+
+	sx_xlock(&swdev_syscall_lock);
+	mtx_lock(&sw_dev_mtx);
+	TAILQ_FOREACH(sp, &swtailq, sw_list)
+		if (sp->sw_id == id)
+			break;
+	mtx_unlock(&sw_dev_mtx);
+	error = sp != NULL ? swapoff_one(sp, cred, 0) : ENOENT;
+	sx_xunlock(&swdev_syscall_lock);
+	return (error);
 }
 
 /*

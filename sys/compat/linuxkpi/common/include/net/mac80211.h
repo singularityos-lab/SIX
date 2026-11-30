@@ -340,6 +340,7 @@ struct ieee80211_bss_conf {
 	uint64_t				sync_tsf;
 	uint16_t				beacon_int;
 	int16_t					txpower;
+	uint8_t					pwr_reduction;
 	uint32_t				basic_rates;
 	int					mcast_rate[NUM_NL80211_BANDS];
 	enum ieee80211_ap_reg_power 		power_type;

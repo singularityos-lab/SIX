@@ -26,7 +26,7 @@ enum {
         VM_MEMSEG_END
 };
 
-#define	VM_MAX_MEMSEGS	VM_MEMSEG_END
+#define	VM_MAX_MEMSEGS	128
 #define	VM_MAX_MEMMAPS	(VM_MAX_MEMSEGS * 2)
 
 #ifdef _KERNEL
@@ -80,6 +80,8 @@ void vm_assert_memseg_xlocked(struct vm *vm);
 int vm_mmap_memseg(struct vm *vm, vm_paddr_t gpa, int segid, vm_ooffset_t off,
     size_t len, int prot, int flags);
 int vm_munmap_memseg(struct vm *vm, vm_paddr_t gpa, size_t len);
+int	vm_adopt_memseg(struct vm *vm, int ident, size_t len,
+	    struct vm_object *obj);
 int vm_alloc_memseg(struct vm *vm, int ident, size_t len, bool sysmem,
     struct domainset *obj_domainset);
 void vm_free_memseg(struct vm *vm, int ident);

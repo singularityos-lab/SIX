@@ -20,6 +20,8 @@ SRCS=	linux${SFX}_dummy_machdep.c \
 	linux_ipc.c \
 	linux${SFX}_machdep.c \
 	linux_misc.c \
+	linux_ns.c \
+	linux_pidfd.c \
 	linux_rseq.c \
 	linux_signal.c \
 	linux_socket.c \
@@ -37,6 +39,7 @@ SRCS=	linux${SFX}_dummy_machdep.c \
 	opt_inet6.h \
 	opt_ktrace.h \
 	opt_posix.h \
+	opt_sched.h \
 	opt_six.h \
 	opt_usb.h \
 	bus_if.h \

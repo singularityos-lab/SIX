@@ -45,6 +45,8 @@ int eventfd_create_file(struct thread *td, struct file *fp, uint32_t initval,
 struct eventfd *eventfd_get(struct file *fp);
 void eventfd_put(struct eventfd *efd);
 void eventfd_signal(struct eventfd *efd);
+void eventfd_set_notify(struct eventfd *efd, void (*fn)(void *), void *arg);
+eventfd_t eventfd_consume(struct eventfd *efd);
 
 #else
 

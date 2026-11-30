@@ -248,8 +248,20 @@ EVENTHANDLER_DECLARE(process_dtor, proc_dtor_fn);
 EVENTHANDLER_DECLARE(process_init, proc_init_fn);
 EVENTHANDLER_DECLARE(process_fini, proc_fini_fn);
 EVENTHANDLER_DECLARE(process_exit, exitlist_fn);
+EVENTHANDLER_LIST_DECLARE(process_zombie);
+EVENTHANDLER_DECLARE(process_zombie, exitlist_fn);
 EVENTHANDLER_DECLARE(process_fork, forklist_fn);
 EVENTHANDLER_DECLARE(process_exec, execlist_fn);
+EVENTHANDLER_DECLARE(process_vmspace, exitlist_fn);
+
+struct vmspace;
+typedef void (*vmspace_retire_fn)(void *, struct vmspace *, uint64_t);
+EVENTHANDLER_DECLARE(vmspace_retire, vmspace_retire_fn);
+
+struct vm_map_invalidation;
+typedef void (*vm_map_invalidation_fn)(void *, struct vm_map_invalidation *);
+EVENTHANDLER_DECLARE(vm_map_invalidating, vm_map_invalidation_fn);
+EVENTHANDLER_DECLARE(vm_map_invalidated, vm_map_invalidation_fn);
 
 /*
  * application dump event
@@ -320,6 +332,11 @@ typedef void (*device_nomatch_fn)(void *, device_t);
 EVENTHANDLER_DECLARE(device_attach, device_attach_fn);
 EVENTHANDLER_DECLARE(device_detach, device_detach_fn);
 EVENTHANDLER_DECLARE(device_nomatch, device_nomatch_fn);
+
+/* A DRM minor is published after its character device becomes usable. */
+typedef void (*linux_drm_minor_fn)(void *, device_t, const char *, u_int,
+    bool);
+EVENTHANDLER_DECLARE(linux_drm_minor, linux_drm_minor_fn);
 
 /* Interface address addition and removal event */
 struct ifaddr;

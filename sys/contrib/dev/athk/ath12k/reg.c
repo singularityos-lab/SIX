@@ -32,16 +32,18 @@ static const struct ieee80211_regdomain ath12k_world_regd = {
 static bool ath12k_regdom_changes(struct ieee80211_hw *hw, char *alpha2)
 {
 	const struct ieee80211_regdomain *regd;
+	bool changed;
 
-	regd = rcu_dereference_rtnl(hw->wiphy->regd);
 	/* This can happen during wiphy registration where the previous
 	 * user request is received before we update the regd received
 	 * from firmware.
 	 */
-	if (!regd)
-		return true;
+	rcu_read_lock();
+	regd = rcu_dereference(hw->wiphy->regd);
+	changed = !regd || memcmp(regd->alpha2, alpha2, 2) != 0;
+	rcu_read_unlock();
 
-	return memcmp(regd->alpha2, alpha2, 2) != 0;
+	return changed;
 }
 
 static void

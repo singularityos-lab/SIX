@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: MPL-2.0
 set -eu
 
-if [ "$#" -ne 4 ]; then
-	echo "usage: $0 boot-root signing-key signer-certs output-dir" >&2
+if [ "$#" -ne 4 ] && [ "$#" -ne 7 ]; then
+	echo "usage: $0 boot-root signing-key signer-certs output-dir" \
+	    "[sinty-root-image module-checksums module-links]" >&2
 	exit 2
 fi
 
@@ -39,6 +40,10 @@ output_name=$(basename "$output_dir")
 if [ ! -d "$output_parent" ]; then
 	echo "SIX boot manifest output parent does not exist: $output_parent" >&2
 	exit 1
+fi
+if [ "$#" -eq 7 ]; then
+	python3 "$(dirname "$0")/atom-loops/verify-sinty-boot.py" \
+	    "$boot_root" "$5" "$6" "$7"
 fi
 staging=$(mktemp -d "$output_parent/.${output_name}.XXXXXX")
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/six-boot-sign.XXXXXX")

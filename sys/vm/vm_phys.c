@@ -1054,12 +1054,12 @@ vm_phys_fictitious_to_vm_page(vm_paddr_t pa)
 
 	rw_rlock(&vm_phys_fictitious_reg_lock);
 	seg = RB_FIND(fict_tree, &vm_phys_fictitious_tree, &tmp);
+	if (seg != NULL) {
+		m = &seg->first_page[atop(pa - seg->start)];
+		KASSERT((m->flags & PG_FICTITIOUS) != 0,
+		    ("%p not fictitious", m));
+	}
 	rw_runlock(&vm_phys_fictitious_reg_lock);
-	if (seg == NULL)
-		return (NULL);
-
-	m = &seg->first_page[atop(pa - seg->start)];
-	KASSERT((m->flags & PG_FICTITIOUS) != 0, ("%p not fictitious", m));
 
 	return (m);
 }
@@ -1078,25 +1078,85 @@ vm_phys_fictitious_init_range(vm_page_t range, vm_paddr_t start,
 	}
 }
 
+static int
+vm_phys_fictitious_alloc_range(vm_paddr_t start, vm_paddr_t end,
+    vm_memattr_t memattr)
+{
+	struct vm_phys_fictitious_seg *seg, *next, key;
+	vm_page_t fp;
+	vm_paddr_t count;
+	int error;
+
+	count = atop(end - start);
+	if (count == 0 || count > SIZE_MAX / sizeof(*fp))
+		return (EINVAL);
+	fp = malloc(count * sizeof(*fp), M_FICT_PAGES, M_WAITOK);
+	vm_phys_fictitious_init_range(fp, start, count, memattr);
+
+	seg = malloc(sizeof(*seg), M_FICT_PAGES, M_WAITOK | M_ZERO);
+	seg->start = start;
+	seg->end = end;
+	seg->first_page = fp;
+	key.start = start;
+	key.end = 0;
+
+	error = 0;
+	rw_wlock(&vm_phys_fictitious_reg_lock);
+	next = RB_NFIND(fict_tree, &vm_phys_fictitious_tree, &key);
+	if (next != NULL && next->start < end)
+		error = EBUSY;
+	else
+		RB_INSERT(fict_tree, &vm_phys_fictitious_tree, seg);
+	rw_wunlock(&vm_phys_fictitious_reg_lock);
+	if (error != 0) {
+		free(fp, M_FICT_PAGES);
+		free(seg, M_FICT_PAGES);
+	}
+	return (error);
+}
+
+/*
+ * A device's anonymous PFN range must not use any part of vm_page_array.
+ * The device owns the range and drains descriptor users before unregistering.
+ */
+int
+vm_phys_fictitious_reg_device_range(vm_paddr_t start, vm_paddr_t end,
+    vm_memattr_t memattr)
+{
+	int i;
+
+	if (start == 0 || start >= end || ((start | end) & PAGE_MASK) != 0)
+		return (EINVAL);
+#ifdef VM_PHYSSEG_DENSE
+	if (atop(start) < (vm_paddr_t)(first_page + vm_page_array_size) &&
+	    atop(end) > (vm_paddr_t)first_page)
+		return (EBUSY);
+#endif
+	for (i = 0; i < vm_phys_nsegs; i++) {
+		if (start < vm_phys_segs[i].end && vm_phys_segs[i].start < end)
+			return (EBUSY);
+	}
+	return (vm_phys_fictitious_alloc_range(start, end, memattr));
+}
+
 int
 vm_phys_fictitious_reg_range(vm_paddr_t start, vm_paddr_t end,
     vm_memattr_t memattr)
 {
-	struct vm_phys_fictitious_seg *seg;
+#ifdef VM_PHYSSEG_DENSE
 	vm_page_t fp;
 	long page_count;
-#ifdef VM_PHYSSEG_DENSE
 	long pi, pe;
 	long dpage_count;
+	int error;
 #endif
 
 	KASSERT(start < end,
 	    ("Start of segment isn't less than end (start: %jx end: %jx)",
 	    (uintmax_t)start, (uintmax_t)end));
 
-	page_count = (end - start) / PAGE_SIZE;
-
 #ifdef VM_PHYSSEG_DENSE
+	page_count = atop(end - start);
 	pi = atop(start);
 	pe = atop(end);
 	if (pi >= first_page && (pi - first_page) < vm_page_array_size) {
@@ -1111,11 +1171,12 @@ vm_phys_fictitious_reg_range(vm_paddr_t start, vm_paddr_t end,
 			 * allocate the remaining ones.
 			 */
 			dpage_count = vm_page_array_size - (pi - first_page);
-			vm_phys_fictitious_init_range(fp, start, dpage_count,
-			    memattr);
-			page_count -= dpage_count;
-			start += ptoa(dpage_count);
-			goto alloc;
+			error = vm_phys_fictitious_alloc_range(
+			    start + ptoa(dpage_count), end, memattr);
+			if (error == 0)
+				vm_phys_fictitious_init_range(fp, start,
+				    dpage_count, memattr);
+			return (error);
 		}
 		/*
 		 * We can allocate the full range from vm_page_array,
@@ -1130,37 +1191,21 @@ vm_phys_fictitious_reg_range(vm_paddr_t start, vm_paddr_t end,
 		 */
 		fp = &vm_page_array[0];
 		dpage_count = pe - first_page;
-		vm_phys_fictitious_init_range(fp, ptoa(first_page), dpage_count,
-		    memattr);
-		end -= ptoa(dpage_count);
-		page_count -= dpage_count;
-		goto alloc;
+		error = vm_phys_fictitious_alloc_range(start,
+		    end - ptoa(dpage_count), memattr);
+		if (error == 0)
+			vm_phys_fictitious_init_range(fp, ptoa(first_page),
+			    dpage_count, memattr);
+		return (error);
 	} else if (pi < first_page && pe > (first_page + vm_page_array_size)) {
 		/*
 		 * Trying to register a fictitious range that expands before
 		 * and after vm_page_array.
 		 */
 		return (EINVAL);
-	} else {
-alloc:
-#endif
-		fp = malloc(page_count * sizeof(struct vm_page), M_FICT_PAGES,
-		    M_WAITOK);
-#ifdef VM_PHYSSEG_DENSE
 	}
 #endif
-	vm_phys_fictitious_init_range(fp, start, page_count, memattr);
-
-	seg = malloc(sizeof(*seg), M_FICT_PAGES, M_WAITOK | M_ZERO);
-	seg->start = start;
-	seg->end = end;
-	seg->first_page = fp;
-
-	rw_wlock(&vm_phys_fictitious_reg_lock);
-	RB_INSERT(fict_tree, &vm_phys_fictitious_tree, seg);
-	rw_wunlock(&vm_phys_fictitious_reg_lock);
-
-	return (0);
+	return (vm_phys_fictitious_alloc_range(start, end, memattr));
 }
 
 void
@@ -1213,7 +1258,7 @@ vm_phys_fictitious_unreg_range(vm_paddr_t start, vm_paddr_t end)
 
 	rw_wlock(&vm_phys_fictitious_reg_lock);
 	seg = RB_FIND(fict_tree, &vm_phys_fictitious_tree, &tmp);
-	if (seg->start != start || seg->end != end) {
+	if (seg == NULL || seg->start != start || seg->end != end) {
 		rw_wunlock(&vm_phys_fictitious_reg_lock);
 		panic(
 		    "Unregistering not registered fictitious range [%#jx:%#jx]",

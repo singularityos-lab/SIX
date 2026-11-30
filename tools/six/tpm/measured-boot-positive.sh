@@ -43,7 +43,7 @@ compat-launch|linux-launch|linux32-launch)
 		exit 2
 	}
 	;;
-launch-root|positive|atom|sxi-launch)
+launch-root|positive|atom|sxi-launch|sxi-update)
 	;;
 *)
 	echo "invalid measured-boot target mode" >&2
@@ -219,7 +219,7 @@ export TPM2TOOLS_TCTI
 printf '%s' 'SIX-MEASURED-BOOT-v1' > "$evidence/secret.bin"
 "$seal_blob" "$evidence/mismatch-pcr-values.bin" "$evidence/secret.bin" \
     > "$evidence/mismatch-seal.log" 2>&1
-tpm2_readpublic -c 0x81010001 > "$evidence/mismatch-sealed-object.txt"
+tpm2_readpublic -c 0x81005358 > "$evidence/mismatch-sealed-object.txt"
 "$swtpm_env" stop "$state"
 
 run_boot mismatch
@@ -238,7 +238,7 @@ fi
 "$swtpm_env" start-tools "$state"
 "$seal_blob" "$evidence/pcr-values.bin" "$evidence/secret.bin" \
     > "$evidence/seal.log" 2>&1
-tpm2_readpublic -c 0x81010001 > "$evidence/sealed-object.txt"
+tpm2_readpublic -c 0x81005358 > "$evidence/sealed-object.txt"
 "$swtpm_env" stop "$state"
 
 run_boot positive
@@ -292,7 +292,7 @@ fi
 	printf '%s\n' 'negative_policy=pcr9-bit0-flipped'
 	printf '%s\n' 'kernel_tpm_gate=unseal_then_cap_8_12'
 	printf 'positive_pcr_observation=%s\n' "$positive_pcr_observation"
-	printf '%s\n' 'sealed_handle=0x81010001'
+	printf '%s\n' 'sealed_handle=0x81005358'
 	printf 'success_marker=%s\n' "$success_marker"
 	printf 'compatibility_exit_fixture=%s\n' "$compat_exit"
 } > "$evidence/evidence.manifest"

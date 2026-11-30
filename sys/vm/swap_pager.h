@@ -107,8 +107,12 @@ bool swap_pager_init_object(vm_object_t object, void *handle,
 struct six_domain_controller;
 int swap_pager_mts_copy_test(struct six_domain *,
     struct six_domain_controller *);
+bool swap_pager_mts_ready(void);
 int swap_pager_mts_metadata_test(vm_object_t,
     struct six_domain_controller *, uint64_t *);
 #endif
+int swapon_provider(void *, struct vnode *, u_long, sw_strategy_t *,
+    sw_close_t *);
+int swapoff_provider(void *, struct ucred *);
 #endif				/* _KERNEL */
 #endif				/* _VM_SWAP_PAGER_H_ */

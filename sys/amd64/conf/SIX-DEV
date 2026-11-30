@@ -8,6 +8,13 @@ include		GENERIC
 ident		SIX-DEV
 
 options		SIX
+options		INVARIANTS
+options		INVARIANT_SUPPORT
+device		sixdrm
+device		hms
+device		pty
+options		UNIONFS
+options		FUSEFS
 options		SIX_MTS
 options		MAC_SIX
 options		MAC_VERIEXEC
@@ -15,6 +22,7 @@ options		MAC_VERIEXEC_SHA256
 options		GEOM_VERITY
 options		SIX_TPM
 options		COMPAT_LINUX
+options		NETLINK
 options		P1003_1B_MQUEUE
 options		UFS_EXTATTR
 options		UFS_EXTATTR_AUTOSTART
@@ -23,3 +31,5 @@ device		mac_veriexec_parser
 device		tpm
 
 makeoptions	NEWVERS_ARGS+="TYPE=SIX REVISION=0.1 BRANCH=DEVELOPMENT"
+device		hasus			# ASUS N-KEY hot keys
+device		hidraw			# raw HID for security keys

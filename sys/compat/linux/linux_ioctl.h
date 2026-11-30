@@ -189,6 +189,7 @@
 #define	LINUX_KDMKTONE		0x4B30
 #define	LINUX_KDGETLED		0x4B31
 #define	LINUX_KDSETLED		0x4B32
+#define	LINUX_KDGKBTYPE		0x4B33
 #define	LINUX_KDSETMODE		0x4B3A
 #define	LINUX_KDGETMODE		0x4B3B
 #define	LINUX_KDGKBMODE		0x4B44
@@ -207,6 +208,8 @@
 #define	LINUX_LED_SCR		0x01
 #define	LINUX_LED_NUM		0x02
 #define	LINUX_LED_CAP		0x04
+
+#define	LINUX_KB_101		0x02
 
 #define	LINUX_KD_TEXT		0x0
 #define	LINUX_KD_GRAPHICS	0x1
@@ -229,6 +232,8 @@
 #define	LINUX_SIOCGIFNAME	0x8910
 #define	LINUX_SIOCGIFCONF	0x8912
 #define	LINUX_SIOCGIFFLAGS	0x8913
+#define	LINUX_SIOCSIFFLAGS	0x8914
+#define	LINUX_SIOCADDRT		0x890B
 #define	LINUX_SIOCGIFADDR	0x8915
 #define	LINUX_SIOCSIFADDR	0x8916
 #define	LINUX_SIOCGIFDSTADDR	0x8917
@@ -599,6 +604,12 @@
 #define	LINUX_IOCTL_DRM_MAX	0x64ff
 
 /*
+ * BPF: a Linux process has no AF_PACKET here, so it can open /dev/bpf instead.
+ */
+#define	LINUX_IOCTL_BPF_MIN	0x4200
+#define	LINUX_IOCTL_BPF_MAX	0x42ff
+
+/*
  * video
  */
 #define LINUX_VIDIOCGCAP		0x7601
@@ -722,6 +733,14 @@
 
 #define	LINUX_F2FS_IOC_GET_FEATURES		0xf50c /* 0x8004f50c */
 
+#define	LINUX_FS_IOC_SET_ENCRYPTION_POLICY	0x6613
+#define	LINUX_FS_IOC_GET_ENCRYPTION_POLICY	0x6615
+#define	LINUX_FS_IOC_GET_ENCRYPTION_POLICY_EX	0x6616
+#define	LINUX_FS_IOC_ADD_ENCRYPTION_KEY		0x6617
+#define	LINUX_FS_IOC_REMOVE_ENCRYPTION_KEY	0x6618
+#define	LINUX_FS_IOC_REMOVE_ENCRYPTION_KEY_ALL	0x6619
+#define	LINUX_FS_IOC_GET_ENCRYPTION_KEY_STATUS	0x661a
+
 #define	LINUX_IOCTL_F2FS_MIN			0xf500
 #define	LINUX_IOCTL_F2FS_MAX	LINUX_F2FS_IOC_GET_FEATURES
 
@@ -772,11 +791,16 @@
  * Linux btrfs clone operation
  */
 #define LINUX_BTRFS_IOC_CLONE		0x9409 /* 0x40049409 */
+#define LINUX_BTRFS_IOC_CLONE_RANGE	0x940d /* 0x4020940d */
+#define LINUX_FS_IOC_GETFLAGS		0x6601 /* 0x80086601 */
 #define LINUX_FS_IOC_FIEMAP		0x660b
 
 /*
  * Linux evdev ioctl min and max
  */
+#define LINUX_IOCTL_HIDRAW_MIN		0x4800
+#define LINUX_IOCTL_HIDRAW_MAX		0x48ff
+
 #define LINUX_IOCTL_EVDEV_MIN		0x4500
 #define LINUX_IOCTL_EVDEV_MAX		0x45ff
 #define LINUX_IOCTL_EVDEV_CLK		LINUX_CLOCK_REALTIME |	\
@@ -813,6 +837,15 @@ struct linux_ioctl_args;
 struct thread;
 
 typedef int linux_ioctl_function_t(struct thread *, struct linux_ioctl_args *);
+
+#define	LINUX_IOCTL_TUN_MIN	0x54C8
+#define	LINUX_IOCTL_TUN_MAX	0x54E8
+#define	LINUX_TUNSETIFF		0x54CA
+#define	LINUX_TUNSETPERSIST	0x54CB
+#define	LINUX_TUNGETIFF		0x54D2
+#define	LINUX_TUN_IFF_TUN	0x0001
+#define	LINUX_TUN_IFF_TAP	0x0002
+#define	LINUX_TUN_IFF_NO_PI	0x1000
 
 struct linux_ioctl_handler {
 	linux_ioctl_function_t *func;

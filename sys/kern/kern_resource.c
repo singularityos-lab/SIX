@@ -34,6 +34,8 @@
  * SUCH DAMAGE.
  */
 
+#include "opt_sched.h"
+
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/sysproto.h>
@@ -74,8 +76,64 @@ static u_long uihash;		/* size of hash table - 1 */
 static void	calcru1(struct proc *p, struct rusage_ext *ruxp,
 		    struct timeval *up, struct timeval *sp);
 static int	donice(struct thread *td, struct proc *chgp, int n);
+static struct proc *prio_pfind(pid_t who);
 static struct uidinfo *uilookup(uid_t uid);
 static void	ruxagg_ext_locked(struct rusage_ext *rux, struct thread *td);
+
+#ifdef SCHED_ULE
+static struct thread *
+prio_tdfind(struct thread *td, pid_t who)
+{
+	struct proc *p;
+
+	if (who == 0) {
+		PROC_LOCK(td->td_proc);
+		return (td);
+	}
+	if (who > PID_MAX)
+		return (tdfind(who, -1));
+	p = pfind(who);
+	if (p == NULL)
+		return (NULL);
+	return (FIRST_THREAD_IN_PROC(p));
+}
+
+static int
+prio_set_thread(struct thread *td, struct thread *target, int nice)
+{
+	int error;
+
+	PROC_LOCK_ASSERT(target->td_proc, MA_OWNED);
+	error = p_cansched(td, target->td_proc);
+	if (error != 0)
+		return (error);
+	nice = MAX(PRIO_MIN, MIN(nice, PRIO_MAX - 1));
+	if (nice < sched_ule_get_thread_nice(target) &&
+	    priv_check(td, PRIV_SCHED_SETPRIORITY) != 0)
+		return (EACCES);
+	sched_ule_set_thread_nice(target, nice);
+	return (0);
+}
+#endif
+
+static int
+prio_proc_nice(struct thread *td, struct proc *p)
+{
+#ifdef SCHED_ULE
+	struct thread *target;
+	int low, nice;
+
+	if (SV_PROC_ABI(td->td_proc) == SV_ABI_LINUX) {
+		low = PRIO_MAX + 1;
+		FOREACH_THREAD_IN_PROC(p, target) {
+			nice = sched_ule_get_thread_nice(target);
+			low = MIN(low, nice);
+		}
+		return (low);
+	}
+#endif
+	return (p->p_nice);
+}
 
 /*
  * Resource controls and accounting.
@@ -98,16 +156,31 @@ kern_getpriority(struct thread *td, int which, int who)
 {
 	struct proc *p;
 	struct pgrp *pg;
-	int error, low;
+	int error, low, nice;
 
 	error = 0;
 	low = PRIO_MAX + 1;
+#ifdef SCHED_ULE
+	if (which == PRIO_PROCESS && SV_PROC_ABI(td->td_proc) == SV_ABI_LINUX) {
+		struct thread *target;
+
+		target = prio_tdfind(td, who);
+		if (target == NULL)
+			return (ESRCH);
+		p = target->td_proc;
+		error = p_cansee(td, p);
+		if (error == 0)
+			td->td_retval[0] = sched_ule_get_thread_nice(target);
+		PROC_UNLOCK(p);
+		return (error != 0 ? ESRCH : 0);
+	}
+#endif
 	switch (which) {
 	case PRIO_PROCESS:
 		if (who == 0)
 			low = td->td_proc->p_nice;
 		else {
-			p = pfind(who);
+			p = prio_pfind(who);
 			if (p == NULL)
 				break;
 			if (p_cansee(td, p) == 0)
@@ -133,8 +206,8 @@ kern_getpriority(struct thread *td, int which, int who)
 			PROC_LOCK(p);
 			if (p->p_state == PRS_NORMAL &&
 			    p_cansee(td, p) == 0) {
-				if (p->p_nice < low)
-					low = p->p_nice;
+				nice = prio_proc_nice(td, p);
+				low = MIN(low, nice);
 			}
 			PROC_UNLOCK(p);
 		}
@@ -150,8 +223,8 @@ kern_getpriority(struct thread *td, int which, int who)
 			if (p->p_state == PRS_NORMAL &&
 			    p_cansee(td, p) == 0 &&
 			    p->p_ucred->cr_uid == who) {
-				if (p->p_nice < low)
-					low = p->p_nice;
+				nice = prio_proc_nice(td, p);
+				low = MIN(low, nice);
 			}
 			PROC_UNLOCK(p);
 		}
@@ -190,6 +263,21 @@ kern_setpriority(struct thread *td, int which, int who, int prio)
 	int found = 0, error = 0;
 
 	curp = td->td_proc;
+#ifdef SCHED_ULE
+	if (which == PRIO_PROCESS && SV_PROC_ABI(curp) == SV_ABI_LINUX) {
+		struct thread *target;
+
+		target = prio_tdfind(td, who);
+		if (target == NULL)
+			return (ESRCH);
+		p = target->td_proc;
+		error = p_cansee(td, p);
+		if (error == 0)
+			error = prio_set_thread(td, target, prio);
+		PROC_UNLOCK(p);
+		return (error);
+	}
+#endif
 	switch (which) {
 	case PRIO_PROCESS:
 		if (who == 0) {
@@ -197,7 +285,7 @@ kern_setpriority(struct thread *td, int which, int who, int prio)
 			error = donice(td, curp, prio);
 			PROC_UNLOCK(curp);
 		} else {
-			p = pfind(who);
+			p = prio_pfind(who);
 			if (p == NULL)
 				break;
 			error = p_cansee(td, p);
@@ -260,14 +348,48 @@ kern_setpriority(struct thread *td, int which, int who, int prio)
 }
 
 /*
+ * Linux names a thread by its id in PRIO_PROCESS; nice is per process here,
+ * so a thread id resolves to the process that owns the thread.
+ */
+static struct proc *
+prio_pfind(pid_t who)
+{
+	struct thread *td1;
+	struct proc *p;
+
+	p = pfind(who);
+	if (p == NULL && SV_CURPROC_ABI() == SV_ABI_LINUX) {
+		td1 = tdfind(who, -1);
+		if (td1 != NULL)
+			p = td1->td_proc;
+	}
+	return (p);
+}
+
+/*
  * Set "nice" for a (whole) process.
  */
 static int
 donice(struct thread *td, struct proc *p, int n)
 {
+#ifdef SCHED_ULE
+	struct thread *target;
+	int result;
+#endif
 	int error;
 
 	PROC_LOCK_ASSERT(p, MA_OWNED);
+#ifdef SCHED_ULE
+	if (SV_PROC_ABI(td->td_proc) == SV_ABI_LINUX) {
+		result = 0;
+		FOREACH_THREAD_IN_PROC(p, target) {
+			error = prio_set_thread(td, target, n);
+			if (error != 0)
+				result = error;
+		}
+		return (result);
+	}
+#endif
 	if ((error = p_cansched(td, p)))
 		return (error);
 	if (n > PRIO_MAX)

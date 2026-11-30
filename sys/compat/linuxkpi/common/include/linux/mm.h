@@ -34,6 +34,7 @@
 #include <linux/spinlock.h>
 #include <linux/gfp.h>
 #include <linux/kernel.h>
+#include <linux/memremap.h>
 #include <linux/mm_types.h>
 #include <linux/mmzone.h>
 #include <linux/pfn.h>
@@ -281,6 +282,8 @@ mark_page_accessed(struct page *page)
 static inline void
 get_page(struct page *page)
 {
+	if ((page->flags & PG_FICTITIOUS) != 0 && lkpi_zone_page_get(page))
+		return;
 	vm_page_wire(page);
 }
 
@@ -453,16 +456,33 @@ folio_pfn(struct folio *folio)
 	return (page_to_pfn(&folio->page));
 }
 
+static inline unsigned int
+folio_order(const struct folio *folio)
+{
+
+	if ((folio->page.flags & PG_FICTITIOUS) != 0)
+		return (lkpi_zone_folio_order(folio));
+	return (0);
+}
+
 static inline long
 folio_nr_pages(struct folio *folio)
 {
-	return (1);
+
+	return (1L << folio_order(folio));
+}
+
+static inline struct page *
+folio_page(struct folio *folio, unsigned long n)
+{
+
+	return (&folio->page + n);
 }
 
 static inline size_t
 folio_size(struct folio *folio)
 {
-	return (PAGE_SIZE);
+	return ((size_t)folio_nr_pages(folio) << PAGE_SHIFT);
 }
 
 static inline void

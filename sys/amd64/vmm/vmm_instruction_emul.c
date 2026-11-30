@@ -2544,15 +2544,32 @@ decode_modrm(struct vie *vie, enum vm_cpu_mode cpu_mode)
 	if (vie->op.op_flags & VIE_OP_F_NO_MODRM)
 		return (0);
 
-	if (cpu_mode == CPU_MODE_REAL)
-		return (-1);
-
 	if (vie_peek(vie, &x))
 		return (-1);
 
 	vie->mod = (x >> 6) & 0x3;
 	vie->rm =  (x >> 0) & 0x7;
 	vie->reg = (x >> 3) & 0x7;
+
+	/*
+	 * 16-bit addressing has its own r/m table and no SIB byte.  The access
+	 * is identified by the faulting guest physical address, so only the
+	 * instruction length matters here.
+	 */
+	if (vie->addrsize == 2) {
+		if (vie->mod == VIE_MOD_DIRECT)
+			return (-1);
+		vie->base_register = VM_REG_LAST;
+		if (vie->mod == VIE_MOD_INDIRECT_DISP8)
+			vie->disp_bytes = 1;
+		else if (vie->mod == VIE_MOD_INDIRECT_DISP32 ||
+		    (vie->mod == VIE_MOD_INDIRECT && vie->rm == 6))
+			vie->disp_bytes = 2;
+		vie->rm = VIE_RM_DISP32;
+		vie->mod = VIE_MOD_INDIRECT;
+		vie_advance(vie);
+		return (0);
+	}
 
 	/*
 	 * A direct addressing mode makes no sense in the context of an EPT
@@ -2692,13 +2709,14 @@ decode_displacement(struct vie *vie)
 	union {
 		char	buf[4];
 		int8_t	signed8;
+		int16_t	signed16;
 		int32_t	signed32;
 	} u;
 
 	if ((n = vie->disp_bytes) == 0)
 		return (0);
 
-	if (n != 1 && n != 4)
+	if (n != 1 && n != 2 && n != 4)
 		panic("decode_displacement: invalid disp_bytes %d", n);
 
 	for (i = 0; i < n; i++) {
@@ -2711,6 +2729,8 @@ decode_displacement(struct vie *vie)
 
 	if (n == 1)
 		vie->displacement = u.signed8;		/* sign-extended */
+	else if (n == 2)
+		vie->displacement = u.signed16;		/* sign-extended */
 	else
 		vie->displacement = u.signed32;		/* sign-extended */
 
@@ -2818,7 +2838,7 @@ verify_gla(struct vcpu *vcpu, uint64_t gla, struct vie *vie,
 	struct seg_desc desc;
 
 	/* Skip 'gla' verification */
-	if (gla == VIE_INVALID_GLA)
+	if (gla == VIE_INVALID_GLA || vie->addrsize == 2)
 		return (0);
 
 	base = 0;

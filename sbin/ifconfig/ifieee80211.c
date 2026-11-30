@@ -1134,25 +1134,26 @@ set80211chanlist(if_ctx *ctx, const char *val, int dummy __unused)
 	memset(&chanlist, 0, sizeof(chanlist));
 	cp = temp;
 	for (;;) {
-		int first, last, f, c;
+		unsigned int first, last, f;
+		int c;
 
 		tp = strchr(cp, ',');
 		if (tp != NULL)
 			*tp++ = '\0';
 		switch (sscanf(cp, "%u-%u", &first, &last)) {
 		case 1:
-			if (first > IEEE80211_CHAN_MAX)
+			if (first >= IEEE80211_CHAN_MAX)
 				errx(-1, "channel %u out of range, max %u",
-					first, IEEE80211_CHAN_MAX);
+					first, IEEE80211_CHAN_MAX - 1);
 			setbit(chanlist.ic_channels, first);
 			break;
 		case 2:
-			if (first > IEEE80211_CHAN_MAX)
+			if (first >= IEEE80211_CHAN_MAX)
 				errx(-1, "channel %u out of range, max %u",
-					first, IEEE80211_CHAN_MAX);
-			if (last > IEEE80211_CHAN_MAX)
+					first, IEEE80211_CHAN_MAX - 1);
+			if (last >= IEEE80211_CHAN_MAX)
 				errx(-1, "channel %u out of range, max %u",
-					last, IEEE80211_CHAN_MAX);
+					last, IEEE80211_CHAN_MAX - 1);
 			if (first > last)
 				errx(-1, "void channel range, %u > %u",
 					first, last);
@@ -4402,7 +4403,7 @@ print_channels(if_ctx *ctx, const struct ieee80211req_chaninfo *chans,
 			errx(1, "unable to get active channel list");
 		for (i = 0; i < chans->ic_nchans; i++) {
 			c = &chans->ic_chans[i];
-			if (!isset(active.ic_channels, c->ic_ieee))
+			if (!isset(active.ic_channels, ieee80211_chan2bit(c)))
 				continue;
 			/*
 			 * Suppress compatible duplicates unless
@@ -4410,19 +4411,19 @@ print_channels(if_ctx *ctx, const struct ieee80211req_chaninfo *chans,
 			 * complete channel list which has separate
 			 * entries for 11g/11b and 11a/turbo.
 			 */
-			if (isset(reported, c->ic_ieee) && !verb) {
+			if (isset(reported, ieee80211_chan2bit(c)) && !verb) {
 				/* XXX we assume duplicates are adjacent */
 				achans->ic_chans[achans->ic_nchans-1] = *c;
 			} else {
 				achans->ic_chans[achans->ic_nchans++] = *c;
-				setbit(reported, c->ic_ieee);
+				setbit(reported, ieee80211_chan2bit(c));
 			}
 		}
 	} else {
 		for (i = 0; i < chans->ic_nchans; i++) {
 			c = &chans->ic_chans[i];
 			/* suppress duplicates as above */
-			if (isset(reported, c->ic_ieee) && !verb) {
+			if (isset(reported, ieee80211_chan2bit(c)) && !verb) {
 				/* XXX we assume duplicates are adjacent */
 				struct ieee80211_channel *a =
 				    &achans->ic_chans[achans->ic_nchans-1];
@@ -4430,7 +4431,7 @@ print_channels(if_ctx *ctx, const struct ieee80211req_chaninfo *chans,
 					*a = *c;
 			} else {
 				achans->ic_chans[achans->ic_nchans++] = *c;
-				setbit(reported, c->ic_ieee);
+				setbit(reported, ieee80211_chan2bit(c));
 			}
 		}
 	}
@@ -4493,7 +4494,7 @@ list_txpow(if_ctx *ctx)
 	for (i = 0; i < chaninfo->ic_nchans; i++) {
 		c = &chaninfo->ic_chans[i];
 		/* suppress duplicates as above */
-		if (isset(reported, c->ic_ieee) && !ctx->args->verbose) {
+		if (isset(reported, ieee80211_chan2bit(c)) && !ctx->args->verbose) {
 			/* XXX we assume duplicates are adjacent */
 			assert(achans->ic_nchans > 0);
 			prev = &achans->ic_chans[achans->ic_nchans-1];
@@ -4502,7 +4503,7 @@ list_txpow(if_ctx *ctx)
 				*prev = *c;
 		} else {
 			achans->ic_chans[achans->ic_nchans++] = *c;
-			setbit(reported, c->ic_ieee);
+			setbit(reported, ieee80211_chan2bit(c));
 		}
 	}
 	if (!ctx->args->verbose) {

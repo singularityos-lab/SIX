@@ -60,10 +60,17 @@ cleanup()
 }
 trap cleanup EXIT HUP INT TERM
 
-minimum_kb=$((20 * 1024 * 1024))
+free_floor_gib=${SIX_FREE_FLOOR_GIB:-20}
+case "$free_floor_gib" in
+	''|*[!0-9]*)
+		echo "invalid free-space floor: $free_floor_gib" >&2
+		exit 2
+		;;
+esac
+minimum_kb=$((free_floor_gib * 1024 * 1024))
 available_kb=$(df -Pk "$work" | awk 'NR == 2 { print $4 }')
 if [ "$available_kb" -lt "$minimum_kb" ]; then
-	echo "the SIX object gate crossed the 20 GiB free-space floor" >&2
+	echo "the SIX object gate crossed the ${free_floor_gib} GiB free-space floor" >&2
 	exit 1
 fi
 

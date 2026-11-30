@@ -29,6 +29,8 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "opt_sched.h"
+
 #include <sys/param.h>
 #include <sys/fcntl.h>
 #include <sys/jail.h>
@@ -41,7 +43,11 @@
 #include <sys/poll.h>
 #include <sys/priv.h>
 #include <sys/proc.h>
+#include <sys/ptrace.h>
 #include <sys/procctl.h>
+#include <sys/refcount.h>
+#include <sys/sx.h>
+#include <sys/signalvar.h>
 #include <sys/reboot.h>
 #include <sys/random.h>
 #include <sys/resourcevar.h>
@@ -64,6 +70,9 @@
 #include <vm/pmap.h>
 #include <vm/vm_map.h>
 #include <vm/swap_pager.h>
+
+#include <machine/cpu.h>
+#include <net/bpf.h>
 
 #ifdef COMPAT_LINUX32
 #include <machine/../linux32/linux.h>
@@ -350,6 +359,26 @@ linux_mremap(struct thread *td, struct linux_mremap_args *args)
 #define LINUX_MS_INVALIDATE  0x0002
 #define LINUX_MS_SYNC        0x0004
 
+#define	LINUX_MLOCK_ONFAULT	0x01
+
+int
+linux_mlock2(struct thread *td, struct linux_mlock2_args *uap)
+{
+
+	/* Locking every page up front is stronger than lock on fault. */
+	if ((uap->flags & ~LINUX_MLOCK_ONFAULT) != 0)
+		return (EINVAL);
+	return (kern_mlock(td->td_proc, td->td_ucred,
+	    (uintptr_t)uap->start, uap->len));
+}
+
+int
+linux_membarrier(struct thread *td, struct linux_membarrier_args *uap)
+{
+
+	return (kern_membarrier(td, uap->cmd, uap->flags, 0));
+}
+
 int
 linux_msync(struct thread *td, struct linux_msync_args *args)
 {
@@ -474,6 +503,7 @@ linux_newuname(struct thread *td, struct linux_newuname_args *args)
 	bzero(&utsname, sizeof(utsname));
 	strlcpy(utsname.sysname, osname, LINUX_MAX_UTSNAME);
 	getcredhostname(td->td_ucred, utsname.nodename, LINUX_MAX_UTSNAME);
+	linux_ns_hostname(td, utsname.nodename, LINUX_MAX_UTSNAME);
 	getcreddomainname(td->td_ucred, utsname.domainname, LINUX_MAX_UTSNAME);
 	strlcpy(utsname.release, osrelease, LINUX_MAX_UTSNAME);
 	strlcpy(utsname.version, version, LINUX_MAX_UTSNAME);
@@ -861,8 +891,11 @@ linux_waitid(struct thread *td, struct linux_waitid_args *args)
 		idtype = P_PGID;
 		break;
 	case LINUX_P_PIDFD:
-		LINUX_RATELIMIT_MSG("unsupported waitid P_PIDFD idtype");
-		return (ENOSYS);
+		error = linux_pidfd_to_pid(td, args->id, &id);
+		if (error != 0)
+			return (error);
+		idtype = P_PID;
+		break;
 	default:
 		return (EINVAL);
 	}
@@ -1245,16 +1278,21 @@ linux_getrlimit(struct thread *td, struct linux_getrlimit_args *args)
 	return (copyout(&rlim, args->rlim, sizeof(rlim)));
 }
 
-int
-linux_sched_setscheduler(struct thread *td,
-    struct linux_sched_setscheduler_args *args)
+static int
+linux_sched_setpolicy(struct thread *td, l_pid_t pid, int linux_policy,
+    struct sched_param sched_param)
 {
-	struct sched_param sched_param;
 	struct thread *tdt;
 	int error, policy;
 
-	switch (args->policy) {
+#ifndef SCHED_ULE
+	if (linux_policy == LINUX_SCHED_BATCH)
+		return (EOPNOTSUPP);
+#endif
+	switch (linux_policy) {
 	case LINUX_SCHED_OTHER:
+	case LINUX_SCHED_BATCH:
+	case LINUX_SCHED_IDLE:
 		policy = SCHED_OTHER;
 		break;
 	case LINUX_SCHED_FIFO:
@@ -1267,9 +1305,26 @@ linux_sched_setscheduler(struct thread *td,
 		return (EINVAL);
 	}
 
-	error = copyin(args->param, &sched_param, sizeof(sched_param));
-	if (error)
+	if (linux_policy == LINUX_SCHED_BATCH &&
+	    sched_param.sched_priority != 0)
+		return (EINVAL);
+	if (policy == SCHED_OTHER && td->td_ucred->cr_uid != 0) {
+		if (sched_param.sched_priority != 0)
+			return (EINVAL);
+		tdt = linux_tdfind(td, pid, -1);
+		if (tdt == NULL)
+			return (ESRCH);
+		error = p_cansched(td, tdt->td_proc);
+#ifdef SCHED_ULE
+		if (error == 0 && (linux_policy == LINUX_SCHED_BATCH ||
+		    (linux_policy == LINUX_SCHED_OTHER &&
+		    sched_ule_is_batch(tdt))))
+			error = sched_ule_set_batch(tdt,
+			    linux_policy == LINUX_SCHED_BATCH);
+#endif
+		PROC_UNLOCK(tdt->td_proc);
 		return (error);
+	}
 
 	if (linux_map_sched_prio) {
 		switch (policy) {
@@ -1298,14 +1353,258 @@ linux_sched_setscheduler(struct thread *td,
 		}
 	}
 
-	tdt = linux_tdfind(td, args->pid, -1);
+	tdt = linux_tdfind(td, pid, -1);
 	if (tdt == NULL)
 		return (ESRCH);
 
 	error = kern_sched_setscheduler(td, tdt, policy, &sched_param);
+#ifdef SCHED_ULE
+	if (error == 0 && linux_policy == LINUX_SCHED_BATCH)
+		error = sched_ule_set_batch(tdt, true);
+#endif
 	PROC_UNLOCK(tdt->td_proc);
 	return (error);
 }
+
+int
+linux_sched_setscheduler(struct thread *td,
+    struct linux_sched_setscheduler_args *args)
+{
+	struct sched_param param;
+	int error;
+
+	error = copyin(args->param, &param, sizeof(param));
+	if (error != 0)
+		return (error);
+	return (linux_sched_setpolicy(td, args->pid, args->policy, param));
+}
+
+struct l_sched_attr {
+	uint32_t	size;
+	uint32_t	sched_policy;
+	uint64_t	sched_flags;
+	int32_t		sched_nice;
+	uint32_t	sched_priority;
+	uint64_t	sched_runtime;
+	uint64_t	sched_deadline;
+	uint64_t	sched_period;
+};
+
+int
+linux_sched_setattr(struct thread *td, struct linux_sched_setattr_args *args)
+{
+	struct l_sched_attr attr;
+	struct sched_param sp;
+	struct thread *tdt;
+	uint32_t size;
+	int error, policy;
+
+	if (args->flags != 0)
+		return (EINVAL);
+	error = copyin(args->attr, &size, sizeof(size));
+	if (error != 0)
+		return (error);
+	if (size == 0)
+		size = 48;
+	if (size < 48)
+		return (E2BIG);
+	bzero(&attr, sizeof(attr));
+	error = copyin(args->attr, &attr, MIN(size, sizeof(attr)));
+	if (error != 0)
+		return (error);
+	policy = attr.sched_policy;
+	if (policy == LINUX_SCHED_OTHER || policy == LINUX_SCHED_BATCH ||
+	    policy == LINUX_SCHED_IDLE) {
+		if (attr.sched_nice < -20 || attr.sched_nice > 19)
+			return (EINVAL);
+		if (policy == LINUX_SCHED_BATCH) {
+			sp.sched_priority = attr.sched_priority;
+			error = linux_sched_setpolicy(td, args->pid, policy, sp);
+			if (error != 0)
+				return (error);
+		}
+		error = kern_setpriority(td, PRIO_PROCESS, args->pid,
+		    attr.sched_nice);
+		if (error != 0 && error != EACCES)
+			return (error);
+		return (0);
+	}
+	switch (policy) {
+	case LINUX_SCHED_FIFO:
+		policy = SCHED_FIFO;
+		break;
+	case LINUX_SCHED_RR:
+		policy = SCHED_RR;
+		break;
+	default:
+		return (EINVAL);
+	}
+	if (attr.sched_priority < 1 ||
+	    attr.sched_priority >= LINUX_MAX_RT_PRIO)
+		return (EINVAL);
+	sp.sched_priority = attr.sched_priority;
+	if (linux_map_sched_prio)
+		sp.sched_priority = (attr.sched_priority - 1) *
+		    (RTP_PRIO_MAX - RTP_PRIO_MIN + 1) / (LINUX_MAX_RT_PRIO - 1);
+	tdt = linux_tdfind(td, args->pid, -1);
+	if (tdt == NULL)
+		return (ESRCH);
+	error = kern_sched_setscheduler(td, tdt, policy, &sp);
+	PROC_UNLOCK(tdt->td_proc);
+	return (error);
+}
+
+int
+linux_sched_getattr(struct thread *td, struct linux_sched_getattr_args *args)
+{
+	struct l_sched_attr attr;
+	struct thread *tdt;
+	struct sched_param sp;
+	bool batch;
+	int error, policy;
+
+	if (args->flags != 0 || args->size < 48)
+		return (EINVAL);
+	tdt = linux_tdfind(td, args->pid, -1);
+	if (tdt == NULL)
+		return (ESRCH);
+	error = kern_sched_getscheduler(td, tdt, &policy);
+	if (error == 0)
+		error = kern_sched_getparam(td, tdt, &sp);
+	batch = false;
+#ifdef SCHED_ULE
+	if (error == 0 && policy == SCHED_OTHER)
+		batch = sched_ule_is_batch(tdt);
+#endif
+	PROC_UNLOCK(tdt->td_proc);
+	if (error != 0)
+		return (error);
+	bzero(&attr, sizeof(attr));
+	attr.size = sizeof(attr);
+	switch (policy) {
+	case SCHED_FIFO:
+		attr.sched_policy = LINUX_SCHED_FIFO;
+		break;
+	case SCHED_RR:
+		attr.sched_policy = LINUX_SCHED_RR;
+		break;
+	default:
+		attr.sched_policy = batch ? LINUX_SCHED_BATCH : LINUX_SCHED_OTHER;
+		break;
+	}
+	if (policy == SCHED_FIFO || policy == SCHED_RR)
+		attr.sched_priority = sp.sched_priority;
+	return (copyout(&attr, args->attr, MIN(args->size, sizeof(attr))));
+}
+
+#if defined(__amd64__) && !defined(COMPAT_LINUX32)
+static int
+linux_process_vm(struct thread *td, l_pid_t pid, const struct iovec *ulocal,
+    l_ulong lcnt, const struct iovec *uremote, l_ulong rcnt, l_ulong flags,
+    enum uio_rw rw)
+{
+	struct iovec *liov, *riov, iov;
+	struct uio uio;
+	struct thread *tdt;
+	struct proc *p;
+	size_t chunk, lo, ro, total;
+	u_long l, r;
+	int error;
+
+	if (flags != 0)
+		return (EINVAL);
+	if (lcnt > UIO_MAXIOV || rcnt > UIO_MAXIOV)
+		return (EINVAL);
+	if (lcnt == 0 || rcnt == 0) {
+		td->td_retval[0] = 0;
+		return (0);
+	}
+	liov = malloc(lcnt * sizeof(*liov), M_TEMP, M_WAITOK);
+	riov = malloc(rcnt * sizeof(*riov), M_TEMP, M_WAITOK);
+	error = copyin(ulocal, liov, lcnt * sizeof(*liov));
+	if (error == 0)
+		error = copyin(uremote, riov, rcnt * sizeof(*riov));
+	if (error != 0)
+		goto out;
+	tdt = linux_tdfind(td, pid, -1);
+	if (tdt == NULL) {
+		error = ESRCH;
+		goto out;
+	}
+	p = tdt->td_proc;
+	error = p_candebug(td, p);
+	if (error != 0 || (p->p_flag & P_WEXIT) != 0) {
+		PROC_UNLOCK(p);
+		error = error != 0 ? error : ESRCH;
+		goto out;
+	}
+	_PHOLD(p);
+	PROC_UNLOCK(p);
+	total = 0;
+	l = r = 0;
+	lo = ro = 0;
+	while (l < lcnt && r < rcnt) {
+		if (liov[l].iov_len == lo) {
+			l++;
+			lo = 0;
+			continue;
+		}
+		if (riov[r].iov_len == ro) {
+			r++;
+			ro = 0;
+			continue;
+		}
+		chunk = MIN(liov[l].iov_len - lo, riov[r].iov_len - ro);
+		iov.iov_base = (char *)liov[l].iov_base + lo;
+		iov.iov_len = chunk;
+		uio.uio_iov = &iov;
+		uio.uio_iovcnt = 1;
+		uio.uio_offset = (off_t)(uintptr_t)riov[r].iov_base + ro;
+		uio.uio_resid = chunk;
+		uio.uio_segflg = UIO_USERSPACE;
+		uio.uio_rw = rw;
+		uio.uio_td = td;
+		error = proc_rwmem(p, &uio, 0);
+		total += chunk - uio.uio_resid;
+		if (error != 0 || uio.uio_resid != 0)
+			break;
+		lo += chunk;
+		ro += chunk;
+	}
+	PRELE(p);
+	if (total != 0) {
+		td->td_retval[0] = total;
+		error = 0;
+	} else if (error == 0 && (l < lcnt || r < rcnt) &&
+	    uio.uio_resid != 0) {
+		error = EFAULT;
+	} else if (error == 0) {
+		td->td_retval[0] = 0;
+	}
+out:
+	free(liov, M_TEMP);
+	free(riov, M_TEMP);
+	return (error);
+}
+
+int
+linux_process_vm_readv(struct thread *td,
+    struct linux_process_vm_readv_args *args)
+{
+
+	return (linux_process_vm(td, args->pid, args->lvec, args->liovcnt,
+	    args->rvec, args->riovcnt, args->flags, UIO_READ));
+}
+
+int
+linux_process_vm_writev(struct thread *td,
+    struct linux_process_vm_writev_args *args)
+{
+
+	return (linux_process_vm(td, args->pid, args->lvec, args->liovcnt,
+	    args->rvec, args->riovcnt, args->flags, UIO_WRITE));
+}
+#endif
 
 int
 linux_sched_getscheduler(struct thread *td,
@@ -1319,7 +1618,16 @@ linux_sched_getscheduler(struct thread *td,
 		return (ESRCH);
 
 	error = kern_sched_getscheduler(td, tdt, &policy);
+#ifdef SCHED_ULE
+	if (error == 0 && policy == SCHED_OTHER && sched_ule_is_batch(tdt)) {
+		PROC_UNLOCK(tdt->td_proc);
+		td->td_retval[0] = LINUX_SCHED_BATCH;
+		return (0);
+	}
+#endif
 	PROC_UNLOCK(tdt->td_proc);
+	if (error != 0)
+		return (error);
 
 	switch (policy) {
 	case SCHED_OTHER:
@@ -1341,6 +1649,10 @@ linux_sched_get_priority_max(struct thread *td,
 {
 	struct sched_get_priority_max_args bsd;
 
+	if (args->policy == LINUX_SCHED_BATCH) {
+		td->td_retval[0] = 0;
+		return (0);
+	}
 	if (linux_map_sched_prio) {
 		switch (args->policy) {
 		case LINUX_SCHED_OTHER:
@@ -1377,6 +1689,10 @@ linux_sched_get_priority_min(struct thread *td,
 {
 	struct sched_get_priority_min_args bsd;
 
+	if (args->policy == LINUX_SCHED_BATCH) {
+		td->td_retval[0] = 0;
+		return (0);
+	}
 	if (linux_map_sched_prio) {
 		switch (args->policy) {
 		case LINUX_SCHED_OTHER:
@@ -1522,7 +1838,11 @@ int
 linux_sethostname(struct thread *td, struct linux_sethostname_args *args)
 {
 	int name[2];
+	int error;
 
+	error = linux_ns_sethostname(td, args->hostname, args->len);
+	if (error != ENOSYS)
+		return (error);
 	name[0] = CTL_KERN;
 	name[1] = KERN_HOSTNAME;
 	return (userland_sysctl(td, name, 2, 0, 0, 0, args->hostname,
@@ -1671,6 +1991,8 @@ linux_capset(struct thread *td, struct linux_capset_args *uap)
 	return (0);
 }
 
+static int linux_seccomp_install(struct thread *, const void *);
+
 int
 linux_prctl(struct thread *td, struct linux_prctl_args *args)
 {
@@ -1733,8 +2055,9 @@ linux_prctl(struct thread *td, struct linux_prctl_args *args)
 		default:
 			return (EINVAL);
 		}
-		return (kern_procctl(td, P_PID, p->p_pid, PROC_TRACE_CTL,
-		    &trace_state));
+		error = kern_procctl(td, P_PID, p->p_pid, PROC_TRACE_CTL,
+		    &trace_state);
+		return (error == EBUSY ? 0 : error);
 	case LINUX_PR_GET_KEEPCAPS:
 		/*
 		 * Indicate that we always clear the effective and
@@ -1777,22 +2100,31 @@ linux_prctl(struct thread *td, struct linux_prctl_args *args)
 			return (error);
 
 		PROC_LOCK(p);
-		strlcpy(p->p_comm, comm, sizeof(p->p_comm));
+		if (td == FIRST_THREAD_IN_PROC(p))
+			strlcpy(p->p_comm, comm, sizeof(p->p_comm));
+		strlcpy(td->td_name, comm, sizeof(td->td_name));
 		PROC_UNLOCK(p);
 		break;
 	case LINUX_PR_GET_NAME:
 		PROC_LOCK(p);
-		strlcpy(comm, p->p_comm, sizeof(comm));
+		strlcpy(comm, td->td_name[0] != '\0' ? td->td_name : p->p_comm,
+		    sizeof(comm));
 		PROC_UNLOCK(p);
 		error = copyout(comm, (void *)(register_t)args->arg2,
 		    strlen(comm) + 1);
 		break;
+	case LINUX_PR_SET_VMA:
+		break;
 	case LINUX_PR_GET_SECCOMP:
+		td->td_retval[0] =
+		    pem_find(td->td_proc)->pem_seccomp != NULL ? 2 : 0;
+		break;
 	case LINUX_PR_SET_SECCOMP:
-		/*
-		 * Same as returned by Linux without CONFIG_SECCOMP enabled.
-		 */
-		error = EINVAL;
+		if (args->arg2 != 2)
+			error = EINVAL;
+		else
+			error = linux_seccomp_install(td,
+			    (const void *)(uintptr_t)args->arg3);
 		break;
 	case LINUX_PR_CAPBSET_READ:
 #if 0
@@ -1812,6 +2144,20 @@ linux_prctl(struct thread *td, struct linux_prctl_args *args)
 
 		return (kern_procctl(td, P_PID, 0, PROC_REAP_ACQUIRE,
 		    NULL));
+	case LINUX_PR_CAP_AMBIENT:
+		/* Linux processes here hold no ambient capabilities. */
+		switch (args->arg2) {
+		case LINUX_PR_CAP_AMBIENT_RAISE:
+			error = EPERM;
+			break;
+		case LINUX_PR_CAP_AMBIENT_IS_SET:
+		case LINUX_PR_CAP_AMBIENT_LOWER:
+		case LINUX_PR_CAP_AMBIENT_CLEAR_ALL:
+			break;
+		default:
+			error = EINVAL;
+		}
+		break;
 	case LINUX_PR_SET_NO_NEW_PRIVS:
 		arg = args->arg2 == 1 ?
 		    PROC_NO_NEW_PRIVS_ENABLE : PROC_NO_NEW_PRIVS_DISABLE;
@@ -1846,6 +2192,14 @@ linux_sched_setparam(struct thread *td,
 	tdt = linux_tdfind(td, uap->pid, -1);
 	if (tdt == NULL)
 		return (ESRCH);
+
+#ifdef SCHED_ULE
+	if (sched_ule_is_batch(tdt)) {
+		error = sched_param.sched_priority != 0 ? EINVAL :
+		    p_cansched(td, tdt->td_proc);
+		goto out;
+	}
+#endif
 
 	if (linux_map_sched_prio) {
 		error = kern_sched_getscheduler(td, tdt, &policy);
@@ -2589,13 +2943,355 @@ linux_poll(struct thread *td, struct linux_poll_args *args)
 }
 #endif /* __i386__ || __amd64__ */
 
+struct linux_seccomp_data {
+	int		nr;
+	uint32_t	arch;
+	uint64_t	ip;
+	uint64_t	args[6];
+};
+
+struct linux_seccomp_fprog {
+	unsigned short	len;
+	l_uintptr_t	filter;
+};
+
+struct linux_seccomp_filter {
+	u_int				refs;
+	struct linux_seccomp_filter	*prev;
+	u_int				len;
+	struct bpf_insn			insns[];
+};
+
+#define	LINUX_SECCOMP_MAX_INSNS	4096
+#define	LINUX_SECCOMP_MEMWORDS	16
+
+static bool
+linux_seccomp_valid(const struct bpf_insn *insns, u_int len)
+{
+	const struct bpf_insn *in;
+	u_int pc;
+
+	for (pc = 0; pc < len; pc++) {
+		in = &insns[pc];
+		switch (in->code) {
+		case BPF_LD | BPF_W | BPF_ABS:
+			if (in->k > sizeof(struct linux_seccomp_data) - 4 ||
+			    (in->k & 3) != 0)
+				return (false);
+			break;
+		case BPF_LD | BPF_W | BPF_LEN:
+		case BPF_LDX | BPF_W | BPF_LEN:
+		case BPF_LD | BPF_IMM:
+		case BPF_LDX | BPF_IMM:
+		case BPF_MISC | BPF_TAX:
+		case BPF_MISC | BPF_TXA:
+		case BPF_RET | BPF_K:
+		case BPF_RET | BPF_A:
+		case BPF_ALU | BPF_ADD | BPF_K:
+		case BPF_ALU | BPF_ADD | BPF_X:
+		case BPF_ALU | BPF_SUB | BPF_K:
+		case BPF_ALU | BPF_SUB | BPF_X:
+		case BPF_ALU | BPF_MUL | BPF_K:
+		case BPF_ALU | BPF_MUL | BPF_X:
+		case BPF_ALU | BPF_DIV | BPF_X:
+		case BPF_ALU | BPF_AND | BPF_K:
+		case BPF_ALU | BPF_AND | BPF_X:
+		case BPF_ALU | BPF_OR | BPF_K:
+		case BPF_ALU | BPF_OR | BPF_X:
+		case BPF_ALU | BPF_LSH | BPF_K:
+		case BPF_ALU | BPF_LSH | BPF_X:
+		case BPF_ALU | BPF_RSH | BPF_K:
+		case BPF_ALU | BPF_RSH | BPF_X:
+		case BPF_ALU | BPF_NEG:
+			break;
+		case BPF_ALU | BPF_DIV | BPF_K:
+			if (in->k == 0)
+				return (false);
+			break;
+		case BPF_LD | BPF_MEM:
+		case BPF_LDX | BPF_MEM:
+		case BPF_ST:
+		case BPF_STX:
+			if (in->k >= LINUX_SECCOMP_MEMWORDS)
+				return (false);
+			break;
+		case BPF_JMP | BPF_JA:
+			if (in->k >= len - pc - 1)
+				return (false);
+			break;
+		case BPF_JMP | BPF_JEQ | BPF_K:
+		case BPF_JMP | BPF_JEQ | BPF_X:
+		case BPF_JMP | BPF_JGT | BPF_K:
+		case BPF_JMP | BPF_JGT | BPF_X:
+		case BPF_JMP | BPF_JGE | BPF_K:
+		case BPF_JMP | BPF_JGE | BPF_X:
+		case BPF_JMP | BPF_JSET | BPF_K:
+		case BPF_JMP | BPF_JSET | BPF_X:
+			if (pc + 1 + in->jt >= len || pc + 1 + in->jf >= len)
+				return (false);
+			break;
+		default:
+			return (false);
+		}
+	}
+	in = &insns[len - 1];
+	return (in->code == (BPF_RET | BPF_K) || in->code == (BPF_RET | BPF_A));
+}
+
+static uint32_t
+linux_seccomp_run(const struct linux_seccomp_filter *filter,
+    const struct linux_seccomp_data *data)
+{
+	const struct bpf_insn *in;
+	uint32_t a, mem[LINUX_SECCOMP_MEMWORDS], src, x;
+	u_int pc;
+
+	a = x = 0;
+	memset(mem, 0, sizeof(mem));
+	for (pc = 0; pc < filter->len; pc++) {
+		in = &filter->insns[pc];
+		src = BPF_SRC(in->code) == BPF_X ? x : in->k;
+		switch (BPF_CLASS(in->code)) {
+		case BPF_LD:
+			if (BPF_MODE(in->code) == BPF_ABS)
+				memcpy(&a, (const char *)data + in->k, 4);
+			else if (BPF_MODE(in->code) == BPF_LEN)
+				a = sizeof(*data);
+			else if (BPF_MODE(in->code) == BPF_IMM)
+				a = in->k;
+			else
+				a = mem[in->k];
+			break;
+		case BPF_LDX:
+			if (BPF_MODE(in->code) == BPF_LEN)
+				x = sizeof(*data);
+			else if (BPF_MODE(in->code) == BPF_IMM)
+				x = in->k;
+			else
+				x = mem[in->k];
+			break;
+		case BPF_ST:
+			mem[in->k] = a;
+			break;
+		case BPF_STX:
+			mem[in->k] = x;
+			break;
+		case BPF_ALU:
+			switch (BPF_OP(in->code)) {
+			case BPF_ADD:
+				a += src;
+				break;
+			case BPF_SUB:
+				a -= src;
+				break;
+			case BPF_MUL:
+				a *= src;
+				break;
+			case BPF_DIV:
+				if (src == 0)
+					return (LINUX_SECCOMP_RET_KILL_PROCESS);
+				a /= src;
+				break;
+			case BPF_AND:
+				a &= src;
+				break;
+			case BPF_OR:
+				a |= src;
+				break;
+			case BPF_LSH:
+				a = src < 32 ? a << src : 0;
+				break;
+			case BPF_RSH:
+				a = src < 32 ? a >> src : 0;
+				break;
+			case BPF_NEG:
+				a = -a;
+				break;
+			}
+			break;
+		case BPF_JMP:
+			switch (BPF_OP(in->code)) {
+			case BPF_JA:
+				pc += in->k;
+				break;
+			case BPF_JEQ:
+				pc += a == src ? in->jt : in->jf;
+				break;
+			case BPF_JGT:
+				pc += a > src ? in->jt : in->jf;
+				break;
+			case BPF_JGE:
+				pc += a >= src ? in->jt : in->jf;
+				break;
+			case BPF_JSET:
+				pc += (a & src) != 0 ? in->jt : in->jf;
+				break;
+			}
+			break;
+		case BPF_RET:
+			return (BPF_RVAL(in->code) == BPF_A ? a : in->k);
+		case BPF_MISC:
+			if (BPF_MISCOP(in->code) == BPF_TAX)
+				x = a;
+			else
+				a = x;
+			break;
+		}
+	}
+	return (LINUX_SECCOMP_RET_KILL_PROCESS);
+}
+
+int
+linux_seccomp_check(struct thread *td)
+{
+	struct linux_seccomp_data data;
+	const struct linux_seccomp_filter *filter;
+	struct linux_pemuldata *pem;
+	struct syscall_args *sa;
+	ksiginfo_t ksi;
+	uint32_t action, result;
+	int error, i;
+
+	pem = pem_find(td->td_proc);
+	if (pem == NULL)
+		return (0);
+	filter = (const struct linux_seccomp_filter *)atomic_load_acq_ptr(
+	    (uintptr_t *)&pem->pem_seccomp);
+	if (filter == NULL)
+		return (0);
+	sa = &td->td_sa;
+	memset(&data, 0, sizeof(data));
+	data.nr = sa->code;
+	data.arch = LINUX_SECCOMP_ARCH;
+	data.ip = TRAPF_PC(td->td_frame);
+	for (i = 0; i < nitems(data.args); i++)
+		data.args[i] = sa->args[i];
+	result = LINUX_SECCOMP_RET_ALLOW;
+	for (; filter != NULL; filter = filter->prev) {
+		action = linux_seccomp_run(filter, &data);
+		if ((int32_t)(action & LINUX_SECCOMP_RET_ACTION_FULL) <
+		    (int32_t)(result & LINUX_SECCOMP_RET_ACTION_FULL))
+			result = action;
+	}
+	switch (result & LINUX_SECCOMP_RET_ACTION_FULL) {
+	case LINUX_SECCOMP_RET_ALLOW:
+	case LINUX_SECCOMP_RET_LOG:
+		return (0);
+	case LINUX_SECCOMP_RET_ERRNO:
+		for (error = 1; error <= ELAST; error++)
+			if (bsd_to_linux_errno(error) ==
+			    -(int)(result & LINUX_SECCOMP_RET_DATA))
+				return (error);
+		return (EPERM);
+	case LINUX_SECCOMP_RET_TRAP:
+		ksiginfo_init_trap(&ksi);
+		ksi.ksi_signo = SIGSYS;
+		ksi.ksi_code = LINUX_SYS_SECCOMP;
+		ksi.ksi_errno = result & LINUX_SECCOMP_RET_DATA;
+		ksi.ksi_addr = (void *)(uintptr_t)data.ip;
+		ksi.ksi_trapno = sa->code;
+		trapsignal(td, &ksi);
+		return (EJUSTRETURN);
+	case LINUX_SECCOMP_RET_TRACE:
+	case LINUX_SECCOMP_RET_USER_NOTIF:
+		return (ENOSYS);
+	default:
+		PROC_LOCK(td->td_proc);
+		sigexit(td, SIGSYS);
+	}
+}
+
+void
+linux_seccomp_inherit(struct linux_pemuldata *parent,
+    struct linux_pemuldata *child)
+{
+	struct linux_seccomp_filter *filter;
+
+	if (parent == NULL)
+		return;
+	sx_slock(&parent->pem_sx);
+	filter = parent->pem_seccomp;
+	if (filter != NULL)
+		refcount_acquire(&filter->refs);
+	child->pem_seccomp = filter;
+	sx_sunlock(&parent->pem_sx);
+}
+
+void
+linux_seccomp_release(struct linux_pemuldata *pem)
+{
+	struct linux_seccomp_filter *filter, *prev;
+
+	for (filter = pem->pem_seccomp; filter != NULL; filter = prev) {
+		if (!refcount_release(&filter->refs))
+			break;
+		prev = filter->prev;
+		free(filter, M_LINUX);
+	}
+	pem->pem_seccomp = NULL;
+}
+
+static int
+linux_seccomp_install(struct thread *td, const void *uprog)
+{
+	struct linux_seccomp_fprog prog;
+	struct linux_seccomp_filter *filter;
+	struct linux_pemuldata *pem;
+	int error;
+
+	error = copyin(uprog, &prog, sizeof(prog));
+	if (error != 0)
+		return (error);
+	if (prog.len == 0 || prog.len > LINUX_SECCOMP_MAX_INSNS)
+		return (EINVAL);
+	filter = malloc(sizeof(*filter) + prog.len * sizeof(filter->insns[0]),
+	    M_LINUX, M_WAITOK | M_ZERO);
+	refcount_init(&filter->refs, 1);
+	filter->len = prog.len;
+	error = copyin((const void *)(uintptr_t)prog.filter, filter->insns,
+	    prog.len * sizeof(filter->insns[0]));
+	if (error == 0 && !linux_seccomp_valid(filter->insns, prog.len))
+		error = EINVAL;
+	if (error != 0) {
+		free(filter, M_LINUX);
+		return (error);
+	}
+	pem = pem_find(td->td_proc);
+	sx_xlock(&pem->pem_sx);
+	filter->prev = pem->pem_seccomp;
+	atomic_store_rel_ptr((uintptr_t *)&pem->pem_seccomp, (uintptr_t)filter);
+	sx_xunlock(&pem->pem_sx);
+	return (0);
+}
+
 int
 linux_seccomp(struct thread *td, struct linux_seccomp_args *args)
 {
+	uint32_t action;
+	int error;
 
 	switch (args->op) {
+	case LINUX_SECCOMP_SET_MODE_FILTER:
+		if ((args->flags & ~(LINUX_SECCOMP_FILTER_FLAG_TSYNC |
+		    LINUX_SECCOMP_FILTER_FLAG_LOG |
+		    LINUX_SECCOMP_FILTER_FLAG_SPEC_ALLOW)) != 0)
+			return (EINVAL);
+		return (linux_seccomp_install(td, args->uargs));
 	case LINUX_SECCOMP_GET_ACTION_AVAIL:
-		return (EOPNOTSUPP);
+		error = copyin(args->uargs, &action, sizeof(action));
+		if (error != 0)
+			return (error);
+		switch (action) {
+		case LINUX_SECCOMP_RET_KILL_PROCESS:
+		case LINUX_SECCOMP_RET_KILL_THREAD:
+		case LINUX_SECCOMP_RET_TRAP:
+		case LINUX_SECCOMP_RET_ERRNO:
+		case LINUX_SECCOMP_RET_LOG:
+		case LINUX_SECCOMP_RET_ALLOW:
+			return (0);
+		default:
+			return (EOPNOTSUPP);
+		}
 	default:
 		/*
 		 * Ignore unknown operations, just like Linux kernel built
@@ -2704,273 +3400,192 @@ linux_execve(struct thread *td, struct linux_execve_args *args)
 	return (error);
 }
 
-static void
-linux_up_rtprio_if(struct thread *td1, struct rtprio *rtp)
-{
-	struct rtprio rtp2;
-
-	pri_to_rtp(td1, &rtp2);
-	if (rtp2.type <  rtp->type ||
-	    (rtp2.type == rtp->type &&
-	    rtp2.prio < rtp->prio)) {
-		rtp->type = rtp2.type;
-		rtp->prio = rtp2.prio;
-	}
-}
-
-#define	LINUX_PRIO_DIVIDER	RTP_PRIO_MAX / LINUX_IOPRIO_MAX
-
-static int
-linux_rtprio2ioprio(struct rtprio *rtp)
-{
-	int ioprio, prio;
-
-	switch (rtp->type) {
-	case RTP_PRIO_IDLE:
-		prio = RTP_PRIO_MIN;
-		ioprio = LINUX_IOPRIO_PRIO(LINUX_IOPRIO_CLASS_IDLE, prio);
-		break;
-	case RTP_PRIO_NORMAL:
-		prio = rtp->prio / LINUX_PRIO_DIVIDER;
-		ioprio = LINUX_IOPRIO_PRIO(LINUX_IOPRIO_CLASS_BE, prio);
-		break;
-	case RTP_PRIO_REALTIME:
-		prio = rtp->prio / LINUX_PRIO_DIVIDER;
-		ioprio = LINUX_IOPRIO_PRIO(LINUX_IOPRIO_CLASS_RT, prio);
-		break;
-	default:
-		prio = RTP_PRIO_MIN;
-		ioprio = LINUX_IOPRIO_PRIO(LINUX_IOPRIO_CLASS_NONE, prio);
-		break;
-	}
-	return (ioprio);
-}
-
-static int
-linux_ioprio2rtprio(int ioprio, struct rtprio *rtp)
-{
-
-	switch (LINUX_IOPRIO_PRIO_CLASS(ioprio)) {
-	case LINUX_IOPRIO_CLASS_IDLE:
-		rtp->prio = RTP_PRIO_MIN;
-		rtp->type = RTP_PRIO_IDLE;
-		break;
-	case LINUX_IOPRIO_CLASS_BE:
-		rtp->prio = LINUX_IOPRIO_PRIO_DATA(ioprio) * LINUX_PRIO_DIVIDER;
-		rtp->type = RTP_PRIO_NORMAL;
-		break;
-	case LINUX_IOPRIO_CLASS_RT:
-		rtp->prio = LINUX_IOPRIO_PRIO_DATA(ioprio) * LINUX_PRIO_DIVIDER;
-		rtp->type = RTP_PRIO_REALTIME;
-		break;
-	default:
-		return (EINVAL);
-	}
-	return (0);
-}
-#undef LINUX_PRIO_DIVIDER
-
 int
-linux_ioprio_get(struct thread *td, struct linux_ioprio_get_args *args)
+linux_execveat(struct thread *td, struct linux_execveat_args *args)
 {
-	struct thread *td1;
-	struct rtprio rtp;
+	struct image_args eargs;
+	char first;
+	int error, fd, opened;
+
+	LINUX_CTR(execveat);
+
+	if ((args->flags & ~(LINUX_AT_EMPTY_PATH |
+	    LINUX_AT_SYMLINK_NOFOLLOW)) != 0)
+		return (EINVAL);
+	error = copyin(args->filename, &first, 1);
+	if (error != 0)
+		return (error);
+	opened = -1;
+	if (first == '\0') {
+		if ((args->flags & LINUX_AT_EMPTY_PATH) == 0)
+			return (ENOENT);
+		fd = args->dfd;
+	} else if (first == '/' || args->dfd == LINUX_AT_FDCWD) {
+		error = linux_exec_copyin_args(&eargs, args->filename,
+		    __DECONST(void *, args->argv), __DECONST(void *, args->envp));
+		if (error == 0)
+			error = linux_common_execve(td, &eargs);
+		AUDIT_SYSCALL_EXIT(error == EJUSTRETURN ? 0 : error, td);
+		return (error);
+	} else {
+		error = kern_openat(td, args->dfd, args->filename,
+		    UIO_USERSPACE, O_EXEC | O_CLOEXEC |
+		    ((args->flags & LINUX_AT_SYMLINK_NOFOLLOW) != 0 ?
+		    O_NOFOLLOW : 0), 0);
+		if (error != 0)
+			return (error);
+		fd = opened = td->td_retval[0];
+	}
+	error = linux_exec_copyin_args(&eargs, NULL, __DECONST(void *, args->argv), __DECONST(void *, args->envp));
+	if (error == 0) {
+		eargs.fd = fd;
+		error = linux_common_execve(td, &eargs);
+	}
+	if (error != EJUSTRETURN && opened != -1)
+		kern_close(td, opened);
+	AUDIT_SYSCALL_EXIT(error == EJUSTRETURN ? 0 : error, td);
+	return (error);
+}
+
+static bool
+linux_ioprio_collect(struct proc *p, bool set, u_int *priority)
+{
+	struct linux_emuldata *em;
+	struct thread *td;
+	u_int ioprio;
+	int nice;
+	bool found;
+
+	PROC_LOCK_ASSERT(p, MA_OWNED);
+	found = false;
+	FOREACH_THREAD_IN_PROC(p, td) {
+		em = em_find(td);
+		if (em == NULL)
+			continue;
+		if (set) {
+			atomic_store_int(&em->em_ioprio, *priority);
+		} else {
+			ioprio = atomic_load_int(&em->em_ioprio);
+			if (ioprio == 0) {
+#ifdef SCHED_ULE
+				nice = sched_ule_get_thread_nice(td);
+#else
+				nice = p->p_nice;
+#endif
+				ioprio = LINUX_IOPRIO_PRIO(LINUX_IOPRIO_CLASS_BE,
+				    MIN((nice - PRIO_MIN) / 5, LINUX_IOPRIO_MAX));
+			}
+			*priority = MIN(*priority, ioprio);
+		}
+		found = true;
+	}
+	return (found);
+}
+
+static int
+linux_ioprio(struct thread *td, int which, int who, bool set, u_int *priority)
+{
+	struct linux_emuldata *em;
+	struct thread *target;
 	struct pgrp *pg;
 	struct proc *p;
-	int error, found;
+	int error;
+	bool found;
 
-	p = NULL;
-	td1 = NULL;
-	error = 0;
-	found = 0;
-	rtp.type = RTP_PRIO_IDLE;
-	rtp.prio = RTP_PRIO_MAX;
-	switch (args->which) {
+	found = false;
+	switch (which) {
 	case LINUX_IOPRIO_WHO_PROCESS:
-		if (args->who == 0) {
-			td1 = td;
-			p = td1->td_proc;
-			PROC_LOCK(p);
-		} else if (args->who > PID_MAX) {
-			td1 = linux_tdfind(td, args->who, -1);
-			if (td1 != NULL)
-				p = td1->td_proc;
-		} else
-			p = pfind(args->who);
-		if (p == NULL)
+		target = linux_tdfind(td, who, -1);
+		if (target == NULL)
 			return (ESRCH);
-		if ((error = p_cansee(td, p))) {
-			PROC_UNLOCK(p);
-			break;
-		}
-		if (td1 != NULL) {
-			pri_to_rtp(td1, &rtp);
-		} else {
-			FOREACH_THREAD_IN_PROC(p, td1) {
-				linux_up_rtprio_if(td1, &rtp);
+		p = target->td_proc;
+		error = ESRCH;
+		if (SV_PROC_ABI(p) == SV_ABI_LINUX &&
+		    (em = em_find(target)) != NULL) {
+			error = set ? p_cansched(td, p) : p_cansee(td, p);
+			if (error == 0) {
+				if (set)
+					atomic_store_int(&em->em_ioprio, *priority);
+				else
+					*priority = atomic_load_int(&em->em_ioprio);
 			}
 		}
-		found++;
 		PROC_UNLOCK(p);
-		break;
+		return (error);
 	case LINUX_IOPRIO_WHO_PGRP:
 		sx_slock(&proctree_lock);
-		if (args->who == 0) {
+		if (who == 0) {
 			pg = td->td_proc->p_pgrp;
 			PGRP_LOCK(pg);
 		} else {
-			pg = pgfind(args->who);
-			if (pg == NULL) {
-				sx_sunlock(&proctree_lock);
-				error = ESRCH;
-				break;
-			}
+			pg = pgfind(who);
 		}
 		sx_sunlock(&proctree_lock);
+		if (pg == NULL)
+			return (ESRCH);
 		LIST_FOREACH(p, &pg->pg_members, p_pglist) {
 			PROC_LOCK(p);
 			if (p->p_state == PRS_NORMAL &&
-			    p_cansee(td, p) == 0) {
-				FOREACH_THREAD_IN_PROC(p, td1) {
-					linux_up_rtprio_if(td1, &rtp);
-					found++;
-				}
-			}
+			    SV_PROC_ABI(p) == SV_ABI_LINUX &&
+			    (set ? p_cansched(td, p) : p_cansee(td, p)) == 0)
+				found |= linux_ioprio_collect(p, set, priority);
 			PROC_UNLOCK(p);
 		}
 		PGRP_UNLOCK(pg);
 		break;
 	case LINUX_IOPRIO_WHO_USER:
-		if (args->who == 0)
-			args->who = td->td_ucred->cr_uid;
+		if (who == 0)
+			who = td->td_ucred->cr_uid;
 		sx_slock(&allproc_lock);
 		FOREACH_PROC_IN_SYSTEM(p) {
 			PROC_LOCK(p);
 			if (p->p_state == PRS_NORMAL &&
-			    p->p_ucred->cr_uid == args->who &&
-			    p_cansee(td, p) == 0) {
-				FOREACH_THREAD_IN_PROC(p, td1) {
-					linux_up_rtprio_if(td1, &rtp);
-					found++;
-				}
-			}
+			    SV_PROC_ABI(p) == SV_ABI_LINUX &&
+			    p->p_ucred->cr_uid == who &&
+			    (set ? p_cansched(td, p) : p_cansee(td, p)) == 0)
+				found |= linux_ioprio_collect(p, set, priority);
 			PROC_UNLOCK(p);
 		}
 		sx_sunlock(&allproc_lock);
 		break;
 	default:
-		error = EINVAL;
-		break;
+		return (EINVAL);
 	}
-	if (error == 0) {
-		if (found != 0)
-			td->td_retval[0] = linux_rtprio2ioprio(&rtp);
-		else
-			error = ESRCH;
-	}
+	return (found ? 0 : ESRCH);
+}
+
+int
+linux_ioprio_get(struct thread *td, struct linux_ioprio_get_args *args)
+{
+	u_int priority;
+	int error;
+
+	priority = UINT_MAX;
+	error = linux_ioprio(td, args->which, args->who, false, &priority);
+	if (error == 0)
+		td->td_retval[0] = priority;
 	return (error);
 }
 
 int
 linux_ioprio_set(struct thread *td, struct linux_ioprio_set_args *args)
 {
-	struct thread *td1;
-	struct rtprio rtp;
-	struct pgrp *pg;
-	struct proc *p;
-	int error;
+	u_int priority;
+	int error, ioclass, level;
 
-	if ((error = linux_ioprio2rtprio(args->ioprio, &rtp)) != 0)
-		return (error);
-	/* Attempts to set high priorities (REALTIME) require su privileges. */
-	if (RTP_PRIO_BASE(rtp.type) == RTP_PRIO_REALTIME &&
-	    (error = priv_check(td, PRIV_SCHED_RTPRIO)) != 0)
-		return (error);
-
-	p = NULL;
-	td1 = NULL;
-	switch (args->which) {
-	case LINUX_IOPRIO_WHO_PROCESS:
-		if (args->who == 0) {
-			td1 = td;
-			p = td1->td_proc;
-			PROC_LOCK(p);
-		} else if (args->who > PID_MAX) {
-			td1 = linux_tdfind(td, args->who, -1);
-			if (td1 != NULL)
-				p = td1->td_proc;
-		} else
-			p = pfind(args->who);
-		if (p == NULL)
-			return (ESRCH);
-		if ((error = p_cansched(td, p))) {
-			PROC_UNLOCK(p);
-			break;
-		}
-		if (td1 != NULL) {
-			error = rtp_to_pri(&rtp, td1);
-		} else {
-			FOREACH_THREAD_IN_PROC(p, td1) {
-				if ((error = rtp_to_pri(&rtp, td1)) != 0)
-					break;
-			}
-		}
-		PROC_UNLOCK(p);
-		break;
-	case LINUX_IOPRIO_WHO_PGRP:
-		sx_slock(&proctree_lock);
-		if (args->who == 0) {
-			pg = td->td_proc->p_pgrp;
-			PGRP_LOCK(pg);
-		} else {
-			pg = pgfind(args->who);
-			if (pg == NULL) {
-				sx_sunlock(&proctree_lock);
-				error = ESRCH;
-				break;
-			}
-		}
-		sx_sunlock(&proctree_lock);
-		LIST_FOREACH(p, &pg->pg_members, p_pglist) {
-			PROC_LOCK(p);
-			if (p->p_state == PRS_NORMAL &&
-			    p_cansched(td, p) == 0) {
-				FOREACH_THREAD_IN_PROC(p, td1) {
-					if ((error = rtp_to_pri(&rtp, td1)) != 0)
-						break;
-				}
-			}
-			PROC_UNLOCK(p);
-			if (error != 0)
-				break;
-		}
-		PGRP_UNLOCK(pg);
-		break;
-	case LINUX_IOPRIO_WHO_USER:
-		if (args->who == 0)
-			args->who = td->td_ucred->cr_uid;
-		sx_slock(&allproc_lock);
-		FOREACH_PROC_IN_SYSTEM(p) {
-			PROC_LOCK(p);
-			if (p->p_state == PRS_NORMAL &&
-			    p->p_ucred->cr_uid == args->who &&
-			    p_cansched(td, p) == 0) {
-				FOREACH_THREAD_IN_PROC(p, td1) {
-					if ((error = rtp_to_pri(&rtp, td1)) != 0)
-						break;
-				}
-			}
-			PROC_UNLOCK(p);
-			if (error != 0)
-				break;
-		}
-		sx_sunlock(&allproc_lock);
-		break;
-	default:
-		error = EINVAL;
-		break;
+	priority = args->ioprio;
+	ioclass = LINUX_IOPRIO_PRIO_CLASS(priority);
+	level = LINUX_IOPRIO_PRIO_DATA(priority);
+	if ((priority >> (LINUX_IOPRIO_CLASS_SHIFT + 3)) != 0 ||
+	    ioclass > LINUX_IOPRIO_CLASS_IDLE || level > LINUX_IOPRIO_MAX ||
+	    (ioclass == LINUX_IOPRIO_CLASS_NONE && level != 0))
+		return (EINVAL);
+	if (ioclass == LINUX_IOPRIO_CLASS_RT) {
+		error = priv_check(td, PRIV_SCHED_RTPRIO);
+		if (error != 0)
+			return (error);
 	}
-	return (error);
+	return (linux_ioprio(td, args->which, args->who, true, &priority));
 }
 
 /* The only flag is O_NONBLOCK */
@@ -3116,6 +3731,46 @@ linux_kcmp(struct thread *td, struct linux_kcmp_args *args)
 
 	return (kern_kcmp(td, args->pid1, args->pid2, type, args->idx1,
 	    args->idx));
+}
+
+/*
+ * There is no separate filesystem identity here.  The effective identity decides
+ * filesystem access, so moving it gives setuid helpers such as fusermount the
+ * access checks they ask for.  A refused change is not an error on Linux either:
+ * the caller reads the previous value and compares.
+ */
+int
+linux_setfsuid(struct thread *td, struct linux_setfsuid_args *args)
+{
+	struct setresuid_args bsd;
+	uid_t old;
+
+	old = td->td_ucred->cr_uid;
+	if (args->uid != (l_uid_t)-1 && args->uid != old) {
+		bsd.ruid = -1;
+		bsd.euid = args->uid;
+		bsd.suid = -1;
+		(void)sys_setresuid(td, &bsd);
+	}
+	td->td_retval[0] = old;
+	return (0);
+}
+
+int
+linux_setfsgid(struct thread *td, struct linux_setfsgid_args *args)
+{
+	struct setresgid_args bsd;
+	gid_t old;
+
+	old = td->td_ucred->cr_gid;
+	if (args->gid != (l_gid_t)-1 && args->gid != old) {
+		bsd.rgid = -1;
+		bsd.egid = args->gid;
+		bsd.sgid = -1;
+		(void)sys_setresgid(td, &bsd);
+	}
+	td->td_retval[0] = old;
+	return (0);
 }
 
 MODULE_DEPEND(linux, mqueuefs, 1, 1, 1);

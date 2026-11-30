@@ -191,7 +191,7 @@ vt_fb_setpixel(struct vt_device *vd, int x, int y, term_color_t color)
 	c = info->fb_cmap[color];
 	o = info->fb_stride * y + x * FBTYPE_GET_BYTESPP(info);
 
-	if (info->fb_flags & FB_FLAG_NOWRITE)
+	if ((info->fb_flags & FB_FLAG_NOWRITE) != 0 && !KERNEL_PANICKED())
 		return;
 
 	KASSERT((info->fb_vbase != 0), ("Unmapped framebuffer"));
@@ -242,7 +242,7 @@ vt_fb_blank(struct vt_device *vd, term_color_t color)
 	info = vd->vd_softc;
 	c = info->fb_cmap[color];
 
-	if (info->fb_flags & FB_FLAG_NOWRITE)
+	if ((info->fb_flags & FB_FLAG_NOWRITE) != 0 && !KERNEL_PANICKED())
 		return;
 
 	KASSERT((info->fb_vbase != 0), ("Unmapped framebuffer"));
@@ -292,7 +292,7 @@ vt_fb_bitblt_bitmap(struct vt_device *vd, const struct vt_window *vw,
 	bgc = info->fb_cmap[bg];
 	bpl = (width + 7) / 8; /* Bytes per source line. */
 
-	if (info->fb_flags & FB_FLAG_NOWRITE)
+	if ((info->fb_flags & FB_FLAG_NOWRITE) != 0 && !KERNEL_PANICKED())
 		return;
 
 	KASSERT((info->fb_vbase != 0), ("Unmapped framebuffer"));
@@ -355,7 +355,7 @@ vt_fb_bitblt_argb(struct vt_device *vd, const struct vt_window *vw,
 	if (bpp != 4)
 		return (EOPNOTSUPP);
 
-	if (info->fb_flags & FB_FLAG_NOWRITE)
+	if ((info->fb_flags & FB_FLAG_NOWRITE) != 0 && !KERNEL_PANICKED())
 		return (0);
 
 	KASSERT((info->fb_vbase != 0), ("Unmapped framebuffer"));

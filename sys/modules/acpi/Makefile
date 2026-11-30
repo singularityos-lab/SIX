@@ -6,6 +6,8 @@ SUBDIR=	\
 	acpi_fujitsu \
 	acpi_hp \
 	acpi_ibm \
+	acpi_ideapad \
+	acpi_intel_hid \
 	acpi_panasonic \
 	acpi_sbl_wmi \
 	acpi_sony \

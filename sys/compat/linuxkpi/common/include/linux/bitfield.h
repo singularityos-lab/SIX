@@ -31,6 +31,9 @@
 #ifndef	_LINUXKPI_LINUX_BITFIELD_H
 #define	_LINUXKPI_LINUX_BITFIELD_H
 
+#include <linux/bitops.h>
+#include <linux/build_bug.h>
+#include <linux/limits.h>
 #include <linux/types.h>
 #include <asm/byteorder.h>
 

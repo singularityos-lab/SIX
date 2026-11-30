@@ -30,12 +30,28 @@
 #define _LINUXKPI_LINUX_PAGEFLAGS_H_
 
 #include <linux/mm_types.h>
+#include <linux/memremap.h>
 
 #define	PageHighMem(p)		(0)
 
+static inline const struct folio *
+lkpi_page_folio_const(const struct page *page)
+{
+
+	if (page != NULL && (page->flags & PG_FICTITIOUS) != 0)
+		page = lkpi_zone_page_head(page);
+	return ((const struct folio *)page);
+}
+
+static inline struct folio *
+lkpi_page_folio(struct page *page)
+{
+
+	return (__DECONST(struct folio *, lkpi_page_folio_const(page)));
+}
+
 #define	page_folio(p) \
-	(_Generic((p), \
-	      const struct page *: (const struct folio *)(p), \
-	      struct page *: (struct folio *)(p)))
+	_Generic((p), const struct page *: lkpi_page_folio_const, \
+	    struct page *: lkpi_page_folio)(p)
 
 #endif	/* _LINUXKPI_LINUX_PAGEFLAGS_H_ */

@@ -64,5 +64,9 @@ _start(void)
 	if (six_task_replace(&task_info.sti_image, &replace_desc) !=
 	    SIX_STATUS_RIGHTS_DENIED)
 		six_task_exit(134);
+#ifdef SIX_SXI_RELEASE
+	six_task_exit(10 + SIX_SXI_RELEASE);
+#else
 	six_task_exit(0);
+#endif
 }

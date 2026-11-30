@@ -508,7 +508,7 @@ check_bss(struct ieee80211vap *vap, struct ieee80211_node *ni)
 	struct ieee80211com *ic = ni->ni_ic;
         uint8_t rate;
 
-	if (isclr(ic->ic_chan_active, ieee80211_chan2ieee(ic, ni->ni_chan)))
+	if (isclr(ic->ic_chan_active, ieee80211_chan2bit(ni->ni_chan)))
 		return 0;
 	if (vap->iv_opmode == IEEE80211_M_IBSS) {
 		if ((ni->ni_capinfo & IEEE80211_CAPINFO_IBSS) == 0)
@@ -550,7 +550,7 @@ check_bss_debug(struct ieee80211vap *vap, struct ieee80211_node *ni)
         int fail;
 
 	fail = 0;
-	if (isclr(ic->ic_chan_active, ieee80211_chan2ieee(ic, ni->ni_chan)))
+	if (isclr(ic->ic_chan_active, ieee80211_chan2bit(ni->ni_chan)))
 		fail |= 0x01;
 	if (vap->iv_opmode == IEEE80211_M_IBSS) {
 		if ((ni->ni_capinfo & IEEE80211_CAPINFO_IBSS) == 0)
@@ -942,6 +942,10 @@ ieee80211_sta_join(struct ieee80211vap *vap, struct ieee80211_channel *chan,
 	struct ieee80211_node *ni;
 	bool do_ht;
 
+	if (chan != NULL && chan != IEEE80211_CHAN_ANYC &&
+	    IEEE80211_IS_CHAN_6GHZ(chan))
+		return (0);
+
 	ni = ieee80211_alloc_node(&ic->ic_sta, vap, se->se_macaddr,
 	    __func__, __LINE__);
 	if (ni == NULL) {
@@ -1215,6 +1219,27 @@ ieee80211_ies_expand(struct ieee80211_ies *ies)
 			break;
 		case IEEE80211_ELEMID_APCHANREP:
 			ies->apchanrep_ie = ie;
+			break;
+		case IEEE80211_ELEMID_EXTFIELD:
+			if (ie[1] == 0)
+				break;
+			switch (ie[2]) {
+			case IEEE80211_ELEMID_EXT_HE_CAPA:
+				ies->hecap_ie = ie;
+				break;
+			case IEEE80211_ELEMID_EXT_HE_OPER:
+				ies->heoper_ie = ie;
+				break;
+			case IEEE80211_ELEMID_EXT_HE_6GHZ_BAND_CAPA:
+				if (ie[1] == 1 + sizeof(struct ieee80211_he_6ghz_capa))
+					ies->he6ghz_ie = ie;
+				break;
+			}
+			break;
+		case IEEE80211_ELEMID_PWRCNSTR:
+			if (ie[1] == 1 && (ies->pwrconstraint_ie == NULL ||
+			    ie[2] > ies->pwrconstraint_ie[2]))
+				ies->pwrconstraint_ie = ie;
 			break;
 		}
 		ielen -= 2 + ie[1];

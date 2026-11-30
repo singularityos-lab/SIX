@@ -671,6 +671,11 @@ rtnl_handle_newlink(struct nlmsghdr *hdr, struct nlpcb *nlp, struct nl_pstate *n
 	int error;
 
 	struct nl_parsed_link attrs = {};
+	/*
+	 * NETLINK_GET_STRICT_CHK only constrains dump requests.  A link
+	 * modification legitimately carries ifi_flags and ifi_change.
+	 */
+	npt->strict = false;
 	error = nl_parse_nlmsg(hdr, &ifmsg_parser, npt, &attrs);
 	if (error != 0)
 		return (error);

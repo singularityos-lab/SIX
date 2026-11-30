@@ -63,12 +63,13 @@
 #define SZ_512M	(1024 * 1024 * 512)
 
 #define SZ_1G	(1024 * 1024 * 1024 * 1)
-#define SZ_2G	(1024 * 1024 * 1024 * 2)
-#define SZ_4G	(1024 * 1024 * 1024 * 4)
-#define SZ_8G	(1024 * 1024 * 1024 * 8)
-#define SZ_16G	(1024 * 1024 * 1024 * 16)
-#define SZ_32G	(1024 * 1024 * 1024 * 32)
+#define SZ_2G	(2U << 30)
+#define SZ_4G	(4ULL << 30)
+#define SZ_8G	(8ULL << 30)
+#define SZ_16G	(16ULL << 30)
+#define SZ_32G	(32ULL << 30)
+#define SZ_64G	(64ULL << 30)
 
-#define SZ_64T	(1024 * 1024 * 1024 * 1024 * 64)
+#define SZ_64T	(64ULL << 40)
 
 #endif

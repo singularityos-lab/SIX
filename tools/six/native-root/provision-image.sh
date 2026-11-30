@@ -67,6 +67,51 @@ if [ "$gate_mode" = sxi-launch ]; then
 	esac
 fi
 
+if [ "$gate_mode" = sxi-update ]; then
+	test -f "$media/sxi-slots.list"
+	test -d "$media/sxi-slots"
+	test "$(/sbin/sha256 -q "$media/sxi-slots.list")" = \
+	    "$sxi_slot_list_sha256"
+fi
+
+install_sxi_slots()
+{
+	local guest class name extra listed count
+
+	count=0
+	while read -r guest class name extra; do
+		test -z "$extra"
+		case "$guest" in
+		/usr/local/libexec/six-sxi-slot-[12]|/usr/local/share/six-sxi/*)
+			;;
+		*)
+			exit 1
+			;;
+		esac
+		case "$name" in
+		''|*/*|*[!A-Za-z0-9._-]*)
+			exit 1
+			;;
+		esac
+		test -f "$media/sxi-slots/$name"
+		/bin/cp "$media/sxi-slots/$name" "$root$guest"
+		if [ "$class" = six_launch_sxi ]; then
+			/bin/chmod 0555 "$root$guest"
+		else
+			/bin/chmod 0444 "$root$guest"
+		fi
+		listed=$(/usr/bin/grep -c "^$guest sha256=" "$media/six.manifest" || true)
+		if [ "$class" = unlisted ]; then
+			test "$listed" = 0
+		else
+			/usr/bin/grep -Fx "$guest sha256=$(/sbin/sha256 -q "$root$guest") $class" \
+			    "$media/six.manifest" >/dev/null
+		fi
+		count=$((count + 1))
+	done < "$media/sxi-slots.list"
+	test "$count" = 9
+}
+
 verify_kernel_stage()
 {
 	local prefix expected relative
@@ -257,7 +302,9 @@ verify_boot_tree "$media/boot"
 verify_boot_links "$media/boot"
 
 test "$(/usr/sbin/diskinfo "/dev/$target" | \
-    /usr/bin/awk '{ print $3 }')" = "$target_size_bytes"
+    /usr/bin/awk '{ print $3 }')" = \
+    "$((target_size_bytes + state_volume_bytes))"
+/sbin/gpart recover "$target" >/dev/null
 /sbin/fsck_ufs -p "$root_device"
 /sbin/fsck_msdosfs -p "$efi_device"
 /bin/mkdir -p "$root" "$efi"
@@ -329,16 +376,29 @@ case "${developer_steam_state:-0}" in
 1) prepare_steam_state ;;
 *) exit 1 ;;
 esac
-if [ "$gate_mode" = atom ] || [ "$gate_mode" = sxi-launch ]; then
-	/bin/mkdir -p "$root/var/db"
-	: > "$root/var/db/six-state-test"
-	/bin/chmod 0600 "$root/var/db/six-state-test"
+if [ "$gate_mode" = atom ] || [ "$gate_mode" = sxi-launch ] ||
+    [ "$gate_mode" = sxi-update ]; then
+	/bin/mkdir -p "$root/var/db" /mnt/six-state
+	/sbin/gpart add -t freebsd-ufs -a 1m -l six-state "$target" >/dev/null
+	/sbin/newfs -O 2 -U /dev/gpt/six-state >/dev/null
+	/sbin/mount -t ufs /dev/gpt/six-state /mnt/six-state
+	: > /mnt/six-state/six-state-test
+	/bin/chmod 0600 /mnt/six-state/six-state-test
+	if [ "$gate_mode" = sxi-update ]; then
+		: > /mnt/six-state/six-sxi-registry
+		/bin/chmod 0600 /mnt/six-state/six-sxi-registry
+	fi
+	/sbin/umount /mnt/six-state
 fi
 if [ "$gate_mode" = compat-launch ] || [ "$gate_mode" = linux-launch ] ||
     [ "$gate_mode" = linux32-launch ]; then
 	/bin/cp -p "$media/compat-image" \
 	    "$root/usr/local/libexec/six-compat-target"
 	/bin/chmod 0555 "$root/usr/local/libexec/six-compat-target"
+fi
+if [ "$gate_mode" = sxi-update ]; then
+	/bin/mkdir -p "$root/usr/local/share/six-sxi"
+	install_sxi_slots
 fi
 if [ "$gate_mode" = sxi-launch ]; then
 	/bin/mkdir -p "$root/usr/local/share/six-sxi"

@@ -5,6 +5,9 @@
  */
 
 #if defined(__FreeBSD__)
+#if defined(HAVE_KERNEL_OPTION_HEADERS)
+#include "opt_platform.h"
+#endif
 #define	LINUXKPI_PARAM_PREFIX	ath11k_core_
 #endif
 
@@ -17,6 +20,10 @@
 #include <linux/of.h>
 #endif
 #if defined(__FreeBSD__)
+#if defined(FDT)
+#include <dev/ofw/openfirm.h>
+#include <dev/ofw/ofw_bus_subr.h>
+#endif
 #include <linux/delay.h>
 #endif
 
@@ -1053,6 +1060,7 @@ static const struct dmi_system_id ath11k_pm_quirk_table[] = {
 	{}
 };
 
+#if defined(__linux__) || defined(FDT)
 static const struct __ath11k_core_usecase_firmware_table {
 	u32 hw_rev;
 	const char *compatible;
@@ -1063,18 +1071,30 @@ static const struct __ath11k_core_usecase_firmware_table {
 	{ ATH11K_HW_WCN6855_HW21, "qcom,hamoa-iot-evk", "nfa765"},
 	{ /* Sentinel */ }
 };
+#endif
 
 const char *ath11k_core_get_usecase_firmware(struct ath11k_base *ab)
 {
-	const struct __ath11k_core_usecase_firmware_table *entry = NULL;
+#if defined(__linux__) || defined(FDT)
+	const struct __ath11k_core_usecase_firmware_table *entry;
+#if defined(__FreeBSD__)
+	phandle_t root;
 
-	entry = ath11k_core_usecase_firmware_table;
-	while (entry->compatible) {
-		if (ab->hw_rev == entry->hw_rev &&
-		    of_machine_is_compatible(entry->compatible))
+	root = OF_finddevice("/");
+	if (root == -1)
+		return NULL;
+#endif
+	for (entry = ath11k_core_usecase_firmware_table; entry->compatible; entry++) {
+		if (ab->hw_rev != entry->hw_rev)
+			continue;
+#if defined(__linux__)
+		if (of_machine_is_compatible(entry->compatible))
+#else
+		if (ofw_bus_node_is_compatible(root, entry->compatible))
+#endif
 			return entry->firmware_name;
-		entry++;
 	}
+#endif
 
 	return NULL;
 }

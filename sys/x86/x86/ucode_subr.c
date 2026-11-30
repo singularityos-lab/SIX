@@ -114,6 +114,8 @@ ucode_amd_find(const char *path, uint32_t signature, uint32_t *revision,
 	    (signature >> 16) & 0x0f);
 	WARNX(1, "microcode revision %#x", *revision);
 
+	selected_fw = NULL;
+	selected_size = 0;
 nextfile:
 	WARNX(1, "checking %s for update.", path);
 	WARNX(3, "processing next container file");

@@ -1214,6 +1214,13 @@ clk_set_freq(clk_t clk, uint64_t freq, int flags)
 int
 clk_test_freq(clk_t clk, uint64_t freq, int flags)
 {
+
+	return (clk_round_freq(clk, freq, flags, NULL));
+}
+
+int
+clk_round_freq(clk_t clk, uint64_t freq, int flags, uint64_t *result)
+{
 	int rv;
 	struct clknode *clknode;
 
@@ -1223,7 +1230,7 @@ clk_test_freq(clk_t clk, uint64_t freq, int flags)
 	   ("Attempt to access unreferenced clock: %s\n", clknode->name));
 
 	CLK_TOPO_XLOCK();
-	rv = clknode_set_freq(clknode, freq, flags | CLK_SET_DRYRUN, 0);
+	rv = clknode_test_freq(clknode, freq, flags, 0, result);
 	CLK_TOPO_UNLOCK();
 	return (rv);
 }

@@ -37,12 +37,9 @@
 #include <linux/kernel.h>
 #include <linux/cleanup.h>
 #include <linux/list.h>
+#include <linux/mutex_types.h>
 #include <linux/spinlock.h>
 #include <asm/atomic.h>
-
-typedef struct mutex {
-	struct sx sx;
-} mutex_t;
 
 /*
  * By defining CONFIG_NO_MUTEX_SKIP LinuxKPI mutexes and asserts will

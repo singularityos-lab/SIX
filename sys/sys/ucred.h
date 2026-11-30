@@ -47,6 +47,7 @@
 #define	CRED_FLAG_GROUPSET	0x00000002	/* Groups have been set. */
 #define	CRED_FLAG_SIX_SHADOW	0x00000004	/* Deny legacy privilege. */
 #define	CRED_FLAG_SIX_DEVELOPER	0x00000008	/* Opted-in compatibility. */
+#define	CRED_FLAG_SIX_SYSTEM	0x00000020	/* Development system services. */
 
 /*
  * Number of groups inlined in 'struct ucred'.  It must stay reasonably low as
@@ -91,7 +92,8 @@ struct ucred {
 	struct uidinfo	*cr_ruidinfo;	/* per ruid resource consumption */
 	struct prison	*cr_prison;	/* jail(2) */
 	struct loginclass	*cr_loginclass; /* login class */
-	void		*cr_pspare2[2];	/* general use 2 */
+	struct vnet_ns	*cr_netns;	/* per-namespace network stack */
+	void		*cr_pspare2[1];	/* general use 2 */
 #define	cr_endcopy	cr_label
 	struct label	*cr_label;	/* MAC label */
 	gid_t	*cr_groups;		/* groups */

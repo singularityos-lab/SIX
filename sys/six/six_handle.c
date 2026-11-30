@@ -3517,6 +3517,13 @@ six_compat_image_valid(struct image_params *imgp)
 	    six_compat_image_policy_check(curthread, imgp->vp, &attr, true) == 0);
 }
 
+static bool
+six_unsigned_setid(const struct image_params *imgp)
+{
+
+	return (imgp->credential_setid && !imgp->signed_image);
+}
+
 int
 six_handle_exec_activate(struct image_params *imgp,
     const struct sysentvec *sv, bool has_interp)
@@ -3548,7 +3555,7 @@ six_handle_exec_activate(struct image_params *imgp,
 		if (mac_six_cred_managed(curthread->td_ucred))
 			return (EAUTH);
 		return (mac_six_developer_exec(curthread->td_ucred,
-		    six_compat_personality(sv), imgp->credential_setid));
+		    six_compat_personality(sv), six_unsigned_setid(imgp)));
 	}
 	transition = imgp->args->exec_data;
 	if (!six_task_transition_valid(transition) || imgp->interpreted ||
@@ -3601,6 +3608,9 @@ six_handle_exec_check(struct image_params *imgp, const struct sysentvec *sv)
 	uint32_t personality;
 	int error;
 
+	if (imgp->unverified_compat && sv != NULL &&
+	    (sv->sv_flags & SV_ABI_MASK) != SV_ABI_LINUX)
+		return (EAUTH);
 	if (imgp->args->exec_data_free == six_developer_exec_free) {
 		start = imgp->args->exec_data;
 		if (start == NULL || !start->sds_activated ||
@@ -3618,7 +3628,7 @@ six_handle_exec_check(struct image_params *imgp, const struct sysentvec *sv)
 		    mac_six_cred_developer(curthread->td_ucred)) {
 			error = mac_six_developer_exec(curthread->td_ucred,
 			    six_compat_personality(curthread->td_proc->p_sysent),
-			    imgp->credential_setid);
+			    six_unsigned_setid(imgp));
 			if (error == 0)
 				error = six_developer_vnode_exec_check(curthread,
 				    imgp->vp);
@@ -3628,7 +3638,7 @@ six_handle_exec_check(struct image_params *imgp, const struct sysentvec *sv)
 			return (error);
 		}
 		return (mac_six_developer_exec(curthread->td_ucred,
-		    six_compat_personality(sv), imgp->credential_setid));
+		    six_compat_personality(sv), six_unsigned_setid(imgp)));
 	}
 	transition = imgp->args->exec_data;
 	if (!six_task_transition_valid(transition) ||
@@ -8489,13 +8499,6 @@ six_developer_image_policy_check(struct thread *td, struct vnode *vp,
 	int error, flags;
 
 	ASSERT_VOP_LOCKED(vp, "developer image admission");
-#ifdef SIX_DEVELOPMENT_NATIVE
-	printf("SIX_DEVELOPER_POLICY_STATE type=%u readonly=%u noexec=%u "
-	    "writers=%d state=%u\n", vp->v_type,
-	    (vp->v_mount->mnt_flag & MNT_RDONLY) != 0,
-	    (vp->v_mount->mnt_flag & MNT_NOEXEC) != 0,
-	    vp->v_writecount, mac_veriexec_in_state(state) & state);
-#endif
 	if (vp->v_type != VREG || (vp->v_mount->mnt_flag & MNT_RDONLY) == 0 ||
 	    (vp->v_mount->mnt_flag & MNT_NOEXEC) != 0 ||
 	    (text_active ? vp->v_writecount >= 0 : vp->v_writecount != 0) ||
@@ -8515,9 +8518,6 @@ six_developer_image_policy_check(struct thread *td, struct vnode *vp,
 	    attr->va_fileid, attr->va_gen, &flags, 0);
 	if (error != 0)
 		return (error);
-#ifdef SIX_DEVELOPMENT_NATIVE
-	printf("SIX_DEVELOPER_POLICY_FLAGS flags=%x\n", flags);
-#endif
 	if ((flags & VERIEXEC_SIX_DEVELOPER_IMAGE) == 0 ||
 	    (flags & (VERIEXEC_SIX_LAUNCH_ROOT | VERIEXEC_SIX_COMPAT_IMAGE |
 	    VERIEXEC_SIX_LAUNCH_SXI | VERIEXEC_SIX_SXI_MANIFEST |
@@ -8533,6 +8533,9 @@ six_developer_vnode_exec_check(struct thread *td, struct vnode *vp)
 	int error;
 
 	if (!mac_six_cred_developer(td->td_ucred))
+		return (0);
+	if (td->td_ucred->cr_uid != 0 && SV_CURPROC_ABI() == SV_ABI_LINUX &&
+	    getenv_is_true("vfs.six.unverified_linux"))
 		return (0);
 	error = six_developer_image_policy_check(td, vp, &attr,
 	    vp->v_writecount < 0);
@@ -8592,7 +8595,7 @@ sys_six_boot_linux_prepare(struct thread *td,
 		    effect.sde_generation, effect.sde_policy_epoch, &guard);
 #ifdef SIX_DEVELOPMENT_NATIVE
 	if (error == 0)
-		printf("SIX_BOOT_LINUX_PREPARE_OK volumes=7 noexec=1 nosuid=1 "
+		printf("SIX_BOOT_LINUX_PREPARE_OK volumes=9 noexec=1 nosuid=1 "
 		    "temporary=bounded caller=native-launch-root\n");
 	else
 		printf("SIX_BOOT_LINUX_PREPARE_ERROR error=%d\n", error);
@@ -8674,9 +8677,14 @@ six_developer_ticket_desc_check(struct six_handle_table *table,
 	int error;
 
 	if (desc->sdd_size != sizeof(*desc) ||
-	    desc->sdd_flags != SIX_DEVELOPER_UNCONFINED ||
-	    desc->sdd_expected_generation == 0 || desc->sdd_uid == 0 ||
-	    desc->sdd_uid == UINT32_MAX || desc->sdd_gid == 0 ||
+	    (desc->sdd_flags != SIX_DEVELOPER_UNCONFINED &&
+	    desc->sdd_flags != (SIX_DEVELOPER_UNCONFINED |
+	    SIX_DEVELOPER_SYSTEM)) ||
+	    desc->sdd_expected_generation == 0 ||
+	    ((desc->sdd_flags & SIX_DEVELOPER_SYSTEM) != 0 ?
+	    desc->sdd_uid != 0 || desc->sdd_gid != 0 :
+	    desc->sdd_uid == 0 || desc->sdd_gid == 0) ||
+	    desc->sdd_uid == UINT32_MAX ||
 	    desc->sdd_gid == UINT32_MAX || desc->sdd_reserved0 != 0 ||
 	    desc->sdd_reserved != 0 ||
 	    (desc->sdd_personality != SIX_PERSONALITY_BSD &&
@@ -8790,7 +8798,7 @@ sys_six_developer_ticket_create(struct thread *td,
 	object->so_developer_principal = principal;
 	object->so_developer_uid = desc.sdd_uid;
 	object->so_developer_gid = desc.sdd_gid;
-	object->so_ticket_confinement_flags = SIX_DEVELOPER_UNCONFINED;
+	object->so_ticket_confinement_flags = desc.sdd_flags;
 	memset(&info, 0, sizeof(info));
 	info.sdti_domain.sdt_owner = table->sht_domain_object->so_id;
 	info.sdti_domain.sdt_domain = config.sdc_id;
@@ -8855,9 +8863,11 @@ six_developer_ticket_mark(struct six_handle_table *table,
 	    six_domain_generation(launch->sld_domain) != 1 ||
 	    six_domain_policy_epoch(launch->sld_domain) !=
 	    ticket->so_ticket_policy_epoch ||
-	    ticket->so_ticket_confinement_flags != SIX_DEVELOPER_UNCONFINED ||
-	    ticket->so_developer_principal == 0 || ticket->so_developer_uid == 0 ||
-	    ticket->so_developer_gid == 0 ||
+	    (ticket->so_ticket_confinement_flags & SIX_DEVELOPER_UNCONFINED) == 0 ||
+	    ticket->so_developer_principal == 0 ||
+	    ((ticket->so_ticket_confinement_flags & SIX_DEVELOPER_SYSTEM) != 0 ?
+	    ticket->so_developer_uid != 0 || ticket->so_developer_gid != 0 :
+	    ticket->so_developer_uid == 0 || ticket->so_developer_gid == 0) ||
 	    (ticket->so_ticket_personality != SIX_PERSONALITY_BSD &&
 	    ticket->so_ticket_personality != SIX_PERSONALITY_LINUX))
 		error = ESTALE;
@@ -9124,7 +9134,8 @@ sys_six_developer_spawn(struct thread *td,
 	cred = crdup(td->td_ucred);
 	error = mac_six_developer_bind(cred, td->td_ucred, effect.sde_domain,
 	    ticket->so_developer_principal, ticket->so_ticket_personality,
-	    ticket->so_developer_uid, ticket->so_developer_gid);
+	    ticket->so_developer_uid, ticket->so_developer_gid,
+	    (ticket->so_ticket_confinement_flags & SIX_DEVELOPER_SYSTEM) != 0);
 	if (error == 0)
 		error = six_domain_charge_try_acquire(effect.sde_domain,
 		    SIX_DOMAIN_CHARGE_TASK, 1, effect.sde_generation, &charge);
@@ -9511,7 +9522,9 @@ SYSCTL_PROC(_debug_six, OID_AUTO, linux_policy_status,
  *
  * Raw ioctl request numbers are used for the ioctl rows to avoid pulling the
  * Linuxulator ioctl header into this file: 0x5401 is LINUX_TCGETS (on the
- * allowlist) and 0x8912 is SIOCGIFCONF (network configuration, denied).
+ * allowlist), 0xc0406400 is DRM_IOCTL_VERSION, 0x40086200 is
+ * DMA_BUF_IOCTL_SYNC, 0x8912 is SIOCGIFCONF (network configuration, denied)
+ * and 0xae01 is KVM_CREATE_VM (denied).
  */
 struct six_linux_policy_case {
 	u_int		slc_code;
@@ -9536,26 +9549,37 @@ static const struct six_linux_policy_case six_linux_policy_cases[] = {
 	    "prctl-name" },
 	{ LINUX_SYS_linux_ioctl,		0, 0x5401 /* TCGETS */, 0,
 	    "ioctl-tcgets" },
+	{ LINUX_SYS_linux_ioctl,		0, 0xc0406400, 0,
+	    "ioctl-drm-version" },
+	{ LINUX_SYS_linux_ioctl,		0, 0x40086200, 0,
+	    "ioctl-dmabuf-sync" },
 
-	/* Deny-set: raw networking is owned by a native SIX service. */
-	{ LINUX_SYS_linux_socket,		0, 0, EPERM, "socket" },
-	{ LINUX_SYS_linux_connect,		0, 0, EPERM, "connect" },
-	{ LINUX_SYS_linux_accept,		0, 0, EPERM, "accept" },
-	{ LINUX_SYS_linux_sendto,		0, 0, EPERM, "sendto" },
-	{ LINUX_SYS_linux_recvfrom,		0, 0, EPERM, "recvfrom" },
-	{ LINUX_SYS_linux_sendmsg,		0, 0, EPERM, "sendmsg" },
-	{ LINUX_SYS_linux_recvmsg,		0, 0, EPERM, "recvmsg" },
-	{ LINUX_SYS_linux_shutdown,		0, 0, EPERM, "shutdown" },
-	{ LINUX_SYS_linux_bind,			0, 0, EPERM, "bind" },
-	{ LINUX_SYS_linux_listen,		0, 0, EPERM, "listen" },
-	{ LINUX_SYS_linux_getsockname,		0, 0, EPERM, "getsockname" },
-	{ LINUX_SYS_linux_getpeername,		0, 0, EPERM, "getpeername" },
-	{ LINUX_SYS_linux_socketpair,		0, 0, EPERM, "socketpair" },
-	{ LINUX_SYS_linux_setsockopt,		0, 0, EPERM, "setsockopt" },
-	{ LINUX_SYS_linux_getsockopt,		0, 0, EPERM, "getsockopt" },
-	{ LINUX_SYS_linux_accept4,		0, 0, EPERM, "accept4" },
-	{ LINUX_SYS_linux_recvmmsg,		0, 0, EPERM, "recvmmsg" },
-	{ LINUX_SYS_linux_sendmmsg,		0, 0, EPERM, "sendmmsg" },
+	/* Local sockets carry Wayland and D-Bus; the MAC policy gates them. */
+	{ LINUX_SYS_linux_socket,		1, 1, 0, "socket-unix" },
+	{ LINUX_SYS_linux_socketpair,		1, 1, 0, "socketpair-unix" },
+	{ LINUX_SYS_linux_connect,		0, 0, 0, "connect" },
+	{ LINUX_SYS_linux_accept,		0, 0, 0, "accept" },
+	{ LINUX_SYS_linux_sendto,		0, 0, 0, "sendto" },
+	{ LINUX_SYS_linux_recvfrom,		0, 0, 0, "recvfrom" },
+	{ LINUX_SYS_linux_sendmsg,		0, 0, 0, "sendmsg" },
+	{ LINUX_SYS_linux_recvmsg,		0, 0, 0, "recvmsg" },
+	{ LINUX_SYS_linux_shutdown,		0, 0, 0, "shutdown" },
+	{ LINUX_SYS_linux_bind,			0, 0, 0, "bind" },
+	{ LINUX_SYS_linux_listen,		0, 0, 0, "listen" },
+	{ LINUX_SYS_linux_getsockname,		0, 0, 0, "getsockname" },
+	{ LINUX_SYS_linux_getpeername,		0, 0, 0, "getpeername" },
+	{ LINUX_SYS_linux_setsockopt,		0, 0, 0, "setsockopt" },
+	{ LINUX_SYS_linux_getsockopt,		0, 0, 0, "getsockopt" },
+	{ LINUX_SYS_linux_accept4,		0, 0, 0, "accept4" },
+	{ LINUX_SYS_linux_recvmmsg,		0, 0, 0, "recvmmsg" },
+	{ LINUX_SYS_linux_sendmmsg,		0, 0, 0, "sendmmsg" },
+
+	/* Deny-set: network families are owned by a native SIX service. */
+	{ LINUX_SYS_linux_socket,		2, 1, EPERM, "socket-inet" },
+	{ LINUX_SYS_linux_socket,		10, 1, EPERM, "socket-inet6" },
+	{ LINUX_SYS_linux_socket,		16, 3, EPERM, "socket-netlink" },
+	{ LINUX_SYS_linux_socket,		17, 3, EPERM, "socket-packet" },
+	{ LINUX_SYS_linux_socketpair,		2, 1, EPERM, "socketpair-inet" },
 
 	/* Deny-set: namespaces and confinement escape. */
 	{ LINUX_SYS_linux_unshare,		0, 0, EPERM, "unshare" },
@@ -9594,6 +9618,8 @@ static const struct six_linux_policy_case six_linux_policy_cases[] = {
 	/* Deny-set: ioctl off the allowlist. */
 	{ LINUX_SYS_linux_ioctl,	0, 0x8912 /* SIOCGIFCONF */, EPERM,
 	    "ioctl-siocgifconf" },
+	{ LINUX_SYS_linux_ioctl,	0, 0xae01 /* KVM_CREATE_VM */, EPERM,
+	    "ioctl-kvm" },
 };
 
 static int
@@ -10375,6 +10401,7 @@ sys_six_state_admit(struct thread *td, struct six_state_admit_args *uap)
 	struct nameidata nd;
 	struct vattr attr;
 	fingerprint_status_t fingerprint_status;
+	const char *stage;
 	bool locked, reserved;
 	int error;
 
@@ -10387,14 +10414,18 @@ sys_six_state_admit(struct thread *td, struct six_state_admit_args *uap)
 	error = six_handle_table_get(td->td_proc, &table);
 	if (error != 0)
 		return (error);
+	stage = "issuer";
 	memset(&effect_guard, 0, sizeof(effect_guard));
 	error = six_compat_issuer_check(table);
-	if (error == 0)
+	if (error == 0) {
+		stage = "guard";
 		error = mac_six_effect_guard_enter(table->sht_grant_set,
 		    table->sht_domain_generation, table->sht_policy_epoch,
 		    &effect_guard);
+	}
 	if (error != 0)
 		goto out_table;
+	stage = "lookup";
 
 	nd.ni_vp = NULL;
 	object = NULL;
@@ -10414,6 +10445,8 @@ sys_six_state_admit(struct thread *td, struct six_state_admit_args *uap)
 		error = VOP_GETATTR(nd.ni_vp, &attr, td->td_ucred);
 	fingerprint_status = error == 0 ?
 	    mac_veriexec_get_fingerprint_status(nd.ni_vp) : FINGERPRINT_INVALID;
+	if (error == 0)
+		stage = "fingerprint";
 	if (error == 0 && (VOP_IS_TEXT(nd.ni_vp) ||
 	    fingerprint_status == FINGERPRINT_VALID ||
 	    fingerprint_status == FINGERPRINT_INDIRECT ||
@@ -10422,9 +10455,11 @@ sys_six_state_admit(struct thread *td, struct six_state_admit_args *uap)
 	if (error == 0 && (attr.va_fsid == 0 || attr.va_fileid == 0 ||
 	    attr.va_gen == 0 || attr.va_size < 0))
 		error = EOPNOTSUPP;
-	if (error == 0)
+	if (error == 0) {
+		stage = "alloc";
 		error = six_state_alloc(td, table, nd.ni_vp, &attr,
 		    uap->rights, &object);
+	}
 	if (error == 0)
 		error = six_handle_grant_alloc(table, object, uap->rights, &grant);
 	if (error == 0) {
@@ -10433,9 +10468,11 @@ sys_six_state_admit(struct thread *td, struct six_state_admit_args *uap)
 		mtx_unlock(&table->sht_lock);
 		reserved = error == 0;
 	}
-	if (error == 0)
+	if (error == 0) {
+		stage = "persist";
 		error = mac_six_vnode_resource_persist(nd.ni_vp,
 		    object->so_resource_tag);
+	}
 	if (error == 0) {
 		mtx_lock(&table->sht_lock);
 		six_handle_publish_locked(table, grant, uap->rights, &state);
@@ -10467,6 +10504,13 @@ out_vnode:
 out_guard:
 	mac_six_effect_guard_exit(&effect_guard);
 out_table:
+#ifdef SIX_DEVELOPMENT_NATIVE
+	if (error != 0)
+		printf("SIX_STATE_ADMIT_ERROR stage=%s error=%d\n", stage,
+		    error);
+#else
+	(void)stage;
+#endif
 	six_handle_table_drop(table);
 	return (error);
 }

@@ -260,6 +260,10 @@ VNET_DECLARE(struct pfil_head *, inet_local_pfil_head);
 #define	V_inet_local_pfil_head	VNET(inet_local_pfil_head)
 #define	PFIL_INET_LOCAL_NAME	"inet-local"
 
+VNET_DECLARE(struct pfil_head *, inet_host_out_pfil_head);
+#define	V_inet_host_out_pfil_head	VNET(inet_host_out_pfil_head)
+#define	PFIL_INET_HOST_OUT_NAME	"inet-host-out"
+
 void	in_delayed_cksum(struct mbuf *m);
 void	in_delayed_cksum_o(struct mbuf *m, uint16_t o);
 

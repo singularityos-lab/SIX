@@ -30,6 +30,7 @@
 #include <sys/systm.h>
 #include <sys/malloc.h>
 #include <sys/kernel.h>
+#include <sys/imgact.h>
 #include <sys/sysctl.h>
 #include <sys/lock.h>
 #include <sys/mutex.h>
@@ -86,6 +87,8 @@ void *
 linux_page_address(const struct page *page)
 {
 
+	if (is_device_private_page(page))
+		return (NULL);
 	if (page->object != kernel_object) {
 		return (PMAP_HAS_DMAP ?
 		    ((void *)(uintptr_t)PHYS_TO_DMAP(page_to_phys(page))) :
@@ -172,6 +175,8 @@ _linux_free_kmem(vm_offset_t addr, unsigned int order)
 void
 linux_free_pages(struct page *page, unsigned int order)
 {
+	if ((page->flags & PG_FICTITIOUS) != 0 && lkpi_zone_page_put(page))
+		return;
 	if (PMAP_HAS_DMAP) {
 		unsigned long npages = 1UL << order;
 		unsigned long x;
@@ -309,11 +314,50 @@ get_user_pages_remote(struct task_struct *task, struct mm_struct *mm,
     unsigned long start, unsigned long nr_pages, unsigned int gup_flags,
     struct page **pages, struct vm_area_struct **vmas)
 {
-	vm_map_t map;
+	struct thread *td;
+	struct proc *proc;
+	struct vmspace *vm;
+	long result;
 
-	map = &task->task_thread->td_proc->p_vmspace->vm_map;
-	return (linux_get_user_pages_internal(map, start, nr_pages,
-	    !!(gup_flags & FOLL_WRITE), pages));
+	if (task == NULL) {
+		if (mm == NULL)
+			return (-EINVAL);
+		vm = linux_mm_acquire_vmspace(mm);
+		goto held;
+	}
+	if (mm != NULL && task->mm != mm)
+		return (-EINVAL);
+	td = tdfind(task->pid, -1);
+	if (td == NULL)
+		return (-ESRCH);
+	proc = td->td_proc;
+	if (td->td_lkpi_task != task || (proc->p_flag & P_WEXIT) != 0) {
+		PROC_UNLOCK(proc);
+		return (-ESRCH);
+	}
+	if ((proc->p_flag & P_INEXEC) != 0) {
+		PROC_UNLOCK(proc);
+		return (-EAGAIN);
+	}
+
+	/* Take the VM reference before exec can recycle the address space. */
+	if (!execve_block(curthread, proc))
+		return (-EAGAIN);
+	_PHOLD(proc);
+	PROC_UNLOCK(proc);
+	vm = vmspace_acquire_ref(proc);
+	PROC_LOCK(proc);
+	execve_unblock(curthread, proc);
+	_PRELE(proc);
+	PROC_UNLOCK(proc);
+held:
+	if (vm == NULL)
+		return (-ESRCH);
+
+	result = linux_get_user_pages_internal(&vm->vm_map, start, nr_pages,
+	    (gup_flags & FOLL_WRITE) != 0, pages);
+	vmspace_free(vm);
+	return (result);
 }
 
 long

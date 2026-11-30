@@ -536,7 +536,8 @@ ieee80211_swscan_probe_curchan(struct ieee80211vap *vap, bool force __unused)
 	/*
 	 * Full-offload scan devices don't require this.
 	 */
-	if (vap->iv_flags_ext & IEEE80211_FEXT_SCAN_OFFLOAD)
+	if ((vap->iv_flags_ext & IEEE80211_FEXT_SCAN_OFFLOAD) ||
+	    IEEE80211_IS_CHAN_6GHZ(ic->ic_curchan))
 		return;
 
 	/*

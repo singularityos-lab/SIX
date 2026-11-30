@@ -101,6 +101,9 @@ static int parse_mount(char **);
 static struct mntarg *parse_mountroot_options(struct mntarg *, const char *);
 static int sysctl_vfs_root_mount_hold(SYSCTL_HANDLER_ARGS);
 static void vfs_mountroot_wait(void);
+#ifdef SIX
+static void six_state_mount(void);
+#endif
 static int vfs_mountroot_wait_if_neccessary(const char *fs, const char *dev);
 
 /*
@@ -997,6 +1000,29 @@ vfs_mountroot_readconf(struct thread *td, struct sbuf *sb)
 	return (error);
 }
 
+#ifdef GEOM_VERITY
+static void
+vfs_mountroot_atom_conf(struct sbuf *sb)
+{
+	struct mount *mp;
+
+	mp = rootvnode->v_mount;
+	if (strcmp(mp->mnt_stat.f_fstypename, "f2fs") != 0 ||
+	    strcmp(mp->mnt_stat.f_mntfromname, "/dev/f2fs/atom-data") != 0 ||
+	    (mp->mnt_flag & MNT_RDONLY) == 0)
+		panic("mountroot: missing Sinty data volume");
+
+	/* Promotion can move the matching image before the loader slot changes. */
+	sbuf_cat(sb, ".onfail panic\n");
+	sbuf_cat(sb, ".md /boot/rootfs/rootfs-next.erofs\n");
+	sbuf_cat(sb, "erofs:/dev/md#.six ro\n");
+	sbuf_cat(sb, ".md /boot/rootfs/rootfs-active.erofs\n");
+	sbuf_cat(sb, "erofs:/dev/md#.six ro\n");
+	sbuf_cat(sb, ".md /boot/rootfs/rootfs-prev.erofs\n");
+	sbuf_cat(sb, "erofs:/dev/md#.six ro\n");
+}
+#endif
+
 static void
 vfs_mountroot_wait(void)
 {
@@ -1089,6 +1115,9 @@ vfs_mountroot(void)
 	struct thread *td;
 	time_t timebase;
 	int error;
+#ifdef GEOM_VERITY
+	bool atom_data_root, atom_data_mounted;
+#endif
 
 	mtx_assert(&Giant, MA_NOTOWNED);
 
@@ -1096,8 +1125,20 @@ vfs_mountroot(void)
 
 	td = curthread;
 
+#ifdef GEOM_VERITY
+	atom_data_root = six_root_anchor_configured() &&
+	    getenv_is_true("vfs.six.atom_data_root");
+	atom_data_mounted = false;
+#endif
 	sb = sbuf_new_auto();
-	vfs_mountroot_conf0(sb);
+#ifdef GEOM_VERITY
+	if (atom_data_root) {
+		sbuf_cat(sb, ".onfail panic\n");
+		sbuf_printf(sb, ".timeout %d\n", root_mount_timeout);
+		sbuf_cat(sb, "f2fs:/dev/f2fs/atom-data ro\n");
+	} else
+#endif
+		vfs_mountroot_conf0(sb);
 	sbuf_finish(sb);
 
 	error = vfs_mountroot_devfs(td, &mp);
@@ -1106,6 +1147,16 @@ vfs_mountroot(void)
 		if (!error) {
 			vfs_mountroot_shuffle(td, mp);
 			sbuf_clear(sb);
+#ifdef GEOM_VERITY
+			if (atom_data_root) {
+				if (atom_data_mounted)
+					break;
+				vfs_mountroot_atom_conf(sb);
+				sbuf_finish(sb);
+				atom_data_mounted = true;
+				continue;
+			}
+#endif
 			error = vfs_mountroot_readconf(td, sb);
 			sbuf_finish(sb);
 		}
@@ -1159,6 +1210,9 @@ vfs_mountroot(void)
 		six_antirollback_enforce(six_root_anchor.sra_sequence);
 	}
 #endif
+#ifdef SIX
+	six_state_mount();
+#endif
 
 	/*
 	 * Iterate over all currently mounted file systems and use
@@ -1192,6 +1246,37 @@ vfs_mountroot(void)
 
 	TSEXIT();
 }
+
+#ifdef SIX
+/*
+ * A verified SIX root is read-only, so durable state lives on its own
+ * volume.  The volume holds data only: it is never a source of programs.
+ */
+static void
+six_state_mount(void)
+{
+	struct mntarg *ma;
+	char errmsg[64];
+	int error;
+
+	errmsg[0] = '\0';
+	ma = mount_arg(NULL, "fstype", "ufs", -1);
+	ma = mount_arg(ma, "fspath", "/var/db", -1);
+	ma = mount_arg(ma, "from", "/dev/gpt/six-state", -1);
+	ma = mount_arg(ma, "errmsg", errmsg, sizeof(errmsg));
+	error = kernel_mount(ma, MNT_NOSUID | MNT_NOEXEC);
+	if (error == ENOENT)
+		return;
+	if (error != 0) {
+		printf("SIX state volume mount failed with error %d", error);
+		if (errmsg[0] != '\0')
+			printf(": %s", errmsg);
+		printf("\n");
+		return;
+	}
+	printf("SIX_STATE_VOLUME_OK path=/var/db\n");
+}
+#endif
 
 static struct mntarg *
 parse_mountroot_options(struct mntarg *ma, const char *options)

@@ -33,6 +33,7 @@
 #include <sys/disk.h>
 #include <sys/dvdio.h>
 #include <sys/fcntl.h>
+#include <sys/filedesc.h>
 #include <sys/filio.h>
 #include <sys/jail.h>
 #include <sys/kbio.h>
@@ -42,6 +43,7 @@
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mman.h>
+#include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/sbuf.h>
 #include <sys/sockio.h>
@@ -51,13 +53,23 @@
 #include <sys/sysproto.h>
 #include <sys/sx.h>
 #include <sys/tty.h>
+#include <sys/vnode.h>
 
 #include <net/if.h>
 #include <net/if_var.h>
+#include <net/if_private.h>
+#include <net/vnet.h>
 #include <net/if_dl.h>
 #include <net/if_types.h>
 
 #include <dev/evdev/input.h>
+#include <dev/hid/hid.h>
+#include <dev/hid/hidraw.h>
+#include <net/bpf.h>
+#include <net/route.h>
+#include <net/route/route_ctl.h>
+#include <netinet/in.h>
+#include <netinet/in_var.h>
 #include <dev/usb/usb_ioctl.h>
 
 #ifdef COMPAT_LINUX32
@@ -70,6 +82,7 @@
 
 #include <compat/linux/linux_common.h>
 #include <compat/linux/linux_ioctl.h>
+#include <fs/f2fs/f2fs_ioctl.h>
 #include <compat/linux/linux_mib.h>
 #include <compat/linux/linux_socket.h>
 #include <compat/linux/linux_time.h>
@@ -95,6 +108,7 @@ static struct linux_ioctl_handler shortname ## _handler = {	\
 DATA_SET(linux_ioctl_handler_set, shortname ## _handler)
 
 DEFINE_LINUX_IOCTL_SET(cdrom, CDROM);
+DEFINE_LINUX_IOCTL_SET(tun, TUN);
 DEFINE_LINUX_IOCTL_SET(vfat, VFAT);
 DEFINE_LINUX_IOCTL_SET(console, CONSOLE);
 DEFINE_LINUX_IOCTL_SET(hdio, HDIO);
@@ -104,11 +118,13 @@ DEFINE_LINUX_IOCTL_SET(sound, SOUND);
 DEFINE_LINUX_IOCTL_SET(termio, TERMIO);
 DEFINE_LINUX_IOCTL_SET(private, PRIVATE);
 DEFINE_LINUX_IOCTL_SET(drm, DRM);
+DEFINE_LINUX_IOCTL_SET(bpf, BPF);
 DEFINE_LINUX_IOCTL_SET(sg, SG);
 DEFINE_LINUX_IOCTL_SET(v4l, VIDEO);
 DEFINE_LINUX_IOCTL_SET(v4l2, VIDEO2);
 DEFINE_LINUX_IOCTL_SET(fbsd_usb, FBSD_LUSB);
 DEFINE_LINUX_IOCTL_SET(evdev, EVDEV);
+DEFINE_LINUX_IOCTL_SET(hidraw, HIDRAW);
 DEFINE_LINUX_IOCTL_SET(kcov, KCOV);
 #ifndef COMPAT_LINUX32
 DEFINE_LINUX_IOCTL_SET(nvme, NVME);
@@ -2066,6 +2082,17 @@ linux_ioctl_console(struct thread *td, struct linux_ioctl_args *args)
 		error = (sys_ioctl(td, (struct ioctl_args *)args));
 		break;
 
+	case LINUX_KDGKBTYPE: {
+		const unsigned char linux_type = LINUX_KB_101;
+		int type = 0;
+
+		error = kern_ioctl(td, args->fd, KDGKBTYPE, (caddr_t)&type);
+		if (error == 0)
+			error = copyout(&linux_type, (void *)args->arg,
+			    sizeof(linux_type));
+		break;
+	}
+
 	case LINUX_KDSETMODE:
 		args->cmd = KDSETMODE;
 		error = (sys_ioctl(td, (struct ioctl_args *)args));
@@ -2306,6 +2333,54 @@ again:
 	return (error);
 }
 
+/*
+ * The stack has no single-address setters any more; replay them as an
+ * add of the address with its mask.
+ */
+static int
+linux_ioctl_setaddr(struct thread *td, int fd, u_int cmd, struct ifreq *req)
+{
+	struct in_aliasreq ar;
+	struct ifreq cur;
+	struct sockaddr_in *sin;
+	bool have;
+
+	bzero(&ar, sizeof(ar));
+	strlcpy(ar.ifra_name, req->ifr_name, sizeof(ar.ifra_name));
+	strlcpy(cur.ifr_name, req->ifr_name, sizeof(cur.ifr_name));
+	have = kern_ioctl(td, fd, SIOCGIFADDR, (caddr_t)&cur) == 0;
+	if (have)
+		bcopy(&cur.ifr_addr, &ar.ifra_addr, sizeof(ar.ifra_addr));
+	sin = &ar.ifra_mask;
+	sin->sin_len = sizeof(*sin);
+	sin->sin_family = AF_INET;
+	if (have) {
+		strlcpy(cur.ifr_name, req->ifr_name, sizeof(cur.ifr_name));
+		if (kern_ioctl(td, fd, SIOCGIFNETMASK, (caddr_t)&cur) == 0)
+			bcopy(&cur.ifr_addr, sin, sizeof(*sin));
+		sin->sin_len = sizeof(*sin);
+		sin->sin_family = AF_INET;
+	}
+	if (cmd == SIOCSIFADDR) {
+		bcopy(&req->ifr_addr, &ar.ifra_addr, sizeof(ar.ifra_addr));
+		ar.ifra_addr.sin_len = sizeof(ar.ifra_addr);
+		ar.ifra_addr.sin_family = AF_INET;
+		if (!have)
+			sin->sin_addr.s_addr = htonl(0xff000000);
+	} else {
+		if (!have)
+			return (EADDRNOTAVAIL);
+		sin->sin_addr =
+		    ((struct sockaddr_in *)&req->ifr_addr)->sin_addr;
+	}
+	if (have) {
+		strlcpy(cur.ifr_name, req->ifr_name, sizeof(cur.ifr_name));
+		(void)kern_ioctl(td, fd, SIOCGIFADDR, (caddr_t)&cur);
+		(void)kern_ioctl(td, fd, SIOCDIFADDR, (caddr_t)&cur);
+	}
+	return (kern_ioctl(td, fd, SIOCAIFADDR, (caddr_t)&ar));
+}
+
 static int
 linux_ioctl_socket_ifreq(struct thread *td, int fd, u_int cmd,
     struct l_ifreq *uifr)
@@ -2321,6 +2396,9 @@ linux_ioctl_socket_ifreq(struct thread *td, int fd, u_int cmd,
 		break;
 	case LINUX_SIOCGIFFLAGS:
 		cmd = SIOCGIFFLAGS;
+		break;
+	case LINUX_SIOCSIFFLAGS:
+		cmd = SIOCSIFFLAGS;
 		break;
 	case LINUX_SIOCGIFADDR:
 		cmd = SIOCGIFADDR;
@@ -2404,6 +2482,16 @@ linux_ioctl_socket_ifreq(struct thread *td, int fd, u_int cmd,
 		break;
 	}
 
+	if ((cmd == SIOCSIFADDR || cmd == SIOCSIFNETMASK) &&
+	    bifr.ifr_addr.sa_family == AF_INET)
+		return (linux_ioctl_setaddr(td, fd, cmd, &bifr));
+	if (cmd == SIOCSIFFLAGS) {
+		error = kern_ioctl(td, fd, SIOCGIFFLAGS, (caddr_t)&bifr);
+		if (error != 0)
+			return (error);
+		bifr.ifr_flags &= ~(IFF_UP | IFF_PROMISC);
+		bifr.ifr_flags |= lifr.ifr_flags & (IFF_UP | IFF_PROMISC);
+	}
 	error = kern_ioctl(td, fd, cmd, (caddr_t)&bifr);
 	if (error != 0)
 		return (error);
@@ -2443,6 +2531,52 @@ linux_ioctl_socket_ifreq(struct thread *td, int fd, u_int cmd,
  * Socket related ioctls
  */
 
+struct l_rtentry {
+	l_ulong			rt_pad1;
+	struct l_sockaddr	rt_dst;
+	struct l_sockaddr	rt_gateway;
+	struct l_sockaddr	rt_genmask;
+	unsigned short		rt_flags;
+};
+
+static int
+linux_ioctl_addroute(struct thread *td, const void *uroute)
+{
+	struct epoch_tracker et;
+	struct rib_cmd_info rc;
+	struct rt_addrinfo info;
+	struct sockaddr_in dst, gw, mask;
+	struct l_rtentry r;
+	int error;
+
+	error = priv_check(td, PRIV_NET_ROUTE);
+	if (error != 0)
+		return (error);
+	error = copyin(uroute, &r, sizeof(r));
+	if (error != 0)
+		return (error);
+	if (r.rt_dst.sa_family != AF_INET || r.rt_gateway.sa_family != AF_INET)
+		return (EAFNOSUPPORT);
+	bzero(&dst, sizeof(dst));
+	dst.sin_len = sizeof(dst);
+	dst.sin_family = AF_INET;
+	gw = mask = dst;
+	memcpy(&dst.sin_addr, r.rt_dst.sa_data + 2, sizeof(dst.sin_addr));
+	memcpy(&gw.sin_addr, r.rt_gateway.sa_data + 2, sizeof(gw.sin_addr));
+	memcpy(&mask.sin_addr, r.rt_genmask.sa_data + 2, sizeof(mask.sin_addr));
+	bzero(&info, sizeof(info));
+	info.rti_flags = RTF_UP | RTF_STATIC | RTF_GATEWAY;
+	info.rti_info[RTAX_DST] = (struct sockaddr *)&dst;
+	info.rti_info[RTAX_GATEWAY] = (struct sockaddr *)&gw;
+	info.rti_info[RTAX_NETMASK] = (struct sockaddr *)&mask;
+	CURVNET_SET(TD_TO_VNET(td));
+	NET_EPOCH_ENTER(et);
+	error = rib_action(td->td_proc->p_fibnum, RTM_ADD, &info, &rc);
+	NET_EPOCH_EXIT(et);
+	CURVNET_RESTORE();
+	return (error);
+}
+
 static int
 linux_ioctl_socket(struct thread *td, struct linux_ioctl_args *args)
 {
@@ -2454,6 +2588,9 @@ linux_ioctl_socket(struct thread *td, struct linux_ioctl_args *args)
 		return (error);
 	type = fp->f_type;
 	fdrop(fp, td);
+
+	if (type == DTYPE_SOCKET && (args->cmd & 0xffff) == LINUX_SIOCADDRT)
+		return (linux_ioctl_addroute(td, (void *)args->arg));
 
 	CURVNET_SET(TD_TO_VNET(td));
 
@@ -2550,6 +2687,36 @@ linux_ioctl_private(struct thread *td, struct linux_ioctl_args *args)
 	if (type == DTYPE_SOCKET)
 		return (linux_ioctl_socket(td, args));
 	return (ENOIOCTL);
+}
+
+/*
+ * BPF ioctl handler.  The interface is named the Linux way.
+ */
+static int
+linux_ioctl_bpf(struct thread *td, struct linux_ioctl_args *args)
+{
+	struct ifreq ifr;
+	struct epoch_tracker et;
+	if_t ifp;
+	int error;
+
+	args->cmd = SETDIR(args->cmd);
+	if (args->cmd != BIOCSETIF)
+		return (sys_ioctl(td, (struct ioctl_args *)args));
+	error = copyin((void *)args->arg, &ifr, sizeof(ifr));
+	if (error != 0)
+		return (error);
+	ifr.ifr_name[IFNAMSIZ - 1] = '\0';
+	CURVNET_SET(TD_TO_VNET(td));
+	NET_EPOCH_ENTER(et);
+	ifp = ifname_linux_to_ifp(td, ifr.ifr_name);
+	if (ifp != NULL)
+		strlcpy(ifr.ifr_name, if_name(ifp), IFNAMSIZ);
+	NET_EPOCH_EXIT(et);
+	CURVNET_RESTORE();
+	if (ifp == NULL)
+		return (ENXIO);
+	return (kern_ioctl(td, args->fd, BIOCSETIF, (caddr_t)&ifr));
 }
 
 /*
@@ -3060,6 +3227,7 @@ linux_ioctl_special(struct thread *td, struct linux_ioctl_args *args)
 		args->cmd = SIOCSIFADDR;
 		error = sys_ioctl(td, (struct ioctl_args *)args);
 		break;
+	case LINUX_SIOCSIFFLAGS:
 	case LINUX_SIOCGIFFLAGS:
 		args->cmd = SIOCGIFFLAGS;
 		error = sys_ioctl(td, (struct ioctl_args *)args);
@@ -3575,6 +3743,61 @@ linux_ioctl_evdev(struct thread *td, struct linux_ioctl_args *args)
 	return (sys_ioctl(td, (struct ioctl_args *)args));
 }
 
+/*
+ * Linux numbers the hidraw ioctls from 'H', the native driver from 'U'; the
+ * payloads are the same.
+ */
+static int
+linux_ioctl_hidraw(struct thread *td, struct linux_ioctl_args *args)
+{
+	u_int len;
+
+	len = (args->cmd >> 16) & 0x3fff;
+	if (len > IOCPARM_MAX)
+		return (EINVAL);
+	switch (args->cmd & 0xff) {
+	case 0x01:
+		args->cmd = HIDIOCGRDESCSIZE;
+		break;
+	case 0x02:
+		args->cmd = HIDIOCGRDESC;
+		break;
+	case 0x03:
+		args->cmd = HIDIOCGRAWINFO;
+		break;
+	case 0x04:
+		args->cmd = HIDIOCGRAWNAME(len);
+		break;
+	case 0x05:
+		args->cmd = HIDIOCGRAWPHYS(len);
+		break;
+	case 0x06:
+		args->cmd = HIDIOCSFEATURE(len);
+		break;
+	case 0x07:
+		args->cmd = HIDIOCGFEATURE(len);
+		break;
+	case 0x08:
+		args->cmd = HIDIOCGRAWUNIQ(len);
+		break;
+	case 0x09:
+		args->cmd = HIDIOCSINPUT(len);
+		break;
+	case 0x0a:
+		args->cmd = HIDIOCGINPUT(len);
+		break;
+	case 0x0b:
+		args->cmd = HIDIOCSOUTPUT(len);
+		break;
+	case 0x0c:
+		args->cmd = HIDIOCGOUTPUT(len);
+		break;
+	default:
+		return (ENOIOCTL);
+	}
+	return (sys_ioctl(td, (struct ioctl_args *)args));
+}
+
 static int
 linux_ioctl_kcov(struct thread *td, struct linux_ioctl_args *args)
 {
@@ -3641,6 +3864,129 @@ linux_ioctl_nvme(struct thread *td, struct linux_ioctl_args *args)
  * main ioctl syscall function
  */
 
+/*
+ * fscrypt v2 requests.  Layouts follow include/uapi/linux/fscrypt.h: a key
+ * specifier is 40 bytes with the identifier at offset 8.
+ */
+#define	LFSCRYPT_SPEC_ID	8
+#define	LFSCRYPT_SPEC_TYPE_ID	2
+#define	LFSCRYPT_ADD_ARG	80
+#define	LFSCRYPT_STATUS_OFF	64
+#define	LFSCRYPT_POLICY_V2	24
+
+static int
+linux_fscrypt_policy(struct thread *td, struct file *fp, void *uaddr, int set)
+{
+	struct f2fs_policy p;
+	uint8_t raw[LFSCRYPT_POLICY_V2];
+	int error;
+
+	memset(raw, 0, sizeof(raw));
+	if (set) {
+		if ((error = copyin(uaddr, raw, sizeof(raw))) != 0)
+			return (error);
+		if (raw[0] != 2)
+			return (EINVAL);
+		p.contents = raw[1];
+		p.filenames = raw[2];
+		p.flags = raw[3];
+		memcpy(p.id, raw + 8, sizeof(p.id));
+		return (fo_ioctl(fp, F2FSIO_SET_POLICY, &p, td->td_ucred, td));
+	}
+	error = fo_ioctl(fp, F2FSIO_GET_POLICY, &p, td->td_ucred, td);
+	if (error != 0)
+		return (error);
+	raw[0] = 2;
+	raw[1] = p.contents;
+	raw[2] = p.filenames;
+	raw[3] = p.flags;
+	memcpy(raw + 8, p.id, sizeof(p.id));
+	return (copyout(raw, uaddr, sizeof(raw)));
+}
+
+static int
+linux_ioctl_fscrypt(struct thread *td, struct linux_ioctl_args *args)
+{
+	struct f2fs_add_key ak;
+	struct f2fs_key_id ki;
+	struct file *fp;
+	uint8_t *uarg = (uint8_t *)(uintptr_t)args->arg;
+	uint8_t hdr[LFSCRYPT_ADD_ARG];
+	uint64_t psize;
+	uint32_t v;
+	int error;
+
+	error = fget(td, args->fd, &cap_ioctl_rights, &fp);
+	if (error != 0)
+		return (error);
+	switch (args->cmd & 0xffff) {
+	case LINUX_FS_IOC_SET_ENCRYPTION_POLICY:
+		error = linux_fscrypt_policy(td, fp, uarg, 1);
+		break;
+	case LINUX_FS_IOC_GET_ENCRYPTION_POLICY:
+		error = EINVAL;
+		break;
+	case LINUX_FS_IOC_GET_ENCRYPTION_POLICY_EX:
+		error = copyin(uarg, &psize, sizeof(psize));
+		if (error != 0)
+			break;
+		if (psize < LFSCRYPT_POLICY_V2) {
+			error = EOVERFLOW;
+			break;
+		}
+		error = linux_fscrypt_policy(td, fp, uarg + sizeof(psize), 0);
+		if (error != 0)
+			break;
+		psize = LFSCRYPT_POLICY_V2;
+		error = copyout(&psize, uarg, sizeof(psize));
+		break;
+	case LINUX_FS_IOC_ADD_ENCRYPTION_KEY:
+		error = copyin(uarg, hdr, sizeof(hdr));
+		if (error != 0)
+			break;
+		memcpy(&v, hdr, sizeof(v));
+		if (v != LFSCRYPT_SPEC_TYPE_ID) {
+			error = EOPNOTSUPP;
+			break;
+		}
+		memcpy(&ak.len, hdr + 40, sizeof(ak.len));
+		if (ak.len == 0 || ak.len > sizeof(ak.raw)) {
+			error = EINVAL;
+			break;
+		}
+		error = copyin(uarg + sizeof(hdr), ak.raw, ak.len);
+		if (error == 0)
+			error = fo_ioctl(fp, F2FSIO_ADD_KEY, &ak, td->td_ucred, td);
+		explicit_bzero(ak.raw, sizeof(ak.raw));
+		if (error == 0)
+			error = copyout(ak.id, uarg + LFSCRYPT_SPEC_ID,
+			    sizeof(ak.id));
+		break;
+	case LINUX_FS_IOC_REMOVE_ENCRYPTION_KEY:
+	case LINUX_FS_IOC_REMOVE_ENCRYPTION_KEY_ALL:
+		error = copyin(uarg + LFSCRYPT_SPEC_ID, ki.id, sizeof(ki.id));
+		if (error == 0)
+			error = fo_ioctl(fp, F2FSIO_REMOVE_KEY, &ki, td->td_ucred,
+			    td);
+		break;
+	case LINUX_FS_IOC_GET_ENCRYPTION_KEY_STATUS:
+		error = copyin(uarg + LFSCRYPT_SPEC_ID, ki.id, sizeof(ki.id));
+		if (error == 0)
+			error = fo_ioctl(fp, F2FSIO_KEY_STATUS, &ki, td->td_ucred,
+			    td);
+		if (error == 0) {
+			v = ki.status ? 2 : 1;
+			error = copyout(&v, uarg + LFSCRYPT_STATUS_OFF, sizeof(v));
+		}
+		break;
+	default:
+		error = EINVAL;
+		break;
+	}
+	fdrop(fp, td);
+	return (error);
+}
+
 static int
 linux_ioctl_fallback(struct thread *td, struct linux_ioctl_args *args)
 {
@@ -3689,7 +4035,18 @@ linux_ioctl_fallback(struct thread *td, struct linux_ioctl_args *args)
 	fdrop(fp, td);
 
 	switch (args->cmd & 0xffff) {
+	case LINUX_FS_IOC_SET_ENCRYPTION_POLICY:
+	case LINUX_FS_IOC_GET_ENCRYPTION_POLICY:
+	case LINUX_FS_IOC_GET_ENCRYPTION_POLICY_EX:
+	case LINUX_FS_IOC_ADD_ENCRYPTION_KEY:
+	case LINUX_FS_IOC_REMOVE_ENCRYPTION_KEY:
+	case LINUX_FS_IOC_REMOVE_ENCRYPTION_KEY_ALL:
+	case LINUX_FS_IOC_GET_ENCRYPTION_KEY_STATUS:
+		return (linux_ioctl_fscrypt(td, args));
+
 	case LINUX_BTRFS_IOC_CLONE:
+	case LINUX_BTRFS_IOC_CLONE_RANGE:
+	case LINUX_FS_IOC_GETFLAGS:
 	case LINUX_F2FS_IOC_GET_FEATURES:
 	case LINUX_FS_IOC_FIEMAP:
 		return (ENOTSUP);
@@ -3731,6 +4088,125 @@ linux_ioctl(struct thread *td, struct linux_ioctl_args *args)
 		}
 	}
 	return (linux_ioctl_fallback(td, args));
+}
+
+int	tun_cdev_ifp(struct cdev *, struct ifnet **);
+
+/*
+ * The character of a clone is fixed when it opens, so a descriptor from
+ * /dev/net/tun asking for TAP is replaced by a fresh TAP clone.
+ */
+static int
+linux_tun_to_tap(struct thread *td, int fd, struct file **fpp,
+    struct ifnet **ifpp)
+{
+	struct ucred *saved, *cred;
+	struct file *fp;
+	struct vnode *vp;
+	int error, tap;
+
+	saved = td->td_ucred;
+	cred = crget();
+	crcopy(cred, saved);
+	cred->cr_uid = cred->cr_ruid = cred->cr_svuid = 0;
+	td->td_ucred = cred;
+	error = kern_openat(td, AT_FDCWD, "/dev/tap", UIO_SYSSPACE, O_RDWR, 0);
+	td->td_ucred = saved;
+	crfree(cred);
+	if (error != 0)
+		return (error);
+	tap = td->td_retval[0];
+	error = kern_dup(td, FDDUP_FIXED, 0, tap, fd);
+	(void)kern_close(td, tap);
+	if (error != 0)
+		return (error);
+	error = fget(td, fd, &cap_no_rights, &fp);
+	if (error != 0)
+		return (error);
+	vp = fp->f_vnode;
+	if (fp->f_type != DTYPE_VNODE || vp == NULL || vp->v_rdev == NULL ||
+	    tun_cdev_ifp(vp->v_rdev, ifpp) != 0) {
+		fdrop(fp, td);
+		return (ENXIO);
+	}
+	fdrop(*fpp, td);
+	*fpp = fp;
+	td->td_retval[0] = 0;
+	return (0);
+}
+
+static int
+linux_ioctl_tun(struct thread *td, struct linux_ioctl_args *args)
+{
+	struct {
+		char	name[IFNAMSIZ];
+		short	flags;
+	} ifr;
+	struct file *fp;
+	struct ifnet *ifp;
+	struct vnode *vp;
+	char name[IFNAMSIZ];
+	int cmd, error;
+
+	cmd = args->cmd & 0xffff;
+	error = fget(td, args->fd, &cap_no_rights, &fp);
+	if (error != 0)
+		return (error);
+	vp = fp->f_vnode;
+	if (fp->f_type != DTYPE_VNODE || vp == NULL || vp->v_type != VCHR ||
+	    vp->v_rdev == NULL ||
+	    tun_cdev_ifp(vp->v_rdev, &ifp) != 0) {
+		fdrop(fp, td);
+		return (ENOIOCTL);
+	}
+	switch (cmd) {
+	case LINUX_TUNSETIFF:
+		error = copyin((void *)args->arg, &ifr, sizeof(ifr));
+		if (error != 0)
+			break;
+		if ((ifr.flags & LINUX_TUN_IFF_NO_PI) == 0 ||
+		    (ifr.flags & (LINUX_TUN_IFF_TUN | LINUX_TUN_IFF_TAP)) == 0) {
+			error = EINVAL;
+			break;
+		}
+		if ((ifr.flags & LINUX_TUN_IFF_TAP) != 0 &&
+		    (if_getflags(ifp) & IFF_BROADCAST) == 0) {
+			error = linux_tun_to_tap(td, args->fd, &fp, &ifp);
+			if (error != 0)
+				break;
+		}
+		ifr.name[IFNAMSIZ - 1] = '\0';
+		if (ifr.name[0] != '\0' && strchr(ifr.name, '%') == NULL &&
+		    strcmp(ifr.name, if_name(ifp)) != 0) {
+			error = priv_check(td, PRIV_NET_SETIFNAME);
+			if (error != 0)
+				break;
+			strlcpy(name, ifr.name, sizeof(name));
+			CURVNET_SET(ifp->if_vnet);
+			error = if_rename(ifp, name);
+			CURVNET_RESTORE();
+			if (error != 0)
+				break;
+		}
+		strlcpy(ifr.name, if_name(ifp), sizeof(ifr.name));
+		error = copyout(&ifr, (void *)args->arg, sizeof(ifr));
+		break;
+	case LINUX_TUNGETIFF:
+		bzero(&ifr, sizeof(ifr));
+		strlcpy(ifr.name, if_name(ifp), sizeof(ifr.name));
+		ifr.flags = LINUX_TUN_IFF_NO_PI |
+		    ((if_getflags(ifp) & IFF_BROADCAST) != 0 ?
+		    LINUX_TUN_IFF_TAP : LINUX_TUN_IFF_TUN);
+		error = copyout(&ifr, (void *)args->arg, sizeof(ifr));
+		break;
+	case LINUX_TUNSETPERSIST:
+		break;
+	default:
+		error = ENOIOCTL;
+		break;
+	}
+	fdrop(fp, td);
+	return (error);
 }
 
 int

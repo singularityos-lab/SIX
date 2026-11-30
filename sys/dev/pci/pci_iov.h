@@ -31,6 +31,16 @@
 
 struct nvlist;
 
+/* Prepare before reserving resources. Release after removing them. */
+struct pci_iov_managed_ops {
+	int (*prepare)(void *, unsigned int);
+	void (*configured)(void *, unsigned int);
+	void (*release)(void *, unsigned int, bool);
+};
+
+int	pci_iov_attach_managed(device_t dev,
+	    const struct pci_iov_managed_ops *ops, void *arg);
+
 int	pci_iov_attach_name(device_t dev, struct nvlist *pf_schema,
 	    struct nvlist *vf_schema, const char *fmt, ...) __printflike(4, 5);
 

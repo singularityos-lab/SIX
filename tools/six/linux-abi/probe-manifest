@@ -42,3 +42,5 @@ prctl_seccomp       157    22    0        0     deny   0         3
 ioctl_offlist       16     -1    0x8912   0     deny   0         3
 getpid              39     0     0        0     allow  2         2
 ioctl_tcgets        16     -1    0x5401   0     allow  3         3
+socket_inet         41     2     1        0     deny   0         2
+socket_unix         41     1     1        0     allow  2         2

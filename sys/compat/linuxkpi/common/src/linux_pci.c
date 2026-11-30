@@ -28,6 +28,11 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#if defined(__amd64__) || defined(__i386__)
+#include "opt_acpi.h"
+#include "opt_iommu.h"
+#endif
+
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/bus.h>
@@ -55,6 +60,12 @@
 #include <dev/pci/pci_private.h>
 #include <dev/pci/pci_iov.h>
 #include <dev/backlight/backlight.h>
+
+#if (defined(__amd64__) || defined(__i386__)) && defined(DEV_ACPI) && \
+    defined(IOMMU) && !defined(KMSAN)
+#include <dev/iommu/busdma_iommu.h>
+#define	LKPI_DMA_IOVA
+#endif
 
 #include <linux/kernel.h>
 #include <linux/kobject.h>
@@ -166,48 +177,48 @@ lkpi_pci_bar_id_valid(int bar)
 	return (true);
 }
 
-static int
-linux_pdev_dma_uninit(struct pci_dev *pdev)
+void
+lkpi_dma_device_uninit(struct device *dev)
 {
 	struct linux_dma_priv *priv;
 
-	priv = pdev->dev.dma_priv;
+	priv = dev->dma_priv;
+	if (priv == NULL)
+		return;
 	if (priv->dmat)
 		bus_dma_tag_destroy(priv->dmat);
 	if (priv->dmat_coherent)
 		bus_dma_tag_destroy(priv->dmat_coherent);
 	mtx_destroy(&priv->lock);
-	pdev->dev.dma_priv = NULL;
+	dev->dma_priv = NULL;
 	free(priv, M_DEVBUF);
-	return (0);
 }
 
-static int
-linux_pdev_dma_init(struct pci_dev *pdev)
+int
+lkpi_dma_device_init(struct device *dev, u64 mask, u64 coherent_mask)
 {
 	struct linux_dma_priv *priv;
 	int error;
 
+	MPASS(dev->dma_priv == NULL);
 	priv = malloc(sizeof(*priv), M_DEVBUF, M_WAITOK | M_ZERO);
 
 	mtx_init(&priv->lock, "lkpi-priv-dma", NULL, MTX_DEF);
 	pctrie_init(&priv->ptree);
 
-	pdev->dev.dma_priv = priv;
+	dev->dma_priv = priv;
 
-	/* Create a default DMA tags. */
-	error = linux_dma_tag_init(&pdev->dev, DMA_BIT_MASK(64));
+	error = linux_dma_tag_init(dev, mask);
 	if (error != 0)
 		goto err;
-	/* Coherent is lower 32bit only by default in Linux. */
-	error = linux_dma_tag_init_coherent(&pdev->dev, DMA_BIT_MASK(32));
+	error = linux_dma_tag_init_coherent(dev, coherent_mask);
 	if (error != 0)
 		goto err;
 
 	return (error);
 
 err:
-	linux_pdev_dma_uninit(pdev);
+	lkpi_dma_device_uninit(dev);
 	return (error);
 }
 
@@ -223,7 +234,9 @@ linux_dma_tag_init(struct device *dev, u64 dma_mask)
 		if (priv->dma_mask == dma_mask)
 			return (0);
 
-		bus_dma_tag_destroy(priv->dmat);
+		error = bus_dma_tag_destroy(priv->dmat);
+		if (error != 0)
+			return (-error);
 	}
 
 	priv->dma_mask = dma_mask;
@@ -340,6 +353,157 @@ lkpi_pci_dev_release(struct device *dev)
 	spin_lock_destroy(&dev->devres_lock);
 }
 
+static device_t
+lkpi_pci_bus_device(struct pci_dev *pdev)
+{
+	device_t dev;
+
+	dev = pdev->dev.bsddev;
+	if (dev != NULL && pdev->pdrv != NULL && pdev->pdrv->isdrm)
+		dev = device_get_parent(dev);
+	return (dev);
+}
+
+void
+lkpi_pci_set_power_stay_d0(struct pci_dev *pdev, bool enabled)
+{
+
+	pci_set_power_stay_d0(lkpi_pci_bus_device(pdev), enabled);
+}
+
+void
+pci_d3cold_disable(struct pci_dev *pdev)
+{
+
+	pci_set_d3cold_disabled(lkpi_pci_bus_device(pdev), true);
+}
+
+void
+pci_d3cold_enable(struct pci_dev *pdev)
+{
+
+	pci_set_d3cold_disabled(lkpi_pci_bus_device(pdev), false);
+}
+
+bool
+pci_pme_capable(struct pci_dev *pdev, uint32_t state)
+{
+	struct pci_devinfo *dinfo;
+	device_t dev;
+
+	dev = lkpi_pci_bus_device(pdev);
+	if (dev == NULL || state > PCI_D3cold)
+		return (false);
+	dinfo = device_get_ivars(dev);
+	return (dinfo != NULL &&
+	    (dinfo->cfg.pp.pp_cap & (PCIM_PCAP_D0PME << state)) != 0);
+}
+
+bool
+pci_pr3_present(struct pci_dev *pdev)
+{
+	struct pci_devinfo *dinfo;
+	device_t dev;
+
+	dev = lkpi_pci_bus_device(pdev);
+	if (dev == NULL)
+		return (false);
+	dinfo = device_get_ivars(dev);
+	return (dinfo != NULL && dinfo->cfg.pp.pp_pr3);
+}
+
+struct pci_dev *
+pcie_find_root_port(struct pci_dev *pdev)
+{
+	device_t dev, root;
+
+	if (pdev->root != NULL)
+		return (pdev->root);
+	dev = lkpi_pci_bus_device(pdev);
+	if (dev == NULL)
+		return (NULL);
+	root = pci_find_pcie_root_port(dev);
+	if (root != NULL)
+		pdev->root = lkpinew_pci_dev(root);
+	return (pdev->root);
+}
+
+/* The VF must remain attached, and the PF must detach its VFs first. */
+void *
+pci_iov_get_pf_drvdata(struct pci_dev *vf, struct pci_driver *driver)
+{
+	struct pci_dev *pdev;
+	device_t pf;
+	void *data;
+
+	if (driver == NULL)
+		return (ERR_PTR(-EINVAL));
+	pf = pci_get_iov_pf(lkpi_pci_bus_device(vf));
+	if (pf == NULL)
+		return (ERR_PTR(-EINVAL));
+
+	data = ERR_PTR(-EINVAL);
+	spin_lock(&pci_lock);
+	list_for_each_entry(pdev, &pci_devices, links) {
+		if (pdev->pdrv == driver && lkpi_pci_bus_device(pdev) == pf) {
+			data = READ_ONCE(pdev->dev.driver_data);
+			if (data == NULL)
+				data = ERR_PTR(-ENODEV);
+			break;
+		}
+	}
+	spin_unlock(&pci_lock);
+	return (data);
+}
+
+/* Linux numbers the six VF BARs after the regular BARs and ROM. */
+#define	LKPI_PCI_IOV_RESOURCES	7
+
+u32
+pci_iov_vf_bar_get_sizes(struct pci_dev *pdev, int resource, int count)
+{
+	u32 sizes;
+
+	if (resource < LKPI_PCI_IOV_RESOURCES || count <= 0)
+		return (0);
+	bus_topo_lock();
+	sizes = pci_get_iov_bar_sizes(lkpi_pci_bus_device(pdev),
+	    resource - LKPI_PCI_IOV_RESOURCES, count);
+	bus_topo_unlock();
+	return (sizes);
+}
+
+int
+pci_iov_vf_bar_set_size(struct pci_dev *pdev, int resource, int size)
+{
+	int error;
+
+	if (resource < LKPI_PCI_IOV_RESOURCES || size < 0)
+		return (-EINVAL);
+	bus_topo_lock();
+	error = pci_set_iov_bar_size(lkpi_pci_bus_device(pdev),
+	    resource - LKPI_PCI_IOV_RESOURCES, size);
+	bus_topo_unlock();
+	return (-error);
+}
+
+int
+lkpi_pci_iov_attach(struct pci_dev *pdev, const struct pci_iov_managed_ops *ops)
+{
+#ifdef PCI_IOV
+	int error;
+
+	bus_topo_lock();
+	error = pci_iov_attach_managed(lkpi_pci_bus_device(pdev), ops, pdev);
+	if (error == 0)
+		pdev->iov_managed = true;
+	bus_topo_unlock();
+	return (-error);
+#else
+	return (-EOPNOTSUPP);
+#endif
+}
+
 static int
 lkpifill_pci_dev(device_t dev, struct pci_dev *pdev)
 {
@@ -434,6 +598,19 @@ lkpinew_pci_dev(device_t dev)
 	}
 	pdev->dev.release = lkpinew_pci_dev_release;
 
+	return (pdev);
+}
+
+struct pci_dev *
+lkpi_pci_get_iov_vf(struct pci_dev *pf, unsigned int index)
+{
+	struct pci_dev *pdev;
+	device_t vf;
+
+	bus_topo_lock();
+	vf = pci_get_iov_vf(lkpi_pci_bus_device(pf), index);
+	pdev = vf != NULL ? lkpinew_pci_dev(vf) : NULL;
+	bus_topo_unlock();
 	return (pdev);
 }
 
@@ -605,13 +782,16 @@ linux_pci_attach_device(device_t dev, struct pci_driver *pdrv,
 		PCI_GET_ID(parent, dev, PCI_ID_RID, &rid);
 	pdev->devfn = rid;
 	pdev->pdrv = pdrv;
+	pdev->iov_managed = false;
 	rle = linux_pci_get_rle(pdev, SYS_RES_IRQ, 0, false);
 	if (rle != NULL)
 		pdev->dev.irq = rle->start;
 	else
 		pdev->dev.irq = LINUX_IRQ_INVALID;
 	pdev->irq = pdev->dev.irq;
-	error = linux_pdev_dma_init(pdev);
+	/* Linux defaults coherent DMA to 32 bits. */
+	error = lkpi_dma_device_init(&pdev->dev, DMA_BIT_MASK(64),
+	    DMA_BIT_MASK(32));
 	if (error)
 		goto out_dma_init;
 
@@ -651,7 +831,7 @@ linux_pci_attach_device(device_t dev, struct pci_driver *pdrv,
 out_probe:
 	free(pdev->bus, M_DEVBUF);
 	spin_lock_destroy(&pdev->pcie_cap_lock);
-	linux_pdev_dma_uninit(pdev);
+	lkpi_dma_device_uninit(&pdev->dev);
 out_dma_init:
 	spin_lock(&pci_lock);
 	list_del(&pdev->links);
@@ -664,21 +844,35 @@ static int
 linux_pci_detach(device_t dev)
 {
 	struct pci_dev *pdev;
+	int error;
 
 	pdev = device_get_softc(dev);
 
 	MPASS(pdev != NULL);
 
-	device_set_desc(dev, NULL);
-
-	return (linux_pci_detach_device(pdev));
+	error = linux_pci_detach_device(pdev);
+	if (error == 0)
+		device_set_desc(dev, NULL);
+	return (error);
 }
 
 int
 linux_pci_detach_device(struct pci_dev *pdev)
 {
+#ifdef PCI_IOV
+	int error;
+#endif
 
 	linux_set_current(curthread);
+
+#ifdef PCI_IOV
+	if (pdev->iov_managed) {
+		error = pci_iov_detach(lkpi_pci_bus_device(pdev));
+		if (error != 0)
+			return (error);
+		pdev->iov_managed = false;
+	}
+#endif
 
 	if (pdev->pdrv != NULL)
 		pdev->pdrv->remove(pdev);
@@ -686,7 +880,7 @@ linux_pci_detach_device(struct pci_dev *pdev)
 	if (pdev->root != NULL)
 		pci_dev_put(pdev->root);
 	free(pdev->bus, M_DEVBUF);
-	linux_pdev_dma_uninit(pdev);
+	lkpi_dma_device_uninit(&pdev->dev);
 
 	spin_lock(&pci_lock);
 	list_del(&pdev->links);
@@ -1517,21 +1711,20 @@ lkpi_pci_msi_desc_alloc(int irq)
 	if (irq < pdev->dev.irq_start || irq >= pdev->dev.irq_end)
 		return (NULL);
 
-	vec = pdev->dev.irq_start - irq;
-
-	if (pdev->msi_desc[vec] != NULL)
-		return (pdev->msi_desc[vec]);
+	vec = irq - pdev->dev.irq_start;
 
 	dinfo = device_get_ivars(dev->bsddev);
 	msi = &dinfo->cfg.msi;
 
-	desc = malloc(sizeof(*desc), M_DEVBUF, M_WAITOK | M_ZERO);
+	desc = pdev->msi_desc[vec];
+	if (desc == NULL) {
+		desc = malloc(sizeof(*desc), M_DEVBUF, M_WAITOK | M_ZERO);
+		pdev->msi_desc[vec] = desc;
+	}
 
 	desc->pci.msi_attrib.is_64 =
 	   (msi->msi_ctrl & PCIM_MSICTRL_64BIT) ? true : false;
 	desc->msg.data = msi->msi_data;
-
-	pdev->msi_desc[vec] = desc;
 
 	return (desc);
 }
@@ -1698,6 +1891,95 @@ linux_dma_map_phys(struct device *dev, vm_paddr_t phys, size_t len)
 	return (lkpi_dma_map_phys(dev, phys, len, DMA_NONE, 0));
 }
 
+bool
+dma_iova_try_alloc(struct device *dev, struct dma_iova_state *state,
+    phys_addr_t phys, size_t size)
+{
+#ifdef LKPI_DMA_IOVA
+	struct linux_dma_priv *priv;
+	bus_addr_t addr;
+	int error;
+
+	priv = dev->dma_priv;
+	if (priv == NULL || dma_use_iova(state) || size == 0 ||
+	    ((phys | size) & PAGE_MASK) != 0)
+		return (false);
+	DMA_PRIV_LOCK(priv);
+	error = bus_dma_iova_reserve(priv->dmat, size, &state->iova, &addr);
+	DMA_PRIV_UNLOCK(priv);
+	if (error == 0) {
+		state->addr = addr;
+		return (true);
+	}
+#endif
+	return (false);
+}
+
+int
+dma_iova_link(struct device *dev __unused, struct dma_iova_state *state,
+    phys_addr_t phys, size_t offset, size_t size, enum dma_data_direction dir,
+    unsigned long attrs)
+{
+#ifdef LKPI_DMA_IOVA
+	u_int permissions;
+
+	if (!dma_use_iova(state) ||
+	    (attrs & ~(DMA_ATTR_SKIP_CPU_SYNC | DMA_ATTR_NO_WARN)) != 0)
+		return (-EOPNOTSUPP);
+	switch (dir) {
+	case DMA_BIDIRECTIONAL:
+		permissions = IOMMU_MAP_ENTRY_READ | IOMMU_MAP_ENTRY_WRITE;
+		break;
+	case DMA_TO_DEVICE:
+		permissions = IOMMU_MAP_ENTRY_READ;
+		break;
+	case DMA_FROM_DEVICE:
+		permissions = IOMMU_MAP_ENTRY_WRITE;
+		break;
+	default:
+		return (-EINVAL);
+	}
+	return (-bus_dma_iova_link(state->iova, phys, offset, size, permissions));
+#else
+	return (-EOPNOTSUPP);
+#endif
+}
+
+int
+dma_iova_sync(struct device *dev __unused, struct dma_iova_state *state,
+    size_t offset, size_t size)
+{
+#ifdef LKPI_DMA_IOVA
+	if (dma_use_iova(state))
+		return (-bus_dma_iova_sync(state->iova, offset, size));
+#endif
+	return (-EOPNOTSUPP);
+}
+
+void
+dma_iova_destroy(struct device *dev, struct dma_iova_state *state,
+    size_t mapped_len __unused, enum dma_data_direction dir __unused,
+    unsigned long attrs __unused)
+{
+#ifdef LKPI_DMA_IOVA
+	struct linux_dma_priv *priv;
+	int error;
+
+	if (!dma_use_iova(state))
+		return;
+	priv = dev->dma_priv;
+	DMA_PRIV_LOCK(priv);
+	error = bus_dma_iova_destroy(state->iova);
+	DMA_PRIV_UNLOCK(priv);
+	if (error == 0) {
+		state->iova = NULL;
+		state->addr = 0;
+	} else {
+		device_printf(dev->bsddev, "IOVA teardown failed: %d\n", error);
+	}
+#endif
+}
+
 #if defined(__i386__) || defined(__amd64__) || defined(__aarch64__)
 void
 lkpi_dma_unmap(struct device *dev, dma_addr_t dma_addr, size_t len,
@@ -1725,8 +2007,8 @@ lkpi_dma_unmap(struct device *dev, dma_addr_t dma_addr, size_t len,
 	/* dma_sync_single_for_cpu() unrolled to avoid lock recursicn. */
 	switch (direction) {
 	case DMA_BIDIRECTIONAL:
-		bus_dmamap_sync(obj->dmat, obj->dmamap, BUS_DMASYNC_POSTREAD);
-		bus_dmamap_sync(obj->dmat, obj->dmamap, BUS_DMASYNC_PREREAD);
+		bus_dmamap_sync(obj->dmat, obj->dmamap,
+		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 		break;
 	case DMA_TO_DEVICE:
 		bus_dmamap_sync(obj->dmat, obj->dmamap, BUS_DMASYNC_POSTWRITE);
@@ -1872,6 +2154,56 @@ linuxkpi_dmam_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_ha
 	return (dr->mem);
 }
 
+void *
+linuxkpi_dma_alloc_noncoherent(struct device *dev, size_t size, dma_addr_t *dma_handle,
+    enum dma_data_direction direction, gfp_t gfp)
+{
+	struct linux_dma_priv *priv;
+	size_t align;
+	void *mem;
+
+	size = PAGE_ALIGN(size);
+	align = PAGE_SIZE << get_order(size);
+	mem = kmem_alloc_contig(size, gfp & GFP_NATIVE_MASK, 0, BUS_SPACE_MAXADDR,
+	    align, 0, VM_MEMATTR_DEFAULT);
+	if (mem == NULL) {
+		*dma_handle = 0;
+		return (NULL);
+	}
+
+	priv = dev->dma_priv;
+	*dma_handle = linux_dma_map_phys_common(dev, vtophys(mem), size, priv->dmat);
+	if (*dma_handle == 0) {
+		kmem_free(mem, size);
+		mem = NULL;
+	}
+	return (mem);
+}
+
+void
+linuxkpi_dma_free_noncoherent(struct device *dev, size_t size, void *vaddr,
+    dma_addr_t dma_handle, enum dma_data_direction direction)
+{
+	lkpi_dma_unmap(dev, dma_handle, size, direction, 0);
+	kmem_free(vaddr, size);
+}
+
+void *
+linuxkpi_dma_alloc_attrs(struct device *dev, size_t size, dma_addr_t *dma_handle,
+    gfp_t gfp, unsigned long attrs)
+{
+	return (linuxkpi_dma_alloc_noncoherent(dev, size, dma_handle,
+	    DMA_BIDIRECTIONAL, gfp));
+}
+
+void
+linuxkpi_dma_free_attrs(struct device *dev, size_t size, void *vaddr,
+    dma_addr_t dma_handle, unsigned long attrs)
+{
+	linuxkpi_dma_free_noncoherent(dev, size, vaddr, dma_handle,
+	    DMA_BIDIRECTIONAL);
+}
+
 void
 linuxkpi_dma_sync(struct device *dev, dma_addr_t dma_addr, size_t size,
     bus_dmasync_op_t op)
@@ -1892,6 +2224,20 @@ linuxkpi_dma_sync(struct device *dev, dma_addr_t dma_addr, size_t size,
 	}
 
 	bus_dmamap_sync(obj->dmat, obj->dmamap, op);
+	DMA_PRIV_UNLOCK(priv);
+}
+
+void
+linuxkpi_dma_sync_sg(struct device *dev, struct scatterlist *sgl,
+    bus_dmasync_op_t op)
+{
+	struct linux_dma_priv *priv;
+
+	priv = dev->dma_priv;
+
+	/* A mapped scatterlist shares the map stored in its first entry. */
+	DMA_PRIV_LOCK(priv);
+	bus_dmamap_sync(priv->dmat, sgl->dma_map, op);
 	DMA_PRIV_UNLOCK(priv);
 }
 
@@ -1936,13 +2282,14 @@ linux_dma_map_sg_attrs(struct device *dev, struct scatterlist *sgl, int nents,
 
 	switch (direction) {
 	case DMA_BIDIRECTIONAL:
-		bus_dmamap_sync(priv->dmat, sgl->dma_map, BUS_DMASYNC_PREWRITE);
+		bus_dmamap_sync(priv->dmat, sgl->dma_map,
+		    BUS_DMASYNC_PREWRITE | BUS_DMASYNC_PREREAD);
 		break;
 	case DMA_TO_DEVICE:
-		bus_dmamap_sync(priv->dmat, sgl->dma_map, BUS_DMASYNC_PREREAD);
+		bus_dmamap_sync(priv->dmat, sgl->dma_map, BUS_DMASYNC_PREWRITE);
 		break;
 	case DMA_FROM_DEVICE:
-		bus_dmamap_sync(priv->dmat, sgl->dma_map, BUS_DMASYNC_PREWRITE);
+		bus_dmamap_sync(priv->dmat, sgl->dma_map, BUS_DMASYNC_PREREAD);
 		break;
 	default:
 		break;
@@ -1970,8 +2317,8 @@ linux_dma_unmap_sg_attrs(struct device *dev, struct scatterlist *sgl,
 
 	switch (direction) {
 	case DMA_BIDIRECTIONAL:
-		bus_dmamap_sync(priv->dmat, sgl->dma_map, BUS_DMASYNC_POSTREAD);
-		bus_dmamap_sync(priv->dmat, sgl->dma_map, BUS_DMASYNC_PREREAD);
+		bus_dmamap_sync(priv->dmat, sgl->dma_map,
+		    BUS_DMASYNC_POSTREAD | BUS_DMASYNC_POSTWRITE);
 		break;
 	case DMA_TO_DEVICE:
 		bus_dmamap_sync(priv->dmat, sgl->dma_map, BUS_DMASYNC_POSTWRITE);

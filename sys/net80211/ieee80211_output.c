@@ -2685,6 +2685,58 @@ ieee80211_getcapinfo(struct ieee80211vap *vap, struct ieee80211_channel *chan)
 	return capinfo;
 }
 
+#define	IEEE80211_HE_6GHZ_ASSOC_IE_MAX	(3 + \
+	    sizeof(struct ieee80211_he_cap_elem) + \
+	    sizeof(struct ieee80211_he_mcs_nss_supp) + \
+	    IEEE80211_HE_CAP_PPE_THRES_MAX + 3 + sizeof(uint16_t))
+
+static size_t
+ieee80211_add_he_6ghz_assoc_ies(uint8_t *buf,
+    const struct net80211_he_cap *cap, uint16_t capa)
+{
+	const struct ieee80211_he_cap_elem *elem = &cap->he_cap_elem;
+	const struct ieee80211_he_mcs_nss_supp *mcs = &cap->he_mcs_nss_supp;
+	uint8_t *frm, widths;
+	unsigned int ppe_len;
+
+	if (!cap->has_he)
+		return (0);
+	ppe_len = 0;
+	if (elem->phy_cap_info[6] & IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT) {
+		ppe_len = ieee80211_he_ppe_size(cap->ppe_thres[0]);
+		if (ppe_len > sizeof(cap->ppe_thres))
+			return (0);
+	}
+
+	frm = buf;
+	*frm++ = IEEE80211_ELEMID_EXTFIELD;
+	*frm++ = 0;
+	*frm++ = IEEE80211_ELEMID_EXT_HE_CAPA;
+	memcpy(frm, elem, sizeof(*elem));
+	frm += sizeof(*elem);
+	memcpy(frm, mcs, 2 * sizeof(uint16_t));
+	frm += 2 * sizeof(uint16_t);
+	widths = elem->phy_cap_info[0];
+	if (widths & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G) {
+		memcpy(frm, &mcs->rx_mcs_160, 2 * sizeof(uint16_t));
+		frm += 2 * sizeof(uint16_t);
+	}
+	if (widths & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_80PLUS80_MHZ_IN_5G) {
+		memcpy(frm, &mcs->rx_mcs_80p80, 2 * sizeof(uint16_t));
+		frm += 2 * sizeof(uint16_t);
+	}
+	memcpy(frm, cap->ppe_thres, ppe_len);
+	frm += ppe_len;
+	buf[1] = frm - buf - 2;
+
+	*frm++ = IEEE80211_ELEMID_EXTFIELD;
+	*frm++ = 1 + sizeof(capa);
+	*frm++ = IEEE80211_ELEMID_EXT_HE_6GHZ_BAND_CAPA;
+	le16enc(frm, capa);
+	frm += sizeof(capa);
+	return (frm - buf);
+}
+
 /*
  * Send a management frame.  The node is for the destination (or ic_bss
  * when in station mode).  Nodes other than ic_bss have their reference
@@ -2701,6 +2753,8 @@ ieee80211_send_mgmt(struct ieee80211_node *ni, int type, int arg)
 	struct ieee80211_bpf_params params;
 	struct mbuf *m;
 	uint8_t *frm;
+	uint8_t he_ies[IEEE80211_HE_6GHZ_ASSOC_IE_MAX];
+	size_t he_ies_len;
 	uint16_t capinfo;
 	int has_challenge, is_shared_key, ret, status;
 
@@ -2801,6 +2855,20 @@ ieee80211_send_mgmt(struct ieee80211_node *ni, int type, int arg)
 
 	case IEEE80211_FC0_SUBTYPE_ASSOC_REQ:
 	case IEEE80211_FC0_SUBTYPE_REASSOC_REQ:
+		he_ies_len = 0;
+		if (ni->ni_chan != NULL && ni->ni_chan != IEEE80211_CHAN_ANYC &&
+		    IEEE80211_IS_CHAN_6GHZ(ni->ni_chan)) {
+			struct net80211_he_cap he_cap;
+			uint16_t he_6ghz_cap;
+
+			if (ic->ic_get_he_6ghz_cap == NULL ||
+			    !ic->ic_get_he_6ghz_cap(vap, &he_cap, &he_6ghz_cap))
+				senderr(EOPNOTSUPP, is_tx_badstate);
+			he_ies_len = ieee80211_add_he_6ghz_assoc_ies(he_ies,
+			    &he_cap, he_6ghz_cap);
+			if (he_ies_len == 0)
+				senderr(EINVAL, is_tx_badstate);
+		}
 		/*
 		 * asreq frame format
 		 *	[2] capability information
@@ -2813,6 +2881,7 @@ ieee80211_send_mgmt(struct ieee80211_node *ni, int type, int arg)
 		 *	[28] supported channels (optional)
 		 *	[tlv] HT capabilities
 		 *	[tlv] VHT capabilities
+		 *	[tlv] HE and HE 6 GHz band capabilities
 		 *	[tlv] WME (optional)
 		 *	[tlv] Vendor OUI HT capabilities (optional)
 		 *	[tlv] Atheros capabilities (if negotiated)
@@ -2831,6 +2900,7 @@ ieee80211_send_mgmt(struct ieee80211_node *ni, int type, int arg)
 		       + sizeof(struct ieee80211_wme_info)
 		       + sizeof(struct ieee80211_ie_htcap)
 		       + 2 + sizeof(struct ieee80211_vht_cap)
+		       + he_ies_len
 		       + 4 + sizeof(struct ieee80211_ie_htcap)
 #ifdef IEEE80211_SUPPORT_SUPERG
 		       + sizeof(struct ieee80211_ath_ie)
@@ -2889,20 +2959,22 @@ ieee80211_send_mgmt(struct ieee80211_node *ni, int type, int arg)
 		 * 11n capable station, but we're configured to be an 11b
 		 * channel.
 		 */
-		if ((vap->iv_flags_ht & IEEE80211_FHT_HT) &&
+		if (he_ies_len == 0 && (vap->iv_flags_ht & IEEE80211_FHT_HT) &&
 		    IEEE80211_IS_CHAN_HT(ni->ni_chan) &&
 		    ni->ni_ies.htcap_ie != NULL &&
 		    ni->ni_ies.htcap_ie[0] == IEEE80211_ELEMID_HTCAP) {
 			frm = ieee80211_add_htcap(frm, ni);
 		}
 
-		if ((vap->iv_vht_flags & IEEE80211_FVHT_VHT) &&
+		if (he_ies_len == 0 && (vap->iv_vht_flags & IEEE80211_FVHT_VHT) &&
 		    IEEE80211_IS_CHAN_VHT(ni->ni_chan) &&
 		    ni->ni_ies.vhtcap_ie != NULL &&
 		    ni->ni_ies.vhtcap_ie[0] == IEEE80211_ELEMID_VHT_CAP) {
 			frm = ieee80211_add_vhtcap(frm, ni);
 		}
 
+		memcpy(frm, he_ies, he_ies_len);
+		frm += he_ies_len;
 		frm = ieee80211_add_wpa(frm, vap);
 		if ((vap->iv_flags & IEEE80211_F_WME) &&
 		    ni->ni_ies.wme_ie != NULL)
@@ -2912,7 +2984,7 @@ ieee80211_send_mgmt(struct ieee80211_node *ni, int type, int arg)
 		 * Same deal - only send HT info if we're on an 11n
 		 * capable channel.
 		 */
-		if ((vap->iv_flags_ht & IEEE80211_FHT_HT) &&
+		if (he_ies_len == 0 && (vap->iv_flags_ht & IEEE80211_FHT_HT) &&
 		    IEEE80211_IS_CHAN_HT(ni->ni_chan) &&
 		    ni->ni_ies.htcap_ie != NULL &&
 		    ni->ni_ies.htcap_ie[0] == IEEE80211_ELEMID_VENDOR) {

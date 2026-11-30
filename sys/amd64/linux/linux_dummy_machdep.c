@@ -56,9 +56,16 @@ DUMMY(io_destroy);
 DUMMY(io_getevents);
 DUMMY(io_submit);
 DUMMY(io_cancel);
-DUMMY(readahead);
 DUMMY(restart_syscall);
 /* Linux 3.15: */
 DUMMY(kexec_file_load);
 /* Linux 6.6: */
 DUMMY(map_shadow_stack);
+
+int
+linux_readahead(struct thread *td __unused,
+    struct linux_readahead_args *args __unused)
+{
+
+	return (0);
+}

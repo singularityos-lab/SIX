@@ -14,9 +14,9 @@ static int ath11k_fw_request_firmware_api_n(struct ath11k_base *ab,
 {
 	size_t magic_len, len, ie_len;
 	int ie_id, i, index, bit, ret;
-	struct ath11k_fw_ie *hdr;
+	const struct ath11k_fw_ie *hdr;
 	const u8 *data;
-	__le32 *timestamp;
+	const __le32 *timestamp;
 
 	ab->fw.fw = ath11k_core_firmware_request(ab, name);
 	if (IS_ERR(ab->fw.fw)) {
@@ -60,7 +60,7 @@ static int ath11k_fw_request_firmware_api_n(struct ath11k_base *ab,
 
 	/* loop elements */
 	while (len > sizeof(struct ath11k_fw_ie)) {
-		hdr = (struct ath11k_fw_ie *)data;
+		hdr = (const struct ath11k_fw_ie *)data;
 
 		ie_id = le32_to_cpu(hdr->id);
 		ie_len = le32_to_cpu(hdr->len);
@@ -80,7 +80,7 @@ static int ath11k_fw_request_firmware_api_n(struct ath11k_base *ab,
 			if (ie_len != sizeof(u32))
 				break;
 
-			timestamp = (__le32 *)data;
+			timestamp = (const __le32 *)data;
 
 			ath11k_dbg(ab, ATH11K_DBG_BOOT, "found fw timestamp %d\n",
 				   le32_to_cpup(timestamp));

@@ -2,7 +2,7 @@
 
 KMOD=	linprocfs
 SRCS=	vnode_if.h \
-	device_if.h bus_if.h opt_inet.h \
+	device_if.h bus_if.h opt_geom.h opt_inet.h opt_inet6.h opt_sched.h \
 	linprocfs.c
 
 .if !defined(KERNBUILDDIR)

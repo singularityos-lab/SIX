@@ -2852,7 +2852,7 @@ pci_set_powerstate_method(device_t dev, device_t child, int state)
 	uint16_t status;
 	int oldstate, highest, delay;
 
-	if (cfg->pp.pp_location == 0)
+	if (!pci_power_state_allowed(child, state) || cfg->pp.pp_location == 0)
 		return (EOPNOTSUPP);
 
 	/*
@@ -2861,7 +2861,8 @@ pci_set_powerstate_method(device_t dev, device_t child, int state)
 	 * behavior when going from D3 -> D3.
 	 */
 	oldstate = pci_get_powerstate(child);
-	if (oldstate == state)
+	if (oldstate == state || (oldstate == PCI_POWERSTATE_D3 &&
+	    state == PCI_POWERSTATE_D3_HOT))
 		return (0);
 
 	/*
@@ -2877,7 +2878,7 @@ pci_set_powerstate_method(device_t dev, device_t child, int state)
 	 * this function can be called from contexts where we cannot sleep.
 	 */
 	highest = (oldstate > state) ? oldstate : state;
-	if (highest == PCI_POWERSTATE_D3)
+	if (highest >= PCI_POWERSTATE_D3_HOT)
 	    delay = 10000;
 	else if (highest == PCI_POWERSTATE_D2)
 	    delay = 200;
@@ -2900,6 +2901,7 @@ pci_set_powerstate_method(device_t dev, device_t child, int state)
 		status |= PCIM_PSTAT_D2;
 		break;
 	case PCI_POWERSTATE_D3:
+	case PCI_POWERSTATE_D3_HOT:
 		status |= PCIM_PSTAT_D3;
 		break;
 	default:
@@ -4380,6 +4382,213 @@ pci_rescan_method(device_t dev)
 #undef REG
 }
 
+device_t
+pci_get_iov_pf(device_t vf)
+{
+#ifdef PCI_IOV
+	struct pci_devinfo *dinfo;
+
+	if (vf == NULL)
+		return (NULL);
+	dinfo = device_get_ivars(vf);
+	if (dinfo != NULL && (dinfo->cfg.flags & PCICFG_VF) != 0 &&
+	    dinfo->cfg.iov != NULL)
+		return (dinfo->cfg.iov->iov_pf);
+#endif
+	return (NULL);
+}
+
+/* The caller holds the bus topology lock. */
+device_t
+pci_get_iov_vf(device_t pf, unsigned int index)
+{
+#ifdef PCI_IOV
+	struct pci_devinfo *dinfo, *child;
+	struct pcicfg_iov *iov;
+	device_t *children, vf;
+	int count, i;
+
+	bus_topo_assert();
+	if (pf == NULL)
+		return (NULL);
+	dinfo = device_get_ivars(pf);
+	if (dinfo == NULL || (dinfo->cfg.flags & PCICFG_VF) != 0)
+		return (NULL);
+	iov = dinfo->cfg.iov;
+	if (iov == NULL || iov->iov_num_vfs <= 0 ||
+	    index >= (unsigned int)iov->iov_num_vfs)
+		return (NULL);
+	if (device_get_children(device_get_parent(pf), &children, &count) != 0)
+		return (NULL);
+
+	vf = NULL;
+	for (i = 0; i < count; i++) {
+		child = device_get_ivars(children[i]);
+		if (child != NULL && (child->cfg.flags & PCICFG_VF) != 0 &&
+		    child->cfg.iov == iov && child->cfg.vf.index == index) {
+			vf = children[i];
+			break;
+		}
+	}
+	free(children, M_TEMP);
+	return (vf);
+#else
+	return (NULL);
+#endif
+}
+
+#ifdef PCI_IOV
+static int
+pci_iov_rebar_entry(device_t pf, int bar, int *reg, uint32_t *sizes,
+    uint32_t *control)
+{
+	uint32_t cap, ctrl;
+	int i, count, pos;
+
+	if (bar < 0 || bar > PCIR_MAX_BAR_0)
+		return (EINVAL);
+	if (pci_find_extcap(pf, PCIZ_VF_REBAR, &pos) != 0)
+		return (EOPNOTSUPP);
+	if (pos > PCIE_REGMAX - PCIR_REBAR_CTL - 3)
+		return (EIO);
+	ctrl = pci_read_config(pf, pos + PCIR_REBAR_CTL, 4);
+	count = (ctrl & PCIM_REBAR_CTL_NBAR) >> PCIM_REBAR_CTL_NBAR_SHIFT;
+	if (count == 0 || count > PCIR_MAX_BAR_0 + 1 ||
+	    pos + (count - 1) * PCIR_REBAR_STRIDE >
+	    PCIE_REGMAX - PCIR_REBAR_CTL - 3)
+		return (EIO);
+	for (i = 0; i < count; i++, pos += PCIR_REBAR_STRIDE) {
+		if (i != 0)
+			ctrl = pci_read_config(pf, pos + PCIR_REBAR_CTL, 4);
+		if (ctrl == UINT32_MAX)
+			return (EIO);
+		if ((ctrl & PCIM_REBAR_CTL_BAR) != (unsigned int)bar)
+			continue;
+		cap = pci_read_config(pf, pos + PCIR_REBAR_CAP, 4);
+		if (cap == UINT32_MAX)
+			return (EIO);
+		*sizes = (cap & PCIM_REBAR_CAP_SIZES) >> 4;
+		*reg = pos + PCIR_REBAR_CTL;
+		*control = ctrl;
+		return (0);
+	}
+	return (ENOENT);
+}
+
+static unsigned int
+pci_iov_rebar_baseline(struct pcicfg_iov *iov, int bar, uint32_t control)
+{
+	if ((iov->iov_rebar_baseline_valid & (1U << bar)) == 0) {
+		iov->iov_rebar_baseline[bar] = (control & PCIM_REBAR_CTL_SIZE) >>
+		    PCIM_REBAR_CTL_SIZE_SHIFT;
+		iov->iov_rebar_baseline_valid |= 1U << bar;
+	}
+	return (iov->iov_rebar_baseline[bar]);
+}
+#endif
+
+uint32_t
+pci_get_iov_bar_sizes(device_t pf, int bar, unsigned int count)
+{
+#ifdef PCI_IOV
+	struct resource_list_entry *rle;
+	struct pci_devinfo *dinfo;
+	uint64_t limit;
+	uint32_t control, sizes;
+	unsigned int current, size;
+	uint16_t total;
+	int pos, reg;
+
+	bus_topo_assert();
+	if (pf == NULL || count == 0)
+		return (0);
+	dinfo = device_get_ivars(pf);
+	if (dinfo == NULL || (dinfo->cfg.flags & PCICFG_VF) != 0 ||
+	    dinfo->cfg.iov == NULL || pci_find_extcap(pf, PCIZ_SRIOV, &pos) != 0 ||
+	    pos > PCIE_REGMAX - PCIR_SRIOV_BAR(PCIR_MAX_BAR_0) - 3 ||
+	    pci_iov_rebar_entry(pf, bar, &reg, &sizes, &control) != 0)
+		return (0);
+	total = pci_read_config(pf, pos + PCIR_SRIOV_TOTAL_VFS, 2);
+	if (total == UINT16_MAX || count > total)
+		return (0);
+	rle = resource_list_find(&dinfo->resources, SYS_RES_MEMORY,
+	    pos + PCIR_SRIOV_BAR(bar));
+	if (rle != NULL && rle->res != NULL) {
+		limit = rman_get_size(rle->res) / count;
+		for (size = 0; size < 32; size++) {
+			if ((UINT64_C(1) << (size + PCI_REBAR_MIN_SHIFT)) > limit)
+				break;
+		}
+	} else {
+		/* Budget the current BAR size across the maximum VF count. */
+		current = pci_iov_rebar_baseline(dinfo->cfg.iov, bar, control);
+		for (size = current + 1; size < 32; size++) {
+			if (((uint64_t)count << (size - current)) > total)
+				break;
+		}
+	}
+	return (sizes & (uint32_t)((UINT64_C(1) << size) - 1));
+#else
+	return (0);
+#endif
+}
+
+int
+pci_set_iov_bar_size(device_t pf, int bar, unsigned int size)
+{
+#ifdef PCI_IOV
+	struct pci_devinfo *dinfo;
+	struct pci_map *pm;
+	uint32_t control, updated, sizes;
+	uint16_t iov_control;
+	int error, pos, reg, rid;
+
+	bus_topo_assert();
+	if (pf == NULL || size >= 32)
+		return (EINVAL);
+	dinfo = device_get_ivars(pf);
+	if (dinfo == NULL || (dinfo->cfg.flags & PCICFG_VF) != 0 ||
+	    dinfo->cfg.iov == NULL || pci_find_extcap(pf, PCIZ_SRIOV, &pos) != 0)
+		return (EOPNOTSUPP);
+	if (pos > PCIE_REGMAX - PCIR_SRIOV_BAR(PCIR_MAX_BAR_0) - 3)
+		return (EIO);
+	error = pci_iov_rebar_entry(pf, bar, &reg, &sizes, &control);
+	if (error != 0)
+		return (error);
+	if ((sizes & (UINT32_C(1) << size)) == 0)
+		return (EINVAL);
+	iov_control = pci_read_config(pf, pos + PCIR_SRIOV_CTL, 2);
+	if (iov_control == UINT16_MAX)
+		return (EIO);
+	if ((iov_control & (PCIM_SRIOV_VF_EN | PCIM_SRIOV_VF_MSE)) != 0)
+		return (EBUSY);
+	rid = pos + PCIR_SRIOV_BAR(bar);
+	if (pci_ea_is_enabled(pf, rid) ||
+	    resource_list_find(&dinfo->resources, SYS_RES_MEMORY, rid) != NULL)
+		return (EBUSY);
+	(void)pci_iov_rebar_baseline(dinfo->cfg.iov, bar, control);
+	updated = (control & ~PCIM_REBAR_CTL_SIZE) |
+	    (size << PCIM_REBAR_CTL_SIZE_SHIFT);
+	if (updated != control) {
+		pci_write_config(pf, reg, updated, 4);
+		updated = pci_read_config(pf, reg, 4);
+		if (updated == UINT32_MAX)
+			return (EIO);
+		if (((updated & PCIM_REBAR_CTL_SIZE) >> PCIM_REBAR_CTL_SIZE_SHIFT) !=
+		    size) {
+			pci_write_config(pf, reg, control, 4);
+			return (EIO);
+		}
+	}
+	pm = pci_find_bar(pf, rid);
+	if (pm != NULL)
+		pm->pm_size = PCI_REBAR_MIN_SHIFT + size;
+	return (0);
+#else
+	return (EOPNOTSUPP);
+#endif
+}
+
 #ifdef PCI_IOV
 device_t
 pci_add_iov_child(device_t bus, device_t pf, uint16_t rid, uint16_t vid,
@@ -4755,10 +4964,13 @@ pci_resume(device_t dev)
 		return (error);
 
 	/*
-	 * Resume critical devices first, then everything else later.
+	 * Resume critical devices first. Wait for PF drivers to restore their
+	 * VF configuration before resuming any of their VFs.
 	 */
 	for (i = 0; i < numdevs; i++) {
 		child = devlist[i];
+		if (pci_get_iov_pf(child) != NULL)
+			continue;
 		switch (pci_get_class(child)) {
 		case PCIC_DISPLAY:
 		case PCIC_MEMORY:
@@ -4770,6 +4982,8 @@ pci_resume(device_t dev)
 	}
 	for (i = 0; i < numdevs; i++) {
 		child = devlist[i];
+		if (pci_get_iov_pf(child) != NULL)
+			continue;
 		switch (pci_get_class(child)) {
 		case PCIC_DISPLAY:
 		case PCIC_MEMORY:
@@ -4779,6 +4993,11 @@ pci_resume(device_t dev)
 		default:
 			BUS_RESUME_CHILD(dev, child);
 		}
+	}
+	for (i = 0; i < numdevs; i++) {
+		child = devlist[i];
+		if (pci_get_iov_pf(child) != NULL)
+			BUS_RESUME_CHILD(dev, child);
 	}
 	free(devlist, M_TEMP);
 	return (0);
@@ -6570,6 +6789,68 @@ pci_find_pcie_root_port(device_t dev)
 
 		dev = pcib;
 	}
+}
+
+#define	PCI_POWER_NO_D3COLD	(1U << 0)
+#define	PCI_POWER_STAY_D0	(1U << 1)
+
+static void
+pci_set_power_flag(device_t dev, u_int flag, bool enabled)
+{
+	struct pci_devinfo *dinfo;
+
+	if (dev == NULL)
+		return;
+	dinfo = device_get_ivars(dev);
+	if (dinfo == NULL)
+		return;
+	if (enabled)
+		atomic_set_int(&dinfo->cfg.pp.pp_power_flags, flag);
+	else
+		atomic_clear_int(&dinfo->cfg.pp.pp_power_flags, flag);
+}
+
+void
+pci_set_d3cold_disabled(device_t dev, bool disabled)
+{
+
+	pci_set_power_flag(dev, PCI_POWER_NO_D3COLD, disabled);
+}
+
+void
+pci_set_power_stay_d0(device_t dev, bool enabled)
+{
+
+	pci_set_power_flag(dev, PCI_POWER_STAY_D0, enabled);
+}
+
+bool
+pci_power_state_allowed(device_t dev, int state)
+{
+	struct pci_devinfo *dinfo;
+
+	if (state == PCI_POWERSTATE_D0)
+		return (true);
+	dinfo = device_get_ivars(dev);
+	return ((atomic_load_acq_int(&dinfo->cfg.pp.pp_power_flags) &
+	    PCI_POWER_STAY_D0) == 0);
+}
+
+bool
+pci_d3cold_allowed(device_t dev)
+{
+	const u_int mask = PCI_POWER_NO_D3COLD | PCI_POWER_STAY_D0;
+	struct pci_devinfo *dinfo;
+	device_t root;
+
+	dinfo = device_get_ivars(dev);
+	if ((atomic_load_acq_int(&dinfo->cfg.pp.pp_power_flags) & mask) != 0)
+		return (false);
+	root = pci_find_pcie_root_port(dev);
+	if (root == NULL)
+		return (true);
+	dinfo = device_get_ivars(root);
+	return ((atomic_load_acq_int(&dinfo->cfg.pp.pp_power_flags) & mask) == 0);
 }
 
 /*

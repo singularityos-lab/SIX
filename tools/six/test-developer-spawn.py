@@ -82,7 +82,7 @@ require(mark, "so_ticket_consumed", "EALREADY", "ESTALE",
         "so_ticket_domain_generation != table->sht_domain_generation",
         "so_ticket_policy_epoch != table->sht_policy_epoch",
         "six_domain_policy_epoch(launch->sld_domain)",
-        "so_ticket_confinement_flags != SIX_DEVELOPER_UNCONFINED")
+        "so_ticket_confinement_flags & SIX_DEVELOPER_UNCONFINED) == 0")
 args = function("six_developer_args")
 require(function("six_developer_spawn_desc_check"),
         "sds_argc > SIX_DEVELOPER_VECTOR_MAX",

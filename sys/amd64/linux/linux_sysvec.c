@@ -151,6 +151,7 @@ linux_fetch_syscall_args(struct thread *td)
 	struct proc *p;
 	struct trapframe *frame;
 	struct syscall_args *sa;
+	int error;
 
 	p = td->td_proc;
 	frame = td->td_frame;
@@ -177,7 +178,12 @@ linux_fetch_syscall_args(struct thread *td)
 	frame->tf_rcx = frame->tf_rip;
 
 	td->td_retval[0] = 0;
-	return (0);
+	error = linux_seccomp_check(td);
+	if (error == 0)
+		linux_ns_syscall_enter(td);
+	if (error == 0)
+		error = linux_landlock_check(td);
+	return (error);
 }
 
 #ifdef SIX
@@ -206,6 +212,7 @@ linux_set_syscall_retval(struct thread *td, int error)
 	struct trapframe *frame;
 
 	frame = td->td_frame;
+	error = linux_ns_syscall_exit(td, error);
 
 	switch (error) {
 	case 0:
@@ -233,10 +240,13 @@ linux_set_syscall_retval(struct thread *td, int error)
 	/*
 	 * Differently from FreeBSD native ABI, on Linux only %rcx
 	 * and %r11 values are not preserved across the syscall.
-	 * Require full context restore to get all registers except
-	 * those two restored at return to usermode.
+	 * The sysret path restores the others when asked to; a restarted
+	 * or hand-built return still needs the full context restore.
 	 */
-	set_pcb_flags(td->td_pcb, PCB_FULL_IRET);
+	if (error == ERESTART || error == EJUSTRETURN)
+		set_pcb_flags(td->td_pcb, PCB_FULL_IRET);
+	else
+		set_pcb_flags(td->td_pcb, PCB_SYSRET_ARGS);
 }
 
 static void
@@ -951,6 +961,7 @@ linux64_elf_modevent(module_t mod, int type, void *data)
 
 	switch(type) {
 	case MOD_LOAD:
+		linux_ns_visibility_init();
 		for (brandinfo = &linux_brandlist[0]; *brandinfo != NULL;
 		     ++brandinfo)
 			if (elf64_insert_brand_entry(*brandinfo) < 0)
@@ -965,6 +976,7 @@ linux64_elf_modevent(module_t mod, int type, void *data)
 			printf("cannot insert Linux x86-64 ELF brand handler\n");
 		break;
 	case MOD_UNLOAD:
+		linux_ns_visibility_fini();
 		for (brandinfo = &linux_brandlist[0]; *brandinfo != NULL;
 		     ++brandinfo)
 			if (elf64_brand_inuse(*brandinfo))

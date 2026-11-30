@@ -163,7 +163,7 @@ struct nlmsghdr {
 #define NETLINK_NETFILTER	12	/* not supported */
 #define NETLINK_IP6_FW		13	/* not supported  */
 #define NETLINK_DNRTMSG		14	/* not supported */
-#define NETLINK_KOBJECT_UEVENT	15	/* not supported */
+#define NETLINK_KOBJECT_UEVENT	15	/* no messages yet */
 #define NETLINK_GENERIC		16	/* Generic netlink (dynamic families) */
 
 /*

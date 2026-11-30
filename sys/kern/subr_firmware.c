@@ -264,7 +264,12 @@ struct fw_loadimage {
 	uint32_t	flags;
 };
 
-static const char *fw_path = "/boot/firmware/";
+static const char *const fw_paths[] = {
+	"/boot/firmware/",
+#ifdef SIX
+	"/compat/linux/usr/lib/firmware/",
+#endif
+};
 
 static void
 try_binary_file(const char *imagename, uint32_t flags)
@@ -279,22 +284,11 @@ try_binary_file(const char *imagename, uint32_t flags)
 	void *data = NULL;
 	const struct firmware *fw;
 	int oflags;
-	size_t resid;
+	size_t i, resid;
 	int error;
 	bool warn = (flags & FIRMWARE_GET_NOWARN) == 0;
 
-	/*
-	 * XXX TODO: Loop over some path instead of a single element path.
-	 * and fetch this path from the 'firmware_path' kenv the loader sets.
-	 */
 	sb = sbuf_new_auto();
-	sbuf_printf(sb, "%s%s", fw_path, imagename);
-	sbuf_finish(sb);
-	fn = sbuf_data(sb);
-	if (bootverbose)
-		printf("Trying to load binary firmware from %s\n", fn);
-
-	NDINIT(&nd, LOOKUP, FOLLOW, UIO_SYSSPACE, fn);
 	/*
 	 * O_VERIFY, not a bare FREAD.  This path is reached from loadimage()
 	 * when linker_reference_module() fails, and one of the failures it
@@ -303,8 +297,19 @@ try_binary_file(const char *imagename, uint32_t flags)
 	 * unauthenticated ingest: the stricter the module gate, the more often
 	 * this fallback runs.
 	 */
-	oflags = FREAD | O_VERIFY;
-	error = vn_open(&nd, &oflags, 0, NULL);
+	for (i = 0; i < nitems(fw_paths); i++) {
+		sbuf_clear(sb);
+		sbuf_printf(sb, "%s%s", fw_paths[i], imagename);
+		sbuf_finish(sb);
+		fn = sbuf_data(sb);
+		if (bootverbose)
+			printf("Trying to load binary firmware from %s\n", fn);
+		NDINIT(&nd, LOOKUP, FOLLOW, UIO_SYSSPACE, fn);
+		oflags = FREAD | O_VERIFY;
+		error = vn_open(&nd, &oflags, 0, NULL);
+		if (error != ENOENT)
+			break;
+	}
 	if (error)
 		goto err;
 	NDFREE_PNBUF(&nd);

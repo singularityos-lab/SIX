@@ -33,4 +33,6 @@ CFLAGS+=	${LINUXKPI_INCLUDES}
 CFLAGS+=	-DKBUILD_MODNAME='"athk_common"'
 CFLAGS+=	-DLINUXKPI_VERSION=70000
 
+CFLAGS+=	-Wno-error=incompatible-pointer-types
+
 .include <bsd.kmod.mk>

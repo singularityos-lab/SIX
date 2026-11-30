@@ -92,6 +92,8 @@ struct image_params {
 #define IMGACT_BINMISC	0x2
 	unsigned char interpreted;	/* mask of interpreters that have run */
 	bool credential_setid;		/* true if becoming setid */
+	bool unverified_compat;		/* started without a fingerprint */
+	bool signed_image;		/* fingerprint matched the manifest */
 	bool credential_transition;	/* apply credential-change hardening */
 	bool close_all_fds;		/* discard compatibility descriptors */
 	bool vmspace_destroyed;		/* we've blown away original vm space */

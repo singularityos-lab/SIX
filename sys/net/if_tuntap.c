@@ -52,6 +52,7 @@
 #include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/systm.h>
+#include <sys/sysent.h>
 #include <sys/jail.h>
 #include <sys/mbuf.h>
 #include <sys/module.h>
@@ -567,6 +568,12 @@ tun_clone_create(struct if_clone *ifc, char *name, size_t len,
 /*
  * Create a clone via devfs access.
  */
+static struct cdevsw tun_linux_dir_cdevsw = {
+	.d_version =	D_VERSION,
+	.d_name =	"tunlinux",
+};
+static struct cdev *tun_linux_dir_dev;
+
 static void
 tunclone(void *arg, struct ucred *cred, char *name, int namelen,
     struct cdev **dev)
@@ -581,6 +588,12 @@ tunclone(void *arg, struct ucred *cred, char *name, int namelen,
 
 	tunflags = 0;
 	CURVNET_SET(CRED_TO_VNET(cred));
+	if (strcmp(name, "net/tun") == 0) {
+		if (SV_CURPROC_ABI() != SV_ABI_LINUX)
+			goto out;
+		name = __DECONST(char *, "tun");
+		namelen = 4;
+	}
 	if (tuntap_name2info(name, &u, &tunflags) != 0)
 		goto out;	/* Not recognized */
 
@@ -743,6 +756,8 @@ tun_uninit(const void *unused __unused)
 
 	EVENTHANDLER_DEREGISTER(ifnet_arrival_event, arrival_tag);
 	EVENTHANDLER_DEREGISTER(dev_clone, clone_tag);
+	if (tun_linux_dir_dev != NULL)
+		destroy_dev(tun_linux_dir_dev);
 
 	CURVNET_SET(vnet0);
 	for (u_int i = 0; i < NDRV; i++) {
@@ -840,6 +855,8 @@ tuntapmodevent(module_t mod, int type, void *data)
 		clone_tag = EVENTHANDLER_REGISTER(dev_clone, tunclone, 0, 1000);
 		if (clone_tag == NULL)
 			return (ENOMEM);
+		tun_linux_dir_dev = make_dev_credf(0, &tun_linux_dir_cdevsw, 0,
+		    NULL, UID_ROOT, GID_WHEEL, 0, "net/.tun");
 		break;
 	case MOD_UNLOAD:
 		/* See tun_uninit(). */
@@ -889,6 +906,10 @@ tun_create_device(struct tuntap_driver *drv, int unit, struct ucred *cr,
 	args.mda_uid = UID_UUCP;
 	args.mda_gid = GID_DIALER;
 	args.mda_mode = 0600;
+#ifdef VIMAGE
+	if (cr != NULL && cr->cr_netns != NULL)
+		args.mda_uid = cr->cr_ruid;
+#endif
 	args.mda_unit = unit;
 	args.mda_si_drv1 = tp;
 	error = make_dev_s(&args, dev, "%s", name);
@@ -1597,6 +1618,23 @@ tunoutput(struct ifnet *ifp, struct mbuf *m0, const struct sockaddr *dst,
 	return (0);
 }
 
+int	tun_cdev_ifp(struct cdev *, struct ifnet **);
+
+int
+tun_cdev_ifp(struct cdev *dev, struct ifnet **ifpp)
+{
+	struct tuntap_softc *tp;
+
+	if (dev->si_devsw != &tuntap_drivers[0].cdevsw &&
+	    dev->si_devsw != &tuntap_drivers[1].cdevsw)
+		return (EINVAL);
+	tp = dev->si_drv1;
+	if (tp == NULL)
+		return (ENXIO);
+	*ifpp = TUN2IFP(tp);
+	return (0);
+}
+
 /*
  * the cdevsw interface is now pretty minimal.
  */
@@ -1982,7 +2020,9 @@ tunwrite_l3(struct tuntap_softc *tp, struct mbuf *m)
 		m_adj(m, sizeof(family));
 	} else {
 		TUN_UNLOCK(tp);
-		family = AF_INET;
+		if (m->m_len < 1 && (m = m_pullup(m, 1)) == NULL)
+			return (ENOBUFS);
+		family = (*mtod(m, uint8_t *) >> 4) == 6 ? AF_INET6 : AF_INET;
 	}
 
 	BPF_MTAP2(ifp, &family, sizeof(family), m);

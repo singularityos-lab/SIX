@@ -49,6 +49,7 @@
 #include <sys/sysctl.h>
 #include <sys/vnode.h>
 #include <sys/kdb.h>
+#include <sys/extattr.h>
 #include <sys/fcntl.h>
 #include <sys/stat.h>
 #include <sys/dirent.h>
@@ -89,6 +90,21 @@ unionfs_lookup_isroot(struct componentname *cnp, struct vnode *dvp)
 	if (ndp == NULL)
 		return (false);
 	return (vfs_lookup_isroot(ndp, dvp));
+}
+
+/*
+ * Rootless overlay layers mark a whiteout with an empty file carrying
+ * user.overlay.whiteout and an opaque directory with user.overlay.opaque.
+ * A read-only union is such a layer; vp is locked.
+ */
+static bool
+unionfs_overlay_marker(struct vnode *vp, const char *name, struct ucred *cred,
+    struct thread *td)
+{
+	size_t size;
+
+	return (VOP_GETEXTATTR(vp, EXTATTR_NAMESPACE_USER, name, NULL, &size,
+	    cred, td) == 0);
 }
 
 static int
@@ -296,8 +312,20 @@ unionfs_lookup(struct vop_cachedlookup_args *ap)
 
 				error = uerror;
 				goto unionfs_lookup_return;
-			} else if (uvp != NULLVP)
-				VOP_UNLOCK(uvp);
+			} else if (uvp != NULLVP) {
+				if ((dvp->v_mount->mnt_flag & MNT_RDONLY) != 0 &&
+				    uvp->v_type == VREG &&
+				    VOP_GETATTR(uvp, &va, cnp->cn_cred) == 0 &&
+				    va.va_size == 0 &&
+				    unionfs_overlay_marker(uvp,
+				    "overlay.whiteout", cnp->cn_cred, td)) {
+					vput(uvp);
+					uvp = NULLVP;
+					uerror = ENOENT;
+					iswhiteout = true;
+				} else
+					VOP_UNLOCK(uvp);
+			}
 		}
 
 		/* check whiteout */
@@ -306,6 +334,10 @@ unionfs_lookup(struct vop_cachedlookup_args *ap)
 			iswhiteout = true;
 		else if (VOP_GETATTR(udvp, &va, cnp->cn_cred) == 0 &&
 		    (va.va_flags & OPAQUE))
+			iswhiteout = true;
+		else if ((dvp->v_mount->mnt_flag & MNT_RDONLY) != 0 &&
+		    unionfs_overlay_marker(udvp, "overlay.opaque",
+		    cnp->cn_cred, td))
 			iswhiteout = true;
 
 		if (iswhiteout && lvp != NULLVP) {
@@ -676,6 +708,12 @@ unionfs_open(struct vop_open_args *ap)
 	uvp = unp->un_uppervp;
 	lvp = unp->un_lowervp;
 	unionfs_get_node_status(unp, td, &unsp);
+	/*
+	 * The vnode lock is given up while the open is forwarded, and a thread
+	 * of this process finishing its own open or close must not free the
+	 * status this one goes back to.
+	 */
+	unsp->uns_users++;
 
 	if (unsp->uns_lower_opencnt > 0 || unsp->uns_upper_opencnt > 0) {
 		/* vnode is already opend. */
@@ -726,8 +764,10 @@ unionfs_open(struct vop_open_args *ap)
 		unp = unionfs_unlock_lvp(vp, lvp, lkflags);
 		if (unp == NULL && error == 0)
 			error = ENOENT;
-	} else if (unionfs_forward_vop_finish(vp, targetvp, lkflags))
+	} else if (unionfs_forward_vop_finish(vp, targetvp, lkflags)) {
+		unp = NULL;
 		error = error ? error : ENOENT;
+	}
 
 	if (error != 0)
 		goto unionfs_open_abort;
@@ -766,8 +806,11 @@ unionfs_open(struct vop_open_args *ap)
 
 unionfs_open_abort:
 
-	if (error != 0 && unp != NULL)
-		unionfs_tryrem_node_status(unp, unsp);
+	if (unp != NULL) {
+		unsp->uns_users--;
+		if (error != 0)
+			unionfs_tryrem_node_status(unp, unsp);
+	}
 
 unionfs_open_cleanup:
 	unionfs_downgrade_lock(vp, lkstatus);
@@ -815,6 +858,8 @@ unionfs_close(struct vop_close_args *ap)
 	lvp = unp->un_lowervp;
 	uvp = unp->un_uppervp;
 	unsp = (td != NULL) ? unionfs_find_node_status(unp, td) : NULL;
+	if (unsp != NULL)
+		unsp->uns_users++;
 
 	if (unsp == NULL ||
 	    (unsp->uns_lower_opencnt <= 0 && unsp->uns_upper_opencnt <= 0)) {
@@ -830,6 +875,17 @@ unionfs_close(struct vop_close_args *ap)
 		ovp = uvp;
 	else
 		ovp = lvp;
+
+	/*
+	 * The status of this process can name the upper vnode of a node that
+	 * has none, when it was recorded for an earlier layout of the node.
+	 * Fall back to the vnode that exists.
+	 */
+	if (ovp == NULLVP) {
+		ovp = uvp != NULLVP ? uvp : lvp;
+		if (ovp == NULLVP)
+			goto unionfs_close_abort;
+	}
 
 	if (ovp == lvp && uvp != NULLVP) {
 		lock_lvp = true;
@@ -848,8 +904,10 @@ unionfs_close(struct vop_close_args *ap)
 		unp = unionfs_unlock_lvp(vp, lvp, lkflags);
 		if (unp == NULL && error == 0)
 			error = ENOENT;
-	} else if (unionfs_forward_vop_finish(vp, ovp, lkflags))
+	} else if (unionfs_forward_vop_finish(vp, ovp, lkflags)) {
+		unp = NULL;
 		error = error ? error : ENOENT;
+	}
 
 	if (error != 0)
 		goto unionfs_close_abort;
@@ -881,8 +939,10 @@ unionfs_close(struct vop_close_args *ap)
 		unsp->uns_lower_opencnt--;
 
 unionfs_close_abort:
-	if (unp != NULL && unsp != NULL)
+	if (unp != NULL && unsp != NULL) {
+		unsp->uns_users--;
 		unionfs_tryrem_node_status(unp, unsp);
+	}
 
 unionfs_close_cleanup:
 	unionfs_downgrade_lock(vp, lkstatus);
@@ -1903,6 +1963,10 @@ unionfs_readdir(struct vop_readdir_args *ap)
 			goto unionfs_readdir_exit;
 		if (va.va_flags & OPAQUE)
 			lvp = NULLVP;
+		else if ((vp->v_mount->mnt_flag & MNT_RDONLY) != 0 &&
+		    unionfs_overlay_marker(uvp, "overlay.opaque", ap->a_cred,
+		    curthread))
+			lvp = NULLVP;
 	}
 
 	/* upper only */
@@ -2353,8 +2417,10 @@ unionfs_advlock(struct vop_advlock_args *ap)
 	struct unionfs_node_status *unsp;
 	struct vnode   *vp;
 	struct vnode   *uvp;
+	struct vnode   *lvp;
 	struct thread  *td;
 	int error;
+	int lkflags;
 
 	UNIONFS_INTERNAL_DEBUG("unionfs_advlock: enter\n");
 
@@ -2369,6 +2435,15 @@ unionfs_advlock(struct vop_advlock_args *ap)
 	uvp = unp->un_uppervp;
 
 	if (uvp == NULLVP) {
+		/*
+		 * Locks only ever live on the upper vnode, so a file without
+		 * one holds none.  close(2) issues F_UNLCK for every file of a
+		 * process that ever took a lock; that must not copy it up.
+		 */
+		if (ap->a_op == F_UNLCK) {
+			error = 0;
+			goto unionfs_advlock_abort;
+		}
 		error = unionfs_copyfile(ap->a_vp, 1, td->td_ucred, td);
 		if (error != 0)
 			goto unionfs_advlock_abort;
@@ -2382,8 +2457,22 @@ unionfs_advlock(struct vop_advlock_args *ap)
 			if (error)
 				goto unionfs_advlock_abort;
 			unsp->uns_upper_opencnt++;
-			VOP_CLOSE(unp->un_lowervp, unsp->uns_lower_openmode,
-			    td->td_ucred, td);
+			/*
+			 * The lower vnode may be a unionfs vnode too, and
+			 * unionfs_close() expects it locked.
+			 */
+			lvp = unionfs_lock_lvp(vp, &lkflags);
+			if (lvp == NULLVP) {
+				error = ENOENT;
+				goto unionfs_advlock_abort;
+			}
+			VOP_CLOSE(lvp, unsp->uns_lower_openmode, td->td_ucred,
+			    td);
+			unp = unionfs_unlock_lvp(vp, lvp, lkflags);
+			if (unp == NULL) {
+				error = ENOENT;
+				goto unionfs_advlock_abort;
+			}
 			unsp->uns_lower_opencnt--;
 		} else
 			unionfs_tryrem_node_status(unp, unsp);
@@ -2806,6 +2895,26 @@ unionfs_setlabel(struct vop_setlabel_args *ap)
 }
 
 static int
+unionfs_inotify_add_watch(struct vop_inotify_add_watch_args *ap)
+{
+	struct vnode *vp;
+	struct thread *td;
+	int error;
+
+	vp = ap->a_vp;
+	td = ap->a_td;
+	if (vp->v_type != VDIR)
+		return (vop_stdinotify_add_watch(ap));
+	/* Scanning the directory goes through unionfs_readdir(), which needs an open. */
+	error = VOP_OPEN(vp, FREAD, td->td_ucred, td, NULL);
+	if (error != 0)
+		return (error);
+	error = vop_stdinotify_add_watch(ap);
+	(void)VOP_CLOSE(vp, FREAD, td->td_ucred, td);
+	return (error);
+}
+
+static int
 unionfs_vptofh(struct vop_vptofh_args *ap)
 {
 	return (EOPNOTSUPP);
@@ -3058,6 +3167,7 @@ struct vop_vector unionfs_vnodeops = {
 	.vop_getattr =		unionfs_getattr,
 	.vop_getextattr =	unionfs_getextattr,
 	.vop_getwritemount =	unionfs_getwritemount,
+	.vop_inotify_add_watch = unionfs_inotify_add_watch,
 	.vop_getlowvnode =	unionfs_getlowvnode,
 	.vop_inactive =		unionfs_inactive,
 	.vop_need_inactive =	vop_stdneed_inactive,

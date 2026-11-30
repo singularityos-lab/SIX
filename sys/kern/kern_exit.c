@@ -48,6 +48,7 @@
 #include <sys/jail.h>
 #include <sys/kernel.h>
 #include <sys/ktr.h>
+#include <sys/kthread.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mutex.h>
@@ -59,6 +60,9 @@
 #include <sys/sbuf.h>
 #include <sys/sched.h>
 #include <sys/sdt.h>
+#ifdef SIX
+#include <sys/six_pstore.h>
+#endif
 #include <sys/sem.h>
 #include <sys/shm.h>
 #include <sys/signalvar.h>
@@ -229,6 +233,15 @@ proc_set_p2_wexit(struct proc *p)
  * zombie, and unlink proc from allproc and parent's lists.  Save exit status
  * and rusage for wait().  Check for child processes and orphan them.
  */
+#ifdef SIX
+/*
+ * The native first process owns only the tasks it spawned itself and has no
+ * POSIX wait.  Any other zombie that ends up under it is reaped here, so its
+ * PID and domain task charge do not outlive it.
+ */
+static int six_orphan_chan;
+#endif
+
 void
 exit1(struct thread *td, int rval, int signo)
 {
@@ -250,6 +263,9 @@ exit1(struct thread *td, int rval, int signo)
 	 * failing.
 	 */
 	if (p == initproc && rebooting == 0) {
+#ifdef SIX
+		six_slog_event(SIX_SLOG_INIT_EXIT, 2, signo, rval, 0);
+#endif
 		printf("init died (signal %d, exit %d)\n", signo, rval);
 		panic("Going nowhere without my init!");
 	}
@@ -517,6 +533,10 @@ exit1(struct thread *td, int rval, int signo)
 
 		if ((q->p_flag & P_TRACED) == 0) {
 			proc_reparent(q, q->p_reaper, true);
+#ifdef SIX
+			if (q->p_state == PRS_ZOMBIE)
+				wakeup(&six_orphan_chan);
+#endif
 			if (q->p_state == PRS_ZOMBIE) {
 				/*
 				 * Inform reaper about the reparented
@@ -725,6 +745,15 @@ exit1(struct thread *td, int rval, int signo)
 	 * sched lock, update the state, and release the parent process'
 	 * proc lock.
 	 */
+	/*
+	 * Both proc locks are held, so a wait(2) issued by a woken listener
+	 * blocks on this process until it is a zombie.
+	 */
+	EVENTHANDLER_DIRECT_INVOKE(process_zombie, p);
+#ifdef SIX
+	if (p->p_pptr == initproc)
+		wakeup(&six_orphan_chan);
+#endif
 	wakeup(p->p_pptr);
 	cv_broadcast(&p->p_pwait);
 	sched_exit(p->p_pptr, td);
@@ -1274,6 +1303,57 @@ proc_to_reap(struct thread *td, struct proc *p, idtype_t idtype, id_t id,
 	}
 	return (1);
 }
+
+#ifdef SIX
+static bool
+six_orphan_reap_one(struct thread *td)
+{
+	struct proc *p;
+
+	if (initproc->p_six_handles == NULL)
+		return (false);
+	sx_xlock(&proctree_lock);
+	LIST_FOREACH(p, &initproc->p_children, p_sibling) {
+		if ((p->p_treeflag & P_TREE_SIX_INIT_CHILD) != 0)
+			continue;
+		PROC_LOCK(p);
+		if (p->p_state != PRS_ZOMBIE ||
+		    p->p_procdesc != NULL ||
+		    (p->p_flag & P_TRACED) != 0) {
+			PROC_UNLOCK(p);
+			continue;
+		}
+		proc_reparent(p, td->td_proc, true);
+		proc_reap(td, p, NULL, 0);
+		return (true);
+	}
+	sx_xunlock(&proctree_lock);
+	return (false);
+}
+
+static void
+six_orphan_reaper(void)
+{
+	struct thread *td;
+
+	td = curthread;
+	for (;;) {
+		if (tsleep(&six_orphan_chan, PWAIT, "sixreap", hz) == 0)
+			pause("sixreap", hz / 50 + 1);
+		if (initproc == NULL)
+			continue;
+		while (six_orphan_reap_one(td))
+			;
+	}
+}
+
+static struct kproc_desc six_orphan_reaper_kp = {
+	.arg0 = "six_orphan_reaper",
+	.func = six_orphan_reaper,
+};
+SYSINIT(six_orphan_reaper, SI_SUB_KTHREAD_INIT, SI_ORDER_ANY, kproc_start,
+    &six_orphan_reaper_kp);
+#endif
 
 int
 kern_wait(struct thread *td, pid_t pid, int *status, int options,

@@ -87,6 +87,11 @@ const struct dev_pm_ops _name = {				\
 }
 #endif
 
+#define	SET_RUNTIME_PM_OPS(_suspend, _resume, _idle)		\
+	.runtime_suspend = (_suspend),				\
+	.runtime_resume = (_resume),				\
+	.runtime_idle = (_idle),
+
 bool linuxkpi_device_can_wakeup(struct device *);
 #define	device_can_wakeup(_dev)		linuxkpi_device_can_wakeup(_dev)
 

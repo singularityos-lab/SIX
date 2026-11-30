@@ -111,9 +111,9 @@ pci_iov_attach_name(device_t dev, struct nvlist *pf_schema,
 	    vf_schema, buf));
 }
 
-int
-pci_iov_attach_method(device_t bus, device_t dev, nvlist_t *pf_schema,
-    nvlist_t *vf_schema, const char *name)
+static int
+pci_iov_attach_common(device_t dev, nvlist_t *pf_schema, nvlist_t *vf_schema,
+    const char *name, const struct pci_iov_managed_ops *ops, void *arg)
 {
 	struct pci_devinfo *dinfo;
 	struct pcicfg_iov *iov;
@@ -128,7 +128,7 @@ pci_iov_attach_method(device_t bus, device_t dev, nvlist_t *pf_schema,
 	error = pci_find_extcap(dev, PCIZ_SRIOV, &iov_pos);
 
 	if (error != 0)
-		return (error);
+		goto no_capability;
 
 	version = pci_read_config(dev, iov_pos, 4); 
 	if (PCI_EXTCAP_VER(version) != 1) {
@@ -137,7 +137,8 @@ pci_iov_attach_method(device_t bus, device_t dev, nvlist_t *pf_schema,
 			    "Unsupported version of SR-IOV (%d) detected\n",
 			    PCI_EXTCAP_VER(version));
 
-		return (ENXIO);
+		error = ENXIO;
+		goto no_capability;
 	}
 
 	iov = malloc(sizeof(*dinfo->cfg.iov), M_SRIOV, M_WAITOK | M_ZERO);
@@ -149,6 +150,8 @@ pci_iov_attach_method(device_t bus, device_t dev, nvlist_t *pf_schema,
 	}
 	iov->iov_pf = dev;
 	iov->iov_pos = iov_pos;
+	iov->iov_ops = ops;
+	iov->iov_arg = arg;
 
 	schema = pci_iov_build_schema(&pf_schema, &vf_schema);
 	if (schema == NULL) {
@@ -182,6 +185,40 @@ cleanup:
 	free(iov, M_SRIOV);
 	mtx_unlock(&Giant);
 	return (error);
+
+no_capability:
+	if (ops != NULL) {
+		nvlist_destroy(pf_schema);
+		nvlist_destroy(vf_schema);
+	}
+	return (error);
+}
+
+int
+pci_iov_attach_method(device_t bus, device_t dev, nvlist_t *pf_schema,
+    nvlist_t *vf_schema, const char *name)
+{
+	return (pci_iov_attach_common(dev, pf_schema, vf_schema, name, NULL,
+	    NULL));
+}
+
+int
+pci_iov_attach_managed(device_t dev, const struct pci_iov_managed_ops *ops,
+    void *arg)
+{
+	nvlist_t *pf_schema, *vf_schema;
+
+	if (ops == NULL || ops->prepare == NULL || ops->release == NULL)
+		return (EINVAL);
+	pf_schema = pci_iov_schema_alloc_node();
+	vf_schema = pci_iov_schema_alloc_node();
+	if (pf_schema == NULL || vf_schema == NULL) {
+		nvlist_destroy(pf_schema);
+		nvlist_destroy(vf_schema);
+		return (ENOMEM);
+	}
+	return (pci_iov_attach_common(dev, pf_schema, vf_schema,
+	    device_get_nameunit(dev), ops, arg));
 }
 
 int
@@ -348,7 +385,11 @@ pci_iov_alloc_bar(struct pci_devinfo *dinfo, int bar, pci_addr_t bar_shift)
 	dev = dinfo->cfg.dev;
 	bus = device_get_parent(dev);
 	rid = iov->iov_pos + PCIR_SRIOV_BAR(bar);
-	bar_size = 1 << bar_shift;
+	if (bar_shift >= sizeof(bar_size) * NBBY)
+		return (EINVAL);
+	bar_size = (pci_addr_t)1 << bar_shift;
+	if (bar_size > UINT64_MAX / iov->iov_num_vfs)
+		return (EOVERFLOW);
 
 	res = pci_alloc_multi_resource(bus, dev, SYS_RES_MEMORY, &rid, 0,
 	    ~0, 1, iov->iov_num_vfs, RF_ACTIVE);
@@ -514,6 +555,13 @@ static int
 pci_iov_init(device_t dev, uint16_t num_vfs, const nvlist_t *config)
 {
 	const nvlist_t *device, *driver_config;
+	struct pci_devinfo *dinfo;
+	struct pcicfg_iov *iov;
+
+	dinfo = device_get_ivars(dev);
+	iov = dinfo->cfg.iov;
+	if (iov->iov_ops != NULL)
+		return (iov->iov_ops->prepare(iov->iov_arg, num_vfs));
 
 	device = nvlist_get_nvlist(config, PF_CONFIG_NAME);
 	driver_config = nvlist_get_nvlist(device, DRIVER_CONFIG_NAME);
@@ -619,16 +667,20 @@ pci_iov_setup_bars(struct pci_devinfo *dinfo)
 	return (0);
 }
 
-static void
+static int
 pci_iov_enumerate_vfs(struct pci_devinfo *dinfo, const nvlist_t *config,
     uint16_t first_rid, uint16_t rid_stride)
 {
 	char device_name[VF_MAX_NAME];
 	const nvlist_t *device, *driver_config, *iov_config;
 	device_t bus, dev, vf;
+	struct {
+		device_t dev;
+		bool enabled;
+	} *created;
 	struct pcicfg_iov *iov;
 	struct pci_devinfo *vfinfo;
-	int i, error;
+	int i, error, count;
 	uint16_t vid, did, next_rid;
 
 	iov = dinfo->cfg.iov;
@@ -637,6 +689,9 @@ pci_iov_enumerate_vfs(struct pci_devinfo *dinfo, const nvlist_t *config,
 	next_rid = first_rid;
 	vid = pci_get_vendor(dev);
 	did = IOV_READ(dinfo, PCIR_SRIOV_VF_DID, 2);
+	created = mallocarray(iov->iov_num_vfs, sizeof(*created), M_SRIOV,
+	    M_WAITOK);
+	count = 0;
 
 	for (i = 0; i < iov->iov_num_vfs; i++, next_rid += rid_stride) {
 		snprintf(device_name, sizeof(device_name), VF_PREFIX"%d", i);
@@ -645,32 +700,55 @@ pci_iov_enumerate_vfs(struct pci_devinfo *dinfo, const nvlist_t *config,
 		driver_config = nvlist_get_nvlist(device, DRIVER_CONFIG_NAME);
 
 		vf = PCI_CREATE_IOV_CHILD(bus, dev, next_rid, vid, did);
-		if (vf == NULL)
-			break;
+		if (vf == NULL) {
+			error = ENXIO;
+			goto fail;
+		}
+		created[count].dev = vf;
+		created[count].enabled = device_is_enabled(vf);
+		count++;
+		/* A callback can sleep and let the bus probe other children. */
+		device_disable(vf);
 
 		/*
 		 * If we are creating passthrough devices then force the ppt
 		 * driver to attach to prevent a VF driver from claiming the
 		 * VFs.
 		 */
-		if (nvlist_get_bool(iov_config, "passthrough"))
-			device_set_devclass_fixed(vf, "ppt");
-
 		vfinfo = device_get_ivars(vf);
 
 		vfinfo->cfg.iov = iov;
 		vfinfo->cfg.vf.index = i;
+		if (nvlist_get_bool(iov_config, "passthrough")) {
+			error = device_set_devclass_fixed(vf, "ppt");
+			if (error != 0)
+				goto fail;
+		}
 
 		pci_iov_add_bars(iov, vfinfo);
 
-		error = PCI_IOV_ADD_VF(dev, i, driver_config);
+		error = iov->iov_ops == NULL ?
+		    PCI_IOV_ADD_VF(dev, i, driver_config) : 0;
 		if (error != 0) {
 			device_printf(dev, "Failed to add VF %d\n", i);
-			device_delete_child(bus, vf);
+			goto fail;
 		}
 	}
 
+	for (i = 0; i < count; i++) {
+		if (created[i].enabled)
+			device_enable(created[i].dev);
+	}
+	free(created, M_SRIOV);
 	bus_attach_children(bus);
+	return (0);
+
+fail:
+	/* No child has been attached yet, so none needs a driver detach. */
+	while (count > 0)
+		device_delete_child(bus, created[--count].dev);
+	free(created, M_SRIOV);
+	return (error);
 }
 
 static int
@@ -682,7 +760,7 @@ pci_iov_config(struct cdev *cdev, struct pci_iov_arg *arg)
 	nvlist_t *config;
 	int i, error;
 	uint16_t rid_off, rid_stride;
-	uint16_t first_rid, last_rid;
+	uint32_t first_rid, last_rid;
 	uint16_t iov_ctl;
 	uint16_t num_vfs, total_vfs;
 	int iov_inited;
@@ -708,7 +786,7 @@ pci_iov_config(struct cdev *cdev, struct pci_iov_arg *arg)
 
 	num_vfs = pci_iov_config_get_num_vfs(config);
 	total_vfs = IOV_READ(dinfo, PCIR_SRIOV_TOTAL_VFS, 2);
-	if (num_vfs > total_vfs) {
+	if (num_vfs == 0 || num_vfs > total_vfs) {
 		error = EINVAL;
 		goto out;
 	}
@@ -732,7 +810,12 @@ pci_iov_config(struct cdev *cdev, struct pci_iov_arg *arg)
 	rid_stride = IOV_READ(dinfo, PCIR_SRIOV_VF_STRIDE, 2);
 
 	first_rid = pci_get_rid(dev) + rid_off;
-	last_rid = first_rid + (num_vfs - 1) * rid_stride;
+	last_rid = first_rid + (uint32_t)(num_vfs - 1) * rid_stride;
+	if (rid_off == 0 || (num_vfs > 1 && rid_stride == 0) ||
+	    last_rid > UINT16_MAX) {
+		error = EINVAL;
+		goto out;
+	}
 
 	if (pci_get_bus(dev) != PCI_RID2BUS(last_rid)) {
 		int rid = 0;
@@ -773,7 +856,11 @@ pci_iov_config(struct cdev *cdev, struct pci_iov_arg *arg)
 
 	/* Per specification, we must wait 100ms before accessing VFs. */
 	pause("iov", roundup(hz, 10));
-	pci_iov_enumerate_vfs(dinfo, config, first_rid, rid_stride);
+	error = pci_iov_enumerate_vfs(dinfo, config, first_rid, rid_stride);
+	if (error != 0)
+		goto out;
+	if (iov->iov_ops != NULL && iov->iov_ops->configured != NULL)
+		iov->iov_ops->configured(iov->iov_arg, num_vfs);
 
 	nvlist_destroy(config);
 	iov->iov_flags &= ~IOV_BUSY;
@@ -781,8 +868,14 @@ pci_iov_config(struct cdev *cdev, struct pci_iov_arg *arg)
 
 	return (0);
 out:
-	if (iov_inited)
-		PCI_IOV_UNINIT(dev);
+	if (iov_inited) {
+		iov_ctl = IOV_READ(dinfo, PCIR_SRIOV_CTL, 2);
+		iov_ctl &= ~(PCIM_SRIOV_VF_EN | PCIM_SRIOV_VF_MSE);
+		IOV_WRITE(dinfo, PCIR_SRIOV_CTL, iov_ctl, 2);
+		IOV_WRITE(dinfo, PCIR_SRIOV_NUM_VFS, 0, 2);
+		if (iov->iov_ops == NULL)
+			PCI_IOV_UNINIT(dev);
+	}
 
 	for (i = 0; i <= PCIR_MAX_BAR_0; i++) {
 		if (iov->iov_bar[i].res != NULL) {
@@ -805,6 +898,8 @@ out:
 
 	nvlist_destroy(config);
 	iov->iov_num_vfs = 0;
+	if (iov_inited && iov->iov_ops != NULL)
+		iov->iov_ops->release(iov->iov_arg, num_vfs, false);
 	iov->iov_flags &= ~IOV_BUSY;
 	mtx_unlock(&Giant);
 	return (error);
@@ -852,12 +947,13 @@ pci_iov_delete_iov_children(struct pci_devinfo *dinfo)
 {
 	device_t bus, dev, vf, *devlist;
 	struct pcicfg_iov *iov;
-	int i, error, devcount;
+	int i, error, devcount, num_vfs;
 	uint32_t iov_ctl;
 
 	mtx_assert(&Giant, MA_OWNED);
 
 	iov = dinfo->cfg.iov;
+	num_vfs = iov->iov_num_vfs;
 	dev = dinfo->cfg.dev;
 	bus = device_get_parent(dev);
 	devlist = NULL;
@@ -890,7 +986,8 @@ pci_iov_delete_iov_children(struct pci_devinfo *dinfo)
 		if (pci_iov_is_child_vf(iov, vf))
 			device_delete_child(bus, vf);
 	}
-	PCI_IOV_UNINIT(dev);
+	if (iov->iov_ops == NULL)
+		PCI_IOV_UNINIT(dev);
 
 	iov_ctl = IOV_READ(dinfo, PCIR_SRIOV_CTL, 2);
 	iov_ctl &= ~(PCIM_SRIOV_VF_EN | PCIM_SRIOV_VF_MSE);
@@ -917,6 +1014,8 @@ pci_iov_delete_iov_children(struct pci_devinfo *dinfo)
 		rman_fini(&iov->rman);
 		iov->iov_flags &= ~IOV_RMAN_INITED;
 	}
+	if (num_vfs != 0 && iov->iov_ops != NULL)
+		iov->iov_ops->release(iov->iov_arg, num_vfs, true);
 
 	error = 0;
 out:

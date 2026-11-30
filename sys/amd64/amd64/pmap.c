@@ -527,7 +527,7 @@ struct kva_layout_s	kva_layout_la57 = {
 /*
  * pmap_mapdev support pre initialization (i.e. console)
  */
-#define	PMAP_PREINIT_MAPPING_COUNT	8
+#define	PMAP_PREINIT_MAPPING_COUNT	32
 static struct pmap_preinit_mapping {
 	vm_paddr_t	pa;
 	vm_offset_t	va;

@@ -1289,6 +1289,74 @@ amd64_loadaddr(void)
 	return (*pde & PG_FRAME);
 }
 
+/*
+ * Progress marks drawn straight into the firmware framebuffer while the
+ * kernel cannot print yet.  Each stage paints one coloured square on the
+ * top row, so a hang before the console is up still shows how far the boot
+ * went.  Before getmemsize() the loader's identity map is used, after it a
+ * pre-init device mapping.
+ */
+static struct efi_fb *six_mark_fb;
+static vm_offset_t six_mark_va;
+
+static void
+six_mark(int stage)
+{
+	static const uint32_t colors[] = { 0x00ff0000, 0x0000ff00,
+	    0x000000ff, 0x00ffff00, 0x00ff00ff, 0x0000ffff, 0x00ffffff,
+	    0x00ff8000 };
+	struct efi_fb *fb;
+	uint32_t *row;
+	u_int x, y, x0;
+
+	fb = six_mark_fb;
+	if (fb == NULL || six_mark_va == 0 || fb->fb_stride == 0)
+		return;
+	x0 = 8 + stage * 28;
+	if (x0 + 20 > fb->fb_width || fb->fb_height < 28)
+		return;
+	for (y = 8; y < 28; y++) {
+		row = (uint32_t *)(six_mark_va + (vm_offset_t)y *
+		    fb->fb_stride * 4);
+		for (x = x0; x < x0 + 20; x++)
+			row[x] = colors[stage % nitems(colors)];
+	}
+}
+
+/*
+ * Later progress, one small square per sysinit subsystem below the early
+ * marks, ten to a group and a hundred to a row.  The square is drawn before
+ * the first task of its subsystem runs, so the last square on the screen
+ * names the subsystem that never finished.  The index is also printed, so
+ * a capture from a machine with a console maps it back.
+ */
+void
+six_mark_sysinit(u_int n, u_int subsystem)
+{
+	static const uint32_t colors[] = { 0x00ff0000, 0x0000ff00,
+	    0x000000ff, 0x00ffff00, 0x00ff00ff, 0x0000ffff, 0x00ffffff,
+	    0x00ff8000 };
+	struct efi_fb *fb;
+	uint32_t *row;
+	u_int col, x, x0, y, y0;
+
+	printf("six: sysinit mark %u subsystem %#x\n", n, subsystem);
+	fb = six_mark_fb;
+	if (fb == NULL || six_mark_va == 0 || fb->fb_stride == 0)
+		return;
+	col = n % 100;
+	x0 = 8 + col * 14 + (col / 10) * 10;
+	y0 = 40 + (n / 100) * 20;
+	if (x0 + 10 > fb->fb_width || y0 + 14 > fb->fb_height)
+		return;
+	for (y = y0; y < y0 + 14; y++) {
+		row = (uint32_t *)(six_mark_va + (vm_offset_t)y *
+		    fb->fb_stride * 4);
+		for (x = x0; x < x0 + 10; x++)
+			row[x] = colors[n % nitems(colors)];
+	}
+}
+
 u_int64_t
 hammer_time(u_int64_t modulep, u_int64_t physfree)
 {
@@ -1312,12 +1380,22 @@ hammer_time(u_int64_t modulep, u_int64_t physfree)
 	efi_boot = preload_search_info(preload_kmdp, MODINFO_METADATA |
 	    MODINFOMD_EFI_MAP) != NULL;
 
+	six_mark_fb = (struct efi_fb *)preload_search_info(preload_kmdp,
+	    MODINFO_METADATA | MODINFOMD_EFI_FB);
+	if (six_mark_fb != NULL && six_mark_fb->fb_addr != 0 &&
+	    kernphys != KERNLOAD &&
+	    six_mark_fb->fb_addr + six_mark_fb->fb_size <=
+	    (uint64_t)NPDPEPG * NBPDP)
+		six_mark_va = six_mark_fb->fb_addr;
+	six_mark(0);
+
 	if (!efi_boot) {
 		/* Tell the bios to warmboot next time */
 		atomic_store_short((u_short *)0x472, 0x1234);
 	}
 
 	physfree += ucode_load_bsp(physfree - kernphys + KERNSTART);
+	six_mark(1);
 	physfree = roundup2(physfree, PAGE_SIZE);
 
 	identify_cpu1();
@@ -1325,6 +1403,7 @@ hammer_time(u_int64_t modulep, u_int64_t physfree)
 	identify_hypervisor_smbios();
 	identify_cpu_fixup_bsp();
 	identify_cpu2();
+	six_mark(2);
 	initializecpucache();
 
 	/*
@@ -1355,6 +1434,7 @@ hammer_time(u_int64_t modulep, u_int64_t physfree)
 	sched_instance_select();
 
 	link_elf_ireloc();
+	six_mark(3);
 
 	/*
 	 * This may be done better later if it gets more high level
@@ -1364,6 +1444,7 @@ hammer_time(u_int64_t modulep, u_int64_t physfree)
 
 	/* Init basic tunables, hz etc */
 	init_param1();
+	six_mark(4);
 
 	thread0.td_kstack = physfree - kernphys + KERNSTART;
 	thread0.td_kstack_pages = kstack_pages;
@@ -1468,6 +1549,7 @@ hammer_time(u_int64_t modulep, u_int64_t physfree)
 	r_idt.rd_limit = sizeof(idt0) - 1;
 	r_idt.rd_base = (long) idt;
 	lidt(&r_idt);
+	six_mark(5);
 
 	TUNABLE_INT_FETCH("hw.ibrs_disable", &hw_ibrs_disable);
 	TUNABLE_INT_FETCH("machdep.mitigations.ibrs.disable", &hw_ibrs_disable);
@@ -1491,6 +1573,7 @@ hammer_time(u_int64_t modulep, u_int64_t physfree)
 	zenbleed_sanitize_enable();
 
 	finishidentcpu();	/* Final stage of CPU initialization */
+	six_mark(6);
 
 	invlpgb_works = (amd_extended_feature_extensions &
 	    AMDFEID_INVLPGB) != 0;
@@ -1503,6 +1586,7 @@ hammer_time(u_int64_t modulep, u_int64_t physfree)
 	 * initialization can use DELAY().
 	 */
 	clock_init();
+	six_mark(7);
 
 	initializecpu();	/* Initialize CPU registers */
 
@@ -1537,8 +1621,16 @@ hammer_time(u_int64_t modulep, u_int64_t physfree)
 		amd64_kdb_init();
 	}
 
+	six_mark(8);
+	six_mark_va = 0;
 	getmemsize(physfree);
+	if (six_mark_fb != NULL && six_mark_fb->fb_addr != 0)
+		six_mark_va = (vm_offset_t)pmap_mapdev_attr(
+		    six_mark_fb->fb_addr, six_mark_fb->fb_size,
+		    VM_MEMATTR_WRITE_COMBINING);
+	six_mark(9);
 	init_param2(physmem);
+	six_mark(10);
 
 	/* now running on new page tables, configured,and u/iom is accessible */
 
@@ -1547,8 +1639,10 @@ hammer_time(u_int64_t modulep, u_int64_t physfree)
         pci_early_quirks();
 #endif
 
+	six_mark(11);
 	if (late_console)
 		cninit();
+	six_mark(12);
 
 	/*
 	 * Dump the boot metadata. We have to wait for cninit() since console

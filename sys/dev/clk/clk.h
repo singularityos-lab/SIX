@@ -129,6 +129,7 @@ int clk_release(clk_t clk);
 int clk_get_freq(clk_t clk, uint64_t *freq);
 int clk_set_freq(clk_t clk, uint64_t freq, int flags);
 int clk_test_freq(clk_t clk, uint64_t freq, int flags);
+int clk_round_freq(clk_t clk, uint64_t freq, int flags, uint64_t *result);
 int clk_enable(clk_t clk);
 int clk_disable(clk_t clk);
 int clk_stop(clk_t clk);

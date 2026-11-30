@@ -106,6 +106,7 @@ int	set_fpcontext(struct thread *td, struct __mcontext *mcp,
 void	wrmsr_early_safe_start(void);
 void	wrmsr_early_safe_end(void);
 int	wrmsr_early_safe(u_int msr, uint64_t data);
+void	six_mark_sysinit(u_int n, u_int subsystem);
 
 #endif /* !_MACHINE_MD_VAR_H_ */
 

@@ -61,6 +61,7 @@
 #define	likely(x)			__builtin_expect(!!(x), 1)
 #define	unlikely(x)			__builtin_expect(!!(x), 0)
 #define typeof(x)			__typeof(x)
+#define	__is_constexpr(x)		__builtin_constant_p(x)
 
 #define	uninitialized_var(x)		x = x
 

@@ -39,7 +39,10 @@
  * SUCH DAMAGE.
  */
 
+#include "opt_geom.h"
 #include "opt_inet.h"
+#include "opt_inet6.h"
+#include "opt_sched.h"
 
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -57,12 +60,14 @@
 #include <sys/msg.h>
 #include <sys/mutex.h>
 #include <sys/namei.h>
+#include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/ptrace.h>
 #include <sys/queue.h>
 #include <sys/resourcevar.h>
 #include <sys/resource.h>
 #include <sys/sbuf.h>
+#include <sys/sched.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
 #include <sys/smp.h>
@@ -86,6 +91,18 @@
 #include <net/route.h>
 #include <net/route/nhop.h>
 #include <net/route/route_ctl.h>
+#include <net/vnet.h>
+
+#include <sys/hash.h>
+#include <sys/socketvar.h>
+#include <netinet/in.h>
+#include <netinet/in_systm.h>
+#include <netinet/in_pcb.h>
+#include <netinet/ip_var.h>
+#include <netinet/tcp_fsm.h>
+#include <netinet/tcp_var.h>
+#include <netinet/udp.h>
+#include <netinet/udp_var.h>
 
 #include <vm/vm.h>
 #include <vm/vm_extern.h>
@@ -97,7 +114,9 @@
 
 #include <machine/clock.h>
 
+#include <sys/devicestat.h>
 #include <geom/geom.h>
+#include <geom/geom_disk.h>
 #include <geom/geom_int.h>
 
 #if defined(__i386__) || defined(__amd64__)
@@ -112,6 +131,10 @@
 #include <compat/linux/linux_misc.h>
 #include <compat/linux/linux_util.h>
 #include <fs/pseudofs/pseudofs.h>
+
+#ifdef GEOM_VERITY
+#include <six/six_root_anchor.h>
+#endif
 #include <fs/procfs/procfs.h>
 
 /*
@@ -141,6 +164,51 @@
  * map our states to suitable linux states.
  */
 static char linux_state[] = "RRSTZDD";
+
+/*
+ * Filler function for proc/pid/cgroup
+ */
+static int
+linprocfs_doproccgroup(PFS_FILL_ARGS)
+{
+
+	linux_cgroup_proc_path(p, sb);
+	return (0);
+}
+
+/*
+ * Filler function for proc/pressure/cpu: run queue length beyond the
+ * processor count stands in for stall time.
+ */
+static int
+linprocfs_dopressurecpu(PFS_FILL_ARGS)
+{
+	u_int avg[3];
+	int i;
+
+	for (i = 0; i < 3; i++) {
+		avg[i] = averunnable.ldavg[i] * 100 / averunnable.fscale;
+		avg[i] = avg[i] > (u_int)mp_ncpus * 100 ?
+		    (avg[i] - mp_ncpus * 100) * 100 / avg[i] : 0;
+	}
+	sbuf_printf(sb, "some avg10=%u.00 avg60=%u.00 avg300=%u.00 total=0\n"
+	    "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+	    avg[0], avg[1], avg[2]);
+	return (0);
+}
+
+/*
+ * Filler function for proc/pressure/memory and proc/pressure/io: the kernel
+ * keeps no stall accounting for them yet.
+ */
+static int
+linprocfs_dopressurenone(PFS_FILL_ARGS)
+{
+
+	sbuf_cat(sb, "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+	    "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n");
+	return (0);
+}
 
 /*
  * Filler function for proc/meminfo
@@ -182,11 +250,14 @@ linprocfs_domeminfo(PFS_FILL_ARGS)
 	sbuf_printf(sb,
 	    "MemTotal: %9lu kB\n"
 	    "MemFree:  %9lu kB\n"
+	    "MemAvailable: %9lu kB\n"
 	    "Buffers:  %9lu kB\n"
 	    "Cached:   %9lu kB\n"
 	    "SwapTotal:%9llu kB\n"
 	    "SwapFree: %9llu kB\n",
-	    B2K(memtotal), B2K(memfree), B2K(buffers),
+	    B2K(memtotal), B2K(memfree),
+	    B2K(memfree + (unsigned long)vm_inactive_count() * PAGE_SIZE +
+	    (unsigned long)vm_laundry_count() * PAGE_SIZE), B2K(buffers),
 	    B2K(cached), B2K(swaptotal), B2K(swapfree));
 
 	return (0);
@@ -474,6 +545,8 @@ _mtab_helper(const struct pfs_node *pn, const struct statfs *sp,
 
 	if (strcmp(*fstype, "linsysfs") == 0) {
 		*mntfrom = *fstype = "sysfs";
+	} else if (strcmp(*fstype, "lindebugfs") == 0) {
+		*mntfrom = *fstype = "debugfs";
 	} else {
 		/* For Linux msdosfs is called vfat */
 		if (strcmp(*fstype, "msdosfs") == 0)
@@ -569,6 +642,11 @@ linprocfs_doprocmountinfo(PFS_FILL_ARGS)
 	size_t count, lep_len;
 	struct vnode *vp;
 	struct pwd *pwd;
+	struct statfs *other;
+	const char *pfrom, *pto, *ptype;
+	size_t all, best, plen;
+	uint32_t parent;
+	bool chrooted;
 	int error;
 
 	/*
@@ -577,6 +655,7 @@ linprocfs_doprocmountinfo(PFS_FILL_ARGS)
 	flep = NULL;
 	pwd = pwd_hold(td);
 	vp = pwd->pwd_adir;
+	chrooted = pwd->pwd_rdir == vp && vp != rootvnode;
 	error = vn_fullpath_global(vp, &dlep, &flep);
 	pwd_drop(pwd);
 	if (error != 0)
@@ -589,6 +668,7 @@ linprocfs_doprocmountinfo(PFS_FILL_ARGS)
 	if (error != 0)
 		goto out;
 
+	all = count;
 	for (sp = buf; count > 0; sp++, count--) {
 		error = _mtab_helper(pn, sp, &mntfrom, &mntto, &fstype);
 		if (error != 0) {
@@ -596,17 +676,35 @@ linprocfs_doprocmountinfo(PFS_FILL_ARGS)
 			continue;
 		}
 
-		if (strncmp(mntto, dlep, lep_len) == 0 && mntto[lep_len] == '/')
+		if (strcmp(mntto, dlep) == 0)
+			mntto = "/";
+		else if (strncmp(mntto, dlep, lep_len) == 0 &&
+		    mntto[lep_len] == '/')
 			mntto += lep_len;
-#if 0
-		/*
-		 * If the prefix is a chroot, and this mountpoint is not under
-		 * the prefix, we should skip it.  Leave it for now for
-		 * consistency with procmtab above.
-		 */
-		else
+		else if (chrooted)
 			continue;
-#endif
+
+		parent = 0;
+		best = 0;
+		for (other = buf; other < buf + all; other++) {
+			if (other == sp || _mtab_helper(pn, other, &pfrom, &pto,
+			    &ptype) != 0)
+				continue;
+			if (strcmp(pto, dlep) == 0)
+				pto = "/";
+			else if (strncmp(pto, dlep, lep_len) == 0 &&
+			    pto[lep_len] == '/')
+				pto += lep_len;
+			else if (chrooted)
+				continue;
+			plen = strlen(pto);
+			if (plen < strlen(mntto) && plen >= best &&
+			    strncmp(mntto, pto, plen) == 0 &&
+			    (plen == 1 || mntto[plen] == '/')) {
+				best = plen;
+				parent = other - buf + 1;
+			}
+		}
 
 		/*
 		 * (1) mount id
@@ -620,8 +718,8 @@ linprocfs_doprocmountinfo(PFS_FILL_ARGS)
 		 *
 		 * (5) mountto path
 		 */
-		sbuf_printf(sb, "%u 0 0:0 / %s ",
-		    sp->f_fsid.val[0] ^ sp->f_fsid.val[1], mntto);
+		sbuf_printf(sb, "%u %u 0:0 / %s ",
+		    (u_int)(sp - buf + 1), parent, mntto);
 		/* (6) mount options */
 		_sbuf_mntoptions_helper(sb, sp->f_flags);
 		/*
@@ -639,6 +737,7 @@ linprocfs_doprocmountinfo(PFS_FILL_ARGS)
 		sbuf_printf(sb, " - %s %s %s\n", fstype, mntfrom,
 		    (sp->f_flags & MNT_RDONLY) ? "ro" : "rw");
 	}
+	linux_ns_mountinfo(td, sb, (u_int)all + 1, dlep, lep_len, chrooted);
 
 	error = 0;
 out:
@@ -681,6 +780,56 @@ linprocfs_dopartitions(PFS_FILL_ARGS)
 					     0, 0, 0, 0, 0, 0);
 				}
 			}
+	}
+	g_topology_unlock();
+
+	return (0);
+}
+
+/*
+ * Filler function for proc/diskstats
+ */
+static int
+linprocfs_dodiskstats(PFS_FILL_ARGS)
+{
+	struct g_class *cp;
+	struct g_geom *gp;
+	struct g_provider *pp;
+	struct devstat *ds;
+	const char *name;
+	int major, minor, unit;
+
+	g_topology_lock();
+	LIST_FOREACH(cp, &g_classes, class) {
+		if (strcmp(cp->name, "DISK") != 0)
+			continue;
+		LIST_FOREACH(gp, &cp->geom, geom) {
+			LIST_FOREACH(pp, &gp->provider, provider) {
+				ds = g_disk_provider_stat(pp);
+				if (ds == NULL)
+					continue;
+				if (linux_driver_get_major_minor(pp->name,
+				    &major, &minor) != 0) {
+					major = 0;
+					minor = 0;
+				}
+				name = pp->name;
+				if (sscanf(name, "nda%d", &unit) == 1 ||
+				    sscanf(name, "nvd%d", &unit) == 1)
+					sbuf_printf(sb, "%d %d nvme%dn1 ", major,
+					    minor, unit);
+				else
+					sbuf_printf(sb, "%d %d %s ", major,
+					    minor, name);
+				sbuf_printf(sb, "%ju 0 %ju 0 %ju 0 %ju 0 "
+				    "%u 0 0\n",
+				    (uintmax_t)ds->operations[DEVSTAT_READ],
+				    (uintmax_t)(ds->bytes[DEVSTAT_READ] / 512),
+				    (uintmax_t)ds->operations[DEVSTAT_WRITE],
+				    (uintmax_t)(ds->bytes[DEVSTAT_WRITE] / 512),
+				    ds->start_count - ds->end_count);
+			}
+		}
 	}
 	g_topology_unlock();
 
@@ -949,13 +1098,37 @@ linprocfs_doprocstat(PFS_FILL_ARGS)
 	struct timeval boottime;
 	char state;
 	static int ratelimit = 0;
-	int tty_nr;
+	u_int policy;
+	int nice, tty_nr;
 	vm_offset_t startcode, startdata;
 
 	getboottime(&boottime);
 	sx_slock(&proctree_lock);
 	PROC_LOCK(p);
 	fill_kinfo_proc(p, &kp);
+	nice = kp.ki_nice;
+#ifdef SCHED_ULE
+	nice = sched_ule_get_thread_nice(FIRST_THREAD_IN_PROC(p));
+#endif
+	switch (kp.ki_pri.pri_class) {
+	case PRI_FIFO:
+		policy = LINUX_SCHED_FIFO;
+		break;
+	case PRI_REALTIME:
+		policy = LINUX_SCHED_RR;
+		break;
+	case PRI_IDLE:
+		policy = LINUX_SCHED_IDLE;
+		break;
+	default:
+		policy = LINUX_SCHED_OTHER;
+#ifdef SCHED_ULE
+		if (kp.ki_pri.pri_class == PRI_TIMESHARE &&
+		    sched_ule_is_batch(FIRST_THREAD_IN_PROC(p)))
+			policy = LINUX_SCHED_BATCH;
+#endif
+		break;
+	}
 	tty_nr = linprocfs_get_tty_nr(p);
 	sx_sunlock(&proctree_lock);
 	if (p->p_vmspace) {
@@ -995,7 +1168,7 @@ linprocfs_doprocstat(PFS_FILL_ARGS)
 	PS_ADD("cutime",	"%ld",	TV2J(&kp.ki_rusage_ch.ru_utime));
 	PS_ADD("cstime",	"%ld",	TV2J(&kp.ki_rusage_ch.ru_stime));
 	PS_ADD("priority",	"%d",	kp.ki_pri.pri_user);
-	PS_ADD("nice",		"%d",	kp.ki_nice); /* 19 (nicest) to -19 */
+	PS_ADD("nice",		"%d",	nice);
 	PS_ADD("0",		"%d",	0); /* removed field */
 	PS_ADD("itrealvalue",	"%d",	0); /* XXX */
 	PS_ADD("starttime",	"%lu",	TV2J(&kp.ki_start) - TV2J(&boottime));
@@ -1017,7 +1190,7 @@ linprocfs_doprocstat(PFS_FILL_ARGS)
 	PS_ADD("exitsignal",	"%d",	0); /* XXX */
 	PS_ADD("processor",	"%u",	kp.ki_lastcpu);
 	PS_ADD("rt_priority",	"%u",	0); /* XXX */ /* >= 2.5.19 */
-	PS_ADD("policy",	"%u",	kp.ki_pri.pri_class); /* >= 2.5.19 */
+	PS_ADD("policy",	"%u",	policy); /* >= 2.5.19 */
 #undef PS_ADD
 	sbuf_putc(sb, '\n');
 
@@ -1054,6 +1227,19 @@ linprocfs_doprocstatm(PFS_FILL_ARGS)
 	sbuf_printf(sb, "%ju ", (uintmax_t)lsize);
 	sbuf_printf(sb, "%ju\n", (uintmax_t)0); /* XXX */
 
+	return (0);
+}
+
+/*
+ * Filler function for proc/pid/comm
+ */
+static int
+linprocfs_doproccomm(PFS_FILL_ARGS)
+{
+
+	PROC_LOCK(p);
+	sbuf_printf(sb, "%s\n", p->p_comm);
+	PROC_UNLOCK(p);
 	return (0);
 }
 
@@ -1125,16 +1311,18 @@ linprocfs_doprocstatus(PFS_FILL_ARGS)
 	sbuf_printf(sb, "Pid:\t%d\n",		p->p_pid);
 	sbuf_printf(sb, "PPid:\t%d\n",		kp.ki_ppid );
 	sbuf_printf(sb, "TracerPid:\t%d\n",	kp.ki_tracer );
-	sbuf_printf(sb, "Uid:\t%d\t%d\t%d\t%d\n", p->p_ucred->cr_ruid,
-						p->p_ucred->cr_uid,
-						p->p_ucred->cr_svuid,
-						/* FreeBSD doesn't have fsuid */
-						p->p_ucred->cr_uid);
-	sbuf_printf(sb, "Gid:\t%d\t%d\t%d\t%d\n", p->p_ucred->cr_rgid,
-						p->p_ucred->cr_gid,
-						p->p_ucred->cr_svgid,
-						/* FreeBSD doesn't have fsgid */
-						p->p_ucred->cr_gid);
+	sbuf_printf(sb, "Uid:\t%d\t%d\t%d\t%d\n",
+	    linux_ns_uid(p->p_ucred->cr_ruid),
+	    linux_ns_uid(p->p_ucred->cr_uid),
+	    linux_ns_uid(p->p_ucred->cr_svuid),
+	    /* FreeBSD doesn't have fsuid */
+	    linux_ns_uid(p->p_ucred->cr_uid));
+	sbuf_printf(sb, "Gid:\t%d\t%d\t%d\t%d\n",
+	    linux_ns_gid(p->p_ucred->cr_rgid),
+	    linux_ns_gid(p->p_ucred->cr_gid),
+	    linux_ns_gid(p->p_ucred->cr_svgid),
+	    /* FreeBSD doesn't have fsgid */
+	    linux_ns_gid(p->p_ucred->cr_gid));
 	sbuf_cat(sb, "Groups:\t");
 	for (i = 0; i < p->p_ucred->cr_ngroups; i++)
 		sbuf_printf(sb, "%d ",		p->p_ucred->cr_groups[i]);
@@ -1205,6 +1393,47 @@ linprocfs_doprocstatus(PFS_FILL_ARGS)
 }
 
 /*
+ * A Linux process resolves absolute paths inside the emulation root, so a
+ * path it reads from here must not carry that root as a prefix.
+ */
+static const char *
+linprocfs_linux_path(const char *path)
+{
+	size_t len;
+
+	if (SV_CURPROC_ABI() != SV_ABI_LINUX)
+		return (path);
+	len = strlen(linux_emul_path);
+	if (len == 0 || strncmp(path, linux_emul_path, len) != 0)
+		return (path);
+	if (path[len] == '/')
+		return (path + len);
+	if (path[len] == '\0')
+		return ("/");
+	return (path);
+}
+
+/*
+ * Filler function for proc/pid/exe
+ */
+static int
+linprocfs_doprocexe(PFS_FILL_ARGS)
+{
+	char *fullpath, *freepath, *binpath;
+	int error;
+
+	freepath = NULL;
+	binpath = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+	PROC_LOCK(p);
+	error = proc_get_binpath(p, binpath, &fullpath, &freepath);
+	if (error == 0)
+		sbuf_cat(sb, linprocfs_linux_path(fullpath));
+	free(binpath, M_TEMP);
+	free(freepath, M_TEMP);
+	return (error);
+}
+
+/*
  * Filler function for proc/pid/cwd
  */
 static int
@@ -1216,7 +1445,7 @@ linprocfs_doproccwd(PFS_FILL_ARGS)
 
 	pwd = pwd_hold_proc(p);
 	vn_fullpath(pwd->pwd_cdir, &fullpath, &freepath);
-	sbuf_printf(sb, "%s", fullpath);
+	sbuf_printf(sb, "%s", linprocfs_linux_path(fullpath));
 	if (freepath)
 		free(freepath, M_TEMP);
 	pwd_drop(pwd);
@@ -1378,6 +1607,8 @@ linprocfs_doprocmaps(PFS_FILL_ARGS)
 			VM_OBJECT_RUNLOCK(obj);
 			if (vp != NULL) {
 				vn_fullpath(vp, &name, &freename);
+				name = __DECONST(char *,
+				    linprocfs_linux_path(name));
 				vn_lock(vp, LK_SHARED | LK_RETRY);
 				VOP_GETATTR(vp, &vat, td->td_ucred);
 				ino = vat.va_fileid;
@@ -1805,9 +2036,22 @@ linprocfs_dodevices(PFS_FILL_ARGS)
 static int
 linprocfs_docmdline(PFS_FILL_ARGS)
 {
+#ifdef GEOM_VERITY
+	char hash[2 * SIX_ANCHOR_DIGEST_LEN + 1];
+#endif
 
-	sbuf_printf(sb, "BOOT_IMAGE=%s", kernelname);
-	sbuf_printf(sb, " ro root=302\n");
+	sbuf_printf(sb, "BOOT_IMAGE=%s ro root=302", kernelname);
+#ifdef GEOM_VERITY
+	if (six_root_anchor_configured()) {
+		/* Atom Loops takes the running identity from the verified anchor. */
+		(void)six_root_hash_string(six_root_anchor.sra_root_hash,
+		    SIX_ANCHOR_DIGEST_LEN, true, hash, sizeof(hash));
+		sbuf_printf(sb,
+		    " six.root_anchor=1 sing.roothash=%s atom.version=v%ju",
+		    hash, (uintmax_t)six_root_anchor.sra_sequence);
+	}
+#endif
+	sbuf_putc(sb, '\n');
 	return (0);
 }
 
@@ -1846,6 +2090,131 @@ linprocfs_domodules(PFS_FILL_ARGS)
 	return (0);
 }
 
+#ifdef INET
+static int
+linprocfs_tcp_state(struct inpcb *inp)
+{
+	static const int states[] = {
+		[TCPS_CLOSED] = 7, [TCPS_LISTEN] = 10, [TCPS_SYN_SENT] = 2,
+		[TCPS_SYN_RECEIVED] = 3, [TCPS_ESTABLISHED] = 1,
+		[TCPS_CLOSE_WAIT] = 8, [TCPS_FIN_WAIT_1] = 4,
+		[TCPS_CLOSING] = 11, [TCPS_LAST_ACK] = 9,
+		[TCPS_FIN_WAIT_2] = 5, [TCPS_TIME_WAIT] = 6,
+	};
+	struct tcpcb *tp;
+
+	tp = intotcpcb(inp);
+	if (tp == NULL || tp->t_state < 0 || tp->t_state >= nitems(states))
+		return (7);
+	return (states[tp->t_state]);
+}
+
+/*
+ * The sockets of /proc/net/{tcp,udp}{,6}.  The inode is the one the text of a
+ * /proc/<pid>/fd link carries, which is how tools find the owner of a socket.
+ */
+static int
+linprocfs_netsockets(struct thread *td, struct sbuf *sb, struct inpcbinfo *info,
+    bool tcp, bool v6)
+{
+	struct inpcb_iterator inpi = INP_ALL_ITERATOR(info,
+	    INPLOOKUP_RLOCKPCB);
+	struct inpcb *inp;
+	struct socket *so;
+	uint32_t inode, *addr;
+	u_int line;
+	int i;
+
+	if (v6)
+		sbuf_printf(sb, "  sl  local_address                         "
+		    "remote_address                        st tx_queue rx_queue "
+		    "tr tm->when retrnsmt   uid  timeout inode\n");
+	else
+		sbuf_printf(sb, "  sl  local_address rem_address   st tx_queue "
+		    "rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
+	line = 0;
+	while ((inp = inp_next(&inpi)) != NULL) {
+		if (cr_canseeinpcb(td->td_ucred, inp) != 0)
+			continue;
+		if (((inp->inp_vflag & INP_IPV6) != 0) != v6)
+			continue;
+		so = inp->inp_socket;
+		inode = so != NULL ? hash32_buf(&so, sizeof(so), HASHINIT) : 0;
+		sbuf_printf(sb, "%4u: ", line++);
+#ifdef INET6
+		if (v6) {
+			addr = (uint32_t *)&inp->in6p_laddr;
+			for (i = 0; i < 4; i++)
+				sbuf_printf(sb, "%08X", addr[i]);
+			sbuf_printf(sb, ":%04X ", ntohs(inp->inp_lport));
+			addr = (uint32_t *)&inp->in6p_faddr;
+			for (i = 0; i < 4; i++)
+				sbuf_printf(sb, "%08X", addr[i]);
+			sbuf_printf(sb, ":%04X ", ntohs(inp->inp_fport));
+		} else
+#endif
+		{
+			(void)addr;
+			(void)i;
+			sbuf_printf(sb, "%08X:%04X %08X:%04X ",
+			    inp->inp_laddr.s_addr, ntohs(inp->inp_lport),
+			    inp->inp_faddr.s_addr, ntohs(inp->inp_fport));
+		}
+		sbuf_printf(sb, "%02X %08X:%08X 00:00000000 00000000 %5u "
+		    "       0 %u 1 0000000000000000\n",
+		    tcp ? linprocfs_tcp_state(inp) : 7,
+		    so != NULL ? sbused(&so->so_snd) : 0,
+		    so != NULL ? sbused(&so->so_rcv) : 0,
+		    linux_ns_uid(inp->inp_cred->cr_uid), inode);
+	}
+	return (0);
+}
+
+static int
+linprocfs_donettcp(PFS_FILL_ARGS)
+{
+	int error;
+
+	CURVNET_SET(TD_TO_VNET(curthread));
+	error = linprocfs_netsockets(curthread, sb, &V_tcbinfo, true, false);
+	CURVNET_RESTORE();
+	return (error);
+}
+
+static int
+linprocfs_donettcp6(PFS_FILL_ARGS)
+{
+	int error;
+
+	CURVNET_SET(TD_TO_VNET(curthread));
+	error = linprocfs_netsockets(curthread, sb, &V_tcbinfo, true, true);
+	CURVNET_RESTORE();
+	return (error);
+}
+
+static int
+linprocfs_donetudp(PFS_FILL_ARGS)
+{
+	int error;
+
+	CURVNET_SET(TD_TO_VNET(curthread));
+	error = linprocfs_netsockets(curthread, sb, &V_udbinfo, false, false);
+	CURVNET_RESTORE();
+	return (error);
+}
+
+static int
+linprocfs_donetudp6(PFS_FILL_ARGS)
+{
+	int error;
+
+	CURVNET_SET(TD_TO_VNET(curthread));
+	error = linprocfs_netsockets(curthread, sb, &V_udbinfo, false, true);
+	CURVNET_RESTORE();
+	return (error);
+}
+#endif
+
 /*
  * Filler function for proc/pid/fd
  */
@@ -1854,11 +2223,32 @@ linprocfs_dofdescfs(PFS_FILL_ARGS)
 {
 
 	if (p == curproc)
+#ifdef SIX
+		sbuf_printf(sb, "../.sixfd");
+#else
 		sbuf_printf(sb, "/dev/fd");
+#endif
 	else
+#ifdef SIX
+		sbuf_printf(sb, "../.sixpid/%d", p->p_pid);
+#else
 		sbuf_printf(sb, "unknown");
+#endif
 	return (0);
 }
+
+#ifdef SIX
+/*
+ * Filler function for proc/pid/fdinfo
+ */
+static int
+linprocfs_dofdinfo(PFS_FILL_ARGS)
+{
+
+	sbuf_printf(sb, "../.sixfdinfo/%d", p->p_pid);
+	return (0);
+}
+#endif
 
 /*
  * Filler function for proc/pid/limits
@@ -2053,6 +2443,14 @@ linprocfs_doauxv(PFS_FILL_ARGS)
 	return (error);
 }
 
+static int
+linprocfs_oom_attr(PFS_ATTR_ARGS)
+{
+
+	vap->va_mode = 0644;
+	return (0);
+}
+
 /*
  * Filler function for proc/self/oom_score_adj
  */
@@ -2074,8 +2472,79 @@ linprocfs_do_oom_score_adj(PFS_FILL_ARGS)
 		if (oom < LINUX_OOM_SCORE_ADJ_MIN ||
 		    oom > LINUX_OOM_SCORE_ADJ_MAX)
 			return (EINVAL);
+		if (td->td_ucred->cr_uid != p->p_ucred->cr_uid &&
+		    priv_check(td, PRIV_PROC_SETRLIMIT) != 0)
+			return (EACCES);
+		if (oom < pem->oom_score_adj &&
+		    priv_check(td, PRIV_PROC_SETRLIMIT) != 0)
+			return (EACCES);
 		pem->oom_score_adj = oom;
 	}
+	return (0);
+}
+
+static int
+linprocfs_do_idmap(PFS_FILL_ARGS, bool gid)
+{
+
+	if (uio == NULL)
+		return (EOPNOTSUPP);
+	if (uio->uio_rw == UIO_READ) {
+		linux_ns_map_show(td->td_proc, p, sb, gid);
+		return (0);
+	}
+	if (p != td->td_proc &&
+	    p->p_ucred->cr_ruid != td->td_ucred->cr_ruid)
+		return (EPERM);
+	sbuf_trim(sb);
+	sbuf_finish(sb);
+	return (linux_ns_map_write(td, p, sbuf_data(sb), gid));
+}
+
+static int
+linprocfs_do_uid_map(PFS_FILL_ARGS)
+{
+
+	return (linprocfs_do_idmap(PFS_FILL_ARGNAMES, false));
+}
+
+static int
+linprocfs_do_gid_map(PFS_FILL_ARGS)
+{
+
+	return (linprocfs_do_idmap(PFS_FILL_ARGNAMES, true));
+}
+
+static int
+linprocfs_do_setgroups(PFS_FILL_ARGS)
+{
+
+	if (uio != NULL && uio->uio_rw == UIO_READ)
+		sbuf_printf(sb, "allow\n");
+	return (0);
+}
+
+static int
+linprocfs_donslink(PFS_FILL_ARGS)
+{
+
+	sbuf_printf(sb, "%s:[%u]", pn->pn_name, linux_ns_id(p));
+	return (0);
+}
+
+static int
+linprocfs_dooverflowid(PFS_FILL_ARGS)
+{
+
+	sbuf_printf(sb, "65534\n");
+	return (0);
+}
+
+static int
+linprocfs_domax_user_ns(PFS_FILL_ARGS)
+{
+
+	sbuf_printf(sb, "65536\n");
 	return (0);
 }
 
@@ -2380,11 +2849,19 @@ linprocfs_domqueue_queues_max(PFS_FILL_ARGS)
 static int
 linprocfs_init(PFS_INIT_ARGS)
 {
+	struct pfs_node *nsdir;
 	struct pfs_node *dir, *fs, *root, *sys;
 
 	root = pi->pi_root;
 
 	/* /proc/... */
+	pfs_create_dir(root, &dir, "pressure", NULL, NULL, NULL, 0);
+	pfs_create_file(dir, NULL, "cpu", &linprocfs_dopressurecpu, NULL, NULL,
+	    NULL, PFS_RD);
+	pfs_create_file(dir, NULL, "memory", &linprocfs_dopressurenone, NULL,
+	    NULL, NULL, PFS_RD);
+	pfs_create_file(dir, NULL, "io", &linprocfs_dopressurenone, NULL, NULL,
+	    NULL, PFS_RD);
 	pfs_create_file(root, NULL, "cmdline", &linprocfs_docmdline, NULL, NULL,
 	    NULL, PFS_RD);
 	pfs_create_file(root, NULL, "cpuinfo", &linprocfs_docpuinfo, NULL, NULL,
@@ -2403,6 +2880,8 @@ linprocfs_init(PFS_INIT_ARGS)
 	    NULL, PFS_RD);
 	pfs_create_file(root, NULL, "mtab", &linprocfs_domtab, NULL, NULL, NULL,
 	    PFS_RD);
+	pfs_create_file(root, NULL, "diskstats", &linprocfs_dodiskstats, NULL,
+	    NULL, NULL, PFS_RD);
 	pfs_create_file(root, NULL, "partitions", &linprocfs_dopartitions, NULL,
 	    NULL, NULL, PFS_RD);
 	pfs_create_link(root, NULL, "self", &procfs_docurproc, NULL, NULL, NULL,
@@ -2427,6 +2906,14 @@ linprocfs_init(PFS_INIT_ARGS)
 	    PFS_RD);
 	pfs_create_file(dir, NULL, "route", &linprocfs_donetroute, NULL, NULL,
 	    NULL, PFS_RD);
+	pfs_create_file(dir, NULL, "tcp", &linprocfs_donettcp, NULL, NULL,
+	    NULL, PFS_RD);
+	pfs_create_file(dir, NULL, "tcp6", &linprocfs_donettcp6, NULL, NULL,
+	    NULL, PFS_RD);
+	pfs_create_file(dir, NULL, "udp", &linprocfs_donetudp, NULL, NULL,
+	    NULL, PFS_RD);
+	pfs_create_file(dir, NULL, "udp6", &linprocfs_donetudp6, NULL, NULL,
+	    NULL, PFS_RD);
 
 	/* /proc/<pid>/... */
 	pfs_create_dir(root, &dir, "pid", NULL, NULL, NULL, PFS_PROCDEP);
@@ -2436,7 +2923,7 @@ linprocfs_init(PFS_INIT_ARGS)
 	    NULL, 0);
 	pfs_create_file(dir, NULL, "environ", &linprocfs_doprocenviron, NULL,
 	    &procfs_candebug, NULL, PFS_RD);
-	pfs_create_link(dir, NULL, "exe", &procfs_doprocfile, NULL,
+	pfs_create_link(dir, NULL, "exe", &linprocfs_doprocexe, NULL,
 	    &procfs_notsystem, NULL, 0);
 	pfs_create_file(dir, NULL, "maps", &linprocfs_doprocmaps, NULL, NULL,
 	    NULL, PFS_RD | PFS_AUTODRAIN);
@@ -2452,16 +2939,47 @@ linprocfs_init(PFS_INIT_ARGS)
 	    NULL, PFS_RD);
 	pfs_create_file(dir, NULL, "statm", &linprocfs_doprocstatm, NULL, NULL,
 	    NULL, PFS_RD);
+	pfs_create_file(dir, NULL, "comm", &linprocfs_doproccomm,
+	    NULL, NULL, NULL, PFS_RD);
 	pfs_create_file(dir, NULL, "status", &linprocfs_doprocstatus, NULL,
 	    NULL, NULL, PFS_RD);
 	pfs_create_link(dir, NULL, "fd", &linprocfs_dofdescfs, NULL, NULL, NULL,
 	    0);
+#ifdef SIX
+	pfs_create_link(dir, NULL, "fdinfo", &linprocfs_dofdinfo, NULL, NULL,
+	    NULL, 0);
+#endif
 	pfs_create_file(dir, NULL, "auxv", &linprocfs_doauxv, NULL,
 	    &procfs_candebug, NULL, PFS_RD | PFS_RAWRD);
+	pfs_create_file(dir, NULL, "cgroup", &linprocfs_doproccgroup, NULL, NULL,
+	    NULL, PFS_RD);
 	pfs_create_file(dir, NULL, "limits", &linprocfs_doproclimits, NULL,
 	    NULL, NULL, PFS_RD);
 	pfs_create_file(dir, NULL, "oom_score_adj", &linprocfs_do_oom_score_adj,
-	    procfs_attr_rw, &procfs_candebug, NULL, PFS_RDWR);
+	    linprocfs_oom_attr, NULL, NULL, PFS_RDWR);
+	pfs_create_file(dir, NULL, "uid_map", &linprocfs_do_uid_map,
+	    procfs_attr_rw, NULL, NULL, PFS_RDWR);
+	pfs_create_file(dir, NULL, "gid_map", &linprocfs_do_gid_map,
+	    procfs_attr_rw, NULL, NULL, PFS_RDWR);
+	pfs_create_file(dir, NULL, "setgroups", &linprocfs_do_setgroups,
+	    procfs_attr_rw, NULL, NULL, PFS_RDWR);
+
+	/* /proc/<pid>/ns/... */
+	pfs_create_dir(dir, &nsdir, "ns", NULL, NULL, NULL, 0);
+	pfs_create_link(nsdir, NULL, "cgroup", &linprocfs_donslink, NULL, NULL,
+	    NULL, 0);
+	pfs_create_link(nsdir, NULL, "ipc", &linprocfs_donslink, NULL, NULL,
+	    NULL, 0);
+	pfs_create_link(nsdir, NULL, "mnt", &linprocfs_donslink, NULL, NULL,
+	    NULL, 0);
+	pfs_create_link(nsdir, NULL, "net", &linprocfs_donslink, NULL, NULL,
+	    NULL, 0);
+	pfs_create_link(nsdir, NULL, "pid", &linprocfs_donslink, NULL, NULL,
+	    NULL, 0);
+	pfs_create_link(nsdir, NULL, "user", &linprocfs_donslink, NULL, NULL,
+	    NULL, 0);
+	pfs_create_link(nsdir, NULL, "uts", &linprocfs_donslink, NULL, NULL,
+	    NULL, 0);
 
 	/* /proc/<pid>/task/... */
 	pfs_create_dir(dir, &dir, "task", linprocfs_dotaskattr, NULL, NULL, 0);
@@ -2475,12 +2993,27 @@ linprocfs_init(PFS_INIT_ARGS)
 	pfs_create_file(dir, NULL, "scsi", &linprocfs_doscsiscsi, NULL, NULL,
 	    NULL, PFS_RD);
 
+#ifdef SIX
+	pfs_create_dir(root, NULL, ".sixfd", NULL, NULL, NULL, 0);
+	pfs_create_dir(root, NULL, ".sixpid", NULL, NULL, NULL, 0);
+	pfs_create_dir(root, NULL, ".sixfdinfo", NULL, NULL, NULL, 0);
+#endif
+
 	/* /proc/sys/... */
 	pfs_create_dir(root, &sys, "sys", NULL, NULL, NULL, 0);
+
+	/* /proc/sys/user/... */
+	pfs_create_dir(sys, &dir, "user", NULL, NULL, NULL, 0);
+	pfs_create_file(dir, NULL, "max_user_namespaces",
+	    &linprocfs_domax_user_ns, NULL, NULL, NULL, PFS_RD);
 
 	/* /proc/sys/kernel/... */
 	pfs_create_dir(sys, &dir, "kernel", NULL, NULL, NULL, 0);
 	pfs_create_file(dir, NULL, "osrelease", &linprocfs_doosrelease, NULL,
+	    NULL, NULL, PFS_RD);
+	pfs_create_file(dir, NULL, "overflowuid", &linprocfs_dooverflowid, NULL,
+	    NULL, NULL, PFS_RD);
+	pfs_create_file(dir, NULL, "overflowgid", &linprocfs_dooverflowid, NULL,
 	    NULL, NULL, PFS_RD);
 	pfs_create_file(dir, NULL, "ostype", &linprocfs_doostype, NULL, NULL,
 	    NULL, PFS_RD);

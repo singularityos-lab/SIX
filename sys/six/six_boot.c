@@ -51,6 +51,8 @@ static const struct six_boot_mount six_linux_mounts[] = {
 	{ "/tmp", "tmpfs", "268435456", MNT_EMPTYDIR },
 	{ "/compat/linux/dev/fd", "fdescfs", NULL, MNT_RDONLY | MNT_EMPTYDIR },
 	{ "/compat/linux/dev/shm", "tmpfs", "67108864", MNT_EMPTYDIR },
+	{ "/compat/linux/run", "tmpfs", "67108864", MNT_EMPTYDIR },
+	{ "/compat/linux/var", "tmpfs", "268435456", MNT_EMPTYDIR },
 };
 
 struct six_boot_request {

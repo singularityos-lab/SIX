@@ -131,14 +131,22 @@ linux_clone_proc(struct thread *td, struct l_clone_args *args)
 	struct thread *td2;
 	int exit_signal;
 	struct linux_emuldata *em;
+	struct lcg *cg = NULL;
 
+	if ((args->flags & LINUX_CLONE_INTO_CGROUP) != 0) {
+		error = linux_cgroup_fd_hold(td, args->cgroup_fd, &cg);
+		if (error != 0)
+			return (error);
+	}
 	f2 = 0;
 	ff = RFPROC | RFSTOPPED;
 	if (LINUX_SIG_VALID(args->exit_signal)) {
 		exit_signal = linux_to_bsd_signal(args->exit_signal);
-	} else if (args->exit_signal != 0)
+	} else if (args->exit_signal != 0) {
+		if (cg != NULL)
+			linux_cgroup_fd_drop(cg);
 		return (EINVAL);
-	else
+	} else
 		exit_signal = 0;
 
 	if (args->flags & LINUX_CLONE_VM)
@@ -157,8 +165,11 @@ linux_clone_proc(struct thread *td, struct l_clone_args *args)
 	}
 
 	if (args->flags & LINUX_CLONE_PARENT_SETTID)
-		if (args->parent_tid == NULL)
+		if (args->parent_tid == NULL) {
+			if (cg != NULL)
+				linux_cgroup_fd_drop(cg);
 			return (EINVAL);
+		}
 
 	if (args->flags & LINUX_CLONE_VFORK)
 		ff |= RFPPWAIT;
@@ -168,13 +179,19 @@ linux_clone_proc(struct thread *td, struct l_clone_args *args)
 	fr.fr_flags2 = f2;
 	fr.fr_procp = &p2;
 	error = fork1(td, &fr);
-	if (error)
+	if (error) {
+		if (cg != NULL)
+			linux_cgroup_fd_drop(cg);
 		return (error);
+	}
 
 	td2 = FIRST_THREAD_IN_PROC(p2);
 
 	/* create the emuldata */
 	linux_proc_init(td, td2, false);
+	if (cg != NULL)
+		linux_cgroup_enter(p2, cg);
+	(void)linux_ns_unshare_proc(p2, args->flags);
 
 	em = em_find(td2);
 	KASSERT(em != NULL, ("clone_proc: emuldata not found.\n"));
@@ -365,10 +382,40 @@ linux_clone(struct thread *td, struct linux_clone_args *args)
 		.tls = args->tls,
 	};
 
-	if (args->flags & LINUX_CLONE_THREAD)
-		return (linux_clone_thread(td, &ca));
-	else
+	struct linux_pidfd_open_args oa;
+	register_t child;
+	l_int pidfd;
+	int error;
+
+	if ((args->flags & LINUX_CLONE_PIDFD) == 0) {
+		if (args->flags & LINUX_CLONE_THREAD)
+			return (linux_clone_thread(td, &ca));
 		return (linux_clone_proc(td, &ca));
+	}
+
+	/*
+	 * The legacy clone(2) returns the pidfd through parent_tid, so it
+	 * cannot be combined with CLONE_PARENT_SETTID, and a thread or a
+	 * detached child has no process to name.
+	 */
+	if ((args->flags & (LINUX_CLONE_THREAD | LINUX_CLONE_DETACHED |
+	    LINUX_CLONE_PARENT_SETTID)) != 0 || ca.parent_tid == NULL)
+		return (EINVAL);
+	error = linux_pidfd_permitted(td);
+	if (error != 0)
+		return (error);
+	error = linux_clone_proc(td, &ca);
+	if (error != 0)
+		return (error);
+	child = td->td_retval[0];
+	oa = (struct linux_pidfd_open_args){ .pid = child };
+	error = linux_pidfd_open(td, &oa);
+	if (error == 0) {
+		pidfd = td->td_retval[0];
+		error = copyout(&pidfd, ca.parent_tid, sizeof(pidfd));
+		td->td_retval[0] = child;
+	}
+	return (error);
 }
 
 
@@ -412,10 +459,9 @@ linux_clone3_args_valid(struct l_user_clone_args *uca)
 		LINUX_RATELIMIT_MSG("unsupported clone3 option CLONE_NEWTIME");
 		return (ENOSYS);
 	}
-	if ((uca->flags & LINUX_CLONE_INTO_CGROUP) != 0) {
-		LINUX_RATELIMIT_MSG("unsupported clone3 option CLONE_INTO_CGROUP");
-		return (ENOSYS);
-	}
+	if ((uca->flags & LINUX_CLONE_INTO_CGROUP) != 0 &&
+	    (uca->flags & LINUX_CLONE_THREAD) != 0)
+		return (EINVAL);
 	if (uca->set_tid != 0 || uca->set_tid_size != 0) {
 		LINUX_RATELIMIT_MSG("unsupported clone3 set_tid");
 		return (ENOSYS);
@@ -458,11 +504,30 @@ linux_clone3(struct thread *td, struct linux_clone3_args *args)
 	ca->stack = uca->stack + uca->stack_size;
 	ca->stack_size = uca->stack_size;
 	ca->tls = uca->tls;
+	ca->cgroup_fd = uca->cgroup;
 
+	if ((ca->flags & LINUX_CLONE_PIDFD) != 0) {
+		error = linux_pidfd_permitted(td);
+		if (error != 0)
+			goto out_ca;
+	}
 	if ((ca->flags & LINUX_CLONE_THREAD) != 0)
 		error = linux_clone_thread(td, ca);
 	else
 		error = linux_clone_proc(td, ca);
+	if (error == 0 && (ca->flags & LINUX_CLONE_PIDFD) != 0) {
+		struct linux_pidfd_open_args oa = { .pid = td->td_retval[0] };
+		register_t child = td->td_retval[0];
+		l_int pidfd;
+
+		error = linux_pidfd_open(td, &oa);
+		if (error == 0) {
+			pidfd = td->td_retval[0];
+			error = copyout(&pidfd, PTRIN(uca->pidfd), sizeof(pidfd));
+			td->td_retval[0] = child;
+		}
+	}
+out_ca:
 	free(ca, M_LINUX);
 out:
 	free(uca, M_LINUX);

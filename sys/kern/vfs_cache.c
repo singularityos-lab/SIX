@@ -4094,6 +4094,15 @@ vn_fullpath_any(struct vnode *vp, struct vnode *rdir, char *buf, char **retbuf,
 
 	vref(vp);
 	addend = 0;
+	if (vp->v_type != VDIR && (vp->v_vflag & VV_ROOT) != 0 &&
+	    vp->v_mount != NULL && vp->v_mount->mnt_vnodecovered != NULL) {
+		struct vnode *covered;
+
+		covered = vp->v_mount->mnt_vnodecovered;
+		vref(covered);
+		vrele(vp);
+		vp = covered;
+	}
 	if (vp->v_type != VDIR) {
 		*buflen -= 1;
 		buf[*buflen] = '\0';
@@ -4163,6 +4172,14 @@ vn_fullpath_hardlink(struct vnode *vp, struct vnode *dvp,
 		goto out_bad;
 	}
 	if (type != VDIR) {
+		/*
+		 * A file mounted over a file has vp_crossmp as its parent, and
+		 * no name can be built from that.
+		 */
+		if ((vn_irflag_read(dvp) & VIRF_CROSSMP) != 0) {
+			error = ENOENT;
+			goto out_bad;
+		}
 		addend = hrdl_name_length + 2;
 		if (*buflen < addend) {
 			error = ENOMEM;
@@ -4363,9 +4380,26 @@ vn_path_to_global_path_hardlink(struct thread *td, struct vnode *vp,
 	NDFREE_PNBUF(&nd);
 	vp1 = nd.ni_vp;
 	vrele(vp);
-	if (vp1 == vp)
-		strcpy(path, rpath);
-	else {
+	if (vp1 == vp) {
+		struct pwd *pwd;
+		char *rootpath, *rootbuf;
+
+		rootpath = rootbuf = NULL;
+		pwd = pwd_hold(td);
+		if (pwd->pwd_rdir != rootvnode &&
+		    vn_fullpath_global(pwd->pwd_rdir, &rootpath, &rootbuf) == 0) {
+			if (strlen(rootpath) + strlen(rpath) < pathlen) {
+				strcpy(path, rootpath);
+				strcat(path, rpath);
+			} else
+				error = ENAMETOOLONG;
+		} else
+			strcpy(path, rpath);
+		pwd_drop(pwd);
+		free(rootbuf, M_TEMP);
+		if (error != 0)
+			vput(vp1);
+	} else {
 		vput(vp1);
 		error = ENOENT;
 	}

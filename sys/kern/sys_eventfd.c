@@ -104,6 +104,8 @@ struct eventfd {
 	struct selinfo	efd_sel;
 	struct mtx	efd_lock;
 	unsigned int	efd_refcount;
+	void		(*efd_notify)(void *);
+	void		*efd_notify_arg;
 };
 
 int
@@ -163,6 +165,39 @@ eventfd_wakeup(struct eventfd *efd)
 	KNOTE_LOCKED(&efd->efd_sel.si_note, 0);
 	selwakeup(&efd->efd_sel);
 	wakeup(&efd->efd_count);
+	if (efd->efd_notify != NULL)
+		efd->efd_notify(efd->efd_notify_arg);
+}
+
+/*
+ * Register a callback run on every signal with the eventfd lock held, so it
+ * must not sleep.  A NULL function removes it.
+ */
+void
+eventfd_set_notify(struct eventfd *efd, void (*fn)(void *), void *arg)
+{
+	mtx_lock(&efd->efd_lock);
+	efd->efd_notify = fn;
+	efd->efd_notify_arg = arg;
+	if (fn != NULL && efd->efd_count != 0)
+		fn(arg);
+	mtx_unlock(&efd->efd_lock);
+}
+
+eventfd_t
+eventfd_consume(struct eventfd *efd)
+{
+	eventfd_t count;
+
+	mtx_lock(&efd->efd_lock);
+	count = efd->efd_count;
+	efd->efd_count = 0;
+	if (count != 0) {
+		selwakeup(&efd->efd_sel);
+		wakeup(&efd->efd_count);
+	}
+	mtx_unlock(&efd->efd_lock);
+	return (count);
 }
 
 void

@@ -4,8 +4,12 @@
 
 #include <six/six.h>
 
-#ifdef SIX_DEVELOPER_STEAM
+#if defined(SIX_DEVELOPER_SINTY)
+#include "developer-sinty.h"
+#define DEVELOPER_SCRIPT sinty_strings
+#elif defined(SIX_DEVELOPER_STEAM)
 #include "developer-steam.h"
+#define DEVELOPER_SCRIPT steam_strings
 #endif
 
 #ifdef SIX_DEVELOPER_LINUX
@@ -17,7 +21,7 @@
 #endif
 #else
 #define DEVELOPER_PERSONALITY SIX_PERSONALITY_BSD
-#ifdef SIX_DEVELOPER_STEAM
+#ifdef DEVELOPER_SCRIPT
 #define DEVELOPER_ARGC 3
 #else
 #define DEVELOPER_ARGC 1
@@ -29,7 +33,7 @@ static struct six_task_info root;
 __attribute__((noreturn)) void
 _start(void)
 {
-#ifndef SIX_DEVELOPER_STEAM
+#ifndef DEVELOPER_SCRIPT
 #ifdef SIX_DEVELOPER_DYNAMIC
 	static const char strings[] = "true\0LC_ALL=C\0";
 #elif defined(SIX_DEVELOPER_LINUX)
@@ -40,15 +44,26 @@ _start(void)
 #endif
 	struct six_developer_ticket_desc desc = {
 		.sdd_size = SIX_DEVELOPER_TICKET_DESC_SIZE,
+#ifdef SIX_DEVELOPER_SYSTEM_IDENTITY
+		.sdd_flags = SIX_DEVELOPER_UNCONFINED | SIX_DEVELOPER_SYSTEM,
+		.sdd_personality = DEVELOPER_PERSONALITY,
+		.sdd_uid = 0,
+		.sdd_gid = 0,
+#else
 		.sdd_flags = SIX_DEVELOPER_UNCONFINED,
 		.sdd_personality = DEVELOPER_PERSONALITY,
 		.sdd_uid = 1002,
-#ifdef SIX_DEVELOPER_STEAM
+#if defined(SIX_DEVELOPER_STEAM) || defined(SIX_DEVELOPER_SINTY)
 		.sdd_gid = 68,
 #else
 		.sdd_gid = 1002,
 #endif
+#endif
+#ifdef DEVELOPER_LIMITS
+		.sdd_limits = DEVELOPER_LIMITS,
+#else
 		.sdd_limits = { 64, 1024ULL * 1024 * 1024, 4096, 256, 64 },
+#endif
 	};
 	struct six_developer_spawn_desc spawn = {
 		.sds_size = SIX_DEVELOPER_SPAWN_DESC_SIZE,
@@ -57,9 +72,9 @@ _start(void)
 #ifdef SIX_DEVELOPER_DYNAMIC
 		.sds_envc = 1,
 #endif
-#ifdef SIX_DEVELOPER_STEAM
-		.sds_strings = (uint64_t)(uintptr_t)steam_strings,
-		.sds_strings_size = sizeof(steam_strings) - 1,
+#ifdef DEVELOPER_SCRIPT
+		.sds_strings = (uint64_t)(uintptr_t)DEVELOPER_SCRIPT,
+		.sds_strings_size = sizeof(DEVELOPER_SCRIPT) - 1,
 #else
 		.sds_strings = (uint64_t)(uintptr_t)strings,
 		.sds_strings_size = sizeof(strings) - 1,
@@ -84,6 +99,7 @@ _start(void)
 	};
 	uint64_t role;
 #endif
+	uint64_t drain;
 
 	if (six_task_query(&root) != 0 || root.sti_generation != 1)
 		six_task_exit(161);
@@ -128,6 +144,9 @@ _start(void)
 	    SIX_STATUS_INVALID_ARGUMENT)
 		six_task_exit(165);
 	desc.sdd_uid = 1002;
+#ifdef SIX_DEVELOPER_SYSTEM_IDENTITY
+	desc.sdd_gid = 1002;
+#endif
 	desc.sdd_personality = SIX_PERSONALITY_NATIVE;
 	if (six_developer_ticket_create(&image, &desc, &info) !=
 	    SIX_STATUS_INVALID_ARGUMENT)
@@ -138,6 +157,11 @@ _start(void)
 	    SIX_STATUS_STALE_HANDLE)
 		six_task_exit(167);
 	desc.sdd_expected_generation--;
+#ifdef SIX_DEVELOPER_SYSTEM_IDENTITY
+	desc.sdd_flags = SIX_DEVELOPER_UNCONFINED | SIX_DEVELOPER_SYSTEM;
+	desc.sdd_uid = 0;
+	desc.sdd_gid = 0;
+#endif
 	if (six_developer_ticket_create(&image, &desc, &info) != 0 ||
 	    six_handle_query(&info.sdti_ticket, &query) != 0 ||
 	    query.shi_type != SIX_OBJECT_DEVELOPER_TICKET ||
@@ -161,11 +185,20 @@ _start(void)
 	control.sco_domain = info.sdti_domain;
 	if (six_handle_close(&child) != 0 ||
 	    six_handle_close(&info.sdti_ticket) != 0 ||
-	    six_handle_close(&image) != 0 ||
-	    six_domain_control(&control, &domain) != 0 ||
-	    domain.sdi_used[SIX_DOMAIN_RESOURCE_TASK] != 0 ||
-	    domain.sdi_used[SIX_DOMAIN_RESOURCE_MEMORY] != 0)
+	    six_handle_close(&image) != 0)
 		six_task_exit(173);
+	/* Orphaned descendants are reaped asynchronously by the kernel. */
+	for (drain = 0; drain < 20000000; drain++) {
+		if (six_domain_control(&control, &domain) != 0)
+			six_task_exit(173);
+		if (domain.sdi_used[SIX_DOMAIN_RESOURCE_TASK] == 0 &&
+		    domain.sdi_used[SIX_DOMAIN_RESOURCE_MEMORY] == 0)
+			break;
+	}
+	if (domain.sdi_used[SIX_DOMAIN_RESOURCE_TASK] != 0)
+		six_task_exit(181);
+	if (domain.sdi_used[SIX_DOMAIN_RESOURCE_MEMORY] != 0)
+		six_task_exit(182);
 	(void)six_system_poweroff(&root.sti_power);
 	six_task_exit(174);
 }

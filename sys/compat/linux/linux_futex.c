@@ -782,6 +782,126 @@ linux_futex_wait(struct thread *td, struct linux_futex_args *args)
 	return (error);
 }
 
+struct l_futex_waitv {
+	uint64_t	val;
+	uint64_t	uaddr;
+	uint32_t	flags;
+	uint32_t	reserved;
+};
+
+#define	LINUX_FUTEX_WAITV_MAX	128
+#define	LINUX_FUTEX2_SIZE_U32	0x02
+
+static int
+linux_futex_waitv_common(struct thread *td, void *uwaiters, u_int nr,
+    u_int flags, struct timespec *kts, int clockid)
+{
+	struct umtx_abs_timeout timo;
+	struct umtx_waitv uw;
+	struct l_futex_waitv *kw;
+	struct umtx_q **uqs, *uq;
+	uint32_t uval, *uaddr;
+	u_int done, i;
+	int error;
+
+	if (flags != 0 || nr == 0 || nr > LINUX_FUTEX_WAITV_MAX)
+		return (EINVAL);
+	kw = malloc(nr * sizeof(*kw), M_TEMP, M_WAITOK);
+	error = copyin(uwaiters, kw, nr * sizeof(*kw));
+	if (error != 0) {
+		free(kw, M_TEMP);
+		return (error);
+	}
+	for (i = 0; i < nr; i++) {
+		if (kw[i].reserved != 0 || (kw[i].uaddr & 3) != 0 ||
+		    (kw[i].flags & ~(LINUX_FUTEX2_SIZE_U32 |
+		    LINUX_FUTEX_PRIVATE_FLAG)) != 0 ||
+		    (kw[i].flags & LINUX_FUTEX2_SIZE_U32) == 0) {
+			free(kw, M_TEMP);
+			return (EINVAL);
+		}
+	}
+	if (kts != NULL)
+		umtx_abs_timeout_init(&timo, clockid, 1, kts);
+	uqs = malloc(nr * sizeof(*uqs), M_TEMP, M_WAITOK);
+	umtxq_waitv_init(&uw);
+	error = 0;
+	for (done = 0; done < nr; done++) {
+		uq = uqs[done] = umtxq_alloc();
+		uaddr = (uint32_t *)(uintptr_t)kw[done].uaddr;
+		error = futex_key_get(uaddr, TYPE_FUTEX,
+		    (kw[done].flags & LINUX_FUTEX_PRIVATE_FLAG) != 0 ?
+		    THREAD_SHARE : AUTO_SHARE, &uq->uq_key);
+		if (error != 0) {
+			umtxq_free(uq);
+			break;
+		}
+		uq->uq_bitset = FUTEX_BITSET_MATCH_ANY;
+		uq->uq_waitv = &uw;
+		uq->uq_waitv_index = done;
+		umtxq_lock(&uq->uq_key);
+		umtxq_busy(&uq->uq_key);
+		umtxq_insert(uq);
+		umtxq_unlock(&uq->uq_key);
+		if (fueword32(uaddr, &uval) != 0)
+			error = EFAULT;
+		else if (uval != (uint32_t)kw[done].val)
+			error = EWOULDBLOCK;
+		umtxq_lock(&uq->uq_key);
+		umtxq_unbusy(&uq->uq_key);
+		umtxq_unlock(&uq->uq_key);
+		if (error != 0) {
+			done++;
+			break;
+		}
+	}
+	if (error == 0)
+		error = umtxq_waitv_sleep(&uw, "futexv",
+		    kts != NULL ? &timo : NULL);
+	for (i = 0; i < done; i++) {
+		uq = uqs[i];
+		umtxq_lock(&uq->uq_key);
+		if ((uq->uq_flags & UQF_UMTXQ) != 0)
+			umtxq_remove(uq);
+		umtxq_unlock(&uq->uq_key);
+		umtx_key_release(&uq->uq_key);
+		umtxq_free(uq);
+	}
+	if (uw.uw_woken != -1) {
+		td->td_retval[0] = uw.uw_woken;
+		error = 0;
+	} else if (error == ERESTART)
+		error = EINTR;
+	umtxq_waitv_destroy(&uw);
+	free(uqs, M_TEMP);
+	free(kw, M_TEMP);
+	return (error);
+}
+
+int
+linux_futex_waitv(struct thread *td, struct linux_futex_waitv_args *args)
+{
+	struct timespec kts;
+	int clockid, error;
+
+	clockid = CLOCK_MONOTONIC;
+	if (args->timeout != NULL) {
+		if (args->clockid == LINUX_CLOCK_REALTIME)
+			clockid = CLOCK_REALTIME;
+		else if (args->clockid != LINUX_CLOCK_MONOTONIC)
+			return (EINVAL);
+#if defined(__i386__) || (defined(__amd64__) && defined(COMPAT_LINUX32))
+		error = linux_get_timespec64(&kts, args->timeout);
+#else
+		error = linux_get_timespec(&kts, args->timeout);
+#endif
+		if (error != 0)
+			return (error);
+	}
+	return (linux_futex_waitv_common(td, args->waiters, args->nr_futexes,
+	    args->flags, args->timeout != NULL ? &kts : NULL, clockid));
+}
+
 static void
 linux_umtx_abs_timeout_init(struct umtx_abs_timeout *timo,
     struct linux_futex_args *args)

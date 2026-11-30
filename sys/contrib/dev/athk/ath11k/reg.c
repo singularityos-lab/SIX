@@ -32,16 +32,18 @@ static const struct ieee80211_regdomain ath11k_world_regd = {
 static bool ath11k_regdom_changes(struct ath11k *ar, char *alpha2)
 {
 	const struct ieee80211_regdomain *regd;
+	bool changed;
 
-	regd = rcu_dereference_rtnl(ar->hw->wiphy->regd);
 	/* This can happen during wiphy registration where the previous
 	 * user request is received before we update the regd received
 	 * from firmware.
 	 */
-	if (!regd)
-		return true;
+	rcu_read_lock();
+	regd = rcu_dereference(ar->hw->wiphy->regd);
+	changed = !regd || memcmp(regd->alpha2, alpha2, 2) != 0;
+	rcu_read_unlock();
 
-	return memcmp(regd->alpha2, alpha2, 2) != 0;
+	return changed;
 }
 
 static void
@@ -165,10 +167,16 @@ int ath11k_reg_update_chan_list(struct ath11k *ar, bool wait)
 			if (channel->flags & IEEE80211_CHAN_DISABLED)
 				continue;
 
-			/* TODO: Set to true/false based on some condition? */
+#ifdef __FreeBSD__
+			ch->allow_ht = !(channel->flags & IEEE80211_CHAN_NO_OFDM);
+			ch->allow_vht = ch->allow_ht;
+			ch->allow_he = ch->allow_ht &&
+				!(channel->flags & IEEE80211_CHAN_NO_HE);
+#else
 			ch->allow_ht = true;
 			ch->allow_vht = true;
 			ch->allow_he = true;
+#endif
 
 			ch->dfs_set =
 				!!(channel->flags & IEEE80211_CHAN_RADAR);
@@ -183,10 +191,15 @@ int ath11k_reg_update_chan_list(struct ath11k *ar, bool wait)
 			ch->antennamax = channel->max_antenna_gain * 2;
 
 			/* TODO: Use appropriate phymodes */
-			if (channel->band == NL80211_BAND_2GHZ)
+			if (channel->band == NL80211_BAND_2GHZ) {
 				ch->phy_mode = MODE_11G;
-			else
+#ifdef __FreeBSD__
+				if (channel->flags & IEEE80211_CHAN_NO_OFDM)
+					ch->phy_mode = MODE_11B;
+#endif
+			} else {
 				ch->phy_mode = MODE_11A;
+			}
 
 			if (channel->band == NL80211_BAND_6GHZ &&
 			    cfg80211_channel_is_psc(channel))
@@ -237,6 +250,117 @@ static void ath11k_copy_regd(const struct ieee80211_regdomain *regd_orig,
 		memcpy(&regd_copy->reg_rules[i], &regd_orig->reg_rules[i],
 		       sizeof(struct ieee80211_reg_rule));
 }
+
+#ifdef __FreeBSD__
+static void
+ath11k_reg_apply_channel(struct ieee80211_channel *chan,
+			 const struct ieee80211_regdomain *regd)
+{
+	const struct ieee80211_reg_rule *rule;
+	unsigned int cac = 0;
+	int gain = 63, power = 63, psd = S8_MAX;
+	s64 center;
+	u32 flags = 0;
+	bool matched = false;
+	int i;
+
+	center = MHZ_TO_KHZ((s64)chan->center_freq);
+	for (i = 0; i < regd->n_reg_rules; i++) {
+		rule = &regd->reg_rules[i];
+		if (rule->freq_range.start_freq_khz > center - 10000 ||
+		    rule->freq_range.end_freq_khz < center + 10000)
+			continue;
+
+		matched = true;
+		flags |= rule->flags;
+		if (rule->freq_range.max_bandwidth_khz < 20000)
+			flags |= LKPI_RRF_NO_20MHZ;
+		if (rule->freq_range.max_bandwidth_khz < 40000 ||
+		    rule->freq_range.start_freq_khz > center - 30000)
+			flags |= NL80211_RRF_NO_HT40MINUS;
+		if (rule->freq_range.max_bandwidth_khz < 40000 ||
+		    rule->freq_range.end_freq_khz < center + 30000)
+			flags |= NL80211_RRF_NO_HT40PLUS;
+		if (rule->freq_range.max_bandwidth_khz < 80000)
+			flags |= NL80211_RRF_NO_80MHZ;
+		if (rule->freq_range.max_bandwidth_khz < 160000)
+			flags |= NL80211_RRF_NO_160MHZ;
+		power = min(power, rule->power_rule.max_eirp / 100 -
+			    (rule->power_rule.max_eirp % 100 < 0));
+		gain = min(gain, rule->power_rule.max_antenna_gain / 100 -
+			   (rule->power_rule.max_antenna_gain % 100 < 0));
+		if (rule->flags & NL80211_RRF_DFS)
+			cac = max(cac, rule->dfs_cac_ms > 0 ?
+				  (unsigned int)rule->dfs_cac_ms : 60000U);
+		if (rule->flags & NL80211_RRF_PSD)
+			psd = min_t(int, psd, rule->psd);
+	}
+
+	chan->flags = chan->orig_flags;
+	chan->psd = 0;
+	chan->dfs_cac_ms = cac;
+	if (!matched || (flags & LKPI_RRF_NO_20MHZ) || power < -64 ||
+	    gain < 0) {
+		chan->flags |= IEEE80211_CHAN_DISABLED;
+		return;
+	}
+	if (flags & NL80211_RRF_NO_IR)
+		chan->flags |= IEEE80211_CHAN_NO_IR;
+	if (flags & NL80211_RRF_NO_OUTDOOR)
+		chan->flags |= IEEE80211_CHAN_INDOOR_ONLY | IEEE80211_CHAN_NO_IR;
+	if (flags & NL80211_RRF_DFS)
+		chan->flags |= IEEE80211_CHAN_RADAR;
+	if (flags & NL80211_RRF_NO_OFDM)
+		chan->flags |= IEEE80211_CHAN_NO_OFDM;
+	if (flags & NL80211_RRF_NO_HT40MINUS)
+		chan->flags |= IEEE80211_CHAN_NO_HT40MINUS;
+	if (flags & NL80211_RRF_NO_HT40PLUS)
+		chan->flags |= IEEE80211_CHAN_NO_HT40PLUS;
+	if (flags & NL80211_RRF_NO_80MHZ)
+		chan->flags |= IEEE80211_CHAN_NO_80MHZ;
+	if (flags & NL80211_RRF_NO_160MHZ)
+		chan->flags |= IEEE80211_CHAN_NO_160MHZ;
+	if (flags & NL80211_RRF_NO_HE)
+		chan->flags |= IEEE80211_CHAN_NO_HE;
+	if (flags & NL80211_RRF_PSD) {
+		chan->flags |= IEEE80211_CHAN_PSD;
+		chan->psd = psd;
+		/* 10 log10(20 MHz) rounded down. */
+		power = min(power, psd + 13);
+	}
+	if (power < -64) {
+		chan->flags |= IEEE80211_CHAN_DISABLED;
+		return;
+	}
+	chan->max_reg_power = power;
+	chan->max_power = chan->orig_mpwr ? min(power, chan->orig_mpwr) : power;
+	chan->max_antenna_gain = gain;
+}
+
+static void
+ath11k_reg_apply_channels(struct wiphy *wiphy,
+			  const struct ieee80211_regdomain *regd)
+{
+	struct ieee80211_supported_band *band;
+	struct regulatory_request request = {
+		.initiator = NL80211_REGDOM_SET_BY_DRIVER,
+		.dfs_region = regd->dfs_region,
+	};
+	int b, i;
+
+	lockdep_assert_wiphy(wiphy);
+	for (b = 0; b < NUM_NL80211_BANDS; b++) {
+		band = wiphy->bands[b];
+		if (!band)
+			continue;
+		for (i = 0; i < band->n_channels; i++)
+			ath11k_reg_apply_channel(&band->channels[i], regd);
+	}
+
+	memcpy(request.alpha2, regd->alpha2, sizeof(request.alpha2));
+	ath11k_reg_notifier(wiphy, &request);
+}
+#endif
 
 int ath11k_regd_update(struct ath11k *ar)
 {
@@ -296,7 +420,15 @@ int ath11k_regd_update(struct ath11k *ar)
 		goto err;
 	}
 
+#ifdef __FreeBSD__
+	wiphy_lock(ar->hw->wiphy);
+#endif
 	ret = regulatory_set_wiphy_regd(ar->hw->wiphy, regd_copy);
+#ifdef __FreeBSD__
+	if (!ret)
+		ath11k_reg_apply_channels(ar->hw->wiphy, regd_copy);
+	wiphy_unlock(ar->hw->wiphy);
+#endif
 
 	kfree(regd_copy);
 
@@ -352,6 +484,10 @@ static u32 ath11k_map_fw_reg_flags(u16 reg_flags)
 	if (reg_flags & REGULATORY_CHAN_NO_160MHZ)
 		flags |= NL80211_RRF_NO_160MHZ;
 
+#ifdef __FreeBSD__
+	if (reg_flags & (REGULATORY_CHAN_DISABLED | REGULATORY_CHAN_NO_20MHZ))
+		flags |= LKPI_RRF_NO_20MHZ;
+#endif
 	return flags;
 }
 
@@ -429,6 +565,12 @@ static void ath11k_reg_intersect_rules(struct ieee80211_reg_rule *rule1,
 
 	if ((rule1->flags & NL80211_RRF_PSD) && (rule2->flags & NL80211_RRF_PSD))
 		new_rule->psd = min_t(s8, rule1->psd, rule2->psd);
+#ifdef __FreeBSD__
+	else if (rule1->flags & NL80211_RRF_PSD)
+		new_rule->psd = rule1->psd;
+	else if (rule2->flags & NL80211_RRF_PSD)
+		new_rule->psd = rule2->psd;
+#endif
 	else
 		new_rule->flags &= ~NL80211_RRF_PSD;
 
@@ -1031,8 +1173,23 @@ void ath11k_regd_update_work(struct work_struct *work)
 
 void ath11k_reg_init(struct ath11k *ar)
 {
-	ar->hw->wiphy->regulatory_flags = REGULATORY_WIPHY_SELF_MANAGED;
+#ifdef __FreeBSD__
+	struct ieee80211_supported_band *band;
+	int b, i;
+
+	for (b = 0; b < NUM_NL80211_BANDS; b++) {
+		band = ar->hw->wiphy->bands[b];
+		if (!band)
+			continue;
+		for (i = 0; i < band->n_channels; i++) {
+			band->channels[i].orig_flags = band->channels[i].flags;
+			band->channels[i].orig_mpwr = band->channels[i].max_power;
+		}
+	}
+#else
 	ar->hw->wiphy->flags |= WIPHY_FLAG_NOTIFY_REGDOM_BY_DRIVER;
+#endif
+	ar->hw->wiphy->regulatory_flags = REGULATORY_WIPHY_SELF_MANAGED;
 	ar->hw->wiphy->reg_notifier = ath11k_reg_notifier;
 }
 

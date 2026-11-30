@@ -158,8 +158,11 @@ copy_thread(struct thread *td1, struct thread *td2)
 	if ((td2->td_pflags & TDP_KTHREAD) != 0) {
 		pcb2->pcb_fsbase = pcb2->pcb_tlsbase = 0;
 		pcb2->pcb_gsbase = 0;
+		if ((pcb2->pcb_flags & PCB_FPUNOSAVE) != 0)
+			printf("kthread %s inherits PCB_FPUNOSAVE from %s\n",
+			    td2->td_name, td1->td_name);
 		clear_pcb_flags(pcb2, PCB_FPUINITDONE | PCB_USERFPUINITDONE |
-		    PCB_KERNFPU | PCB_KERNFPU_THR);
+		    PCB_KERNFPU | PCB_KERNFPU_THR | PCB_FPUNOSAVE);
 	} else {
 		MPASS((pcb2->pcb_flags & (PCB_KERNFPU | PCB_KERNFPU_THR)) == 0);
 		bcopy(get_pcb_user_save_td(td1), get_pcb_user_save_pcb(pcb2),

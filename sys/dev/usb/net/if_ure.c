@@ -100,21 +100,33 @@ static const STRUCT_USB_HOST_ID ure_devs[] = {
   USB_VPI(USB_VENDOR_##v, USB_PRODUCT_##v##_##p, i), \
   USB_IFACE_CLASS(UICLASS_VENDOR), \
   USB_IFACE_SUBCLASS(UISUBCLASS_VENDOR) }
+	URE_DEV(CISCOLINKSYS, USB3GIGV1, 0),
+	URE_DEV(DLINK, DUBE1312, 0),
 	URE_DEV(ELECOM, EDCQUA3C, 0),
 	URE_DEV(LENOVO, RTL8153, URE_FLAG_8153),
+	URE_DEV(LENOVO, RTL8153_04, URE_FLAG_8153),
+	URE_DEV(LENOVO, TBT3LAN, 0),
 	URE_DEV(LENOVO, TBT3LANGEN2, 0),
 	URE_DEV(LENOVO, ONELINK, 0),
-	URE_DEV(LENOVO, RTL8153_04, URE_FLAG_8153),
+	URE_DEV(LENOVO, ONELINKPRO, 0),
 	URE_DEV(LENOVO, ONELINKPLUS, URE_FLAG_8153),
 	URE_DEV(LENOVO, USBCLAN, 0),
 	URE_DEV(LENOVO, USBCLANGEN2, 0),
 	URE_DEV(LENOVO, USBCLANHYBRID, 0),
+	URE_DEV(MICROSOFT, SURFETH1, 0),
+	URE_DEV(MICROSOFT, SURFETH2, 0),
+	URE_DEV(MICROSOFT, SURFETH, 0),
 	URE_DEV(MICROSOFT, WINDEVETH, 0),
 	URE_DEV(NVIDIA, RTL8153, URE_FLAG_8153),
+	URE_DEV(REALTEK, RTL8050, URE_FLAG_8152),
+	URE_DEV(REALTEK, RTL8053, URE_FLAG_8153),
 	URE_DEV(REALTEK, RTL8152, URE_FLAG_8152),
 	URE_DEV(REALTEK, RTL8153, URE_FLAG_8153),
-	URE_DEV(TPLINK, RTL8153, URE_FLAG_8153),
 	URE_DEV(REALTEK, RTL8156, URE_FLAG_8156),
+	URE_DEV(SAMSUNG, RTL8153, 0),
+	URE_DEV(TPLINK, RTL8153, URE_FLAG_8153),
+	URE_DEV(TPLINK, RTL8153_2, 0),
+	URE_DEV(TRENDNET, RTL8156, URE_FLAG_8156),
 #undef URE_DEV
 };
 
@@ -932,6 +944,10 @@ ure_read_chipver(struct ure_softc *sc)
 		sc->sc_flags = URE_FLAG_8156B;
 		sc->sc_chip |= URE_CHIP_VER_7410;
 		break;
+	case 0x7420:
+		sc->sc_flags = URE_FLAG_8156B;
+		sc->sc_chip |= URE_CHIP_VER_7420;
+		break;
 	default:
 		device_printf(sc->sc_ue.ue_dev,
 		    "unknown version 0x%04x\n", ver);
@@ -1104,7 +1120,7 @@ ure_init(struct usb_ether *ue)
 	} else if (sc->sc_flags & (URE_FLAG_8156 | URE_FLAG_8156B)) {
 		ure_write_2(sc, URE_USB_RX_EARLY_AGG, URE_MCU_TYPE_USB, 80);
 		ure_write_2(sc, URE_USB_RX_EXTRA_AGG_TMR, URE_MCU_TYPE_USB, 1875);
-		reg = URE_8156_RX_BUFSZ - (URE_FRAMELEN(if_getmtu(ifp)) +
+		reg = sc->sc_rxbufsz - (URE_FRAMELEN(if_getmtu(ifp)) +
 		    sizeof(struct ure_rxpkt) + URE_RXPKT_ALIGN);
 		ure_write_2(sc, URE_USB_RX_EARLY_SIZE, URE_MCU_TYPE_USB, reg / 8);
 		ure_write_1(sc, URE_USB_UPT_RXDMA_OWN, URE_MCU_TYPE_USB,
@@ -1286,24 +1302,32 @@ ure_ifmedia_upd(if_t ifp)
 	int anar;
 	int locked;
 	int error;
+	bool multigig;
 
 	if (sc->sc_flags & (URE_FLAG_8156 | URE_FLAG_8156B)) {
 		ifm = &sc->sc_ifmedia;
 		if (IFM_TYPE(ifm->ifm_media) != IFM_ETHER)
 			return (EINVAL);
+		multigig = (sc->sc_chip & URE_CHIP_VER_7420) == 0;
+		if (!multigig && IFM_SUBTYPE(ifm->ifm_media) == IFM_2500_T)
+			return (EINVAL);
 
 		locked = mtx_owned(&sc->sc_mtx);
 		if (!locked)
 			URE_LOCK(sc);
-		reg = ure_ocp_reg_read(sc, 0xa5d4);
-		reg &= ~URE_ADV_2500TFDX;
+		reg = 0;
+		if (multigig) {
+			reg = ure_ocp_reg_read(sc, URE_OCP_10GBT_CTRL);
+			reg &= ~URE_ADV_2500TFDX;
+		}
 
 		anar = gig = 0;
 		switch (IFM_SUBTYPE(ifm->ifm_media)) {
 		case IFM_AUTO:
 			anar |= ANAR_TX_FD | ANAR_TX | ANAR_10_FD | ANAR_10;
 			gig |= GTCR_ADV_1000TFDX | GTCR_ADV_1000THDX;
-			reg |= URE_ADV_2500TFDX;
+			if (multigig)
+				reg |= URE_ADV_2500TFDX;
 			break;
 		case IFM_2500_T:
 			anar |= ANAR_TX_FD | ANAR_TX | ANAR_10_FD | ANAR_10;
@@ -1334,7 +1358,8 @@ ure_ifmedia_upd(if_t ifp)
 		ure_ocp_reg_write(sc, URE_OCP_BASE_MII + MII_ANAR * 2,
 		    anar | ANAR_PAUSE_ASYM | ANAR_FC);
 		ure_ocp_reg_write(sc, URE_OCP_BASE_MII + MII_100T2CR * 2, gig);
-		ure_ocp_reg_write(sc, 0xa5d4, reg);
+		if (multigig)
+			ure_ocp_reg_write(sc, URE_OCP_10GBT_CTRL, reg);
 		ure_ocp_reg_write(sc, URE_OCP_BASE_MII + MII_BMCR,
 		    BMCR_AUTOEN | BMCR_STARTNEG);
 		if (!locked)
@@ -1365,10 +1390,13 @@ ure_ifmedia_sts(if_t ifp, struct ifmediareq *ifmr)
 	if (sc->sc_flags & (URE_FLAG_8156 | URE_FLAG_8156B)) {
 		URE_LOCK(sc);
 		ifmr->ifm_status = IFM_AVALID;
+		ifmr->ifm_active = IFM_ETHER;
 		if (ure_get_link_status(sc)) {
 			ifmr->ifm_status |= IFM_ACTIVE;
 			status = ure_read_2(sc, URE_PLA_PHYSTATUS,
 			    URE_MCU_TYPE_PLA);
+			if (sc->sc_chip & URE_CHIP_VER_7420)
+				status &= ~URE_PHYSTATUS_2500MBPS;
 			if ((status & URE_PHYSTATUS_FDX) ||
 			    (status & URE_PHYSTATUS_2500MBPS))
 				ifmr->ifm_active |= IFM_FDX;
@@ -1404,7 +1432,9 @@ ure_add_media_types(struct ure_softc *sc)
 	ifmedia_add(&sc->sc_ifmedia, IFM_ETHER | IFM_100_TX, 0, NULL);
 	ifmedia_add(&sc->sc_ifmedia, IFM_ETHER | IFM_100_TX | IFM_FDX, 0, NULL);
 	ifmedia_add(&sc->sc_ifmedia, IFM_ETHER | IFM_1000_T | IFM_FDX, 0, NULL);
-	ifmedia_add(&sc->sc_ifmedia, IFM_ETHER | IFM_2500_T | IFM_FDX, 0, NULL);
+	if (!(sc->sc_chip & URE_CHIP_VER_7420))
+		ifmedia_add(&sc->sc_ifmedia, IFM_ETHER | IFM_2500_T | IFM_FDX,
+		    0, NULL);
 }
 
 static void

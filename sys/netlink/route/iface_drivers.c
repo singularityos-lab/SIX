@@ -84,10 +84,19 @@ _nl_modify_ifp_generic(struct ifnet *ifp, struct nl_parsed_link *lattrs,
 
 	if ((lattrs->ifi_change & IFF_UP) != 0 || lattrs->ifi_change == 0) {
 		/* Request to up or down the interface */
+		struct ifreq ifr = {};
+		int flags = if_getflags(ifp) & ~IFF_UP;
+
+		/* Go through the driver: it must initialize the hardware. */
 		if (lattrs->ifi_flags & IFF_UP)
-			if_up(ifp);
-		else
-			if_down(ifp);
+			flags |= IFF_UP;
+		ifr.ifr_flags = flags & 0xffff;
+		ifr.ifr_flagshigh = flags >> 16;
+		error = ifhwioctl(SIOCSIFFLAGS, ifp, (char *)&ifr, curthread);
+		if (error != 0) {
+			nlmsg_report_err_msg(npt, "Failed to change link state");
+			return (error);
+		}
 	}
 
 	if (lattrs->ifla_mtu > 0) {

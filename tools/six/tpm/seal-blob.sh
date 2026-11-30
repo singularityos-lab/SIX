@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 #
 # Seal the SIX boot secret against a PCR policy, and persist it where the
-# kernel expects it (SIX_TPM_SEALED_HANDLE, default 0x81010001). Production
+# kernel expects it (SIX_TPM_SEALED_HANDLE, default 0x81005358). Production
 # kernels do not accept a loader override for this trust identity.
 #
 # The policy binds PCR 7-11.  The policy is computed from
@@ -25,7 +25,7 @@ set -eu
 
 pcr_values=$1
 secret=$2
-handle=${3:-0x81010001}
+handle=${3:-0x81005358}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 

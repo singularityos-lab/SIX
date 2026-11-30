@@ -126,6 +126,7 @@ int vm_smp_rendezvous(struct vcpu *vcpu, cpuset_t dest,
  * [v] reads require one frozen vcpu, writes require freezing all vcpus
  */
 struct vm {
+	int		kvm_flags;		/* (o) /dev/kvm behaviour */
 	void		*cookie;		/* (i) cpu-specific data */
 	struct vcpu	**vcpu;			/* (o) guest vcpus */
 	struct vm_mem	mem;			/* (i) [m+v] guest memory */

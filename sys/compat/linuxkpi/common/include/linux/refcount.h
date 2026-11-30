@@ -29,7 +29,10 @@
 #ifndef _LINUXKPI_LINUX_REFCOUNT_H
 #define _LINUXKPI_LINUX_REFCOUNT_H
 
+#include <sys/refcount.h>
+
 #include <linux/atomic.h>
+#include <linux/mutex.h>
 #include <linux/spinlock.h>
 
 typedef atomic_t refcount_t;
@@ -62,6 +65,21 @@ static inline unsigned int
 refcount_read(refcount_t *ref)
 {
 	return atomic_read(ref);
+}
+
+static inline bool
+refcount_dec_and_mutex_lock(refcount_t *ref, struct mutex *lock)
+{
+
+	if (refcount_release_if_not_last((uint32_t *)ref))
+		return (false);
+
+	mutex_lock(lock);
+	if (refcount_release((uint32_t *)ref))
+		return (true);
+
+	mutex_unlock(lock);
+	return (false);
 }
 
 static inline bool

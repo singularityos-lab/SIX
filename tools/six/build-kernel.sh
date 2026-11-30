@@ -185,7 +185,14 @@ PY
 	kernel_conf_cflags="-DSIX_PRODUCTION_ROOT_ANCHOR -I$input_dir"
 fi
 
-minimum_kb=$((20 * 1024 * 1024))
+free_floor_gib=${SIX_FREE_FLOOR_GIB:-20}
+case "$free_floor_gib" in
+	''|*[!0-9]*)
+		echo "invalid free-space floor: $free_floor_gib" >&2
+		exit 2
+		;;
+esac
+minimum_kb=$((free_floor_gib * 1024 * 1024))
 build_budget_gib=${SIX_BUILD_BUDGET_GIB:-8}
 case "$build_budget_gib" in
 	''|*[!0-9]*)
@@ -209,7 +216,7 @@ require_build_capacity()
 	fi
 	required_kb=$((minimum_kb + build_budget_kb - used_kb))
 	if [ "$available_kb" -lt "$required_kb" ]; then
-		echo "insufficient space to preserve the 20 GiB SIX reserve" >&2
+		echo "insufficient space to preserve the ${free_floor_gib} GiB SIX reserve" >&2
 		exit 1
 	fi
 }
@@ -218,7 +225,7 @@ require_free_floor()
 {
 	available_kb=$(df -Pk "$obj_dir" | awk 'NR == 2 { print $4 }')
 	if [ "$available_kb" -lt "$minimum_kb" ]; then
-		echo "the SIX build crossed the 20 GiB free-space floor" >&2
+		echo "the SIX build crossed the ${free_floor_gib} GiB free-space floor" >&2
 		exit 1
 	fi
 }

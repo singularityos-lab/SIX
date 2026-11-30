@@ -32,6 +32,7 @@
 #include <dev/iicbus/iicbus.h>
 #include <dev/iicbus/iiconf.h>
 
+#include <linux/compiler.h>
 #include <linux/device.h>
 #include <linux/i2c.h>
 #include <linux/i2c-algo-bit.h>
@@ -49,6 +50,7 @@ static int lkpi_iicbb_getsda(device_t dev);
 static int lkpi_iicbb_reset(device_t dev, u_char speed, u_char addr, u_char *oldaddr);
 static int lkpi_iicbb_pre_xfer(device_t dev);
 static void lkpi_iicbb_post_xfer(device_t dev);
+static u_int lkpi_iicbb_get_udelay(device_t dev);
 
 struct lkpi_iicbb_softc {
 	device_t		iicbb;
@@ -114,17 +116,9 @@ static int
 lkpi_iicbb_add_adapter(device_t dev, struct i2c_adapter *adapter)
 {
 	struct lkpi_iicbb_softc *sc;
-	struct i2c_algo_bit_data *algo_data;
 
 	sc = device_get_softc(dev);
 	sc->adapter = adapter;
-
-	/*
-	 * Set iicbb timing parameters deriving speed from the protocol delay.
-	 */
-	algo_data = adapter->algo_data;
-	if (algo_data->udelay != 0)
-		IICBUS_RESET(sc->iicbb, 1000000 / algo_data->udelay, 0, NULL);
 	return (0);
 }
 
@@ -152,6 +146,7 @@ static device_method_t lkpi_iicbb_methods[] = {
 	DEVMETHOD(iicbb_getscl,		lkpi_iicbb_getscl),
 	DEVMETHOD(iicbb_reset,		lkpi_iicbb_reset),
 	DEVMETHOD(iicbb_pre_xfer,	lkpi_iicbb_pre_xfer),
+	DEVMETHOD(iicbb_get_udelay,	lkpi_iicbb_get_udelay),
 	DEVMETHOD(iicbb_post_xfer,	lkpi_iicbb_post_xfer),
 
 	/* lkpi_iicbb interface */
@@ -242,6 +237,19 @@ lkpi_iicbb_pre_xfer(device_t dev)
 	return (rc);
 }
 
+static u_int
+lkpi_iicbb_get_udelay(device_t dev)
+{
+	struct lkpi_iicbb_softc *sc;
+	struct i2c_algo_bit_data *algo_data;
+	int delay;
+
+	sc = device_get_softc(dev);
+	algo_data = sc->adapter->algo_data;
+	delay = READ_ONCE(algo_data->udelay);
+	return (delay > 0 ? delay : 0);
+}
+
 static void
 lkpi_iicbb_post_xfer(device_t dev)
 {
@@ -321,5 +329,6 @@ lkpi_i2c_bit_add_bus(struct i2c_adapter *adapter)
 	bus_topo_unlock();
 	LKPI_IIC_ADD_ADAPTER(lkpi_iicbb, adapter);
 	sx_xunlock(&lkpi_sx_i2cbb);
+	lkpi_i2c_adapter_attached(adapter);
 	return (0);
 }

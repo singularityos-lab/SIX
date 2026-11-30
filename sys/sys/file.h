@@ -74,6 +74,8 @@ struct nameidata;
 #define	DTYPE_INOTIFY	15	/* inotify descriptor */
 #define	DTYPE_JAILDESC	16	/* jail descriptor */
 #define	DTYPE_SIGNALFD	17	/* signal descriptor */
+#define	DTYPE_PIDFD	18	/* Linux process descriptor */
+#define	DTYPE_LINUXNS	19	/* Linux namespace descriptor */
 
 #ifdef _KERNEL
 
@@ -287,6 +289,11 @@ int _fdrop(struct file *fp, struct thread *td);
 int fget_remote(struct thread *td, struct proc *p, int fd, struct file **fpp);
 int fget_remote_foreach(struct thread *td, struct proc *p,
     int (*fn)(struct proc *, int, struct file *, void *), void *arg);
+#ifdef SIX
+struct sbuf;
+typedef void file_fdinfo_t(struct file *fp, struct sbuf *sb);
+extern file_fdinfo_t *volatile file_fdinfo_hook;
+#endif
 
 fo_rdwr_t	invfo_rdwr;
 fo_truncate_t	invfo_truncate;

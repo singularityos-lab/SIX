@@ -1103,7 +1103,6 @@ fuse_internal_send_init(struct fuse_data *data, struct thread *td)
 	/*
 	 * Unsupported features:
 	 * FUSE_FILE_OPS: No known FUSE server or client supports it
-	 * FUSE_ATOMIC_O_TRUNC: our VFS cannot support it
 	 * FUSE_DONT_MASK: unlike Linux, FreeBSD always applies the umask, even
 	 *	when default ACLs are in use.
 	 * FUSE_SPLICE_WRITE, FUSE_SPLICE_MOVE, FUSE_SPLICE_READ: FreeBSD
@@ -1125,6 +1124,12 @@ fuse_internal_send_init(struct fuse_data *data, struct thread *td)
 		| FUSE_BIG_WRITES | FUSE_WRITEBACK_CACHE
 		| FUSE_NO_OPEN_SUPPORT | FUSE_NO_OPENDIR_SUPPORT
 		| FUSE_SETXATTR_EXT;
+	/*
+	 * Linux servers such as xdg-document-portal abort the session when this
+	 * is absent.  The VFS still truncates through a separate SETATTR, which
+	 * those servers also implement, so they see a correct result.
+	 */
+	fiii->flags |= FUSE_ATOMIC_O_TRUNC;
 
 	fuse_insert_callback(fdi.tick, fuse_internal_init_callback);
 	fuse_insert_message(fdi.tick, false);

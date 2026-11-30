@@ -142,6 +142,22 @@ netlink_unregister_proto(int proto)
 	return (true);
 }
 
+/* Kernel to userland only: nothing a socket can ask of this family. */
+static int
+nl_uevent_handler(struct nlmsghdr *hdr __unused, struct nl_pstate *npt __unused)
+{
+	return (EOPNOTSUPP);
+}
+
+static void
+nl_uevent_load(void *u __unused)
+{
+	netlink_register_proto(NETLINK_KOBJECT_UEVENT, "NETLINK_KOBJECT_UEVENT",
+	    nl_uevent_handler);
+}
+SYSINIT(nl_uevent_load, SI_SUB_PROTO_DOMAIN, SI_ORDER_THIRD, nl_uevent_load,
+    NULL);
+
 #if !defined(NETLINK) && defined(NETLINK_MODULE)
 /* Non-stub function provider */
 const static struct nl_function_wrapper nl_module = {

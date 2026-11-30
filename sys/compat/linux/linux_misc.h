@@ -55,10 +55,16 @@
 #define	LINUX_PR_SET_NAME	15	/* Set process name. */
 #define	LINUX_PR_GET_NAME	16	/* Get process name. */
 #define	LINUX_PR_GET_SECCOMP	21
+#define	LINUX_PR_SET_VMA	0x53564d41
 #define	LINUX_PR_SET_SECCOMP	22
 #define	LINUX_PR_CAPBSET_READ	23
 #define LINUX_PR_SET_CHILD_SUBREAPER 36
 #define	LINUX_PR_SET_NO_NEW_PRIVS	38
+#define	LINUX_PR_CAP_AMBIENT		47
+#define	LINUX_PR_CAP_AMBIENT_IS_SET	1
+#define	LINUX_PR_CAP_AMBIENT_RAISE	2
+#define	LINUX_PR_CAP_AMBIENT_LOWER	3
+#define	LINUX_PR_CAP_AMBIENT_CLEAR_ALL	4
 #define	LINUX_PR_SET_PTRACER	1499557217
 
 #define	LINUX_MAX_COMM_LEN	16	/* Maximum length of the process name. */
@@ -108,6 +114,8 @@
 #define	LINUX_SCHED_OTHER	0
 #define	LINUX_SCHED_FIFO	1
 #define	LINUX_SCHED_RR		2
+#define	LINUX_SCHED_BATCH	3
+#define	LINUX_SCHED_IDLE	5
 
 #define	LINUX_MAX_RT_PRIO	100
 
@@ -159,7 +167,23 @@ extern int stclohz;
 #define	LINUX_SYSLOG_ACTION_READ_ALL	3
 
 /* Linux seccomp flags */
+#define	LINUX_SECCOMP_SET_MODE_FILTER	1
 #define	LINUX_SECCOMP_GET_ACTION_AVAIL	2
+
+#define	LINUX_SECCOMP_FILTER_FLAG_TSYNC		0x01
+#define	LINUX_SECCOMP_FILTER_FLAG_LOG		0x02
+#define	LINUX_SECCOMP_FILTER_FLAG_SPEC_ALLOW	0x04
+
+#define	LINUX_SECCOMP_RET_KILL_PROCESS	0x80000000U
+#define	LINUX_SECCOMP_RET_KILL_THREAD	0x00000000U
+#define	LINUX_SECCOMP_RET_TRAP		0x00030000U
+#define	LINUX_SECCOMP_RET_ERRNO		0x00050000U
+#define	LINUX_SECCOMP_RET_USER_NOTIF	0x7fc00000U
+#define	LINUX_SECCOMP_RET_TRACE		0x7ff00000U
+#define	LINUX_SECCOMP_RET_LOG		0x7ffc0000U
+#define	LINUX_SECCOMP_RET_ALLOW		0x7fff0000U
+#define	LINUX_SECCOMP_RET_ACTION_FULL	0xffff0000U
+#define	LINUX_SECCOMP_RET_DATA		0x0000ffffU
 
 /* Linux /proc/self/oom_score_adj */
 #define	LINUX_OOM_SCORE_ADJ_MIN	-1000
@@ -227,5 +251,8 @@ struct syscall_info {
 #define	LINUX_KCMP_SYSVSEM		6
 #define	LINUX_KCMP_EPOLL_TFD		7
 #define	LINUX_KCMP_TYPES		8
+
+int linux_pidfd_to_pid(struct thread *, int, pid_t *);
+int linux_pidfd_permitted(struct thread *);
 
 #endif	/* _LINUX_MISC_H_ */

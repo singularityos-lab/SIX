@@ -523,7 +523,7 @@ dos_stat(struct open_file *fd, struct stat *sb)
 {
 	DOS_FILE *f = (DOS_FILE *)fd->f_fsdata;
 
-	/* only important stuff */
+	memset(sb, 0, sizeof(*sb));
 	sb->st_mode = f->de.attr & FA_DIR ? S_IFDIR | 0555 : S_IFREG | 0444;
 	sb->st_nlink = 1;
 	sb->st_uid = 0;

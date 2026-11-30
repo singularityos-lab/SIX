@@ -36,6 +36,7 @@
  */
 
 #include <sys/param.h>
+#include <sys/systm.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
 #include <sys/vnode.h>
@@ -48,6 +49,7 @@
 #include <machine/../linux/linux_proto.h>
 #endif
 #include <compat/linux/linux_misc.h>
+#include <compat/linux/linux_util.h>
 
 /*
  * Find pathname of process's current directory.
@@ -56,7 +58,7 @@ int
 linux_getcwd(struct thread *td, struct linux_getcwd_args *uap)
 {
 	char *buf, *retbuf;
-	size_t buflen;
+	size_t buflen, len;
 	int error;
 
 	buflen = uap->bufsize;
@@ -70,6 +72,17 @@ linux_getcwd(struct thread *td, struct linux_getcwd_args *uap)
 	if (error == ENOMEM)
 		error = ERANGE;
 	if (error == 0) {
+		len = strlen(linux_emul_path);
+		if (len != 0 && strncmp(retbuf, linux_emul_path, len) == 0) {
+			if (retbuf[len] == '/') {
+				retbuf += len;
+				buflen -= len;
+			} else if (retbuf[len] == '\0') {
+				retbuf += len - 1;
+				retbuf[0] = '/';
+				buflen = 2;
+			}
+		}
 		error = copyout(retbuf, uap->buf, buflen);
 		if (error == 0)
 			td->td_retval[0] = buflen;

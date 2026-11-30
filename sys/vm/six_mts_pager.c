@@ -33,6 +33,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
+#include <sys/kthread.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mutex.h>
@@ -1324,10 +1325,8 @@ six_mts_pager_runtime_test(void *arg __unused)
 	struct six_mts_softc *sc;
 	vm_object_t object;
 	vm_page_t page;
-	uint64_t charged_before;
 	int error, migrated;
 
-	charged_before = atomic_load_64(&six_mts_total_charged);
 	error = six_mts_pager_metadata_test();
 	if (error != 0)
 		goto out;
@@ -1348,6 +1347,7 @@ six_mts_pager_runtime_test(void *arg __unused)
 		error = ENOMEM;
 	if (page != NULL) {
 		page->valid = VM_PAGE_BITS_ALL;
+		vm_page_activate(page);
 		vm_page_xunbusy(page);
 	}
 	VM_OBJECT_WUNLOCK(object);
@@ -1356,10 +1356,18 @@ six_mts_pager_runtime_test(void *arg __unused)
 		if (migrated < 0 || migrated > 1)
 			error = EIO;
 	}
+	if (error == 0) {
+		VM_OBJECT_WLOCK(object);
+		six_mts_uncharge(sc, SIX_MTS_UNCHARGE_ALL);
+		mtx_lock(&sc->sm_lock);
+		if (sc->sm_charged != 0 || sc->sm_reserved != 0 ||
+		    !SLIST_EMPTY(&sc->sm_charges) ||
+		    !SLIST_EMPTY(&sc->sm_pending))
+			error = EIO;
+		mtx_unlock(&sc->sm_lock);
+		VM_OBJECT_WUNLOCK(object);
+	}
 	vm_object_deallocate(object);
-	if (error == 0 && atomic_load_64(&six_mts_total_charged) !=
-	    charged_before)
-		error = EIO;
 out:
 	if (error == 0)
 		printf("SIX_MTS_PAGER_KERNEL_OK pager=registered object=swap "
@@ -1375,8 +1383,29 @@ out:
 		    "swap_copy_pin=checked coalesce_transition=checked\n");
 }
 
+static void
+six_mts_pager_runtime_thread(void *arg __unused)
+{
+
+	while (!swap_pager_mts_ready())
+		pause("sixmtsw", hz / 100);
+	six_mts_pager_runtime_test(NULL);
+	kproc_exit(0);
+}
+
+static void
+six_mts_pager_runtime_start(void *arg __unused)
+{
+	int error;
+
+	error = kproc_create(six_mts_pager_runtime_thread, NULL, NULL, 0, 0,
+	    "sixmtstest");
+	if (error != 0)
+		printf("SIX_MTS_PAGER_KERNEL_FAIL error=%d\n", error);
+}
+
 SYSINIT(six_mts_pager_runtime, SI_SUB_KTHREAD_VM, SI_ORDER_ANY,
-	    six_mts_pager_runtime_test, NULL);
+	    six_mts_pager_runtime_start, NULL);
 #endif
 
 #endif /* !SIX_MTS_HOST_HARNESS */

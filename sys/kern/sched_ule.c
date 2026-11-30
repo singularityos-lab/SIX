@@ -64,6 +64,11 @@
 #include <sys/cpuset.h>
 #include <sys/sbuf.h>
 
+#if defined(COMPAT_LINUX) && defined(__amd64__)
+#include <compat/linux/linux_cgroup_sched.h>
+#define	ULE_CGROUP_WEIGHT	1
+#endif
+
 #ifdef HWPMC_HOOKS
 #include <sys/pmckern.h>
 #endif
@@ -87,6 +92,7 @@
  */
 struct td_sched {
 	short		ts_flags;	/* TSF_* flags. */
+	short		ts_nice;	/* Per-thread nice when TSF_NICE is set. */
 	int		ts_cpu;		/* CPU we are on, or were last on. */
 	u_int		ts_rltick;	/* Real last tick, for affinity. */
 	u_int		ts_slice;	/* Ticks of slice remaining. */
@@ -103,6 +109,9 @@ struct td_sched {
 /* flags kept in ts_flags */
 #define	TSF_BOUND	0x0001		/* Thread can not migrate. */
 #define	TSF_XFERABLE	0x0002		/* Thread was added as transferable. */
+#define	TSF_CGROUP_LOAD	0x0004		/* Runnable cgroup load. */
+#define	TSF_BATCH	0x0008		/* Skip the interactive priority range. */
+#define	TSF_NICE	0x0010		/* Per-thread nice override. */
 
 #define	THREAD_CAN_MIGRATE(td)	((td)->td_pinned == 0)
 #define	THREAD_CAN_SCHED(td, cpu)	\
@@ -268,6 +277,11 @@ struct tdq {
 	struct mtx_padalign tdq_lock;	/* run queue lock. */
 	struct cpu_group *tdq_cg;	/* (c) Pointer to cpu topology. */
 	struct thread	*tdq_curthread;	/* (t) Current executing thread. */
+#ifdef ULE_CGROUP_WEIGHT
+	struct lcg	*tdq_cgroup;	/* (t) Group at dispatch. */
+	uint64_t	tdq_cgroup_runtime; /* (t) Runtime at dispatch. */
+	bool		tdq_cgroup_active; /* (t) Slice to charge. */
+#endif
 	int		tdq_load;	/* (ts) Aggregate load. */
 	int		tdq_sysload;	/* (ts) For loadavg, !ITHD load. */
 	int		tdq_cpu_idle;	/* (ls) cpu_idle() is active. */
@@ -364,6 +378,38 @@ static inline struct thread *runq_choose_timeshare(struct runq *const rq,
     int off);
 static inline struct thread *runq_choose_idle(struct runq *const rq);
 static struct thread *tdq_choose(struct tdq *);
+#ifdef ULE_CGROUP_WEIGHT
+static void
+sched_cgroup_charge(struct tdq *tdq, const struct thread *td)
+{
+	uint64_t runtime;
+
+	if (!tdq->tdq_cgroup_active)
+		return;
+	runtime = td->td_runtime >= tdq->tdq_cgroup_runtime ?
+	    td->td_runtime - tdq->tdq_cgroup_runtime : 0;
+	linux_cgroup_sched_charge(tdq->tdq_cgroup, runtime);
+	tdq->tdq_cgroup = NULL;
+	tdq->tdq_cgroup_active = false;
+}
+
+static void
+sched_cgroup_setload(struct thread *td, bool runnable)
+{
+	struct td_sched *ts;
+	bool had_load;
+
+	if (__predict_true(linux_cgroup_sched_enabled == 0))
+		return;
+	ts = td_get_sched(td);
+	runnable = runnable && PRI_BASE(td->td_pri_class) == PRI_TIMESHARE;
+	had_load = (ts->ts_flags & TSF_CGROUP_LOAD) != 0;
+	if (had_load == runnable)
+		return;
+	ts->ts_flags ^= TSF_CGROUP_LOAD;
+	linux_cgroup_sched_runnable(td, runnable);
+}
+#endif
 
 static void tdq_setup(struct tdq *, int i);
 static void tdq_load_add(struct tdq *, struct thread *);
@@ -1722,6 +1768,16 @@ sched_interact_score(struct thread *td)
 
 }
 
+static int
+sched_ule_effective_nice(struct thread *td)
+{
+	const struct td_sched *ts;
+
+	ts = td_get_sched(td);
+	return ((ts->ts_flags & TSF_NICE) != 0 ?
+	    ts->ts_nice : td->td_proc->p_nice);
+}
+
 /*
  * Scale the scheduling priority according to the "interactivity" of this
  * process.
@@ -1735,7 +1791,7 @@ sched_priority(struct thread *td)
 	if (PRI_BASE(td->td_pri_class) != PRI_TIMESHARE)
 		return;
 
-	nice = td->td_proc->p_nice;
+	nice = sched_ule_effective_nice(td);
 	/*
 	 * If the score is interactive we place the thread in the realtime
 	 * queue with a priority that is less than kernel and interrupt
@@ -1750,7 +1806,8 @@ sched_priority(struct thread *td)
 	 * considered interactive.
 	 */
 	score = imax(0, sched_interact_score(td) + nice);
-	if (score < sched_interact) {
+	if (score < sched_interact &&
+	    (td_get_sched(td)->ts_flags & TSF_BATCH) == 0) {
 		pri = PRI_MIN_INTERACT;
 		pri += (PRI_MAX_INTERACT - PRI_MIN_INTERACT + 1) * score /
 		    sched_interact;
@@ -2306,6 +2363,11 @@ sched_ule_sswitch(struct thread *td, int flags)
 
 	cpuid = PCPU_GET(cpuid);
 	tdq = TDQ_SELF();
+#ifdef ULE_CGROUP_WEIGHT
+	sched_cgroup_charge(tdq, td);
+	if (!TD_IS_RUNNING(td))
+		sched_cgroup_setload(td, false);
+#endif
 	ts = td_get_sched(td);
 	sched_pctcpu_update(ts, 1);
 #ifdef SMP
@@ -2438,10 +2500,38 @@ sched_ule_nice(struct proc *p, int nice)
 	p->p_nice = nice;
 	FOREACH_THREAD_IN_PROC(p, td) {
 		thread_lock(td);
+		td_get_sched(td)->ts_flags &= ~TSF_NICE;
 		sched_priority(td);
 		sched_prio(td, td->td_base_user_pri);
 		thread_unlock(td);
 	}
+}
+
+int
+sched_ule_get_thread_nice(struct thread *td)
+{
+	int nice;
+
+	thread_lock(td);
+	nice = sched_ule_effective_nice(td);
+	thread_unlock(td);
+	return (nice);
+}
+
+void
+sched_ule_set_thread_nice(struct thread *td, int nice)
+{
+	struct td_sched *ts;
+
+	thread_lock(td);
+	ts = td_get_sched(td);
+	ts->ts_nice = nice;
+	ts->ts_flags |= TSF_NICE;
+	if (PRI_BASE(td->td_pri_class) == PRI_TIMESHARE) {
+		sched_priority(td);
+		sched_prio(td, td->td_base_user_pri);
+	}
+	thread_unlock(td);
 }
 
 /*
@@ -2547,7 +2637,8 @@ sched_ule_fork_thread(struct thread *td, struct thread *child)
 	child->td_cpuset = cpuset_ref(td->td_cpuset);
 	child->td_domain.dr_policy = td->td_cpuset->cs_domain;
 	ts2->ts_cpu = ts->ts_cpu;
-	ts2->ts_flags = 0;
+	ts2->ts_flags = ts->ts_flags & (TSF_BATCH | TSF_NICE);
+	ts2->ts_nice = ts->ts_nice;
 	/*
 	 * Grab our parents cpu estimation information.
 	 */
@@ -2570,6 +2661,38 @@ sched_ule_fork_thread(struct thread *td, struct thread *child)
 #endif
 }
 
+bool
+sched_ule_is_batch(struct thread *td)
+{
+	bool batch;
+
+	thread_lock(td);
+	batch = (td_get_sched(td)->ts_flags & TSF_BATCH) != 0;
+	thread_unlock(td);
+	return (batch);
+}
+
+int
+sched_ule_set_batch(struct thread *td, bool batch)
+{
+	struct td_sched *ts;
+
+	thread_lock(td);
+	if (PRI_BASE(td->td_pri_class) != PRI_TIMESHARE) {
+		thread_unlock(td);
+		return (EPERM);
+	}
+	ts = td_get_sched(td);
+	if (batch)
+		ts->ts_flags |= TSF_BATCH;
+	else
+		ts->ts_flags &= ~TSF_BATCH;
+	sched_priority(td);
+	ast_sched_locked(td, TDA_SCHED);
+	thread_unlock(td);
+	return (0);
+}
+
 /*
  * Adjust the priority class of a thread.
  */
@@ -2578,9 +2701,14 @@ sched_ule_class(struct thread *td, int class)
 {
 
 	THREAD_LOCK_ASSERT(td, MA_OWNED);
+	td_get_sched(td)->ts_flags &= ~TSF_BATCH;
 	if (td->td_pri_class == class)
 		return;
 	td->td_pri_class = class;
+#ifdef ULE_CGROUP_WEIGHT
+	if (TD_ON_RUNQ(td) || TD_IS_RUNNING(td))
+		sched_cgroup_setload(td, true);
+#endif
 }
 
 /*
@@ -2799,6 +2927,11 @@ sched_ule_choose(void)
 	tdq = TDQ_SELF();
 	TDQ_LOCK_ASSERT(tdq, MA_OWNED);
 	td = tdq_choose(tdq);
+#ifdef ULE_CGROUP_WEIGHT
+	if (__predict_false(linux_cgroup_sched_enabled != 0))
+		td = linux_cgroup_sched_choose(&tdq->tdq_runq, td,
+		    RQ_TS_POL_MIN, tdq->tdq_ts_deq_off, RQ_TS_POL_MAX);
+#endif
 	if (td != NULL) {
 		tdq_runq_rem(tdq, td);
 		tdq->tdq_lowpri = td->td_priority;
@@ -2807,6 +2940,14 @@ sched_ule_choose(void)
 		td = PCPU_GET(idlethread);
 	}
 	tdq->tdq_curthread = td;
+#ifdef ULE_CGROUP_WEIGHT
+	if (__predict_false(linux_cgroup_sched_enabled != 0)) {
+		MPASS(!tdq->tdq_cgroup_active);
+		tdq->tdq_cgroup_runtime = td->td_runtime;
+		tdq->tdq_cgroup_active =
+		    linux_cgroup_sched_start(td, &tdq->tdq_cgroup);
+	}
+#endif
 	return (td);
 }
 
@@ -2883,6 +3024,9 @@ sched_ule_add(struct thread *td, int flags)
 	SDT_PROBE4(sched, , , enqueue, td, td->td_proc, NULL, 
 	    flags & SRQ_PREEMPTED);
 	THREAD_LOCK_ASSERT(td, MA_OWNED);
+#ifdef ULE_CGROUP_WEIGHT
+	sched_cgroup_setload(td, true);
+#endif
 	/*
 	 * Recalculate the priority before we select the target cpu or
 	 * run-queue.
@@ -3244,6 +3388,10 @@ sched_ule_throw(struct thread *td)
 	THREAD_LOCK_ASSERT(td, MA_OWNED);
 	THREAD_LOCKPTR_ASSERT(td, TDQ_LOCKPTR(tdq));
 
+#ifdef ULE_CGROUP_WEIGHT
+	sched_cgroup_charge(tdq, td);
+	sched_cgroup_setload(td, false);
+#endif
 	tdq_load_rem(tdq, td);
 	td->td_lastcpu = td->td_oncpu;
 	td->td_oncpu = NOCPU;
@@ -3477,6 +3625,11 @@ SYSCTL_INT(_kern_sched_ule, OID_AUTO, slice, CTLFLAG_RW, &sched_slice, 0,
     "Quantum for timeshare threads in stathz ticks");
 SYSCTL_UINT(_kern_sched_ule, OID_AUTO, interact, CTLFLAG_RWTUN, &sched_interact, 0,
     "Interactivity score threshold");
+#ifdef ULE_CGROUP_WEIGHT
+SYSCTL_INT(_kern_sched_ule, OID_AUTO, cgroup_weight, CTLFLAG_RDTUN,
+    &linux_cgroup_sched_enabled, 0, "Enable experimental cgroup CPU weights");
+#endif
+
 SYSCTL_INT(_kern_sched_ule, OID_AUTO, preempt_thresh, CTLFLAG_RWTUN,
     &preempt_thresh, 0,
     "Maximal (lowest) priority for preemption");

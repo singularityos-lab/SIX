@@ -1,0 +1,8 @@
+#!/bin/sh
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+pactl load-module module-null-sink sink_name=six_out rate=48000 channels=2 sink_properties=device.description=Built-in-Audio > /dev/null
+pactl set-default-sink six_out
+while pactl info > /dev/null 2>&1; do
+	pw-record --target=six_out -P stream.capture.sink=true --rate 48000 --channels 2 --format s16 - | /usr/libexec/six-audio /dev/dsp0
+	sleep 1
+done

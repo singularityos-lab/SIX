@@ -33,6 +33,9 @@
 
 #include <sys/libkern.h>
 
+#define	const_ilog2(n)		(__builtin_constant_p(n) ? \
+				    ((n) < 2 ? 0 : ilog2_const(n)) : -1)
+
 #define	is_power_of_2(n) ({			\
 	__typeof(n) _n = (n);			\
 	_n != 0 && (_n & (_n - 1)) == 0;	\

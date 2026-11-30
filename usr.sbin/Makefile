@@ -207,6 +207,7 @@ SUBDIR.${MK_TOOLCHAIN}+=	crunch
 SUBDIR.${MK_UNBOUND}+=	unbound
 SUBDIR.${MK_USB}+=	uathload
 SUBDIR.${MK_USB}+=	uhsoctl
+SUBDIR.${MK_USB}+=	sixuvcd
 SUBDIR.${MK_USB}+=	usbconfig
 SUBDIR.${MK_USB}+=	usbdump
 SUBDIR.${MK_UTMPX}+=	ac

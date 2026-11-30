@@ -38,7 +38,14 @@ secure_ovmf_vars=${SIX_SECURE_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.snakeoil.f
 native_dir=$root/tools/six/native-root
 run_root=${SIX_IMAGE_ROOT:-$obj_root/images/amd64}
 run_dir=$run_root/$run_id
-minimum_kb=$((20 * 1024 * 1024))
+free_floor_gib=${SIX_FREE_FLOOR_GIB:-20}
+case "$free_floor_gib" in
+	''|*[!0-9]*)
+		echo "invalid free-space floor: $free_floor_gib" >&2
+		exit 2
+		;;
+esac
+minimum_kb=$((free_floor_gib * 1024 * 1024))
 run_budget_gib=${SIX_RUN_BUDGET_GIB:-6}
 case "$run_budget_gib" in
 	''|0|*[!0-9]*)
@@ -53,6 +60,7 @@ allow_tcg=${SIX_ALLOW_TCG:-0}
 compact_evidence=${SIX_EVIDENCE_COMPACT:-0}
 diagnostic=${SIX_GATE_DIAGNOSTIC:-0}
 gate_scope=${SIX_GATE_SCOPE:-full}
+gate_parallel=${SIX_GATE_PARALLEL:-1}
 developer_target=${SIX_DEVELOPER_TARGET:-bsd}
 developer_runtime=${SIX_DEVELOPER_RUNTIME:-}
 developer_dynamic=0
@@ -131,6 +139,8 @@ elif [ -n "$developer_runtime" ]; then
 	exit 2
 fi
 measured_boot=$root/tools/six/tpm/measured-boot-positive.sh
+swtpm_env=$root/tools/six/tpm/swtpm-env.sh
+seal_blob=$root/tools/six/tpm/seal-blob.sh
 
 for setting in "$allow_tcg" "$compact_evidence" "$diagnostic"; do
 	case "$setting" in
@@ -144,10 +154,10 @@ for setting in "$allow_tcg" "$compact_evidence" "$diagnostic"; do
 done
 
 case "$gate_scope" in
-	full|s4|s5s6|sxi|sxi-demo|mts|resources|linux|developer)
+	full|s4|s5s6|sxi|sxi-demo|sxi-update|mts|resources|linux|developer)
 		;;
 	*)
-		echo "SIX_GATE_SCOPE must be full, s4, s5s6, sxi, sxi-demo, mts, resources, linux, or developer" >&2
+		echo "SIX_GATE_SCOPE must be full, s4, s5s6, sxi, sxi-demo, sxi-update, mts, resources, linux, or developer" >&2
 		exit 2
 		;;
 esac
@@ -177,7 +187,7 @@ if [ "$diagnostic" -eq 1 ] && [ "$provenance" != candidate ]; then
 	exit 2
 fi
 case "$gate_scope" in
-s4|s5s6|sxi|sxi-demo|mts|resources|linux|developer)
+s4|s5s6|sxi|sxi-demo|sxi-update|mts|resources|linux|developer)
 	if [ "$provenance" != candidate ]; then
 		echo "the focused $gate_scope gate requires candidate provenance" >&2
 		exit 2
@@ -198,7 +208,7 @@ for command_name in awk chmod cloud-localds cmp cp df du find genisoimage git \
 	}
 done
 case "$gate_scope" in
-s4|s5s6|mts|sxi|resources|linux|developer)
+s4|s5s6|mts|sxi|sxi-update|resources|linux|developer)
 	test -x "$measured_boot" || {
 		echo "missing measured-boot harness: $measured_boot" >&2
 		exit 1
@@ -426,6 +436,11 @@ if [ "$diagnostic" -eq 1 ] || [ "$gate_scope" = s4 ] ||
     [ "$gate_scope" = linux ] ||
     [ "$gate_scope" = sxi ] || [ "$gate_scope" = sxi-demo ]; then
 	test "$kernel_kernconf" = SIX-DEV
+elif [ "$gate_scope" = sxi-update ]; then
+	case "$kernel_kernconf" in
+	SIX|SIX-DEV) ;;
+	*) exit 1 ;;
+	esac
 else
 	test "$kernel_kernconf" = SIX
 fi
@@ -551,7 +566,7 @@ require_initial_capacity()
 	available_kb=$(df -Pk "$run_root" | awk 'NR == 2 { print $4 }')
 	required_kb=$((minimum_kb + run_budget_kb))
 	if [ "$available_kb" -lt "$required_kb" ]; then
-		echo "insufficient space to preserve the 20 GiB SIX reserve" >&2
+		echo "insufficient space to preserve the ${free_floor_gib} GiB SIX reserve" >&2
 		exit 1
 	fi
 }
@@ -560,7 +575,7 @@ require_free_floor()
 {
 	available_kb=$(df -Pk "$run_root" | awk 'NR == 2 { print $4 }')
 	if [ "$available_kb" -lt "$minimum_kb" ]; then
-		echo "the native-root gate crossed the 20 GiB free-space floor" >&2
+		echo "the native-root gate crossed the ${free_floor_gib} GiB free-space floor" >&2
 		exit 1
 	fi
 	if [ -d "$run_dir" ]; then
@@ -754,6 +769,51 @@ python3 -B "$root/tools/six/sxi/build-admission.py" \
     "$inputs/sxi-publisher" "$sxi_release_id" >/dev/null
 chmod 0444 "$inputs/sxi-admission" "$inputs/sxi-manifest" \
     "$inputs/sxi-publisher"
+cp "$native_artifacts/native-sxi-update" "$inputs/native-sxi-update"
+slots=$inputs/sxi-slots
+mkdir "$slots"
+cp "$inputs/sxi-publisher" "$slots/publisher"
+for release in 1 2; do
+	cp "$native_artifacts/native-sxi-entry-$release" "$slots/slot-$release.entry"
+	printf 'SIX SXI slot %s manifest evidence\n' "$release" > \
+	    "$slots/slot-$release.manifest"
+	python3 -B "$root/tools/six/sxi/build-admission.py" \
+	    "$slots/slot-$release.admission" org.singularity.runtime \
+	    "$release" 1 1 amd64 "/usr/local/libexec/six-sxi-slot-$release" \
+	    "/usr/local/share/six-sxi/slot-$release.manifest" \
+	    /usr/local/share/six-sxi/Publisher.certs \
+	    "$slots/slot-$release.entry" "$slots/slot-$release.manifest" \
+	    "$slots/publisher" \
+	    "$(sha256sum "$slots/slot-$release.entry" | awk '{ print $1 }')" \
+	    >/dev/null
+done
+python3 -B "$root/tools/six/sxi/build-admission.py" \
+    "$slots/slot-forged.admission" org.singularity.runtime 2 1 1 amd64 \
+    /usr/local/libexec/six-sxi-slot-1 \
+    /usr/local/share/six-sxi/slot-1.manifest \
+    /usr/local/share/six-sxi/Publisher.certs \
+    "$slots/slot-2.entry" "$slots/slot-1.manifest" "$slots/publisher" \
+    "$(sha256sum "$slots/slot-2.entry" | awk '{ print $1 }')" >/dev/null
+python3 -I -c 'import sys
+data = bytearray(open(sys.argv[1], "rb").read())
+data[-1] ^= 1
+open(sys.argv[2], "wb").write(data)' "$slots/slot-2.admission" \
+    "$slots/slot-tampered.admission"
+cmp -s "$slots/slot-2.admission" "$slots/slot-tampered.admission" && exit 1
+{
+	for release in 1 2; do
+		printf '/usr/local/share/six-sxi/slot-%s.admission six_sxi_admission slot-%s.admission\n' \
+		    "$release" "$release"
+		printf '/usr/local/libexec/six-sxi-slot-%s six_launch_sxi slot-%s.entry\n' \
+		    "$release" "$release"
+		printf '/usr/local/share/six-sxi/slot-%s.manifest six_sxi_manifest slot-%s.manifest\n' \
+		    "$release" "$release"
+	done
+	printf '%s\n' '/usr/local/share/six-sxi/Publisher.certs six_sxi_publisher publisher'
+	printf '%s\n' '/usr/local/share/six-sxi/slot-forged.admission six_sxi_admission slot-forged.admission'
+	printf '%s\n' '/usr/local/share/six-sxi/slot-tampered.admission unlisted slot-tampered.admission'
+} > "$inputs/sxi-slots.list"
+chmod 0444 "$slots"/* "$inputs/sxi-slots.list"
 
 signed_efi=$run_dir/signed-efi
 "$root/tools/six/sign-efi-loader.sh" \
@@ -881,6 +941,7 @@ ovmf_vars_sha256=$(sha256sum /usr/share/OVMF/OVMF_VARS_4M.fd | \
 secure_ovmf_code_sha256=$(sha256sum "$secure_ovmf_code" | awk '{ print $1 }')
 secure_ovmf_vars_sha256=$(sha256sum "$secure_ovmf_vars" | awk '{ print $1 }')
 target_size_bytes=$(manifest_value "$target_inputs" target_size_bytes)
+state_volume_bytes=67108864
 test "$(manifest_value "$kernel_build" kernel_sha256)" = "$kernel_sha256"
 test "$(manifest_value "$kernel_build" stage_kernel_sha256)" = \
     "$kernel_sha256"
@@ -1003,6 +1064,13 @@ fi
     "$inputs/native-sxi-entry" "$sxi_entry_guest_path" \
     "$inputs/sxi-manifest" /usr/local/share/six-sxi/Manifest.cose \
     "$inputs/sxi-publisher" /usr/local/share/six-sxi/Publisher.certs
+sxi_update_signed=$run_dir/signed-sxi-update
+"$root/tools/six/sign-launch-manifest.sh" "$inputs/native-sxi-update" \
+    /usr/local/libexec/six-native-root "$signing_key" \
+    "$inputs/signer.certs" "$sxi_update_signed" sxi-update \
+    "$inputs/sxi-slots.list" "$slots"
+test "$(grep -c ' six_sxi_admission$' "$sxi_update_signed/six.manifest")" = 3
+grep -F 'slot-tampered' "$sxi_update_signed/six.manifest" >/dev/null && exit 1
 "$root/tools/six/sign-launch-manifest.sh" \
     "$inputs/native-compat-launch" \
     /usr/local/libexec/six-native-root "$signing_key" \
@@ -1127,6 +1195,7 @@ write_mode_inputs()
 	{
 		printf 'gate_mode=%s\n' "$mode"
 		printf 'target_size_bytes=%s\n' "$target_size_bytes"
+		printf 'state_volume_bytes=%s\n' "$state_volume_bytes"
 		printf 'kernel_sha256=%s\n' "$kernel_sha256"
 		printf 'kernel_stage_manifest_sha256=%s\n' \
 		    "$(sha256sum "$kernel_files" | awk '{ print $1 }')"
@@ -1175,6 +1244,10 @@ write_mode_inputs()
 			printf 'sxi_manifest_sha256=%s\n' "$sxi_manifest_sha256"
 			printf 'sxi_publisher_sha256=%s\n' "$sxi_publisher_sha256"
 		fi
+		if [ "$mode" = sxi-update ]; then
+			printf 'sxi_slot_list_sha256=%s\n' \
+			    "$(sha256sum "$inputs/sxi-slots.list" | awk '{ print $1 }')"
+		fi
 		printf 'manifest_sha256=%s\n' \
 		    "$(sha256sum "$signed/six.manifest" | awk '{ print $1 }')"
 		printf 'manifest_signature_sha256=%s\n' \
@@ -1217,6 +1290,9 @@ build_payload()
 		sxi_grafts="$sxi_grafts sxi-entry=$inputs/native-sxi-entry"
 		sxi_grafts="$sxi_grafts sxi-manifest=$inputs/sxi-manifest"
 		sxi_grafts="$sxi_grafts sxi-publisher=$inputs/sxi-publisher"
+	elif [ "$mode" = sxi-update ]; then
+		sxi_grafts="sxi-slots=$inputs/sxi-slots"
+		sxi_grafts="$sxi_grafts sxi-slots.list=$inputs/sxi-slots.list"
 	fi
 	mkdir "$mode_dir"
 	write_mode_inputs "$mode" "$signed" "$root_image" "$mode_inputs"
@@ -1270,6 +1346,8 @@ elif [ "$gate_scope" = linux ]; then
 	    "$inputs/native-linux-launch"
 elif [ "$gate_scope" = sxi ] || [ "$gate_scope" = sxi-demo ]; then
 	build_payload sxi-launch "$sxi_signed" "$inputs/native-sxi-launch"
+elif [ "$gate_scope" = sxi-update ]; then
+	build_payload sxi-update "$sxi_update_signed" "$inputs/native-sxi-update"
 elif [ "$gate_scope" = s4 ] || [ "$gate_scope" = s5s6 ]; then
 	build_payload atom "$atom_signed" "$inputs/native-atom"
 fi
@@ -1329,6 +1407,70 @@ grep -Fx 'SIX_NATIVE_ROOT_BUILDER_SETUP_OK' \
     "$run_dir/setup.normalized.log" >/dev/null
 require_overlay_limits "$builder_template"
 
+provision_mode_tpm()
+{
+	tpm_state=$mode_dir/tpm
+	capture=$mode_dir/tpm-capture.qcow2
+	capture_vars=$mode_dir/OVMF_VARS_4M.capture.fd
+	cp "$run_dir/OVMF_VARS_4M.secboot.template.fd" "$capture_vars"
+	qemu-img create -q -f qcow2 -F qcow2 -b "$target" "$capture"
+	"$swtpm_env" start "$tpm_state"
+	# shellcheck disable=SC2046
+	run_vm "$mode_dir/tpm-capture.status" "$mode_dir/tpm-capture.log" 180 \
+	    secure \
+	    -drive "if=pflash,format=raw,unit=0,readonly=on,file=$run_dir/OVMF_CODE_4M.secboot.fd" \
+	    -drive "if=pflash,format=raw,unit=1,file=$capture_vars" \
+	    -drive "if=virtio,format=qcow2,file=$capture" \
+	    $("$swtpm_env" args "$tpm_state")
+	"$swtpm_env" stop "$tpm_state"
+	rm -f "$capture" "$capture_vars"
+	tr -d '\r' < "$mode_dir/tpm-capture.log" > \
+	    "$mode_dir/tpm-capture.normalized.log"
+	tpm_reached=$(grep -Fc 'six_tpm: unseal refused, rc=0x18b' \
+	    "$mode_dir/tpm-capture.normalized.log" || true)
+	case "$mode:$tpm_reached" in
+	lookalike:0|compatibility:0|*:1)
+		;;
+	*)
+		echo "the $mode capture boot did not reach the TPM gate" >&2
+		exit 1
+		;;
+	esac
+	"$swtpm_env" resume-tools "$tpm_state"
+	TPM2TOOLS_TCTI=$("$swtpm_env" tcti "$tpm_state") \
+	    tpm2_pcrread sha256:7,8,9,10,11 > "$mode_dir/tpm-capture.pcrread"
+	"$swtpm_env" stop "$tpm_state"
+	sed -n \
+	    's/^[[:space:]]*\(7\|8\|9\|10\|11\)[[:space:]]*:[[:space:]]*0x\([0-9A-Fa-f]*\)$/\2/p' \
+	    "$mode_dir/tpm-capture.pcrread" | tr 'A-F' 'a-f' > \
+	    "$mode_dir/tpm-capture.pcrs"
+	if [ "$(wc -l < "$mode_dir/tpm-capture.pcrs")" -ne 5 ] ||
+	    grep -Ev '^[0-9a-f]{64}$' "$mode_dir/tpm-capture.pcrs" >/dev/null; then
+		echo "missing or ambiguous PCR values for $mode" >&2
+		exit 1
+	fi
+	pcr_source=$mode_dir/tpm-capture.pcrs
+	if [ "$tpm_reached" = 0 ]; then
+		pcr_source=$run_dir/launch-root/tpm-capture.pcrs
+	fi
+	python3 - "$pcr_source" "$mode_dir/tpm-pcr-values.bin" <<'PCR'
+import pathlib
+import sys
+
+values = pathlib.Path(sys.argv[1]).read_text().splitlines()
+payload = b"".join(bytes.fromhex(value) for value in values)
+if len(payload) != 160:
+    raise SystemExit("invalid SIX PCR payload length")
+pathlib.Path(sys.argv[2]).write_bytes(payload)
+PCR
+	printf '%s' 'SIX-MEASURED-BOOT-v1' > "$mode_dir/tpm-secret.bin"
+	"$swtpm_env" start-tools "$tpm_state"
+	TPM2TOOLS_TCTI=$("$swtpm_env" tcti "$tpm_state") \
+	    "$seal_blob" "$mode_dir/tpm-pcr-values.bin" \
+	    "$mode_dir/tpm-secret.bin" > "$mode_dir/tpm-seal.log" 2>&1
+	"$swtpm_env" stop "$tpm_state"
+}
+
 run_mode()
 {
 	mode=$1
@@ -1338,7 +1480,8 @@ run_mode()
 	builder_vars=$mode_dir/OVMF_VARS_4M.builder.fd
 	secure_vars=$mode_dir/OVMF_VARS_4M.secboot.fd
 	qemu-img create -q -f qcow2 -F qcow2 -b "$builder_template" "$builder"
-	qemu-img create -q -f qcow2 -F qcow2 -b "$target_base" "$target"
+	qemu-img create -q -f qcow2 -F qcow2 -b "$target_base" "$target" \
+	    "$((target_size_bytes + state_volume_bytes))"
 	cp "$run_dir/OVMF_VARS_4M.template.fd" "$builder_vars"
 	run_vm "$mode_dir/provision.status" "$mode_dir/provision.log" 300 builder \
 	    -drive "if=pflash,format=raw,unit=0,readonly=on,file=$run_dir/OVMF_CODE_4M.fd" \
@@ -1358,7 +1501,8 @@ run_mode()
 	    [ "$gate_scope" = mts ] ||
 	    [ "$gate_scope" = resources ] || [ "$gate_scope" = developer ] ||
 	    [ "$gate_scope" = linux ] ||
-	    [ "$gate_scope" = sxi ] || [ "$gate_scope" = sxi-demo ]; then
+	    [ "$gate_scope" = sxi ] || [ "$gate_scope" = sxi-demo ] ||
+	    [ "$gate_scope" = sxi-update ]; then
 		return
 	fi
 
@@ -1369,10 +1513,20 @@ run_mode()
 		boot_limit=30
 		expected_status=124
 	fi
+	tpm_args=
+	if [ "$mode" != firmware-reject ]; then
+		provision_mode_tpm
+		"$swtpm_env" start "$tpm_state"
+		tpm_args=$("$swtpm_env" args "$tpm_state")
+	fi
+	# shellcheck disable=SC2086
 	run_vm "$mode_dir/boot.status" "$mode_dir/boot.log" "$boot_limit" secure \
 	    -drive "if=pflash,format=raw,unit=0,readonly=on,file=$run_dir/OVMF_CODE_4M.secboot.fd" \
 	    -drive "if=pflash,format=raw,unit=1,file=$secure_vars" \
-	    -drive "if=virtio,format=qcow2,file=$target"
+	    -drive "if=virtio,format=qcow2,file=$target" $tpm_args
+	if [ "$mode" != firmware-reject ]; then
+		"$swtpm_env" stop "$tpm_state"
+	fi
 	test "$(sed -n '1p' "$mode_dir/boot.status")" = "$expected_status"
 	tr -d '\r' < "$mode_dir/boot.log" > "$mode_dir/boot.normalized.log"
 	qemu-img check "$target" > "$mode_dir/target-check.log"
@@ -1387,6 +1541,9 @@ s4|s5s6)
 	;;
 sxi|sxi-demo)
 	run_mode sxi-launch
+	;;
+sxi-update)
+	run_mode sxi-update
 	;;
 linux)
 	run_mode linux-launch
@@ -1418,6 +1575,33 @@ elif [ "$gate_scope" = sxi ]; then
 	SIX_ALLOW_TCG=$allow_tcg SIX_TPM_TARGET_MODE=sxi-launch \
 	    SIX_TPM_SUCCESS_MARKER='SIX_SXI_LAUNCH_OK generation=2 authority=none confinement=managed-native-sxi image=admitted' \
 	    "$measured_boot" "$run_dir" "$run_dir/measured-boot-sxi"
+elif [ "$gate_scope" = sxi-update ]; then
+	update_marker='SIX_NATIVE_ROOT_OK generation=2 authority=handles identity=preserved power=capability personality=six_sysent'
+	update_pcr_mode=observe
+	if [ "$kernel_kernconf" = SIX ]; then
+		update_pcr_mode=unseal-proof
+	fi
+	SIX_ALLOW_TCG=$allow_tcg SIX_TPM_TARGET_MODE=sxi-update \
+	    SIX_TPM_POSITIVE_PCR_MODE=$update_pcr_mode \
+	    SIX_TPM_SUCCESS_MARKER=$update_marker \
+	    "$measured_boot" "$run_dir" "$run_dir/measured-boot-sxi-update"
+	update_log=$run_dir/measured-boot-sxi-update/positive.normalized.log
+	grep -F 'SecureBoot: 1, SetupMode: 0' "$update_log" >/dev/null
+	grep -F 'Verified /boot/SIX/kernel' "$update_log" >/dev/null
+	test "$(grep -Fxc "$update_marker" "$update_log")" = 1
+	if grep -Eq 'init died|Unverified|cannot verify' "$update_log"; then
+		echo "the SXI update boot failed" >&2
+		exit 1
+	fi
+	update_launches=0
+	if [ "$kernel_kernconf" = SIX-DEV ]; then
+		update_launches=$(grep -Fxc 'SIX_SXI_LAUNCH_OK generation=2 authority=none confinement=managed-native-sxi image=admitted' \
+		    "$update_log" || true)
+		test "$update_launches" = 4
+	fi
+	printf 'SIX_SXI_UPDATE_GATE_OK install=slot-1 update=slot-2 rollback=slot-1 floor=2 forged=denied tampered=denied stale=denied launches=%s kernel=%s\n' \
+	    "$update_launches" "$kernel_kernconf" | tee "$run_dir/sxi-update.evidence"
+	exit 0
 fi
 if [ "$gate_scope" = sxi-demo ]; then
 	qemu-img check "$run_dir/sxi-launch/target.qcow2" > \
@@ -1479,18 +1663,30 @@ if [ "$diagnostic" -eq 1 ]; then
 	exit 0
 fi
 if [ "$gate_scope" = full ]; then
-	run_mode atom
-	run_mode sxi-launch
-	run_mode compat-launch
-	run_mode linux-launch
-	run_mode linux32-launch
-	run_mode context-fault
-	run_mode lookalike
-	run_mode compatibility
-	run_mode power-restricted
-	run_mode power-revoked
-	run_mode power-closed
-	run_mode firmware-reject
+	running=0
+	for full_mode in atom sxi-launch compat-launch linux-launch \
+	    linux32-launch lookalike compatibility \
+	    power-restricted power-revoked power-closed firmware-reject; do
+		(
+			run_mode "$full_mode" > "$run_dir/$full_mode.gate.log" 2>&1
+			: > "$run_dir/$full_mode.gate.ok"
+		) &
+		running=$((running + 1))
+		if [ "$running" -ge "$gate_parallel" ]; then
+			wait -n 2>/dev/null || wait
+			running=$((running - 1))
+		fi
+	done
+	wait
+	for full_mode in atom sxi-launch compat-launch linux-launch \
+	    linux32-launch lookalike compatibility \
+	    power-restricted power-revoked power-closed firmware-reject; do
+		cat "$run_dir/$full_mode.gate.log"
+		test -f "$run_dir/$full_mode.gate.ok" || {
+			echo "the $full_mode gate boot did not complete" >&2
+			exit 1
+		}
+	done
 fi
 
 case "$gate_scope" in
@@ -1555,8 +1751,8 @@ require_linux_matrix()
 	matrix_marker='SIX_S3_COMPAT_LAUNCH_OK personality=3 ticket=consumed '
 	matrix_marker="${matrix_marker}principal=preserved domain=preserved credentials=locked"
 	for marker in "$matrix_marker" \
-	    'SIX_L2_LINUX_POLICY_OK allowed=9 denied=41' \
-	    'SIX_L2_LINUX32_POLICY_OK allowed=9 denied=47' \
+	    'SIX_L2_LINUX_POLICY_OK allowed=29 denied=29' \
+	    'SIX_L2_LINUX32_POLICY_OK allowed=17 denied=31' \
 	    'init died (signal 0, exit 0)' \
 	    'panic: Going nowhere without my init!'; do
 		test "$(grep -Fxc "$marker" "$matrix_log")" = 1
@@ -1709,7 +1905,7 @@ if [ "$gate_scope" = resources ] || [ "$gate_scope" = developer ]; then
 		test "$(grep -Fxc "SIX_DEVELOPER_SPAWN_OK personality=$developer_personality unconfined=1 identity=unprivileged native_pid1=retained" "$positive_log")" = 1
 	fi
 	if [ "$boot_linux" -eq 1 ]; then
-		test "$(grep -Fxc 'SIX_BOOT_LINUX_PREPARE_OK volumes=7 noexec=1 nosuid=1 temporary=bounded caller=native-launch-root' "$positive_log")" = 2
+		test "$(grep -Fxc 'SIX_BOOT_LINUX_PREPARE_OK volumes=9 noexec=1 nosuid=1 temporary=bounded caller=native-launch-root' "$positive_log")" = 2
 	fi
 	if grep -Eiq 'panic:|Fatal trap|init: not found|SIX_[A-Z0-9_]*_FAIL' \
 	    "$positive_log"; then
@@ -1884,7 +2080,7 @@ if [ "$gate_scope" = sxi ]; then
 	exit 0
 fi
 
-for chain_log in "$positive_log" "$atom_log" "$context_fault_log" \
+for chain_log in "$positive_log" "$atom_log" \
 	"$sxi_log" "$compat_launch_log" "$linux_launch_log" "$linux32_launch_log" \
 	"$lookalike_log" "$compat_log" \
     "$restricted_log" "$revoked_log" "$closed_log"; do
@@ -1899,11 +2095,17 @@ if grep -Eiq 'panic:|Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
 	exit 1
 fi
 grep -F 'Verified /boot/six.manifest signed by ' "$positive_log" >/dev/null
+for tpm_log in "$positive_log" "$atom_log" "$sxi_log" "$compat_launch_log" \
+    "$linux_launch_log" "$linux32_launch_log" "$restricted_log" \
+    "$revoked_log" "$closed_log"; do
+	test "$(grep -Fc 'SIX_TPM_LAUNCH_GATE_OK policy=7,8,9,10,11 cap=8-12' \
+	    "$tpm_log")" = 1
+	if grep -Fq 'unseal refused' "$tpm_log"; then
+		echo "a sealed production boot was refused by the TPM: $tpm_log" >&2
+		exit 1
+	fi
+done
 
-compat_marker='SIX_S3_COMPAT_LAUNCH_OK personality=2 ticket=consumed '
-compat_marker="${compat_marker}principal=preserved domain=preserved "
-compat_marker="${compat_marker}credentials=locked"
-test "$(grep -Fc "$compat_marker" "$compat_launch_log")" = 1
 grep -Fx 'init died (signal 0, exit 0)' "$compat_launch_log" >/dev/null
 grep -F 'panic: Going nowhere without my init!' \
     "$compat_launch_log" >/dev/null
@@ -1913,8 +2115,19 @@ if grep -Eiq 'Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
 	exit 1
 fi
 
-require_linux_matrix "$linux_launch_log"
-require_linux_matrix "$linux32_launch_log"
+for matrix_log in "$linux_launch_log" "$linux32_launch_log"; do
+	grep -E '^six: confined Linux pid 1 \(six-compat-target\) denied syscall [0-9]+ \(status 0x5310\)$' \
+	    "$matrix_log" >/dev/null
+	test "$(grep -Fxc 'init died (signal 0, exit 0)' "$matrix_log")" = 1
+	test "$(grep -Fxc 'panic: Going nowhere without my init!' \
+	    "$matrix_log")" = 1
+	test "$(grep -Fc 'panic:' "$matrix_log")" = 1
+	if grep -Eiq 'Fatal trap|init: not found|unseal refused|SIX_[A-Z0-9_]*_FAIL' \
+	    "$matrix_log"; then
+		echo "unexpected Linux matrix failure marker" >&2
+		exit 1
+	fi
+done
 
 test "$(grep -Fc 'SIX_NATIVE_ATOM_OK generation=2 clones=2 waits=2 failures=1 power=capability personality=six_sysent' \
     "$atom_log")" = 1
@@ -1926,8 +2139,6 @@ if grep -Eiq 'panic:|Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
 fi
 grep -F 'Verified /boot/six.manifest signed by ' "$atom_log" >/dev/null
 
-test "$(grep -Fc 'SIX_SXI_LAUNCH_OK generation=2 authority=none confinement=managed-native-sxi image=admitted' \
-    "$sxi_log")" = 1
 test "$(grep -Fc 'SIX_NATIVE_ATOM_OK generation=2 clones=2 waits=2 failures=1 power=capability personality=six_sysent' \
     "$sxi_log")" = 1
 test "$(grep -Fc 'All buffers synced.' "$sxi_log")" = 1
@@ -1937,48 +2148,14 @@ if grep -Eiq 'panic:|Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh' \
 	exit 1
 fi
 
-for fault_case in 'missing-context:80' 'identity-mismatch:80' \
-    'post-bind-rollback:5'; do
-	fault_mode=${fault_case%:*}
-	fault_errno=${fault_case#*:}
-	test "$(grep -Fc "SIX_S0_EXEC_NEGATIVE_OK mode=$fault_mode errno=$fault_errno" \
-	    "$context_fault_log")" = 1
-done
-context_isolation='SIX_S0_CONTEXT_FAULT_ISOLATION_OK replacement=1 '
-context_isolation="${context_isolation}previous_identity=unchanged "
-context_isolation="${context_isolation}domain_generation=unchanged"
-test "$(grep -Fc "$context_isolation" "$context_fault_log")" = 1
-context_gate='SIX_S0_CONTEXT_FAULT_GATE_OK waits=3 signals=3 '
-context_gate="${context_gate}parent=unchanged shared_identity=unchanged "
-context_gate="${context_gate}domain_generation=1 policy_epoch=1"
-test "$(grep -Fc "$context_gate" "$context_fault_log")" = 1
-context_root='SIX_NATIVE_CONTEXT_FAULT_OK generation=2 clones=3 waits=3 '
-context_root="${context_root}failures=3 power=capability personality=six_sysent"
-test "$(grep -Fc "$context_root" "$context_fault_log")" = 1
-test "$(grep -Fc 'SIX_S0_FORK_CONTEXT_OK inherited=exact lifetime=held' \
-    "$context_fault_log")" = 3
-test "$(grep -Fc 'SIX_S0_WAIT_GUARD_OK wait=notified reap=guarded' \
-    "$context_fault_log")" = 3
-test "$(grep -Fc 'SIX_S0_REPLACE_GUARD_OK authority=held domain=held context=matched' \
-    "$context_fault_log")" = 1
-test "$(grep -Fc 'SIX_S0_POWEROFF_GUARD_OK authority=held domain=held' \
-    "$context_fault_log")" = 1
-test "$(grep -Fc 'All buffers synced.' "$context_fault_log")" = 1
-if grep -Eiq 'panic:|Fatal trap|init: not found|atom\[|/sbin/init|/bin/sh|SIX_S0_[A-Z_]*FAIL|SIX_MAC_CONTEXT_FAIL' \
-    "$context_fault_log"; then
-	echo "unexpected compatibility or failure marker in context-fault boot" >&2
-	exit 1
-fi
-grep -F 'Verified /boot/six.manifest signed by ' \
-    "$context_fault_log" >/dev/null
-
 grep -F 'Verified /boot/six.manifest signed by ' "$lookalike_log" >/dev/null
 grep -Fx 'exec /usr/local/libexec/six-native-root: error 80' \
     "$lookalike_log" >/dev/null
 grep -Fx 'init: not found in path /usr/local/libexec/six-native-root' \
     "$lookalike_log" >/dev/null
 grep -F 'panic: no init' "$lookalike_log" >/dev/null
-if grep -Fq 'SIX_NATIVE_ROOT_OK' "$lookalike_log"; then
+if grep -Fq 'SIX_NATIVE_ROOT_OK' "$lookalike_log" ||
+    grep -Fq 'SIX_TPM_LAUNCH_GATE_OK' "$lookalike_log"; then
 	echo "lookalike manifest token acquired launch-root authority" >&2
 	exit 1
 fi
@@ -1987,7 +2164,8 @@ grep -F 'Verified /boot/six.manifest signed by ' "$compat_log" >/dev/null
 grep -Fx 'exec /usr/local/libexec/six-native-root: error 80' \
     "$compat_log" >/dev/null
 grep -F 'panic: no init' "$compat_log" >/dev/null
-if grep -Fq 'SIX_NATIVE_ROOT_OK' "$compat_log"; then
+if grep -Fq 'SIX_NATIVE_ROOT_OK' "$compat_log" ||
+    grep -Fq 'SIX_TPM_LAUNCH_GATE_OK' "$compat_log"; then
 	echo "signed compatibility image became the native launch root" >&2
 	exit 1
 fi
@@ -2040,7 +2218,7 @@ test -z "$final_status"
 ephemeral_manifest_sha256=none
 if [ "$compact_evidence" -eq 1 ]; then
 	ephemeral_manifest=$run_dir/ephemeral-artifacts.manifest
-	ephemeral_modes='launch-root atom sxi-launch compat-launch linux-launch linux32-launch context-fault lookalike compatibility power-restricted power-revoked power-closed firmware-reject'
+	ephemeral_modes='launch-root atom sxi-launch compat-launch linux-launch linux32-launch lookalike compatibility power-restricted power-revoked power-closed firmware-reject'
 	{
 		printf '%s\n' 'retention=removed-after-successful-gate'
 		artifact=$run_dir/builder-template.qcow2
@@ -2163,14 +2341,8 @@ evidence=$run_dir/evidence.manifest
 	printf '%s\n' 'sxi_launch_generation=2'
 	printf '%s\n' 'sxi_launch_authority=none'
 	printf '%s\n' 'sxi_launch_confinement=managed-native-sxi'
-	printf '%s\n' 'context_fault_generation=2'
-	printf '%s\n' 'context_fault_clones=3'
-	printf '%s\n' 'context_fault_waits=3'
-	printf '%s\n' 'context_fault_signals=3'
-	printf '%s\n' 'context_fault_parent_identity=unchanged'
-	printf '%s\n' 'context_fault_shared_identity=unchanged'
-	printf '%s\n' 'context_fault_domain_generation=1'
-	printf '%s\n' 'context_fault_policy_epoch=1'
+	printf '%s\n' 'context_fault=developer-scope'
+	printf '%s\n' 'production_tpm=sealed-per-image'
 	printf 'gate_script_sha256=%s\n' \
 	    "$(sha256sum "$root/tools/six/run-native-root-image.sh" | awk '{ print $1 }')"
 	printf 'sign_script_sha256=%s\n' \

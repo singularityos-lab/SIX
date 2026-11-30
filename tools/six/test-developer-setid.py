@@ -36,6 +36,7 @@ prefix = r"""
 #define CRED_FLAG_SIX_DEVELOPER 2
 #define MAC_SIX_CONTEXT_COMPAT 1
 #define MAC_SIX_CONTEXT_DEVELOPER 2
+#define MAC_SIX_CONTEXT_SYSTEM 4
 #define SIX_PERSONALITY_BSD 2
 #define SIX_PERSONALITY_LINUX 3
 typedef unsigned int uid_t;
@@ -133,6 +134,7 @@ int main(void)
 parts = [prefix]
 for name, result in (
     ("mac_six_cred_developer", "bool"),
+    ("mac_six_cred_system", "bool"),
     ("mac_six_cred_managed", "bool"),
     ("mac_six_cred_locked", "static bool"),
     ("mac_six_cred_check_setuid", "static int"),

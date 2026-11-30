@@ -34,6 +34,7 @@
 #include <linux/bits.h>
 #include <linux/mod_devicetable.h>
 #include <linux/device.h>
+#include <linux/err.h>
 #include <linux/sched.h>
 #include <linux/mutex.h>
 #include <linux/regulator/consumer.h>
@@ -41,6 +42,16 @@
 #include <linux/of.h>
 
 #define	I2C_MAX_ADAPTER_NAME_LENGTH	32
+
+struct i2c_board_info {
+	char type[I2C_NAME_SIZE];
+	unsigned short flags;
+	unsigned short addr;
+	void *platform_data;
+};
+
+#define	I2C_BOARD_INFO(dev_type, dev_addr) \
+	.type = (dev_type), .addr = (dev_addr)
 
 #define	I2C_M_RD	0x0001
 #define	I2C_M_NOSTART	0x0002
@@ -70,8 +81,48 @@ struct i2c_adapter {
 	void *algo_data;
 
 	int retries;
+	bool clients_detaching;
 	void *data;
 };
+
+struct i2c_client {
+	struct device dev;
+	struct i2c_adapter *adapter;
+	struct list_head link;
+	char name[I2C_NAME_SIZE];
+	uint16_t flags;
+	uint16_t addr;
+	void *platform_data;
+	bool in_callback;
+};
+
+struct i2c_driver {
+	struct device_driver driver;
+	const struct i2c_device_id *id_table;
+	int (*probe)(struct i2c_client *);
+	void (*remove)(struct i2c_client *);
+	int (*detect)(struct i2c_client *, struct i2c_board_info *);
+	struct list_head link;
+};
+
+#define	to_i2c_client(d)	container_of(d, struct i2c_client, dev)
+#define	to_i2c_driver(d)	container_of(d, struct i2c_driver, driver)
+#define	I2C_CLIENT_TEN		0x0010
+
+struct i2c_client *i2c_new_client_device(struct i2c_adapter *,
+    const struct i2c_board_info *);
+void i2c_unregister_device(struct i2c_client *);
+int i2c_add_driver(struct i2c_driver *);
+void i2c_del_driver(struct i2c_driver *);
+int i2c_master_send(const struct i2c_client *, const char *, int);
+int i2c_master_recv(const struct i2c_client *, char *, int);
+
+static inline bool
+i2c_client_has_driver(const struct i2c_client *client)
+{
+
+	return (!IS_ERR_OR_NULL(client) && READ_ONCE(client->dev.driver) != NULL);
+}
 
 struct i2c_msg {
 	uint16_t addr;
@@ -116,6 +167,7 @@ struct i2c_adapter_quirks {
 
 int lkpi_i2c_add_adapter(struct i2c_adapter *adapter);
 int lkpi_i2c_del_adapter(struct i2c_adapter *adapter);
+void lkpi_i2c_adapter_attached(struct i2c_adapter *adapter);
 
 int lkpi_i2cbb_transfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int nmsgs);
 

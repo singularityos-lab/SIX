@@ -85,6 +85,7 @@ struct pcb {
 #define	PCB_32BIT	0x0040	/* process has 32 bit context (segs etc) */
 #define	PCB_FPUNOSAVE	0x0080	/* no save area for current FPU ctx */
 #define	PCB_TLSBASE	0x0100	/* tlsbase was set */
+#define	PCB_SYSRET_ARGS	0x0200	/* sysret keeps %r8-%r10 */
 
 	uint16_t	pcb_initial_fpucw;
 

@@ -68,6 +68,7 @@
 #include <sys/systm.h>
 #include <sys/elf.h>
 #include <sys/kernel.h>
+#include <sys/eventhandler.h>
 #include <sys/ktr.h>
 #include <sys/lock.h>
 #include <sys/mutex.h>
@@ -131,6 +132,9 @@
  */
 
 static struct mtx map_sleep_mtx;
+static struct mtx vmspace_identity_lock;
+static uint64_t vmspace_next_identity;
+static volatile u_int vm_map_notifier_enabled;
 static uma_zone_t mapentzone;
 static uma_zone_t kmapentzone;
 static uma_zone_t vmspace_zone;
@@ -141,6 +145,8 @@ static TAILQ_HEAD(six_vmspace_head, vmspace) six_vmspaces =
 static struct mtx six_vmspaces_lock;
 #endif
 static int vmspace_zinit(void *mem, int size, int flags);
+void (*vm_map_range_changed)(vm_map_t, vm_offset_t, vm_offset_t);
+
 static void _vm_map_init(vm_map_t map, pmap_t pmap, vm_offset_t min,
     vm_offset_t max);
 static void vm_map_entry_deallocate(vm_map_entry_t entry, boolean_t system_map);
@@ -278,6 +284,7 @@ void
 vm_map_startup(void)
 {
 	mtx_init(&map_sleep_mtx, "vm map sleep mutex", NULL, MTX_DEF);
+	mtx_init(&vmspace_identity_lock, "vmspace identity", NULL, MTX_DEF);
 #ifdef SIX
 	mtx_init(&six_vmspaces_lock, "SIX vmspaces", NULL, MTX_DEF);
 #endif
@@ -319,6 +326,7 @@ vmspace_zinit(void *mem, int size, int flags)
 
 	memset(map, 0, sizeof(*map));	/* set MAP_SYSTEM_MAP to false */
 	sx_init(&map->lock, "vm map (user)");
+	sx_init(&vm->vm_notifier_lock, "vm map notifier");
 	PMAP_LOCK_INIT(vmspace_pmap(vm));
 	return (0);
 }
@@ -336,6 +344,16 @@ vmspace_zdtor(void *mem, int size, void *arg)
 	    ("vmspace %p size == %ju on free", vm, (uintmax_t)vm->vm_map.size));
 }
 #endif	/* INVARIANTS */
+
+static uint64_t
+vmspace_new_identity(void)
+{
+
+	mtx_assert(&vmspace_identity_lock, MA_OWNED);
+	if (++vmspace_next_identity == 0)
+		panic("vmspace identity counter overflow");
+	return (vmspace_next_identity);
+}
 
 /*
  * Allocate a vmspace structure, including a vm_map and pmap,
@@ -356,7 +374,12 @@ vmspace_alloc(vm_offset_t min, vm_offset_t max, pmap_pinit_t pinit)
 	}
 	CTR1(KTR_VM, "vmspace_alloc: %p", vm);
 	_vm_map_init(&vm->vm_map, vmspace_pmap(vm), min, max);
+	vm->vm_map.owner = vm;
+	vm->vm_invalidation = NULL;
+	mtx_lock(&vmspace_identity_lock);
+	vm->vm_identity = vmspace_new_identity();
 	refcount_init(&vm->vm_refcnt, 1);
+	mtx_unlock(&vmspace_identity_lock);
 	vm->vm_shm = NULL;
 	vm->vm_swrss = 0;
 	vm->vm_tsize = 0;
@@ -389,11 +412,25 @@ vmspace_container_reset(struct proc *p)
 }
 #endif
 
+static void
+vmspace_retire(struct vmspace *vm)
+{
+	uint64_t identity;
+
+	mtx_lock(&vmspace_identity_lock);
+	identity = vm->vm_identity;
+	vm->vm_identity = 0;
+	mtx_unlock(&vmspace_identity_lock);
+	if (identity != 0)
+		EVENTHANDLER_INVOKE(vmspace_retire, vm, identity);
+}
+
 static inline void
 vmspace_dofree(struct vmspace *vm)
 {
 
 	CTR1(KTR_VM, "vmspace_free: %p", vm);
+	vmspace_retire(vm);
 #ifdef SIX
 	mtx_lock(&six_vmspaces_lock);
 	if (vm->vm_six_registered) {
@@ -491,6 +528,7 @@ vmspace_exit(struct thread *td)
 			PROC_VMSPACE_UNLOCK(p);
 			pmap_activate(td);
 		}
+		vmspace_retire(vm);
 		pmap_remove_pages(vmspace_pmap(vm));
 		PROC_VMSPACE_LOCK(p);
 		p->p_vmspace = &vmspace0;
@@ -504,8 +542,19 @@ vmspace_exit(struct thread *td)
 #endif
 }
 
-/* Acquire reference to vmspace owned by another process. */
+static bool
+vmspace_try_acquire(struct vmspace *vm)
+{
+	bool acquired;
 
+	mtx_lock(&vmspace_identity_lock);
+	acquired = (vm == &vmspace0 || vm->vm_identity != 0) &&
+	    refcount_acquire_if_not_zero(&vm->vm_refcnt);
+	mtx_unlock(&vmspace_identity_lock);
+	return (acquired);
+}
+
+/* Acquire reference to vmspace owned by another process. */
 struct vmspace *
 vmspace_acquire_ref(struct proc *p)
 {
@@ -513,7 +562,7 @@ vmspace_acquire_ref(struct proc *p)
 
 	PROC_VMSPACE_LOCK(p);
 	vm = p->p_vmspace;
-	if (vm == NULL || !refcount_acquire_if_not_zero(&vm->vm_refcnt)) {
+	if (vm == NULL || !vmspace_try_acquire(vm)) {
 		PROC_VMSPACE_UNLOCK(p);
 		return (NULL);
 	}
@@ -524,6 +573,145 @@ vmspace_acquire_ref(struct proc *p)
 	}
 	PROC_VMSPACE_UNLOCK(p);
 	return (vm);
+}
+
+/*
+ * VMSPACE uses UMA_ZONE_NOFREE. Its storage remains type-stable while a
+ * weak identity exists, but the identity does not keep its mappings alive.
+ */
+uint64_t
+vmspace_get_identity(struct vmspace *vm)
+{
+	uint64_t identity;
+
+	mtx_lock(&vmspace_identity_lock);
+	identity = refcount_load(&vm->vm_refcnt) == 0 ? 0 : vm->vm_identity;
+	mtx_unlock(&vmspace_identity_lock);
+	return (identity);
+}
+
+struct vmspace *
+vmspace_acquire_identity(struct vmspace *vm, uint64_t identity)
+{
+	bool acquired;
+
+	if (identity == 0 || vm == NULL)
+		return (NULL);
+	mtx_lock(&vmspace_identity_lock);
+	acquired = vm->vm_identity == identity &&
+	    refcount_acquire_if_not_zero(&vm->vm_refcnt);
+	mtx_unlock(&vmspace_identity_lock);
+	return (acquired ? vm : NULL);
+}
+
+bool
+vmspace_recycle_begin(struct vmspace *vm)
+{
+	uint64_t identity;
+
+	identity = 0;
+	mtx_lock(&vmspace_identity_lock);
+	if (refcount_load(&vm->vm_refcnt) == 1) {
+		identity = vm->vm_identity;
+		vm->vm_identity = 0;
+	}
+	mtx_unlock(&vmspace_identity_lock);
+	if (identity != 0)
+		EVENTHANDLER_INVOKE(vmspace_retire, vm, identity);
+	return (identity != 0);
+}
+
+void
+vmspace_recycle_end(struct vmspace *vm)
+{
+
+	mtx_lock(&vmspace_identity_lock);
+	MPASS(vm->vm_identity == 0 && refcount_load(&vm->vm_refcnt) == 1);
+	vm->vm_identity = vmspace_new_identity();
+	mtx_unlock(&vmspace_identity_lock);
+}
+
+bool
+vmspace_notifier_enter(struct vmspace *vm, bool wait)
+{
+
+	if (!wait)
+		return (sx_try_slock(&vm->vm_notifier_lock));
+	sx_slock(&vm->vm_notifier_lock);
+	return (true);
+}
+
+void
+vmspace_notifier_exit(struct vmspace *vm)
+{
+
+	sx_sunlock(&vm->vm_notifier_lock);
+}
+
+/* The provider changes this only while native map writers are quiesced. */
+void
+vm_map_set_notifier_enabled(bool enabled)
+{
+
+	atomic_store_rel_int(&vm_map_notifier_enabled, enabled);
+}
+
+bool
+vm_map_invalidation_covers(vm_map_t map, vm_offset_t start, vm_offset_t end)
+{
+	const struct vm_map_invalidation *active;
+	struct vmspace *vm;
+
+	vm = map->owner;
+	if (vm == NULL || atomic_load_acq_int(&vm_map_notifier_enabled) == 0)
+		return (true);
+	if (!sx_xlocked(&vm->vm_notifier_lock))
+		return (false);
+	active = vm->vm_invalidation;
+	return (active != NULL && active->start <= start && end <= active->end);
+}
+
+void
+vm_map_invalidation_start(vm_map_t map, vm_offset_t start, vm_offset_t end,
+    enum vm_map_invalidation_type type, struct vm_map_invalidation *invalidation)
+{
+	struct vmspace *vm;
+
+	*invalidation = (struct vm_map_invalidation){};
+	vm = map->owner;
+	if (vm == NULL || start >= end ||
+	    atomic_load_acq_int(&vm_map_notifier_enabled) == 0)
+		return;
+	if (sx_xlocked(&vm->vm_notifier_lock)) {
+		if (!vm_map_invalidation_covers(map, start, end))
+			invalidation->error = EAGAIN;
+		return;
+	}
+
+	/* Run sleepable callbacks before acquiring the VM map lock. */
+	sx_xlock(&vm->vm_notifier_lock);
+	invalidation->space = vm;
+	vm->vm_invalidation = invalidation;
+	invalidation->identity = vmspace_get_identity(vm);
+	invalidation->start = start;
+	invalidation->end = end;
+	invalidation->type = type;
+	if (invalidation->identity != 0)
+		EVENTHANDLER_INVOKE(vm_map_invalidating, invalidation);
+}
+
+void
+vm_map_invalidation_finish(struct vm_map_invalidation *invalidation)
+{
+	struct vmspace *vm;
+
+	vm = invalidation->space;
+	if (vm == NULL)
+		return;
+	if (invalidation->provider_cookie != NULL)
+		EVENTHANDLER_INVOKE(vm_map_invalidated, invalidation);
+	vm->vm_invalidation = NULL;
+	sx_xunlock(&vm->vm_notifier_lock);
 }
 
 /*
@@ -937,6 +1125,7 @@ _vm_map_init(vm_map_t map, pmap_t pmap, vm_offset_t min, vm_offset_t max)
 	map->header.remap_id = 0;
 	map->header.remap_offset = 0;
 	map->pmap = pmap;
+	map->owner = NULL;
 	map->header.end = min;
 	map->header.start = max;
 	map->flags = 0;
@@ -3458,6 +3647,13 @@ vm_map_remap_relocate_locked(vm_map_t map, vm_offset_t start,
 		    ("%s: source end not clipped", __func__));
 		next = vm_map_entry_succ(entry);
 		length = entry->end - entry->start;
+		if (entry->object.vm_object != NULL &&
+		    (entry->eflags & MAP_ENTRY_IS_SUB_MAP) == 0) {
+			VM_OBJECT_WLOCK(entry->object.vm_object);
+			vm_object_clear_flag(entry->object.vm_object,
+			    OBJ_ONEMAPPING);
+			VM_OBJECT_WUNLOCK(entry->object.vm_object);
+		}
 		vm_map_entry_unlink(map, entry, UNLINK_MERGE_NONE);
 		entry->start = destination + (entry->start - start);
 		entry->end = entry->start + length;
@@ -3605,6 +3801,30 @@ vm_map_remap_check_delete_locked(vm_map_t map, vm_offset_t start,
 	return (0);
 }
 
+static void
+vm_map_remap_notify(vm_map_t map, vm_offset_t start, vm_size_t old_size,
+    vm_size_t new_size, vm_offset_t destination, bool fixed,
+    struct vm_map_invalidation *invalidation)
+{
+	vm_offset_t first, last;
+
+	/*
+	 * A remap can still succeed in place or fail after removing a fixed
+	 * destination. Treat the affected span as a translation change.
+	 */
+	first = start;
+	last = start + old_size;
+	if (!fixed && new_size < old_size)
+		first = start + new_size;
+	if (fixed) {
+		first = old_size == 0 ? destination : MIN(start, destination);
+		last = old_size == 0 ? destination + new_size :
+		    MAX(last, destination + new_size);
+	}
+	vm_map_invalidation_start(map, first, last, VM_MAP_INVALIDATE_CLEAR,
+	    invalidation);
+}
+
 /*
  * Relocate entries rather than copying their contents.  Keep the source
  * pmap intact until all fallible growth work has succeeded.
@@ -3614,6 +3834,7 @@ vm_map_remap(vm_map_t map, vm_offset_t start, vm_size_t old_size,
     vm_size_t new_size, vm_offset_t *destination, bool maymove, bool fixed,
     bool keep_source)
 {
+	struct vm_map_invalidation invalidation;
 	struct vm_map_remap_entry *pending, *next;
 	vm_map_entry_t entry, scan, clone, last;
 	vm_object_t content;
@@ -3649,10 +3870,20 @@ vm_map_remap(vm_map_t map, vm_offset_t start, vm_size_t old_size,
 		return (!fixed && !duplicate && new_size < old_size ?
 		    EINVAL : EFAULT);
 	old_end = start + old_size;
-	if ((fixed || keep_source) && (!vm_map_range_valid(map, *destination,
-	    *destination + new_size) ||
-	    (*destination < old_end && start < *destination + new_size)))
+	if ((fixed && !vm_map_range_valid(map, *destination,
+	    *destination + new_size)) || (keep_source && !fixed &&
+	    (new_size > vm_map_max(map) ||
+	    *destination > vm_map_max(map) - new_size)) ||
+	    ((fixed || keep_source) && *destination < old_end &&
+	    start < *destination + new_size))
 		return (EINVAL);
+
+	vm_map_remap_notify(map, start, old_size, new_size,
+	    fixed ? *destination : 0, fixed, &invalidation);
+	if (invalidation.error != 0) {
+		vm_map_invalidation_finish(&invalidation);
+		return (EAGAIN);
+	}
 	pending = NULL;
 	pmap_remap = NULL;
 	try_inplace = true;
@@ -4064,6 +4295,7 @@ out:
 	pmap_map_remap_abort(pmap_remap);
 #endif
 	vm_map_unlock(map);
+	vm_map_invalidation_finish(&invalidation);
 	vm_map_remap_keep_discard(pending);
 	return (error);
 }
@@ -4572,12 +4804,34 @@ again:
 	return (rv);
 }
 
+static int
+vm_map_protect_notify(vm_map_t map, vm_offset_t start, vm_offset_t end,
+    vm_prot_t new_prot, vm_prot_t new_maxprot, int flags,
+    struct six_resource_grant *grant)
+{
+	struct vm_map_invalidation invalidation;
+	vm_offset_t notify_start;
+	int result;
+
+	notify_start = (flags & VM_MAP_PROTECT_GROWSDOWN) != 0 ?
+	    vm_map_min(map) : start;
+	vm_map_invalidation_start(map, notify_start, end,
+	    VM_MAP_INVALIDATE_PROTECTION, &invalidation);
+	if (invalidation.error != 0)
+		result = KERN_FAILURE;
+	else
+		result = vm_map_protect_impl(map, start, end, new_prot, new_maxprot,
+		    flags, grant);
+	vm_map_invalidation_finish(&invalidation);
+	return (result);
+}
+
 int
 vm_map_protect(vm_map_t map, vm_offset_t start, vm_offset_t end,
     vm_prot_t new_prot, vm_prot_t new_maxprot, int flags)
 {
 
-	return (vm_map_protect_impl(map, start, end, new_prot, new_maxprot,
+	return (vm_map_protect_notify(map, start, end, new_prot, new_maxprot,
 	    flags, NULL));
 }
 
@@ -4590,7 +4844,10 @@ vm_map_protect_six(vm_map_t map, vm_offset_t start, vm_offset_t end,
 
 	if (grant == NULL)
 		return (KERN_INVALID_ARGUMENT);
-	return (vm_map_protect_impl(map, start, end, new_prot, new_maxprot,
+	if (start < end && vm_map_six_range_check(map, start, end, grant,
+	    VM_PROT_NONE, VM_PROT_NONE) != KERN_SUCCESS)
+		return (KERN_INVALID_ARGUMENT);
+	return (vm_map_protect_notify(map, start, end, new_prot, new_maxprot,
 	    flags, grant));
 }
 #endif
@@ -4640,6 +4897,8 @@ vm_map_madvise(
 			return (0);
 		modify_map = false;
 		vm_map_lock_read(map);
+		if (behav != MADV_WILLNEED)
+			VM_MAP_RANGE_CHANGED(map, start, end);
 		break;
 	default:
 		return (EINVAL);
@@ -5778,6 +6037,7 @@ vm_map_delete(vm_map_t map, vm_offset_t start, vm_offset_t end)
 
 	if (start == end)
 		return (KERN_SUCCESS);
+	VM_MAP_RANGE_CHANGED(map, start, end);
 
 	/*
 	 * Find the start of the region, and clip it.
@@ -5838,12 +6098,20 @@ vm_map_delete(vm_map_t map, vm_offset_t start, vm_offset_t end)
 int
 vm_map_remove(vm_map_t map, vm_offset_t start, vm_offset_t end)
 {
+	struct vm_map_invalidation invalidation;
 	int result;
 
+	vm_map_invalidation_start(map, start, end, VM_MAP_INVALIDATE_UNMAP,
+	    &invalidation);
+	if (invalidation.error != 0) {
+		vm_map_invalidation_finish(&invalidation);
+		return (KERN_FAILURE);
+	}
 	vm_map_lock(map);
 	VM_MAP_RANGE_CHECK(map, start, end);
 	result = vm_map_delete(map, start, end);
 	vm_map_unlock(map);
+	vm_map_invalidation_finish(&invalidation);
 	return (result);
 }
 
@@ -5852,10 +6120,20 @@ int
 vm_map_remove_six(vm_map_t map, vm_offset_t start, vm_offset_t end,
     struct six_resource_grant *grant)
 {
+	struct vm_map_invalidation invalidation;
 	int result;
 
 	if (grant == NULL)
 		return (KERN_INVALID_ARGUMENT);
+	if (start < end && vm_map_six_range_check(map, start, end, grant,
+	    VM_PROT_NONE, VM_PROT_NONE) != KERN_SUCCESS)
+		return (KERN_INVALID_ARGUMENT);
+	vm_map_invalidation_start(map, start, end, VM_MAP_INVALIDATE_UNMAP,
+	    &invalidation);
+	if (invalidation.error != 0) {
+		vm_map_invalidation_finish(&invalidation);
+		return (KERN_FAILURE);
+	}
 	vm_map_lock(map);
 	VM_MAP_RANGE_CHECK(map, start, end);
 	if (!vm_map_six_range_owned_locked(map, start, end, grant))
@@ -5863,6 +6141,7 @@ vm_map_remove_six(vm_map_t map, vm_offset_t start, vm_offset_t end,
 	else
 		result = vm_map_delete(map, start, end);
 	vm_map_unlock(map);
+	vm_map_invalidation_finish(&invalidation);
 	return (result);
 }
 
@@ -5877,7 +6156,7 @@ vmspace_six_next(struct vmspace *current, struct vmspace *last)
 	vm = current == NULL ? TAILQ_FIRST(&six_vmspaces) :
 	    TAILQ_NEXT(current, vm_six_link);
 	for (; vm != NULL; vm = TAILQ_NEXT(vm, vm_six_link)) {
-		if (refcount_acquire_if_not_zero(&vm->vm_refcnt)) {
+		if (vmspace_try_acquire(vm)) {
 			vm->vm_six_scan_refs++;
 			break;
 		}
@@ -5916,7 +6195,7 @@ vmspace_six_revoke_mappings(struct six_resource_grant *grant,
 	last = TAILQ_LAST(&six_vmspaces, six_vmspace_head);
 	for (; last != NULL;
 	    last = TAILQ_PREV(last, six_vmspace_head, vm_six_link)) {
-		if (refcount_acquire_if_not_zero(&last->vm_refcnt)) {
+		if (vmspace_try_acquire(last)) {
 			last->vm_six_scan_refs++;
 			break;
 		}
@@ -7072,6 +7351,7 @@ vmspace_unshare(struct proc *p)
 	PROC_VMSPACE_UNLOCK(p);
 	if (p == curthread->td_proc)
 		pmap_activate(curthread);
+	EVENTHANDLER_INVOKE(process_vmspace, p);
 	vmspace_free(oldvmspace);
 	return (0);
 }

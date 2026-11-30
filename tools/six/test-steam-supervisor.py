@@ -22,7 +22,8 @@ script = argv[2]
 subprocess.run(["sh", "-n"], input=script.encode("ascii"), check=True)
 
 for command in (
-    "exec </dev/null >/dev/cuau1 2>&1",
+    "test ! -c /dev/cuau1 || out=/dev/cuau1",
+    'exec </dev/null >"$out" 2>&1',
     'test "$(/usr/bin/id -u)" = 1002',
     'test "$(/usr/bin/id -g)" = 68',
     'runtime=$code/ubuntu12_32/steam-runtime',
@@ -388,11 +389,12 @@ for forbidden in ("--no-sandbox", "-noverifyfiles", ".writable", "mount ",
 
 source = (root / "tools/six/native-abi/developer-spawn.c").read_text()
 assert "#define DEVELOPER_ARGC 3" in source
-assert ".sds_strings_size = sizeof(steam_strings) - 1" in source
+assert "#define DEVELOPER_SCRIPT steam_strings" in source
+assert ".sds_strings_size = sizeof(DEVELOPER_SCRIPT) - 1" in source
 assert ".sdd_gid = 68" in source
 assert "domain.sdi_used[SIX_DOMAIN_RESOURCE_TASK] != 0" in source
 assert "domain.sdi_used[SIX_DOMAIN_RESOURCE_MEMORY] != 0" in source
-assert source.count("SIX_DEVELOPER_STEAM") == 5
+assert source.count("SIX_DEVELOPER_STEAM") == 2
 
 driver = root / "tools/six/run-native-root-image.sh"
 driver_source = driver.read_text()

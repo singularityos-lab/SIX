@@ -101,7 +101,10 @@ priv_check_cred_pre(struct ucred *cred, int priv)
 	int error;
 
 	if ((cred->cr_flags & (CRED_FLAG_SIX_SHADOW |
-	    CRED_FLAG_SIX_DEVELOPER)) != 0)
+	    CRED_FLAG_SIX_DEVELOPER)) != 0 &&
+	    (cred->cr_flags & CRED_FLAG_SIX_SYSTEM) == 0 &&
+	    (!unprivileged_mlock ||
+	    (priv != PRIV_VM_MLOCK && priv != PRIV_VM_MUNLOCK)))
 		return (EPERM);
 #ifdef MAC
 	error = mac_priv_check(cred, priv);
@@ -161,6 +164,12 @@ priv_check_cred(struct ucred *cred, int priv)
 	case PRIV_VFS_GENERATION:
 		return (priv_check_cred_vfs_generation(cred));
 	}
+
+#ifdef VIMAGE
+	if (cred->cr_netns != NULL && priv >= PRIV_NET_BRIDGE &&
+	    priv < PRIV_NETSMB)
+		return (0);
+#endif
 
 	/*
 	 * We first evaluate policies that may deny the granting of

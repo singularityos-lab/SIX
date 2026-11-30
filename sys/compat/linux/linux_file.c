@@ -28,15 +28,18 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/capsicum.h>
 #include <sys/dirent.h>
 #include <sys/fcntl.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
+#include <sys/mount.h>
 #include <sys/inotify.h>
 #include <sys/lock.h>
 #include <sys/mman.h>
 #include <sys/selinfo.h>
 #include <sys/pipe.h>
+#include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/specialfd.h>
 #include <sys/stat.h>
@@ -58,6 +61,7 @@
 #endif
 #include <compat/linux/linux_misc.h>
 #include <compat/linux/linux_util.h>
+#include <compat/linux/linux_emul.h>
 #include <compat/linux/linux_file.h>
 
 static int	linux_common_open(struct thread *, int, const char *, int, int,
@@ -155,15 +159,16 @@ linux_common_openflags(int l_flags)
 }
 
 static int
-linux_common_open(struct thread *td, int dirfd, const char *path, int l_flags,
-    int mode, enum uio_seg seg)
+linux_common_open_extra(struct thread *td, int dirfd, const char *path,
+    int l_flags, int extra, int mode, enum uio_seg seg)
 {
 	struct proc *p = td->td_proc;
 	struct file *fp;
+	long ctty_arg = 0;
 	int fd;
 	int bsd_flags, error;
 
-	bsd_flags = linux_common_openflags(l_flags);
+	bsd_flags = linux_common_openflags(l_flags) | extra;
 	error = kern_openat(td, dirfd, path, seg, bsd_flags, mode);
 	if (error != 0) {
 		if (error == EMLINK)
@@ -192,7 +197,7 @@ linux_common_open(struct thread *td, int dirfd, const char *path, int l_flags,
 			PROC_UNLOCK(p);
 			sx_sunlock(&proctree_lock);
 			/* XXXPJD: Verify if TIOCSCTTY is allowed. */
-			(void) fo_ioctl(fp, TIOCSCTTY, (caddr_t) 0,
+			(void) fo_ioctl(fp, TIOCSCTTY, (caddr_t)&ctty_arg,
 			    td->td_ucred, td);
 		} else {
 			PROC_UNLOCK(p);
@@ -203,6 +208,125 @@ linux_common_open(struct thread *td, int dirfd, const char *path, int l_flags,
 
 done:
 	return (error);
+}
+
+static int
+linux_common_open(struct thread *td, int dirfd, const char *path, int l_flags,
+    int mode, enum uio_seg seg)
+{
+	int nsfd;
+
+	if (seg == UIO_USERSPACE && linux_ns_open(td, path, &nsfd) == 0) {
+		td->td_retval[0] = nsfd;
+		return (0);
+	}
+
+	return (linux_common_open_extra(td, dirfd, path, l_flags, 0, mode, seg));
+}
+
+static int
+linux_openat2_nosymlinks(struct thread *td, int dfd, const char *upath,
+    int flags, int extra, int mode)
+{
+	char *path, *cursor, *comp, *next;
+	int cur, error, fd;
+
+	path = malloc(MAXPATHLEN, M_LINUX, M_WAITOK);
+	error = copyinstr(upath, path, MAXPATHLEN, NULL);
+	if (error != 0)
+		goto out;
+	cursor = path;
+	cur = dfd;
+	if (cursor[0] == '/') {
+		if (extra != 0) {
+			error = EXDEV;
+			goto out;
+		}
+		error = kern_openat(td, AT_FDCWD, "/", UIO_SYSSPACE,
+		    O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+		if (error != 0)
+			goto out;
+		cur = td->td_retval[0];
+	}
+	for (;;) {
+		while (*cursor == '/')
+			cursor++;
+		comp = cursor;
+		next = strchr(comp, '/');
+		if (next != NULL) {
+			*next = '\0';
+			cursor = next + 1;
+			while (*cursor == '/')
+				cursor++;
+		} else
+			cursor = NULL;
+		if (cursor != NULL && *cursor == '\0')
+			cursor = NULL;
+		if (extra != 0 && strcmp(comp, "..") == 0) {
+			error = EXDEV;
+			break;
+		}
+		if (cursor == NULL) {
+			error = linux_common_open_extra(td, cur,
+			    comp[0] != '\0' ? comp : ".",
+			    flags | LINUX_O_NOFOLLOW, extra, mode, UIO_SYSSPACE);
+			if (error == 0)
+				fd = td->td_retval[0];
+			break;
+		}
+		error = kern_openat(td, cur, comp, UIO_SYSSPACE,
+		    O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | extra, 0);
+		if (error != 0) {
+			if (error == EMLINK || error == ENOTDIR)
+				error = ELOOP;
+			break;
+		}
+		fd = td->td_retval[0];
+		if (cur != dfd)
+			(void)kern_close(td, cur);
+		cur = fd;
+	}
+	if (cur != dfd)
+		(void)kern_close(td, cur);
+	if (error == 0)
+		td->td_retval[0] = fd;
+out:
+	free(path, M_LINUX);
+	return (error);
+}
+
+int
+linux_openat2(struct thread *td, struct linux_openat2_args *args)
+{
+	struct {
+		uint64_t flags;
+		uint64_t mode;
+		uint64_t resolve;
+	} how;
+	int dfd, error, extra;
+
+	if (args->usize < sizeof(how))
+		return (EINVAL);
+	if (args->usize > sizeof(how))
+		return (E2BIG);
+	error = copyin(args->how, &how, sizeof(how));
+	if (error != 0)
+		return (error);
+	if (how.flags > 0x7fffffff || how.mode > 07777 ||
+	    (how.mode != 0 && (how.flags & (LINUX_O_CREAT | 020000000)) == 0))
+		return (EINVAL);
+	/* Callers fall back to openat() on ENOSYS. */
+	extra = 0;
+	if ((how.resolve & (LINUX_RESOLVE_BENEATH | 0x10)) != 0)
+		extra = O_RESOLVE_BENEATH;
+	if ((how.resolve & ~(uint64_t)(LINUX_RESOLVE_BENEATH | 0x10 | 0x02 | 0x04)) != 0)
+		return (ENOSYS);
+	dfd = (args->dfd == LINUX_AT_FDCWD) ? AT_FDCWD : args->dfd;
+	if ((how.resolve & 0x04) != 0)
+		return (linux_openat2_nosymlinks(td, dfd, args->filename,
+		    how.flags, extra, how.mode));
+	return (linux_common_open_extra(td, dfd, args->filename, how.flags,
+	    extra, how.mode, UIO_USERSPACE));
 }
 
 int
@@ -398,6 +522,114 @@ struct l_dirent64 {
     roundup(offsetof(struct l_dirent64, d_name) + (namlen) + 1,		\
     sizeof(uint64_t))
 
+#ifdef SIX
+/*
+ * A union mount returns its upper directory followed by its lower one and
+ * leaves whiteouts and duplicates to libc, which Linux binaries do not do
+ * here.  Read the whole merged directory, filter it, and use the entry index
+ * as the seek offset.
+ */
+static bool
+linux_dir_is_union(struct thread *td, int fd)
+{
+	struct file *fp;
+	struct vnode *vp;
+	bool yes;
+
+	yes = false;
+	if (fget(td, fd, &cap_read_rights, &fp) != 0)
+		return (false);
+	vp = fp->f_vnode;
+	if (fp->f_type == DTYPE_VNODE && vp != NULL && vp->v_mount != NULL &&
+	    strcmp(vp->v_mount->mnt_vfc->vfc_name, "unionfs") == 0)
+		yes = true;
+	fdrop(fp, td);
+	return (yes);
+}
+
+static int
+linux_union_getdirents(struct thread *td, int fd, caddr_t buf, int buflen,
+    off_t *basep, int *lenp)
+{
+	struct dirent *dp, *other;
+	caddr_t all, pos, out;
+	off_t base, index, cur;
+	size_t cap, total;
+	int error, n;
+	bool dup;
+
+	error = kern_lseek(td, fd, 0, SEEK_CUR);
+	if (error != 0)
+		return (error);
+	index = td->td_uretoff.tdu_off;
+	cap = 256 * 1024;
+	all = malloc(cap, M_LINUX, M_WAITOK);
+	total = 0;
+	error = kern_lseek(td, fd, 0, SEEK_SET);
+	while (error == 0) {
+		if (cap - total < MAXBSIZE) {
+			if (cap >= 16 * 1024 * 1024) {
+				error = ENOMEM;
+				break;
+			}
+			cap *= 2;
+			all = realloc(all, cap, M_LINUX, M_WAITOK);
+		}
+		error = kern_getdirentries(td, fd, all + total, MAXBSIZE, &base,
+		    NULL, UIO_SYSSPACE);
+		if (error != 0 || td->td_retval[0] == 0)
+			break;
+		total += td->td_retval[0];
+	}
+	if (error != 0)
+		goto out;
+	cur = 0;
+	out = buf;
+	for (pos = all; pos < all + total; pos += dp->d_reclen) {
+		dp = (struct dirent *)pos;
+		if (dp->d_reclen == 0)
+			break;
+		if (dp->d_fileno == 0 || dp->d_type == DT_WHT)
+			continue;
+		dup = false;
+		for (other = (struct dirent *)all; (caddr_t)other < pos;
+		    other = (struct dirent *)((caddr_t)other + other->d_reclen)) {
+			if (other->d_namlen == dp->d_namlen &&
+			    memcmp(other->d_name, dp->d_name, dp->d_namlen) == 0) {
+				dup = true;
+				break;
+			}
+		}
+		if (dup)
+			continue;
+		cur++;
+		if (cur <= index)
+			continue;
+		n = dp->d_reclen;
+		if ((out - buf) + n > buflen) {
+			cur--;
+			break;
+		}
+		if (dp->d_type == DT_REG) {
+			struct stat sb;
+
+			if (kern_statat(td, AT_SYMLINK_NOFOLLOW, fd, dp->d_name,
+			    UIO_SYSSPACE, &sb) == ENOENT)
+				continue;
+		}
+		memcpy(out, dp, n);
+		((struct dirent *)out)->d_off = cur;
+		out += n;
+	}
+	*lenp = out - buf;
+	*basep = index;
+	error = kern_lseek(td, fd, cur, SEEK_SET);
+out:
+	free(all, M_LINUX);
+	return (error);
+}
+#endif
+
 /*
  * Do kern_getdirentries() and then skip over any invalid entries.
  * (Repeat, if there are no valid entries.)
@@ -411,6 +643,11 @@ linux_getdirentries(struct thread *td, int fd, caddr_t *bufp, int buflen,
 	caddr_t buf;
 	int error, len;
 
+#ifdef SIX
+	if (linux_dir_is_union(td, fd))
+		return (linux_union_getdirents(td, fd, *bufp, buflen, basep,
+		    lenp));
+#endif
 	/* Loop around until a valid entry is found or at EOF. */
 	for (;;) {
 		error = kern_getdirentries(td, fd, *bufp, buflen,
@@ -779,6 +1016,24 @@ linux_fchmodat(struct thread *td, struct linux_fchmodat_args *args)
 	    args->mode, 0));
 }
 
+int
+linux_fchmodat2(struct thread *td, struct linux_fchmodat2_args *args)
+{
+	int dfd, flags;
+
+	if ((args->flags & ~(LINUX_AT_SYMLINK_NOFOLLOW |
+	    LINUX_AT_EMPTY_PATH)) != 0)
+		return (EINVAL);
+	flags = 0;
+	if ((args->flags & LINUX_AT_SYMLINK_NOFOLLOW) != 0)
+		flags |= AT_SYMLINK_NOFOLLOW;
+	if ((args->flags & LINUX_AT_EMPTY_PATH) != 0)
+		flags |= AT_EMPTY_PATH;
+	dfd = (args->dfd == LINUX_AT_FDCWD) ? AT_FDCWD : args->dfd;
+	return (kern_fchmodat(td, dfd, args->filename, UIO_USERSPACE,
+	    args->mode, flags));
+}
+
 #ifdef LINUX_LEGACY_SYSCALLS
 int
 linux_mkdir(struct thread *td, struct linux_mkdir_args *args)
@@ -851,6 +1106,47 @@ linux_renameat2(struct thread *td, struct linux_renameat2_args *args)
 		atflags |= AT_RENAME_NOREPLACE;
 	}
 
+#ifdef SIX
+	if (args->flags == LINUX_RENAME_EXCHANGE) {
+		char *oldp, *newp, *tmp;
+		int error;
+
+		oldp = malloc(MAXPATHLEN, M_LINUX, M_WAITOK);
+		newp = malloc(MAXPATHLEN, M_LINUX, M_WAITOK);
+		tmp = malloc(MAXPATHLEN + 32, M_LINUX, M_WAITOK);
+		olddfd = args->olddfd == LINUX_AT_FDCWD ? AT_FDCWD :
+		    args->olddfd;
+		newdfd = args->newdfd == LINUX_AT_FDCWD ? AT_FDCWD :
+		    args->newdfd;
+		error = copyinstr(args->oldname, oldp, MAXPATHLEN, NULL);
+		if (error == 0)
+			error = copyinstr(args->newname, newp, MAXPATHLEN, NULL);
+		if (error == 0) {
+			/*
+			 * The exchange is three renames, not one atomic step:
+			 * another thread can see the gap between them.
+			 */
+			snprintf(tmp, MAXPATHLEN + 32, "%s.sixexch.%d.%d", oldp,
+			    td->td_proc->p_pid, td->td_tid);
+			error = kern_renameat(td, olddfd, oldp, olddfd, tmp,
+			    UIO_SYSSPACE, 0);
+			if (error == 0) {
+				error = kern_renameat(td, newdfd, newp, olddfd,
+				    oldp, UIO_SYSSPACE, 0);
+				if (error != 0)
+					(void)kern_renameat(td, olddfd, tmp,
+					    olddfd, oldp, UIO_SYSSPACE, 0);
+			}
+			if (error == 0)
+				error = kern_renameat(td, olddfd, tmp, newdfd,
+				    newp, UIO_SYSSPACE, 0);
+		}
+		free(oldp, M_LINUX);
+		free(newp, M_LINUX);
+		free(tmp, M_LINUX);
+		return (error);
+	}
+#endif
 	if (args->flags != 0) {
 		/*
 		 * This spams the console on Ubuntu Focal.
@@ -1039,6 +1335,8 @@ linux_pread(struct thread *td, struct linux_pread_args *uap)
 	if (error == 0) {
 		/* This seems to violate POSIX but Linux does it. */
 		error = fgetvp(td, uap->fd, &cap_pread_rights, &vp);
+		if (error == EINVAL)
+			return (0);
 		if (error != 0)
 			return (error);
 		if (vp->v_type == VDIR)
@@ -1126,6 +1424,62 @@ linux_pwritev(struct thread *td, struct linux_pwritev_args *uap)
 	return (linux_enobufs2eagain(td, uap->fd, error));
 }
 
+static int
+linux_rwv2_uio(const void *vec, l_ulong vlen, int flags, struct uio **auiop)
+{
+
+	/* Ordering hints have no stronger contract to honour here. */
+	if ((flags & ~LINUX_RWF_HIPRI) != 0)
+		return (EOPNOTSUPP);
+#ifdef COMPAT_LINUX32
+	return (freebsd32_copyinuio(PTRIN(vec), vlen, auiop));
+#else
+	return (copyinuio(vec, vlen, auiop));
+#endif
+}
+
+int
+linux_preadv2(struct thread *td, struct linux_preadv2_args *uap)
+{
+	struct uio *auio;
+	int error;
+	off_t offset;
+
+	offset = pos_from_hilo(uap->pos_h, uap->pos_l);
+	if (offset < -1)
+		return (EINVAL);
+	error = linux_rwv2_uio(uap->vec, uap->vlen, uap->flags, &auio);
+	if (error != 0)
+		return (error);
+	if (offset == -1)
+		error = kern_readv(td, uap->fd, auio);
+	else
+		error = kern_preadv(td, uap->fd, auio, offset);
+	freeuio(auio);
+	return (error);
+}
+
+int
+linux_pwritev2(struct thread *td, struct linux_pwritev2_args *uap)
+{
+	struct uio *auio;
+	int error;
+	off_t offset;
+
+	offset = pos_from_hilo(uap->pos_h, uap->pos_l);
+	if (offset < -1)
+		return (EINVAL);
+	error = linux_rwv2_uio(uap->vec, uap->vlen, uap->flags, &auio);
+	if (error != 0)
+		return (error);
+	if (offset == -1)
+		error = kern_writev(td, uap->fd, auio);
+	else
+		error = kern_pwritev(td, uap->fd, auio, offset);
+	freeuio(auio);
+	return (linux_enobufs2eagain(td, uap->fd, error));
+}
+
 int
 linux_mount(struct thread *td, struct linux_mount_args *args)
 {
@@ -1133,14 +1487,25 @@ linux_mount(struct thread *td, struct linux_mount_args *args)
 	char *fstypename, *mntonname, *mntfromname, *data;
 	int error, fsflags;
 
+	/* Mounts here never propagate, whatever the request asks for. */
+	if ((args->rwflag & LINUX_MS_PROPAGATION) != 0 &&
+	    (args->rwflag & (LINUX_MS_BIND | LINUX_MS_REMOUNT)) == 0)
+		return (0);
+
 	fstypename = malloc(MNAMELEN, M_TEMP, M_WAITOK);
 	mntonname = malloc(MNAMELEN, M_TEMP, M_WAITOK);
 	mntfromname = malloc(MNAMELEN, M_TEMP, M_WAITOK);
 	data = NULL;
-	error = copyinstr(args->filesystemtype, fstypename, MNAMELEN - 1,
-	    NULL);
-	if (error != 0)
-		goto out;
+	if ((args->rwflag & LINUX_MS_BIND) != 0) {
+		strcpy(fstypename, "nullfs");
+	} else if (args->filesystemtype == NULL && linux_ns_active(td)) {
+		fstypename[0] = '\0';
+	} else {
+		error = copyinstr(args->filesystemtype, fstypename,
+		    MNAMELEN - 1, NULL);
+		if (error != 0)
+			goto out;
+	}
 	if (args->specialfile != NULL) {
 		error = copyinstr(args->specialfile, mntfromname, MNAMELEN - 1, NULL);
 		if (error != 0)
@@ -1152,10 +1517,37 @@ linux_mount(struct thread *td, struct linux_mount_args *args)
 	if (error != 0)
 		goto out;
 
-	if (strcmp(fstypename, "ext2") == 0) {
-		strcpy(fstypename, "ext2fs");
-	} else if (strcmp(fstypename, "proc") == 0) {
+	if (strcmp(fstypename, "proc") == 0)
 		strcpy(fstypename, "linprocfs");
+	if (linux_ns_active(td)) {
+		if (args->data != NULL && (strcmp(fstypename, "tmpfs") == 0 ||
+		    strcmp(fstypename, "overlay") == 0)) {
+			data = malloc(PAGE_SIZE, M_TEMP, M_WAITOK);
+			if (copyinstr(args->data, data, PAGE_SIZE - 1, NULL) != 0)
+				data[0] = '\0';
+		}
+		error = linux_ns_mount(td, fstypename, mntfromname, mntonname,
+		    data, args->rwflag);
+		goto out;
+	}
+	if (strcmp(fstypename, "debugfs") == 0) {
+		error = priv_check(td, PRIV_VFS_MOUNT_NONUSER);
+		if (error != 0)
+			goto out;
+		if (args->data != NULL) {
+			char option;
+
+			error = copyin(args->data, &option, sizeof(option));
+			if (error != 0)
+				goto out;
+			if (option != '\0') {
+				error = EOPNOTSUPP;
+				goto out;
+			}
+		}
+		strcpy(fstypename, "lindebugfs");
+	} else if (strcmp(fstypename, "ext2") == 0) {
+		strcpy(fstypename, "ext2fs");
 	} else if (strcmp(fstypename, "vfat") == 0) {
 		strcpy(fstypename, "msdosfs");
 	} else if (strcmp(fstypename, "fuse") == 0 ||
@@ -1226,11 +1618,15 @@ linux_umount(struct thread *td, struct linux_umount_args *args)
 {
 	uint64_t flags;
 
+	if (linux_ns_active(td))
+		return (linux_ns_umount(td, args->path, args->flags));
 	flags = 0;
 	if ((args->flags & LINUX_MNT_FORCE) != 0) {
 		args->flags &= ~LINUX_MNT_FORCE;
 		flags |= MNT_FORCE;
 	}
+	/* No lazy detach here: a busy mount stays mounted and reports EBUSY. */
+	args->flags &= ~LINUX_MNT_DETACH;
 	if (args->flags != 0) {
 		linux_msg(td, "unsupported umount2 flags %#x", args->flags);
 		return (EINVAL);
@@ -1359,6 +1755,73 @@ bsd_to_linux_flock64(struct flock *bsd_flock, struct l_flock64 *linux_flock)
 #endif /* __i386__ || (__amd64__ && COMPAT_LINUX32) */
 
 static int
+linux_ofd_lock(struct thread *td, int fd, int cmd, struct flock *lf)
+{
+	struct file *fp;
+	struct vnode *vp;
+	int error, flags, op;
+
+	if (lf->l_pid != 0)
+		return (EINVAL);
+	error = fget(td, fd, &cap_flock_rights, &fp);
+	if (error != 0)
+		return (error);
+	if (fp->f_type != DTYPE_VNODE) {
+		fdrop(fp, td);
+		return (EBADF);
+	}
+	vp = fp->f_vnode;
+	if (lf->l_whence == SEEK_CUR) {
+		lf->l_start += foffset_get(fp);
+		lf->l_whence = SEEK_SET;
+	}
+	flags = F_FLOCK;
+	if (cmd == LINUX_F_OFD_GETLK) {
+		op = F_GETLK;
+	} else if (lf->l_type == F_UNLCK) {
+		op = F_UNLCK;
+	} else {
+		op = F_SETLK;
+		if (cmd == LINUX_F_OFD_SETLKW)
+			flags |= F_WAIT;
+		atomic_set_int(&fp->f_flag, FHASLOCK);
+	}
+	error = VOP_ADVLOCK(vp, (caddr_t)fp, op, lf, flags);
+	if (error == 0 && op == F_GETLK && lf->l_type != F_UNLCK)
+		lf->l_pid = -1;
+	fdrop(fp, td);
+	return (error);
+}
+
+#define	LINUX_PIPE_MAX_SIZE	(1024 * 1024)
+#define	LINUX_PIPE_MAX_PRIV	(16 * 1024 * 1024)
+
+/*
+ * F_SETPIPE_SZ: a power of two number of pages, at least one.  Going past
+ * the Linux default pipe-max-size takes the same privilege as on Linux.
+ */
+static int
+linux_pipe_size(struct thread *td, struct pipe *rpipe, unsigned long arg)
+{
+	unsigned long size;
+	int error;
+
+	if (arg > LINUX_PIPE_MAX_PRIV)
+		return (EINVAL);
+	size = arg < PAGE_SIZE ? PAGE_SIZE : arg;
+	size = 1UL << flsl(size - 1);
+	if (size > LINUX_PIPE_MAX_SIZE) {
+		error = priv_check(td, PRIV_PIPEBUF);
+		if (error != 0)
+			return (EPERM);
+	}
+	error = pipe_setsize(rpipe, size);
+	if (error == ENOMEM)
+		error = EPERM;
+	return (error);
+}
+
+static int
 fcntl_common(struct thread *td, struct linux_fcntl_args *args)
 {
 	struct l_flock linux_flock;
@@ -1439,6 +1902,21 @@ fcntl_common(struct thread *td, struct linux_fcntl_args *args)
 		return (copyout(&linux_flock, (void *)args->arg,
 		    sizeof(linux_flock)));
 
+	case LINUX_F_OFD_GETLK:
+	case LINUX_F_OFD_SETLK:
+	case LINUX_F_OFD_SETLKW:
+		error = copyin((void *)args->arg, &linux_flock,
+		    sizeof(linux_flock));
+		if (error)
+			return (error);
+		linux_to_bsd_flock(&linux_flock, &bsd_flock);
+		error = linux_ofd_lock(td, args->fd, args->cmd, &bsd_flock);
+		if (error != 0 || args->cmd != LINUX_F_OFD_GETLK)
+			return (error);
+		bsd_to_linux_flock(&bsd_flock, &linux_flock);
+		return (copyout(&linux_flock, (void *)args->arg,
+		    sizeof(linux_flock)));
+
 	case LINUX_F_SETLK:
 		error = copyin((void *)args->arg, &linux_flock,
 		    sizeof(linux_flock));
@@ -1496,6 +1974,7 @@ fcntl_common(struct thread *td, struct linux_fcntl_args *args)
 		return (kern_fcntl(td, args->fd, F_ADD_SEALS,
 		    linux_to_bsd_bits(args->arg, seal_bitmap, 0)));
 
+	case LINUX_F_SETPIPE_SZ:
 	case LINUX_F_GETPIPE_SZ:
 		error = fget(td, args->fd,
 		    &cap_fcntl_rights, &fp);
@@ -1505,8 +1984,17 @@ fcntl_common(struct thread *td, struct linux_fcntl_args *args)
 			fdrop(fp, td);
 			return (EINVAL);
 		}
-		fpipe = fp->f_data;
-		td->td_retval[0] = fpipe->pipe_buffer.size;
+		/* Both ends of a Linux pipe see the buffer of the read side. */
+		fpipe = &((struct pipe *)fp->f_data)->pipe_pair->pp_rpipe;
+		if (args->cmd == LINUX_F_SETPIPE_SZ) {
+			error = linux_pipe_size(td, fpipe, args->arg);
+			if (error != 0) {
+				fdrop(fp, td);
+				return (error);
+			}
+		}
+		td->td_retval[0] = fpipe->pipe_buffer.size != 0 ?
+		    fpipe->pipe_buffer.size : PIPE_SIZE;
 		fdrop(fp, td);
 		return (0);
 
@@ -1553,6 +2041,21 @@ linux_fcntl64(struct thread *td, struct linux_fcntl64_args *args)
 		bsd_to_linux_flock64(&bsd_flock, &linux_flock);
 		return (copyout(&linux_flock, (void *)args->arg,
 			    sizeof(linux_flock)));
+
+	case LINUX_F_OFD_GETLK:
+	case LINUX_F_OFD_SETLK:
+	case LINUX_F_OFD_SETLKW:
+		error = copyin((void *)args->arg, &linux_flock,
+		    sizeof(linux_flock));
+		if (error)
+			return (error);
+		linux_to_bsd_flock64(&linux_flock, &bsd_flock);
+		error = linux_ofd_lock(td, args->fd, args->cmd, &bsd_flock);
+		if (error != 0 || args->cmd != LINUX_F_OFD_GETLK)
+			return (error);
+		bsd_to_linux_flock64(&bsd_flock, &linux_flock);
+		return (copyout(&linux_flock, (void *)args->arg,
+		    sizeof(linux_flock)));
 
 	case LINUX_F_SETLK64:
 		error = copyin((void *)args->arg, &linux_flock,
@@ -1859,18 +2362,308 @@ linux_memfd_create(struct thread *td, struct linux_memfd_create_args *args)
 	    memfd_name, NULL));
 }
 
+#define	LINUX_SPLICE_CHUNK	(64 * 1024)
+#define	LINUX_SPLICE_PIPE_RETRY	(hz / 100 + 1)
+#define	LINUX_SPLICE_F_NONBLOCK	0x02
+#define	LINUX_SPLICE_F_ALL	0x0f
+
+static bool
+linux_splice_is_pipe(struct thread *td, int fd, int *errorp)
+{
+	struct file *fp;
+	bool pipe;
+
+	*errorp = fget(td, fd, &cap_no_rights, &fp);
+	if (*errorp != 0)
+		return (false);
+	pipe = fp->f_type == DTYPE_PIPE;
+	fdrop(fp, td);
+	return (pipe);
+}
+
+static int
+linux_splice_io(struct thread *td, int fd, void *buf, size_t len, off_t off,
+    bool haveoff, enum uio_rw rw, size_t *done)
+{
+	struct iovec iov;
+	struct uio uio;
+	int error;
+
+	iov.iov_base = buf;
+	iov.iov_len = len;
+	uio.uio_iov = &iov;
+	uio.uio_iovcnt = 1;
+	uio.uio_offset = 0;
+	uio.uio_resid = len;
+	uio.uio_segflg = UIO_SYSSPACE;
+	uio.uio_rw = rw;
+	uio.uio_td = td;
+	if (rw == UIO_READ)
+		error = haveoff ? kern_preadv(td, fd, &uio, off) :
+		    kern_readv(td, fd, &uio);
+	else
+		error = haveoff ? kern_pwritev(td, fd, &uio, off) :
+		    kern_writev(td, fd, &uio);
+	*done = error == 0 ? td->td_retval[0] : 0;
+	return (error);
+}
+
+/*
+ * One side must be a pipe, as on Linux.  The data goes through a kernel buffer
+ * instead of moving pipe pages.  Bytes already read are always written out, so
+ * a non-blocking pipe with no room makes this wait rather than lose them.
+ */
 int
 linux_splice(struct thread *td, struct linux_splice_args *args)
 {
+	l_loff_t inoff, outoff;
+	size_t got, len, put, sent;
+	void *buf;
+	int error, ierror, oerror;
+	bool inpipe, outpipe;
 
-	linux_msg(td, "syscall splice not really implemented");
+	inpipe = linux_splice_is_pipe(td, args->fd_in, &ierror);
+	if (ierror != 0)
+		return (ierror);
+	outpipe = linux_splice_is_pipe(td, args->fd_out, &oerror);
+	if (oerror != 0)
+		return (oerror);
+	if (!inpipe && !outpipe)
+		return (EINVAL);
+	if ((inpipe && args->off_in != NULL) ||
+	    (outpipe && args->off_out != NULL))
+		return (ESPIPE);
+	inoff = outoff = 0;
+	if (args->off_in != NULL) {
+		error = copyin(args->off_in, &inoff, sizeof(inoff));
+		if (error != 0)
+			return (error);
+		if (inoff < 0)
+			return (EINVAL);
+	}
+	if (args->off_out != NULL) {
+		error = copyin(args->off_out, &outoff, sizeof(outoff));
+		if (error != 0)
+			return (error);
+		if (outoff < 0)
+			return (EINVAL);
+	}
+	len = MIN(args->len, LINUX_SPLICE_CHUNK);
+	if (len == 0) {
+		td->td_retval[0] = 0;
+		return (0);
+	}
+	buf = malloc(len, M_LINUX, M_WAITOK);
+	error = linux_splice_io(td, args->fd_in, buf, len, inoff,
+	    args->off_in != NULL, UIO_READ, &got);
+	sent = 0;
+	while (error == 0 && sent < got) {
+		error = linux_splice_io(td, args->fd_out, (char *)buf + sent,
+		    got - sent, outoff + sent, args->off_out != NULL, UIO_WRITE,
+		    &put);
+		sent += put;
+		if (error == EAGAIN) {
+			error = tsleep(&sent, PCATCH, "lsplice",
+			    LINUX_SPLICE_PIPE_RETRY);
+			if (error == EWOULDBLOCK)
+				error = 0;
+		}
+	}
+	free(buf, M_LINUX);
+	if (sent > 0)
+		error = 0;
+	if (error != 0)
+		return (error);
+	if (args->off_in != NULL) {
+		inoff += sent;
+		error = copyout(&inoff, args->off_in, sizeof(inoff));
+	}
+	if (error == 0 && args->off_out != NULL) {
+		outoff += sent;
+		error = copyout(&outoff, args->off_out, sizeof(outoff));
+	}
+	td->td_retval[0] = sent;
+	return (error);
+}
 
-	/*
-	 * splice(2) is documented to return EINVAL in various circumstances;
-	 * returning it instead of ENOSYS should hint the caller to use fallback
-	 * instead.
-	 */
-	return (EINVAL);
+/*
+ * tee(2) duplicates what a pipe holds into another pipe.  The bytes are copied
+ * rather than shared, which readers of either pipe cannot tell apart.
+ */
+int
+linux_tee(struct thread *td, struct linux_tee_args *args)
+{
+	struct file *in, *out;
+	size_t got, len, put;
+	void *buf;
+	int error;
+	bool eof;
+
+	if ((args->flags & ~LINUX_SPLICE_F_ALL) != 0)
+		return (EINVAL);
+	error = fget(td, args->fd_in, &cap_read_rights, &in);
+	if (error != 0)
+		return (error);
+	error = fget(td, args->fd_out, &cap_write_rights, &out);
+	if (error != 0) {
+		fdrop(in, td);
+		return (error);
+	}
+	if (in->f_type != DTYPE_PIPE || out->f_type != DTYPE_PIPE ||
+	    in->f_data == out->f_data || (in->f_flag & FREAD) == 0 ||
+	    (out->f_flag & FWRITE) == 0) {
+		error = EINVAL;
+		goto done;
+	}
+	len = MIN(args->len, LINUX_SPLICE_CHUNK);
+	if (len == 0) {
+		td->td_retval[0] = 0;
+		goto done;
+	}
+	buf = malloc(len, M_LINUX, M_WAITOK);
+	for (;;) {
+		error = pipe_peek(in->f_data, buf, len, &got, &eof);
+		if (error != 0 || got != 0 || eof)
+			break;
+		if ((args->flags & LINUX_SPLICE_F_NONBLOCK) != 0 ||
+		    (in->f_flag & FNONBLOCK) != 0) {
+			error = EAGAIN;
+			break;
+		}
+		error = tsleep(&got, PCATCH, "ltee", LINUX_SPLICE_PIPE_RETRY);
+		if (error != EWOULDBLOCK)
+			break;
+	}
+	if (error == 0 && got != 0) {
+		error = linux_splice_io(td, args->fd_out, buf, got, 0, false,
+		    UIO_WRITE, &put);
+		if (error == 0)
+			td->td_retval[0] = put;
+	} else if (error == 0)
+		td->td_retval[0] = 0;
+	free(buf, M_LINUX);
+done:
+	fdrop(out, td);
+	fdrop(in, td);
+	return (error);
+}
+
+/*
+ * Room left in the pipe that a write on fp fills.  An empty pipe that has not
+ * been given a buffer yet takes PIPE_SIZE before it blocks.
+ */
+static size_t
+linux_vmsplice_room(struct file *fp)
+{
+	struct pipe *rpipe, *wpipe;
+	size_t room;
+
+	rpipe = fp->f_data;
+	PIPE_LOCK(rpipe);
+	wpipe = rpipe->pipe_peer;
+	if (wpipe->pipe_present != PIPE_ACTIVE)
+		room = PIPE_BUF;
+	else if (wpipe->pipe_buffer.size == 0)
+		room = PIPE_SIZE;
+	else
+		room = wpipe->pipe_buffer.size - wpipe->pipe_buffer.cnt;
+	PIPE_UNLOCK(rpipe);
+	return (room);
+}
+
+/*
+ * vmsplice(2) copies instead of mapping the pages.  A caller that keeps
+ * changing its buffer after the call therefore sees the safer behaviour.
+ *
+ * Like Linux, a write moves only what fits in the pipe and returns that
+ * count.  It goes through a kernel buffer so that a large request does not
+ * become a direct pipe write, which would wait for a reader to drain it: a
+ * program that vmsplices into its own pipe and splices out of it afterwards
+ * would then never get past the first call.
+ */
+int
+linux_vmsplice(struct thread *td, struct linux_vmsplice_args *args)
+{
+	struct file *fp;
+	struct uio *auio;
+	size_t len, put;
+	void *buf;
+	int error, fflag;
+
+	if ((args->flags & ~LINUX_SPLICE_F_ALL) != 0)
+		return (EINVAL);
+	error = fget(td, args->fd, &cap_no_rights, &fp);
+	if (error != 0)
+		return (error);
+	fflag = fp->f_flag;
+	if (fp->f_type != DTYPE_PIPE) {
+		fdrop(fp, td);
+		return (EBADF);
+	}
+	len = (fflag & FWRITE) != 0 ? linux_vmsplice_room(fp) : 0;
+	fdrop(fp, td);
+#ifdef COMPAT_LINUX32
+	error = freebsd32_copyinuio(PTRIN(args->vec), args->vlen, &auio);
+#else
+	error = copyinuio(args->vec, args->vlen, &auio);
+#endif
+	if (error != 0)
+		return (error);
+	if ((fflag & FWRITE) == 0) {
+		error = kern_readv(td, args->fd, auio);
+		freeuio(auio);
+		return (error);
+	}
+	if (len == 0) {
+		if ((args->flags & LINUX_SPLICE_F_NONBLOCK) != 0 ||
+		    (fflag & FNONBLOCK) != 0) {
+			freeuio(auio);
+			return (EAGAIN);
+		}
+		len = PIPE_BUF;
+	}
+	len = MIN(MIN(len, (size_t)auio->uio_resid), LINUX_SPLICE_CHUNK);
+	if (len == 0) {
+		freeuio(auio);
+		td->td_retval[0] = 0;
+		return (0);
+	}
+	buf = malloc(len, M_LINUX, M_WAITOK);
+	auio->uio_rw = UIO_WRITE;
+	auio->uio_td = td;
+	error = uiomove(buf, len, auio);
+	freeuio(auio);
+	if (error == 0) {
+		error = linux_splice_io(td, args->fd, buf, len, 0, false,
+		    UIO_WRITE, &put);
+		if (error == 0)
+			td->td_retval[0] = put;
+	}
+	free(buf, M_LINUX);
+	return (error);
+}
+
+/*
+ * Linux lets flock(2) succeed on any descriptor.  Only one holder can ever
+ * matter for a pipe or a socket, and programs use it there as a no-op.
+ */
+int
+linux_flock(struct thread *td, struct linux_flock_args *args)
+{
+	struct flock_args bargs;
+	struct file *fp;
+	int error, type;
+
+	error = fget(td, args->fd, &cap_flock_rights, &fp);
+	if (error != 0)
+		return (error);
+	type = fp->f_type;
+	fdrop(fp, td);
+	if (type == DTYPE_PIPE || type == DTYPE_SOCKET)
+		return (0);
+	bargs.fd = args->fd;
+	bargs.how = args->how;
+	return (sys_flock(td, &bargs));
 }
 
 int

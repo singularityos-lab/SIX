@@ -263,6 +263,7 @@ linux_madvise_dontneed(struct thread *td, vm_offset_t start, vm_offset_t end)
 		return (EINVAL);
 	start = trunc_page(start);
 	end = round_page(end);
+	VM_MAP_RANGE_CHANGED(map, start, end);
 
 	error = 0;
 	vm_map_lock_read(map);
@@ -392,6 +393,9 @@ linux_madvise_common(struct thread *td, uintptr_t addr, size_t len, int behav)
 		return (EINVAL);
 	case LINUX_MADV_SOFT_OFFLINE:
 		linux_msg(curthread, "unsupported madvise MADV_SOFT_OFFLINE");
+		return (EINVAL);
+	case LINUX_MADV_GUARD_INSTALL:
+	case LINUX_MADV_GUARD_REMOVE:
 		return (EINVAL);
 	case -1:
 		/*

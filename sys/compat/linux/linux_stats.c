@@ -55,6 +55,7 @@
 #endif
 
 #include <compat/linux/linux.h>
+#include <compat/linux/linux_emul.h>
 #include <compat/linux/linux_file.h>
 #include <compat/linux/linux_util.h>
 
@@ -90,7 +91,7 @@ linux_kern_statat(struct thread *td, int flag, int fd, const char *path,
     enum uio_seg pathseg, struct stat *sbp)
 {
 	struct nameidata nd;
-	int error;
+	int error, target;
 
 	if ((flag & ~(AT_SYMLINK_NOFOLLOW | AT_RESOLVE_BENEATH |
 	    AT_EMPTY_PATH)) != 0)
@@ -109,8 +110,19 @@ linux_kern_statat(struct thread *td, int flag, int fd, const char *path,
 	error = VOP_STAT(nd.ni_vp, sbp, td->td_ucred, NOCRED);
 	if (error == 0)
 		translate_vnhook_major_minor(nd.ni_vp, sbp);
+	/*
+	 * Following an fdescfs entry describes the open file on Linux, not the
+	 * link the mount reports.
+	 */
+	target = -1;
+	if (error == 0 && (flag & AT_SYMLINK_NOFOLLOW) == 0 &&
+	    S_ISLNK(sbp->st_mode) && strcmp(nd.ni_vp->v_mount->mnt_stat.f_fstypename,
+	    "fdescfs") == 0)
+		target = strtol(nd.ni_cnd.cn_nameptr, NULL, 10);
 	NDFREE_PNBUF(&nd);
 	vput(nd.ni_vp);
+	if (target >= 0)
+		error = linux_kern_fstat(td, target, sbp);
 #ifdef KTRACE
 	if (KTRPOINT(td, KTR_STRUCT))
 		ktrstat_error(sbp, error);
@@ -145,10 +157,10 @@ newstat_copyout(struct stat *buf, void *ubuf)
 	bzero(&tbuf, sizeof(tbuf));
 	tbuf.st_dev = linux_new_encode_dev(buf->st_dev);
 	tbuf.st_ino = buf->st_ino;
-	tbuf.st_mode = buf->st_mode;
+	tbuf.st_mode = S_ISLNK(buf->st_mode) ? buf->st_mode | 0777 : buf->st_mode;
 	tbuf.st_nlink = buf->st_nlink;
-	tbuf.st_uid = buf->st_uid;
-	tbuf.st_gid = buf->st_gid;
+	tbuf.st_uid = linux_ns_uid(buf->st_uid);
+	tbuf.st_gid = linux_ns_gid(buf->st_gid);
 	tbuf.st_rdev = linux_new_encode_dev(buf->st_rdev);
 	tbuf.st_size = buf->st_size;
 	tbuf.st_atim.tv_sec = buf->st_atim.tv_sec;
@@ -220,10 +232,10 @@ old_stat_copyout(struct stat *buf, void *ubuf)
 	bzero(&lbuf, sizeof(lbuf));
 	lbuf.st_dev = linux_old_encode_dev(buf->st_dev);
 	lbuf.st_ino = buf->st_ino;
-	lbuf.st_mode = buf->st_mode;
+	lbuf.st_mode = S_ISLNK(buf->st_mode) ? buf->st_mode | 0777 : buf->st_mode;
 	lbuf.st_nlink = buf->st_nlink;
-	lbuf.st_uid = buf->st_uid;
-	lbuf.st_gid = buf->st_gid;
+	lbuf.st_uid = linux_ns_uid(buf->st_uid);
+	lbuf.st_gid = linux_ns_gid(buf->st_gid);
 	lbuf.st_rdev = linux_old_encode_dev(buf->st_rdev);
 	lbuf.st_size = MIN(buf->st_size, INT32_MAX);
 	lbuf.st_atim.tv_sec = buf->st_atim.tv_sec;
@@ -296,6 +308,7 @@ struct l_statfs {
 #define	LINUX_DEVFS_SUPER_MAGIC	0x1373L
 #define	LINUX_SHMFS_MAGIC	0x01021994
 #define	LINUX_SYSFS_MAGIC	0x62656572
+#define	LINUX_DEBUGFS_MAGIC	0x64626720
 
 static long
 bsd_to_linux_ftype(const char *fstypename)
@@ -308,6 +321,8 @@ bsd_to_linux_ftype(const char *fstypename)
 		{"nfs",      LINUX_NFS_SUPER_MAGIC},
 		{"ext2fs",   LINUX_EXT2_SUPER_MAGIC},
 		{"procfs",   LINUX_PROC_SUPER_MAGIC},
+		{"linprocfs", LINUX_PROC_SUPER_MAGIC},
+		{"unionfs",  0x794c7630L},
 		{"msdosfs",  LINUX_MSDOS_SUPER_MAGIC},
 		{"ntfs",     LINUX_NTFS_SUPER_MAGIC},
 		{"nwfs",     LINUX_NCP_SUPER_MAGIC},
@@ -316,6 +331,7 @@ bsd_to_linux_ftype(const char *fstypename)
 		{"devfs",    LINUX_DEVFS_SUPER_MAGIC},
 		{"tmpfs",    LINUX_SHMFS_MAGIC},
 		{"linsysfs", LINUX_SYSFS_MAGIC},
+		{"lindebugfs", LINUX_DEBUGFS_MAGIC},
 		{NULL,       0L}};
 
 	for (i = 0; b2l_tbl[i].bsd_name != NULL; i++)
@@ -522,10 +538,10 @@ stat64_copyout(struct stat *buf, void *ubuf)
 	bzero(&lbuf, sizeof(lbuf));
 	lbuf.st_dev = linux_new_encode_dev(buf->st_dev);
 	lbuf.st_ino = buf->st_ino;
-	lbuf.st_mode = buf->st_mode;
+	lbuf.st_mode = S_ISLNK(buf->st_mode) ? buf->st_mode | 0777 : buf->st_mode;
 	lbuf.st_nlink = buf->st_nlink;
-	lbuf.st_uid = buf->st_uid;
-	lbuf.st_gid = buf->st_gid;
+	lbuf.st_uid = linux_ns_uid(buf->st_uid);
+	lbuf.st_gid = linux_ns_gid(buf->st_gid);
 	lbuf.st_rdev = linux_new_encode_dev(buf->st_rdev);
 	lbuf.st_size = buf->st_size;
 	lbuf.st_atim.tv_sec = buf->st_atim.tv_sec;
@@ -645,23 +661,35 @@ linux_syncfs(struct thread *td, struct linux_syncfs_args *args)
 		 */
 		return (error);
 
-	mp = vp->v_mount;
-	mtx_lock(&mountlist_mtx);
-	error = vfs_busy(mp, MBF_MNTLSTLOCK);
-	if (error != 0) {
-		/* See comment above. */
-		mtx_unlock(&mountlist_mtx);
+	/* A stacked mount may delegate writeback to another filesystem. */
+	mp = NULL;
+	error = VOP_GETWRITEMOUNT(vp, &mp);
+	if (error != 0)
+		goto out;
+	if (mp == NULL) {
+		error = ENOENT;
 		goto out;
 	}
-	if ((mp->mnt_flag & MNT_RDONLY) == 0 &&
-	    vn_start_write(NULL, &mp, V_NOWAIT) == 0) {
-		save = curthread_pflags_set(TDP_SYNCIO);
-		vfs_periodic(mp, MNT_NOWAIT);
-		VFS_SYNC(mp, MNT_NOWAIT);
-		curthread_pflags_restore(save);
-		vn_finished_write(mp);
-	}
+
+	error = vfs_busy(mp, MBF_NOWAIT);
+	if (error != 0)
+		goto rel;
+	if ((mp->mnt_flag & MNT_RDONLY) != 0)
+		goto unbusy;
+	error = vn_start_write(NULL, &mp, V_NOWAIT);
+	if (error != 0)
+		goto unbusy;
+
+	save = curthread_pflags_set(TDP_SYNCIO);
+	vfs_periodic(mp, MNT_WAIT);
+	error = VFS_SYNC(mp, MNT_WAIT);
+	curthread_pflags_restore(save);
+	vn_finished_write(mp);
+
+ unbusy:
 	vfs_unbusy(mp);
+ rel:
+	vfs_rel(mp);
 
  out:
 	vrele(vp);
@@ -678,9 +706,9 @@ statx_copyout(struct stat *buf, void *ubuf)
 	tbuf.stx_blksize = buf->st_blksize;
 	tbuf.stx_attributes = 0;
 	tbuf.stx_nlink = buf->st_nlink;
-	tbuf.stx_uid = buf->st_uid;
-	tbuf.stx_gid = buf->st_gid;
-	tbuf.stx_mode = buf->st_mode;
+	tbuf.stx_uid = linux_ns_uid(buf->st_uid);
+	tbuf.stx_gid = linux_ns_gid(buf->st_gid);
+	tbuf.stx_mode = S_ISLNK(buf->st_mode) ? buf->st_mode | 0777 : buf->st_mode;
 	tbuf.stx_ino = buf->st_ino;
 	tbuf.stx_size = buf->st_size;
 	tbuf.stx_blocks = buf->st_blocks;
@@ -707,8 +735,9 @@ linux_statx(struct thread *td, struct linux_statx_args *args)
 	int error, dirfd, flags;
 	struct stat buf;
 
-	if (!linux_to_bsd_stat_flags(args->flags, &flags)) {
-		linux_msg(td, "statx unsupported flags 0x%x", flags);
+	if (!linux_to_bsd_stat_flags(args->flags & ~LINUX_AT_STATX_SYNC_TYPE,
+	    &flags)) {
+		linux_msg(td, "statx unsupported flags 0x%x", args->flags);
 		return (EINVAL);
 	}
 

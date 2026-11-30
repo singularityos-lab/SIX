@@ -136,6 +136,7 @@ SYSCTL_BOOL(_net_inet_ip, OID_AUTO, source_address_validation,
 /* Packet filter hooks */
 VNET_DEFINE(pfil_head_t, inet_pfil_head);
 VNET_DEFINE(pfil_head_t, inet_local_pfil_head);
+VNET_DEFINE(pfil_head_t, inet_host_out_pfil_head);
 
 static struct netisr_handler ip_nh = {
 	.nh_name = "ip",
@@ -326,9 +327,13 @@ ip_vnet_init(void *arg __unused)
 	args.pa_headname = PFIL_INET_NAME;
 	V_inet_pfil_head = pfil_head_register(&args);
 
-	args.pa_flags = PFIL_OUT;
+	args.pa_flags = PFIL_IN | PFIL_OUT;
 	args.pa_headname = PFIL_INET_LOCAL_NAME;
 	V_inet_local_pfil_head = pfil_head_register(&args);
+
+	args.pa_flags = PFIL_OUT;
+	args.pa_headname = PFIL_INET_HOST_OUT_NAME;
+	V_inet_host_out_pfil_head = pfil_head_register(&args);
 
 	if (hhook_head_register(HHOOK_TYPE_IPSEC_IN, AF_INET,
 	    &V_ipsec_hhh_in[HHOOK_IPSEC_INET],
@@ -392,6 +397,8 @@ ip_destroy(void *unused __unused)
 #endif
 	netisr_unregister_vnet(&ip_nh);
 
+	pfil_head_unregister(V_inet_host_out_pfil_head);
+	pfil_head_unregister(V_inet_local_pfil_head);
 	pfil_head_unregister(V_inet_pfil_head);
 	error = hhook_head_deregister(V_ipsec_hhh_in[HHOOK_IPSEC_INET]);
 	if (error != 0) {
@@ -422,6 +429,20 @@ ip_destroy(void *unused __unused)
 VNET_SYSUNINIT(ip, SI_SUB_PROTO_DOMAIN, SI_ORDER_THIRD, ip_destroy, NULL);
 #endif
 
+static bool
+ip_pfil_local(struct mbuf **mp, struct ip **ip, int *hlen)
+{
+
+	if (!PFIL_HOOKED_IN(V_inet_local_pfil_head))
+		return (true);
+	if (pfil_mbuf_in(V_inet_local_pfil_head, mp,
+	    (*mp)->m_pkthdr.rcvif, NULL) != PFIL_PASS)
+		return (false);
+	*ip = mtod(*mp, struct ip *);
+	*hlen = (*ip)->ip_hl << 2;
+	return (true);
+}
+
 #ifdef	RSS
 /*
  * IP direct input routine.
@@ -444,6 +465,8 @@ ip_direct_input(struct mbuf *m)
 			return;
 	}
 #endif /* IPSEC */
+	if (!ip_pfil_local(&m, &ip, &hlen))
+		return;
 	IPSTAT_INC(ips_delivered);
 	ip_protox[ip->ip_p](&m, &hlen, ip->ip_p);
 }
@@ -698,6 +721,13 @@ passin:
 	    ifp->if_carp == NULL && (dchg == 0);
 
 	/*
+	 * The whole of 127.0.0.0/8 is local, as Linux programs expect.
+	 */
+	if ((ifp->if_flags & IFF_LOOPBACK) != 0 &&
+	    IN_LOOPBACK(ntohl(ip->ip_dst.s_addr)))
+		goto ours;
+
+	/*
 	 * Check for exact addresses in the hash bucket.
 	 */
 	CK_LIST_FOREACH(ia, INADDR_HASH(ip->ip_dst.s_addr), ia_hash) {
@@ -860,6 +890,12 @@ ours:
 			return;
 	}
 #endif /* IPSEC */
+
+	/*
+	 * Local input sees the receive interface and the reassembled packet.
+	 */
+	if (!ip_pfil_local(&m, &ip, &hlen))
+		return;
 
 	/*
 	 * Switch out to protocol's input routine.

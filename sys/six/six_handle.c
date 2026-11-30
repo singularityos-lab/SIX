@@ -3697,12 +3697,23 @@ six_kernel_launch_policy_check(struct image_params *imgp)
 
 	if ((mac_veriexec_in_state(required_state) & required_state) !=
 	    required_state ||
-	    mac_veriexec_get_fingerprint_status(imgp->vp) != FINGERPRINT_VALID)
+	    mac_veriexec_get_fingerprint_status(imgp->vp) != FINGERPRINT_VALID) {
+		printf("six: launch root refused, veriexec state=0x%x of 0x%x "
+		    "fingerprint=%d\n", mac_veriexec_in_state(required_state),
+		    required_state,
+		    (int)mac_veriexec_get_fingerprint_status(imgp->vp));
 		return (EAUTH);
+	}
 	error = mac_veriexec_metadata_get_file_flags(imgp->attr->va_fsid,
 	    imgp->attr->va_fileid, imgp->attr->va_gen, &flags, 0);
-	if (error != 0)
+	if (error != 0) {
+		printf("six: launch root refused, no veriexec flags, error=%d\n",
+		    error);
 		return (error);
+	}
+	if ((flags & VERIEXEC_SIX_LAUNCH_ROOT) == 0)
+		printf("six: launch root refused, flags=0x%x lack the launch "
+		    "root mark\n", flags);
 	if ((flags & VERIEXEC_SIX_LAUNCH_ROOT) == 0 ||
 	    (flags & (VERIEXEC_SIX_COMPAT_IMAGE | VERIEXEC_SIX_LAUNCH_SXI |
 	    VERIEXEC_SIX_SXI_MANIFEST | VERIEXEC_SIX_SXI_PUBLISHER |

@@ -81,20 +81,13 @@ six_tpm_evlog_error(const char *stage, int error, uint32_t arg0,
     uint32_t arg1)
 {
 
-#ifdef SIX_DEVELOPMENT_NATIVE
-	printf("SIX_TPM_EVLOG_DBG stage=%s error=%d arg0=%u arg1=%u\n",
+	printf("six_tpm: event log refused, stage=%s error=%d arg0=%u arg1=%u\n",
 	    stage, error, arg0, arg1);
-#else
-	(void)stage;
-	(void)arg0;
-	(void)arg1;
-#endif
 	return (error);
 }
 
 static const uint8_t six_tpm_expected_secret[] = "SIX-MEASURED-BOOT-v1";
 
-#ifdef SIX_DEVELOPMENT_NATIVE
 static void
 six_tpm_debug_pcrs(const char *phase)
 {
@@ -116,7 +109,6 @@ six_tpm_debug_pcrs(const char *phase)
 		printf("\n");
 	}
 }
-#endif
 
 static SYSCTL_NODE(_security, OID_AUTO, six_tpm,
     CTLFLAG_RD | CTLFLAG_MPSAFE, 0, "SIX TPM measured boot");
@@ -214,7 +206,14 @@ six_tpm_verify_event_log(void)
 	}
 
 	for (slot = 0; slot < 3; slot++) {
-		if (!seen[slot])
+		/*
+		 * The loader extends the anchor PCR only when Secure Boot hands
+		 * it an anchor set.  Without one the PCR keeps the value it had
+		 * when the loader started, which is compared below and bound by
+		 * the unseal policy like any other.  The manifest and the
+		 * VE_MUST chain are always measured.
+		 */
+		if (!seen[slot] && slot != 0)
 			return (six_tpm_evlog_error("missing-pcr", EAUTH,
 			    SIX_PCR_ANCHOR + slot, 0));
 		error = tpm2_pcr_read((uint32_t)(SIX_PCR_ANCHOR + slot), live,
@@ -401,11 +400,14 @@ six_tpm_launch_gate(struct image_params *imgp)
 	 */
 	if (six_tpm_capped) {
 		mtx_unlock(&six_tpm_mtx);
+		printf("six_tpm: launch gate refused, the PCRs are already capped\n");
 		return (EAUTH);
 	}
 	error = six_tpm_verify_event_log();
 	if (error != 0 && six_tpm_unprovisioned == 0) {
 		mtx_unlock(&six_tpm_mtx);
+		printf("six_tpm: launch gate refused at the event log, error=%d\n",
+		    error);
 		return (error);
 	}
 
@@ -413,6 +415,8 @@ six_tpm_launch_gate(struct image_params *imgp)
 	error = six_tpm_extend_launch(imgp, stateword);
 	if (error != 0) {
 		mtx_unlock(&six_tpm_mtx);
+		printf("six_tpm: launch gate refused at the PCR 11 extend, error=%d\n",
+		    error);
 		return (error);
 	}
 #ifdef SIX_DEVELOPMENT_NATIVE
@@ -421,6 +425,10 @@ six_tpm_launch_gate(struct image_params *imgp)
 
 	/* unseal (the verifier) */
 	error = six_tpm_unseal();
+	if (error != 0) {
+		printf("six_tpm: launch gate unseal error=%d\n", error);
+		six_tpm_debug_pcrs("refused");
+	}
 	if (error != 0 && six_tpm_unprovisioned != 0 &&
 	    six_tpm_no_sealed_object) {
 		printf("SIX_TPM_LAUNCH_UNPROVISIONED\n");

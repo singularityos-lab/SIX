@@ -49,9 +49,9 @@
 #		like the -V command
 #
 
-TYPE="FreeBSD"
-REVISION="15.1"
-BRANCH="RELEASE-p2"
+TYPE="SIX"
+REVISION="0.1"
+BRANCH="DEVELOPMENT"
 if [ -n "${BRANCH_OVERRIDE}" ]; then
 	BRANCH=${BRANCH_OVERRIDE}
 fi

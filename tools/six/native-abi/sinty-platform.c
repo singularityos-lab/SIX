@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 
 #include <ctype.h>
@@ -220,6 +221,37 @@ prepend_module_path(const char *directory)
 }
 
 static void
+publish_identity(void)
+{
+	struct utsname name;
+	char line[512], linux_release[64];
+	size_t size;
+	int fd, length, release;
+
+	if (uname(&name) != 0)
+		fail("cannot read the kernel identity");
+	size = sizeof(release);
+	if (sysctlbyname("kern.osreldate", &release, &size, NULL, 0) != 0)
+		fail("cannot read the base release");
+	size = sizeof(linux_release);
+	if (sysctlbyname("compat.linux.osrelease", linux_release, &size, NULL,
+	    0) != 0)
+		strlcpy(linux_release, "", sizeof(linux_release));
+	length = snprintf(line, sizeof(line),
+	    "kernel=%s %s\nbase=FreeBSD %d.%d\nlinux=%s\n", name.sysname,
+	    name.release, release / 100000, release / 1000 % 100,
+	    linux_release);
+	if (length < 0 || (size_t)length >= sizeof(line))
+		fail("kernel identity too long");
+	make_directories(LINUX "/run/six", 0755);
+	fd = open(LINUX "/run/six/kernel", O_WRONLY | O_CREAT | O_TRUNC |
+	    O_CLOEXEC, 0644);
+	if (fd < 0 || write(fd, line, (size_t)length) != length)
+		fail("cannot publish the kernel identity");
+	close(fd);
+}
+
+static void
 mount_layout(void)
 {
 	static const char *const steps[][8] = {
@@ -279,6 +311,7 @@ mount_layout(void)
 	for (i = 0; i < nitems(runtime); i++)
 		must(runtime[i]);
 	touch(LINUX "/run/atom/installed");
+	publish_identity();
 }
 
 static int

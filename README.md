@@ -1,42 +1,14 @@
 # SIX
 
-SIX, Sinty Is not uniX, is the native kernel and platform under development for
-Sinty OS. It starts from the FreeBSD 15.1 source lineage, but defines its own
-application ABI, authority model, task identity, boot contract, and desktop
-platform.
+SIX is the native kernel and platform for Sinty OS. It builds on FreeBSD 15.1
+and provides a native application ABI alongside BSD and Linux compatibility
+personalities.
 
-SIX is not a renamed FreeBSD system. FreeBSD ancestry supplies a mature kernel
-base and maintained hardware work. Native SIX applications do not receive the
-BSD syscall table or ambient Unix process authority. BSD/POSIX and Linux run as
-explicit compatibility personalities under the same USH and MTS policy.
-
-The project is not yet a certified replacement for the Linux kernel used by
-Sinty OS. Current evidence covers reproducible amd64 and arm64 kernel builds,
-native execution and authority handles, task replacement, Atom as PID 1 in the
-existing image gate, and KVM runtime checks. Signed native launch-root work is
-in progress.
-
-## Architecture
-
-- [SIX platform](six/README.md)
-- [SXI application bundles](six/specs/SXI.md)
-- [Native kernel subsystem](sys/six)
-- [Build, test, and evidence tools](tools/six)
+- [Reproducible builds](tools/six/README.md)
+- [Native ABI](docs/abi.md)
+- [SXI bundles](docs/sxi.md)
+- [Proposals](docs/proposals/README.md)
 - [FreeBSD upstream README](README.FreeBSD.md)
-
-## Source tree
-
-| Path | Purpose |
-| --- | --- |
-| `six` | SIX architecture and platform contracts |
-| `sys/six` | Native ABI, handles, grants, identity, and syscall table |
-| `sys/amd64/conf/SIX` | amd64 SIX kernel configuration |
-| `sys/arm64/conf/SIX` | arm64 SIX kernel configuration |
-| `tools/six` | Reproducible builders, runtime gates, fixtures, and evidence |
-| all other inherited paths | Pinned FreeBSD source base and local integration |
-
-Build commands and current evidence are documented in
-[tools/six/README.md](tools/six/README.md).
 
 ## Provenance and licensing
 

@@ -24,7 +24,6 @@ ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=1:halt_on_error=1}
 UBSAN_OPTIONS=${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}
 export ASAN_OPTIONS UBSAN_OPTIONS
 python3 -B - "$root" "$work/sxi-inspect" "$work" <<'PY'
-import csv
 import importlib.util
 import os
 import pathlib
@@ -35,7 +34,6 @@ import sys
 root = pathlib.Path(sys.argv[1])
 inspector = pathlib.Path(sys.argv[2])
 work = pathlib.Path(sys.argv[3])
-corpus = root / "six/specs/sxi-v1"
 bundle = work / "Fixture.sxi"
 control = bundle / "SXI"
 control.mkdir(parents=True)
@@ -71,39 +69,30 @@ def expect_wire_reject(data, code, label):
 accepted = 0
 rejected = 0
 minimal_output = None
-with (corpus / "cases.tsv").open(newline="", encoding="ascii") as source:
-    for case in csv.DictReader(source, delimiter="\t"):
-        fixture = corpus / case["path"]
-        manifest.write_bytes(bytes.fromhex(fixture.read_text(encoding="ascii")))
-        result = run()
-        if case["outcome"] == "accept":
-            if result.returncode != 0 or not result.stdout.startswith(
-                "SXI_V1_UNTRUSTED_OK "
-            ) or result.stderr:
-                raise SystemExit(
-                    f"accept mismatch {case['path']}: rc={result.returncode} "
-                    f"stdout={result.stdout!r} stderr={result.stderr!r}"
-                )
-            accepted += 1
-            if case["path"].endswith("minimal-native-amd64.hex"):
-                minimal_output = result.stdout.strip()
-        else:
-            expected = f"SXI_V1_REJECT code={case['failure']}\n"
-            if (
-                result.returncode != 2
-                or result.stdout
-                or result.stderr != expected
-            ):
-                raise SystemExit(
-                    f"reject mismatch {case['path']}: rc={result.returncode} "
-                    f"stdout={result.stdout!r} stderr={result.stderr!r}"
-                )
-            rejected += 1
+for outcome, failure, name, data in fixtures.fixture_cases():
+    manifest.write_bytes(data)
+    result = run()
+    if outcome == "accept":
+        if result.returncode != 0 or not result.stdout.startswith(
+            "SXI_V1_UNTRUSTED_OK "
+        ) or result.stderr:
+            raise SystemExit(
+                f"accept mismatch {name}: rc={result.returncode} "
+                f"stdout={result.stdout!r} stderr={result.stderr!r}"
+            )
+        accepted += 1
+        if name == "minimal-native-amd64":
+            minimal_output = result.stdout.strip()
+    else:
+        expected = f"SXI_V1_REJECT code={failure}\n"
+        if result.returncode != 2 or result.stdout or result.stderr != expected:
+            raise SystemExit(
+                f"reject mismatch {name}: rc={result.returncode} "
+                f"stdout={result.stdout!r} stderr={result.stderr!r}"
+            )
+        rejected += 1
 
-vectors = {}
-with (corpus / "vectors.tsv").open(newline="", encoding="ascii") as source:
-    for row in csv.DictReader(source, delimiter="\t"):
-        vectors[row["name"]] = row["sha256"]
+vectors = fixtures.identity_vectors()
 for name in (
     "publisher_identity",
     "application_identity",
@@ -114,11 +103,7 @@ for name in (
     if minimal_output is None or marker not in minimal_output:
         raise SystemExit(f"missing identity vector: {marker}")
 
-minimal = bytes.fromhex(
-    (corpus / "fixtures/accept/minimal-native-amd64.hex").read_text(
-        encoding="ascii"
-    )
-)
+minimal = fixtures.cbor(fixtures.make_manifest())
 for text in ("Caf\u00e9", "\ud55c\uae00", "\u65e5\u672c\u8a9e", "\U0001f680"):
     value = fixtures.make_manifest()
     value[3] = text
@@ -209,7 +194,9 @@ if result.returncode != 2 or result.stderr != (
     raise SystemExit(f"hard-link gate mismatch: {result}")
 linked.unlink()
 manifest.unlink()
-manifest.symlink_to(corpus / "fixtures/accept/minimal-native-amd64.hex")
+target = work / "manifest-target"
+target.write_bytes(minimal)
+manifest.symlink_to(target)
 result = run()
 if result.returncode != 2 or result.stderr != (
     "SXI_BUNDLE_REJECT code=SXI_MANIFEST_OPEN\n"

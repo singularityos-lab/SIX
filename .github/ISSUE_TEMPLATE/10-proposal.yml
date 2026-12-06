@@ -1,0 +1,38 @@
+name: SIX proposal
+description: Propose a change to a public SIX contract
+title: "proposal: "
+labels: ["enhancement", "proposal"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this issue to discuss a change. Record the design under
+        `docs/proposals/` before implementation.
+  - type: textarea
+    id: problem
+    attributes:
+      label: User problem
+      description: Describe the task and the limits of the current approach.
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed design
+      description: Describe the behavior and the interfaces that would change.
+    validations:
+      required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Compatibility
+      description: Describe the impact on existing binaries, bundles, data or builds.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Compare the proposal with keeping the current behavior.
+    validations:
+      required: true

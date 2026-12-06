@@ -1,4 +1,4 @@
-# SIX build spike
+# Reproducible SIX builds
 
 This tree starts at FreeBSD `releng/15.1` commit
 `aadd58dddcbc78f4d5594827b46b5633552b15ce`. The `upstream` fetch URL points to
@@ -108,90 +108,6 @@ dirty source tree unless `SIX_ALLOW_DIRTY=1` marks a diagnostic run.
 `compare-world-builds.sh` checks the build manifest, complete regular-file
 contents, directory and link inventories, link targets, modes, hardlink
 groups, and normalized ownership metadata.
-
-Recorded build evidence:
-
-- [arm64 kernel reproducibility](evidence/arm64-kernel-reproducibility.md)
-- [amd64 world portability](evidence/amd64-world-portability.md)
-- [amd64 world reproducibility](evidence/amd64-world-reproducibility.md)
-- [compatibility launch binding](evidence/compatibility-launch-binding.md)
-
-This is an M1 engineering spike. It cannot satisfy the replacement contract
-until M0 is frozen and signed.
-
-## SIX Native Image
-
-The native application format is named SIX Native Image, abbreviated SXI.
-Raw native executables remain extensionless. The `.sxi` suffix identifies an
-application bundle that the shell presents as one opaque object. The bundle
-contract defines signed identity, placement installation, USH grants, MTS
-isolation, external state, and atomic update slots in
-[SXI.md](../../six/specs/SXI.md).
-
-The kernel never grants native status because a filename ends in `.sxi`. It
-selects the SIX syscall personality from the authenticated image format, ABI
-note, policy, and content identity. Renaming a BSD, Linux, or malformed ELF file
-cannot turn it into a native image. The M3 runtime uses a raw extensionless SXI;
-bundle loading remains a later application-model milestone.
-
-Native freestanding C programs link the static SDK in
-`tools/six/native-sdk`. Its [v1 contract](../../six/specs/NATIVE-SDK.md)
-defines the supported architectures, syscall wrappers, versioning, and status
-handling. `build-native-abi-tests.sh` builds and checks the archive before it
-links the migrated native utilities.
-
-The Atom Loops file-slot checkpoint models signed two-slot update selection,
-activation, commit, rollback, and interrupted-write recovery without a kernel
-build:
-
-```sh
-tools/six/atom-loops/run-tests.sh
-```
-
-Its [contract](../../six/specs/ATOM-LOOPS-FILE-SLOTS.md) records the exact
-durability order and the runtime boundaries that remain outside this host
-model.
-
-The M3 native launch-root gate authenticates each layer. Firmware Secure Boot
-checks the signed EFI loader. The loader checks a signed strict manifest for
-its configuration, kernel, and modules. The kernel then checks the signed
-Veriexec manifest and exact `six_launch_root` token before it creates native
-PID 1 authority.
-
-The production root-trust gate creates a UFS data image, appends its complete
-Merkle tree, compiles the resulting geometry, root hash and positive release
-sequence into both production kernels, and boots the amd64 payload through
-Secure Boot and the TPM policy. It also provisions an otherwise identical
-payload with a corrupted tree block and requires rejection before native PID 1.
-Existing kernel object trees are reused incrementally when their manifests are
-present:
-
-```sh
-SIX_ROOT_SEQUENCE=1 \
-SIX_LOADER_TRUST_ANCHOR=/secure/public/ta_sig.pem \
-SIX_SIGNING_KEY=/secure/private/signing-key.pem \
-SIX_EFI_SIGNING_KEY=/secure/private/efi-key.pem \
-SIX_EFI_SIGNING_CERT=/secure/public/efi-cert.pem \
-tools/six/run-root-trust-image.sh runtime-gate-v2
-```
-
-The gate boots a positive root plus signed negative images for a lookalike
-policy token, a BSD compatibility ELF, and POWER authority that was restricted,
-revoked, or closed before task replacement. A separate target uses the same
-disk with an unsigned EFI loader and must remain outside the loader boundary.
-The positive image must reach generation 2 and power off through `six_sysent`.
-The negative images must fail at their named boundary. The certified run
-requires KVM, Secure Boot OVMF state, and signing keys kept outside evidence:
-
-```sh
-SIX_LOADER_TRUST_ANCHOR=/secure/public/ta_sig.pem \
-SIX_SIGNING_KEY=/secure/private/signing-key.pem \
-SIX_EFI_SIGNING_KEY=/secure/private/efi-key.pem \
-SIX_EFI_SIGNING_CERT=/secure/public/efi-cert.pem \
-SIX_SECURE_OVMF_CODE=/secure/ovmf/OVMF_CODE_4M.secboot.fd \
-SIX_SECURE_OVMF_VARS=/secure/ovmf/OVMF_VARS_4M.enrolled.fd \
-tools/six/run-native-root-image.sh run1
-```
 
 ## Source fixes
 

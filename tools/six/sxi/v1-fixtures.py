@@ -3,13 +3,9 @@
 
 import copy
 import hashlib
-import pathlib
 import struct
-import sys
 
 
-ROOT = pathlib.Path(__file__).resolve().parents[3]
-CORPUS = ROOT / "six/specs/sxi-v1"
 EMPTY_SHA256 = hashlib.sha256(b"").digest()
 PAYLOAD_DOMAIN = b"SIX-SXI-PAYLOAD-v1\0"
 PUBLISHER_DOMAIN = b"SIX-SXI-PUBLISHER-v1\0"
@@ -756,7 +752,7 @@ def check_direct_assertions(cases, probes):
         raise AssertionError("oversized path boundary fixture")
 
 
-def vector_files():
+def identity_vectors():
     manifest = make_manifest()
     manifest_bytes = cbor(manifest)
     payload_preimage = inventory_stream(PAYLOAD_DOMAIN, manifest[9])
@@ -790,88 +786,22 @@ def vector_files():
         ("release_id", hashlib.sha256(release_preimage).digest()),
         ("slot_id", hashlib.sha256(slot_preimage).digest()),
     ]
-    table = "name\tsha256\n" + "".join(
-        f"{name}\t{value.hex()}\n" for name, value in values
-    )
-    return {
-        "vectors.tsv": table.encode("ascii"),
-        "vectors/payload-records.hex": (payload_preimage.hex() + "\n").encode(
-            "ascii"
-        ),
-        "vectors/release-preimage.hex": (release_preimage.hex() + "\n").encode("ascii"),
-        "vectors/slot-records.hex": (slot_preimage.hex() + "\n").encode("ascii"),
-    }
+    return {name: value.hex() for name, value in values}
 
 
-def corpus_files():
-    files = vector_files()
-    rows = ["outcome\tfailure\tpath\tsha256\n"]
+def main():
     cases = fixture_cases()
     probes = generated_probe_cases()
     check_direct_assertions(cases, probes)
-    for outcome, failure, name, data in cases:
-        relative = f"fixtures/{outcome}/{name}.hex"
-        files[relative] = (data.hex() + "\n").encode("ascii")
-        rows.append(
-            f"{outcome}\t{failure}\t{relative}\t{hashlib.sha256(data).hexdigest()}\n"
-        )
-    files["cases.tsv"] = "".join(rows).encode("ascii")
-    files["coverage.tsv"] = coverage_file(cases, probes)
-    probe_rows = ["failure\tname\trecipe\tbytes\tsha256\n"]
-    probe_rows.extend(
-        f"{failure}\t{name}\t{recipe}\t{len(data)}\t{hashlib.sha256(data).hexdigest()}\n"
-        for failure, name, recipe, data in probes
-    )
-    files["probes.tsv"] = "".join(probe_rows).encode("ascii")
-    return files
-
-
-def check_corpus():
-    expected = corpus_files()
-    actual = {
-        path.relative_to(CORPUS).as_posix(): path.read_bytes()
-        for path in CORPUS.rglob("*")
-        if path.is_file() and path.name != "README.md"
-    }
-    if actual.keys() != expected.keys():
-        print("SXI v1 fixture file set mismatch", file=sys.stderr)
-        return 1
-    for name in sorted(expected):
-        if actual[name] != expected[name]:
-            print(f"SXI v1 fixture mismatch: {name}", file=sys.stderr)
-            return 1
-    for row in actual["cases.tsv"].decode("ascii").splitlines()[1:]:
-        _, _, name, digest = row.split("\t")
-        encoded = actual[name].decode("ascii")
-        if (
-            encoded != encoded.strip() + "\n"
-            or encoded.strip().lower() != encoded.strip()
-        ):
-            print(f"SXI v1 fixture hex format mismatch: {name}", file=sys.stderr)
-            return 1
-        try:
-            data = bytes.fromhex(encoded)
-        except ValueError:
-            print(f"SXI v1 fixture invalid hex: {name}", file=sys.stderr)
-            return 1
-        if hashlib.sha256(data).hexdigest() != digest:
-            print(f"SXI v1 fixture digest mismatch: {name}", file=sys.stderr)
-            return 1
-    cases = fixture_cases()
-    probes = generated_probe_cases()
     accepted = sum(case[0] == "accept" for case in cases)
     rejected = sum(case[0] == "reject" for case in cases)
     covered = len(coverage_file(cases, probes).decode("ascii").splitlines()) - 1
     print(
         "SIX_SXI_V1_FIXTURES_OK "
         f"accepted={accepted} rejected={rejected} probes={len(probes)} "
-        f"vectors=5 coverage={covered}"
+        f"vectors={len(identity_vectors())} coverage={covered}"
     )
     return 0
-
-
-def main():
-    return check_corpus()
 
 
 if __name__ == "__main__":

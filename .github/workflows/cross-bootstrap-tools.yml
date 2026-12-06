@@ -53,18 +53,22 @@ jobs:
         run: |
           echo "GITHUB_WORKSPACE = $GITHUB_WORKSPACE"
           if [ -n "${{ matrix.cross-bindir }}" ]; then
-            echo "EXTRA_BUILD_ARGS=--cross-bindir=${{ matrix.cross-bindir }}" >> $GITHUB_ENV
+            echo "EXTRA_BUILD_ARGS=--cross-bindir=${{ matrix.cross-bindir }}" >> "$GITHUB_ENV"
           fi
           if [ -n "${{ matrix.cross-toolchain }}" ]; then
-            echo "EXTRA_BUILD_ARGS=--cross-toolchain=${{ matrix.cross-toolchain }}" >> $GITHUB_ENV
+            echo "EXTRA_BUILD_ARGS=--cross-toolchain=${{ matrix.cross-toolchain }}" >> "$GITHUB_ENV"
           fi
           mkdir -p ../build
-          echo "MAKEOBJDIRPREFIX=${PWD%/*}/build" >> $GITHUB_ENV
+          echo "MAKEOBJDIRPREFIX=${PWD%/*}/build" >> "$GITHUB_ENV"
           # heh, works on Linux/BSD/macOS ...
-          echo "NPROC=`getconf _NPROCESSORS_ONLN 2>/dev/null || getconf NPROCESSORS_ONLN 2>/dev/null || echo 1`" >> $GITHUB_ENV
+          echo "NPROC=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)" >> "$GITHUB_ENV"
       - name: bootstrap bmake
-        run: ./tools/build/make.py --debug $EXTRA_BUILD_ARGS TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} -n
+        run: ./tools/build/make.py --debug ${EXTRA_BUILD_ARGS:+"$EXTRA_BUILD_ARGS"} TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} -n
       - name: make kernel-toolchain
-        run: ./tools/build/make.py --debug $EXTRA_BUILD_ARGS TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} kernel-toolchain -s -j$NPROC -DWITH_DISK_IMAGE_TOOLS_BOOTSTRAP
+        run: ./tools/build/make.py --debug ${EXTRA_BUILD_ARGS:+"$EXTRA_BUILD_ARGS"} TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} kernel-toolchain -s -j"$NPROC" -DWITH_DISK_IMAGE_TOOLS_BOOTSTRAP
       - name: make buildkernel
-        run: ./tools/build/make.py --debug $EXTRA_BUILD_ARGS TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} KERNCONF=GENERIC NO_MODULES=yes buildkernel -s -j$NPROC $EXTRA_MAKE_ARGS
+        run: |
+          read -r -a extra_make_args <<< "${EXTRA_MAKE_ARGS:-}"
+          ./tools/build/make.py --debug ${EXTRA_BUILD_ARGS:+"$EXTRA_BUILD_ARGS"} \
+            TARGET=${{ matrix.target }} TARGET_ARCH=${{ matrix.target_arch }} \
+            KERNCONF=GENERIC NO_MODULES=yes buildkernel -s -j"$NPROC" "${extra_make_args[@]}"

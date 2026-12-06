@@ -1,0 +1,4 @@
+# The hosted Ubuntu 26.04 label is newer than actionlint's label list.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04

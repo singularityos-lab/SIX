@@ -20,7 +20,7 @@ jobs:
       # do this without an extra step.
       - name: Get depth
         run: |
-          echo "DEPTH=$(( ${{ github.event.pull_request.commits }} + 1 ))" >> $GITHUB_ENV
+          echo "DEPTH=$(( ${{ github.event.pull_request.commits }} + 1 ))" >> "$GITHUB_ENV"
       - name: checkout
         uses: actions/checkout@v4
         with:
@@ -33,4 +33,4 @@ jobs:
       - name: Run checker
         run: |
           sha=$(git rev-parse HEAD~${{ github.event.pull_request.commits }})
-          tools/build/checkstyle9.pl --github ${sha}..${{ github.event.pull_request.head.sha }}
+          tools/build/checkstyle9.pl --github "${sha}..${{ github.event.pull_request.head.sha }}"

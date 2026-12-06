@@ -1,0 +1,60 @@
+name: Source provenance
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: six-provenance-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  EUPROVGUARD_VERSION: v1.3.0
+  EUPROVGUARD_SHA256: a054edeae1d9b8cac0bfd2cdb43562c606a8292e9c4c72fe54667b972e6f23d5
+
+jobs:
+  scan:
+    name: EUProvGuard
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install EUProvGuard
+        run: |
+          binary="$RUNNER_TEMP/euprovguard"
+          curl -fsSL --retry 3 --max-time 60 -o "$binary" \
+            "https://github.com/fabricatorsltd/euprovguard/releases/download/$EUPROVGUARD_VERSION/euprovguard-linux-amd64"
+          printf '%s  %s\n' "$EUPROVGUARD_SHA256" "$binary" | sha256sum -c -
+          chmod 700 "$binary"
+
+      - name: Scan source and produce SBOM
+        shell: bash
+        run: |
+          set -o pipefail
+          reports="$RUNNER_TEMP/six-provenance"
+          mkdir -p "$reports"
+          "$RUNNER_TEMP/euprovguard" \
+            -path . \
+            -name six \
+            -version-tag "0.0.0-$GITHUB_SHA" \
+            -output "$reports/sbom.json" \
+            -bundle "$reports/report" 2>&1 | tee "$reports/scan.log"
+
+      - name: Upload provenance reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: six-provenance
+          path: ${{ runner.temp }}/six-provenance/
+          if-no-files-found: error
+          retention-days: 14

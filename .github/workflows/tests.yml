@@ -1,0 +1,70 @@
+name: SIX tests
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: six-tests-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  host:
+    name: ${{ matrix.suite }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [SXI, Atom Loops, USH and MTS]
+    env:
+      SIX_HOST_CC: /usr/lib/llvm-21/bin/clang
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install host test dependencies
+        run: |
+          echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils clang-21 libclang-rt-21-dev libssl-dev openssl
+
+      - name: Set up Unicode 16 Python
+        if: matrix.suite == 'SXI'
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.14'
+
+      - name: Test SXI parser and importer
+        if: matrix.suite == 'SXI'
+        env:
+          SIX_SXI_SANITIZE: '1'
+        run: |
+          tools/six/test-sxi-runtime.sh
+          tools/six/sxi/run-import-tests.sh
+
+      - name: Test Unicode normalization
+        if: matrix.suite == 'SXI'
+        run: |
+          input="$RUNNER_TEMP/NormalizationTest-16.0.0.txt"
+          curl -fsSL --retry 3 --max-time 60 \
+            https://www.unicode.org/Public/16.0.0/ucd/NormalizationTest.txt -o "$input"
+          printf '%s  %s\n' d811971453e7075e1ad56fb1b301eece5aa80757b81f6156e74a1bfb3ae5ceb1 "$input" | sha256sum -c -
+          tools/six/sxi/run-unicode-tests.sh "$input"
+
+      - name: Test Atom Loops
+        if: matrix.suite == 'Atom Loops'
+        run: tools/six/atom-loops/run-tests.sh
+
+      - name: Test USH and MTS host model
+        if: matrix.suite == 'USH and MTS'
+        run: tools/six/ush-mts-s1/run-tests.sh

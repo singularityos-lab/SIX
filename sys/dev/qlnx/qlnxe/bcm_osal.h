@@ -108,7 +108,6 @@ extern void qlnx_vf_flr_update(void *p_hwfn);
 	((type)(val1) < (type)(val2) ? (type)(val1) : (val2))
 
 #define ARRAY_SIZE(arr)		(sizeof(arr) / sizeof(arr[0]))
-#define BUILD_BUG_ON(cond)	nothing
 
 #endif /* #ifndef QLNX_RDMA */
 

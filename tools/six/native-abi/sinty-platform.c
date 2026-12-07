@@ -254,7 +254,7 @@ publish_identity(void)
 static void
 mount_layout(void)
 {
-	static const char *const steps[][8] = {
+	static const char *const steps[][9] = {
 		{ "/sbin/mount", "-u", "-o", "rw", "-t", "f2fs",
 		    "/dev/f2fs/atom-data", DATA },
 		{ "/sbin/mount", "-t", "nullfs", DATA, LINUX "/var" },
@@ -267,7 +267,7 @@ mount_layout(void)
 	    "-o", "noatime", DATA "/etc-upper", LINUX "/etc", NULL };
 	static const char *const sysctls[] = { "/sbin/sysctl",
 	    "kern.coredump=0", "kern.logsigexit=1", "vfs.usermount=1", NULL };
-	static const char *const runtime[][8] = {
+	static const char *const runtime[][9] = {
 		{ "/sbin/mount", "-t", "devfs", "devfs", LINUX "/dev" },
 		{ "/sbin/mount", "-t", "tmpfs", "-o", "mode=1777", "tmpfs",
 		    LINUX "/dev/shm" },
